@@ -241,11 +241,10 @@ sudo -H ./target/release/dgxtop   # ソースからビルドした場合。リ�
 |---|---|
 | 設定と折りたたんだパネル | `$XDG_CONFIG_HOME/dgxtop/v2/config.json`（`~/.config/dgxtop/v2/config.json`） |
 | Overview History：すべてのバー（約 40 MiB） | `$XDG_STATE_HOME/dgxtop/v2/history_tiers.sqlite3`（`~/.local/state/...`） |
-| Overview History：直近の分単位のデータ（7 日、最大 1 GiB） | `$XDG_STATE_HOME/dgxtop/v2/history.sqlite3` |
 | Process History（約 40 MiB） | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` と `process_recent.json` |
 | ログとインスタンスロック | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`、`instance.lock` |
 
-ディレクトリは `0700`、ファイルは `0600` で作成します。データベースがいっぱいになると、古いデータから手放します。Process History では、最も長く見ていない終了済みの実行からです。形式の異なる以前のバージョンのデータベースは、移行せずに空で作り直します。`config.json` は常に残ります。`audit.sqlite3` は 2.7.0 までのプロセス操作の記録で、今は使わず、そのまま残します。v1 からのアップグレードでは `~/.config/dgxtop/config.json` を変更しません。`--import-legacy <path> --dry-run` で対応を確認してから、`--apply` で v2 の設定ファイルを書き込みます。
+ディレクトリは `0700`、ファイルは `0600` で作成します。データベースがいっぱいになると、古いデータから手放します。Process History では、最も長く見ていない終了済みの実行からです。dgxtop がこれらのファイルを削除することはありません。壊れているか形式が異なり使えないデータベースは `<名前>.unusable` に改名し（最新の 1 つだけ残します）、新しく作り直します。`history.sqlite3` は 2.7 までの分単位のデータで、一度だけバーに取り込み、その後は `history.sqlite3.before-3` という名前になります。`audit.sqlite3` は 2.7.0 までのプロセス操作の記録で、今は使わず、そのまま残します。v1 からのアップグレードでは `~/.config/dgxtop/config.json` を変更しません。`--import-legacy <path> --dry-run` で対応を確認してから、`--apply` で v2 の設定ファイルを書き込みます。
 
 ## ライセンス
 

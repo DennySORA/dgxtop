@@ -377,14 +377,15 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 |---|---|
 | Configuration, and the folded panels | `$XDG_CONFIG_HOME/dgxtop/v2/config.json` (`~/.config/dgxtop/v2/config.json`) |
 | Overview History: every bar size (about 40 MiB) | `$XDG_STATE_HOME/dgxtop/v2/history_tiers.sqlite3` (`~/.local/state/...`) |
-| Overview History: recent minutes (7 days, at most 1 GiB) | `$XDG_STATE_HOME/dgxtop/v2/history.sqlite3` |
 | Process History (about 40 MiB) | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` and `process_recent.json` |
 | Log file and instance lock | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`, `instance.lock` |
 
 Directories are created `0700` and files `0600`. When a database is full, the oldest data gives way
-first: in Process History, the ended runs seen longest ago. A database from a version with another
-format is started empty instead of migrated; `config.json` is always kept. An `audit.sqlite3`, the
-log of process actions up to 2.7.0, is no longer used and stays where it is. Upgrading from v1 never
+first: in Process History, the ended runs seen longest ago. dgxtop deletes none of these files. A
+database it cannot use, damaged or of another format, is set aside as `<name>.unusable` (the latest
+one is kept) and a new one is started. `history.sqlite3`, the recent minutes of versions up to 2.7,
+goes into the bars once and is then called `history.sqlite3.before-3`; an `audit.sqlite3`, the log of
+process actions up to 2.7.0, is no longer used and stays where it is. Upgrading from v1 never
 modifies `~/.config/dgxtop/config.json`: review the mapping with `--import-legacy <path> --dry-run`,
 then write the v2 file with `--apply`.
 

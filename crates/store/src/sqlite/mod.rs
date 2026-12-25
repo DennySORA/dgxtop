@@ -3,10 +3,10 @@
 //!
 //! dgxtop stamps every file it creates with its magic, the version of the
 //! file's format and the version of its tables. A file with other stamps, or
-//! one SQLite finds damaged, is not converted: it is deleted with its
-//! journals and created afresh, once, with a line in the log (D-85). What is
-//! not the file's fault, such as a full disk or a lock held by a program that
-//! looks into it, leaves the file alone.
+//! one SQLite finds damaged, is not converted: it is set aside as
+//! `<name>.unusable` and a new one takes its place, with a line in the log.
+//! What is not the file's fault, such as a full disk or a lock held by a
+//! program that looks into it, leaves the file alone.
 
 use std::fmt;
 use std::fs::OpenOptions;
@@ -22,6 +22,7 @@ use dgxtop_core::text::sanitize_message;
 use dgxtop_core::tiers::TIER_BUCKETS;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
+use crate::aside::set_unusable_aside;
 use crate::fs::PRIVATE_FILE_MODE;
 
 /// The oldest SQLite with the fix for a journal reset that lost data.
@@ -153,19 +154,6 @@ pub(crate) fn keep_newest_bars(
     )
 }
 
-/// Deletes a database and its journals; one that is not there is no error.
-pub(crate) fn delete_database(path: &Path) -> io::Result<()> {
-    for ending in ["", "-wal", "-shm"] {
-        let mut file = path.as_os_str().to_owned();
-        file.push(ending);
-        match std::fs::remove_file(file) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 /// Why a file cannot be used.
 enum Unusable {
     /// What is wrong with the file itself: it starts over.
@@ -185,15 +173,20 @@ impl From<rusqlite::Error> for Unusable {
 }
 
 /// The database at `path`, created when it is missing. One that cannot be
-/// used goes and a new one takes its place.
+/// used is set aside and a new one takes its place.
 fn open(path: &Path, format: &Format, logger: &dyn Logger) -> Result<Connection, InfraError> {
     let problem = match open_as_found(path, format) {
         Ok(connection) => return Ok(connection),
         Err(Unusable::Else(error)) => return Err(error),
         Err(Unusable::File(problem)) => problem,
     };
-    delete_database(path).map_err(|error| InfraError::from_io("deleting a database", &error))?;
-    let line = format!("{} deleted and created afresh: {problem}", path.display());
+    let aside = set_unusable_aside(path)
+        .map_err(|error| InfraError::from_io("setting a database aside", &error))?;
+    let line = format!(
+        "{} starts over, the file is now {}: {problem}",
+        path.display(),
+        aside.display()
+    );
     logger.log(LogLevel::Info, "store", &line);
     open_as_found(path, format).map_err(|again| match again {
         Unusable::File(problem) => InfraError::Database(problem),

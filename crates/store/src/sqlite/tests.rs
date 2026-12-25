@@ -67,8 +67,8 @@ fn a_file_of_this_format_is_used_again() {
 }
 
 /// Another format, no format, a file that is no database, a damaged one and
-/// a link start over, each with a line in the log; what a link points to
-/// stays.
+/// a link start over, each with a line in the log; the file found is set
+/// aside, and what a link points to stays.
 #[test]
 fn what_cannot_be_used_starts_over() {
     let folder = Scratch::new();
@@ -78,10 +78,7 @@ fn what_cannot_be_used_starts_over() {
         assert_eq!(count(&mut database), 0, "{what}");
         let lines = logger.records();
         assert_eq!(lines.len(), 1, "{what}: {lines:?}");
-        assert!(
-            lines[0].2.contains("deleted and created afresh"),
-            "{lines:?}"
-        );
+        assert!(lines[0].2.contains("bars.sqlite3.unusable: "), "{lines:?}");
     };
     for other in [
         Format {
@@ -95,6 +92,8 @@ fn what_cannot_be_used_starts_over() {
     ] {
         put(&mut open(&path, other).0, &[(1, 1, 1)]);
         starts_over("another format");
+        let mut aside = open(&folder.path("bars.sqlite3.unusable"), other).0;
+        assert_eq!(count(&mut aside), 1);
         std::fs::remove_file(&path).unwrap();
     }
     Connection::open(&path)
@@ -104,6 +103,8 @@ fn what_cannot_be_used_starts_over() {
     starts_over("no format");
     std::fs::write(&path, [7; 9_000]).unwrap();
     starts_over("no database");
+    let aside = std::fs::read(folder.path("bars.sqlite3.unusable")).unwrap();
+    assert_eq!(aside, [7; 9_000]);
 
     let bars: Vec<(i64, i64, i64)> = (0..5_000).map(|start| (1, 1, start)).collect();
     put(&mut open(&path, FORMAT).0, &bars);

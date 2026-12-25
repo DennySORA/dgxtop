@@ -1,7 +1,7 @@
 //! `history.sqlite3`, the minutes versions up to 2.7 kept beside the bars.
 //! The last minutes before such a version ended are nowhere else, and the
 //! bars that were not full yet are made of them. They are taken over once;
-//! then the file goes.
+//! then the file is set aside.
 
 use std::path::Path;
 
@@ -9,7 +9,8 @@ use dgxtop_core::errors::InfraError;
 use dgxtop_core::ports::LogLevel;
 use rusqlite::{Connection, ErrorCode};
 
-use crate::sqlite::{Database, delete_database};
+use crate::aside::retire;
+use crate::sqlite::Database;
 
 /// Adds the minutes the bars lack, of those that still are among the latest
 /// 300 of the series the file knows. A minute's start was taken from two
@@ -39,13 +40,16 @@ pub(super) fn take_over(database: &mut Database) -> Result<(), InfraError> {
             (LogLevel::Warn, format!("not taken over: {error}"))
         }
         copied => {
-            delete_database(&archive)
-                .map_err(|error| InfraError::from_io("deleting history.sqlite3", &error))?;
+            let aside = retire(&archive)
+                .map_err(|error| InfraError::from_io("setting history.sqlite3 aside", &error))?;
             let what = copied.map_or_else(
                 |error| format!("cannot be read: {error}"),
                 |minutes| format!("{minutes} minutes went into the history's bars"),
             );
-            (LogLevel::Info, format!("deleted, {what}"))
+            (
+                LogLevel::Info,
+                format!("is now {}, {what}", aside.display()),
+            )
         }
     };
     database.log(level, &format!("{} {outcome}", archive.display()));

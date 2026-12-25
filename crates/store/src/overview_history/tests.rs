@@ -148,7 +148,7 @@ fn write_archive(folder: &Scratch) {
 }
 
 /// The minutes only the archive of an earlier version holds become bars, one
-/// the file has stays as it is, and the archive goes.
+/// the file has stays as it is, and the archive is set aside as it was.
 #[test]
 fn the_archive_of_an_earlier_version_is_taken_over_once() {
     let folder = Scratch::new();
@@ -174,19 +174,33 @@ fn the_archive_of_an_earlier_version_is_taken_over_once() {
         loaded[0].buckets,
         vec![(Tier::OneMinute, kept), (Tier::OneMinute, taken)]
     );
-    assert_eq!(logger.records().len(), 1, "{:?}", logger.records());
+    let lines = logger.records();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].2.contains("history.sqlite3.before-3, "),
+        "{lines:?}"
+    );
     drop(database);
-    assert_eq!(folder.names(), ["history_tiers.sqlite3"]);
+    let names = ["history.sqlite3.before-3", "history_tiers.sqlite3"];
+    assert_eq!(folder.names(), names);
+    let minutes: i64 = Connection::open(folder.path(names[0]))
+        .unwrap()
+        .query_row("SELECT count(*) FROM history_buckets", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(minutes, 6);
 }
 
-/// An archive nobody can read goes too, and the bars stay.
+/// An archive nobody can read is set aside too, and the bars stay.
 #[test]
-fn an_unreadable_archive_is_deleted() {
+fn an_unreadable_archive_is_out_of_the_way() {
     let folder = Scratch::new();
     std::fs::write(folder.path("history.sqlite3"), [7; 9_000]).unwrap();
     let (mut database, logger) = open(&folder);
     assert_eq!(database.load().unwrap(), vec![]);
     assert!(logger.records()[0].2.contains("cannot be read"));
     drop(database);
-    assert_eq!(folder.names(), ["history_tiers.sqlite3"]);
+    assert_eq!(
+        folder.names(),
+        ["history.sqlite3.before-3", "history_tiers.sqlite3"]
+    );
 }
