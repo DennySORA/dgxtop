@@ -31,7 +31,9 @@
 //!   adapter whose discovery reports `unavailable`/`permission_denied` is not
 //!   read and is re-probed every `unsupported_probe_ms`.
 //! * An adapter is read as soon as it has a first catalog, without waiting
-//!   for the beat. Until it has one, a discovery that failed is repeated.
+//!   for the beat, and one that is cheap to read soon once more, for the
+//!   first rates. Until it has a catalog, a discovery that failed is
+//!   repeated.
 //! * Replay rule: a replay adapter (`naming::is_replay_adapter`) schedules each
 //!   group `<live adapter>.<group>` its catalog reports a source for, using the
 //!   period class and paging of the live group it mirrors. An adapter unknown
@@ -130,11 +132,12 @@ impl AdapterKind {
 }
 
 /// The shortest period an adapter is read with. /proc and the interfaces'
-/// counters are cheap to read and always current; a sensor, a driver or a
-/// mount is asked at most once a second.
+/// counters are cheap to read and always current, like a replay; a sensor, a
+/// driver or a mount is asked at most once a second.
 fn minimum_ms(adapter: &str) -> u32 {
     match adapter {
-        adapters::PROCFS | adapters::NETWORK | adapters::REPLAY => 100,
+        adapters::PROCFS | adapters::NETWORK => 100,
+        _ if naming::is_replay_adapter(adapter) => 100,
         _ => 1_000,
     }
 }
@@ -514,13 +517,25 @@ impl HostSchedule {
         self.generation.is_some() && self.support == Support::Supported
     }
 
-    /// Reads every group now. A beat that follows closely is left out: it
-    /// would show the same values, and a rate over so short a time is noise.
+    /// Reads every group now, and a fast one again a quarter of a period
+    /// later where the adapter may be read that soon: a rate needs two
+    /// readings. A beat closer than that to a reading is left out: it would
+    /// show the same values, and a rate over so short a time is noise.
     fn read_at_once(&mut self, now_ns: u64) {
+        let minimum_ns = ms_to_ns(u64::from(self.minimum_ms));
         for group in &mut self.groups {
             if group.wanted(self.gpu_details) {
+                let quarter_ns = group.period_ns() / 4;
+                let again_ns = now_ns.saturating_add(quarter_ns);
+                let beat_ns = group.beat_after(again_ns);
+                let beat_is_far = beat_ns.saturating_sub(again_ns) > quarter_ns;
+                let cheap = group.class == PeriodClass::Fast && quarter_ns >= minimum_ns;
                 group.pending_since_ns = Some(now_ns);
-                group.next_due_ns = group.beat_after(now_ns.saturating_add(group.period_ns() / 4));
+                group.next_due_ns = if beat_is_far && cheap {
+                    again_ns
+                } else {
+                    beat_ns
+                };
             }
         }
     }
@@ -1512,10 +1527,11 @@ mod tests {
             bench.host_up(adapter);
         }
         let counts = bench.drive(30_000, 10, true);
-        // 1 s fast groups, 5 s capacity/slow health, 10 s discovery (+ start).
+        // 1 s fast groups, 5 s capacity/slow health, 10 s discovery (+ start,
+        // where procfs is read twice).
         for group in ["cpu", "memory", "disk", "process"] {
             let count = reads(&counts, "procfs", group);
-            assert!((29..=30).contains(&count), "procfs/{group}: {count}");
+            assert!((30..=31).contains(&count), "procfs/{group}: {count}");
         }
         let fast = reads(&counts, "nvml", "fast");
         assert!((29..=30).contains(&fast), "nvml/fast: {fast}");
@@ -1757,13 +1773,14 @@ mod tests {
     fn gpu_disabled_skips_nvml_and_replay_mirrors_live_groups() {
         let mut config = Config::defaults().unwrap();
         config.sampling.gpu_enabled = false;
-        let mut bench = bench(&["nvml", "replay"], &config);
+        config.sampling.interval_ms = 500;
+        let mut bench = bench(&["nvml", "replay-1"], &config);
         bench.host_up("nvml");
-        bench.host_up("replay");
-        let replay = adapter_id("replay");
+        bench.host_up("replay-1");
+        let replay = adapter_id("replay-1");
         let counts = bench.drive(1, 1, false);
         assert_eq!(counts.discoveries.get("nvml"), None, "nvml host disabled");
-        assert_eq!(counts.discoveries.get("replay"), Some(&1));
+        assert_eq!(counts.discoveries.get("replay-1"), Some(&1));
         // Replay discovery reports mirrored groups (one unknown spelling).
         let request = bench
             .scheduler
@@ -1790,19 +1807,24 @@ mod tests {
             .scheduler
             .intervals()
             .into_iter()
-            .filter(|view| view.adapter_id == "replay" && view.read_group != DISCOVERY_GROUP)
+            .filter(|view| view.adapter_id == "replay-1" && view.read_group != DISCOVERY_GROUP)
             .map(|view| (view.read_group, view.effective_ms))
             .collect();
         assert_eq!(
             groups,
             vec![
                 ("filesystem.capacity".to_owned(), 5000),
-                ("hwmon.fast".to_owned(), 1000),
+                ("hwmon.fast".to_owned(), 500),
             ]
         );
         let counts = bench.drive(3_000, 10, true);
-        assert!(reads(&counts, "replay", "hwmon.fast") >= 2);
-        assert!(counts.reads.keys().all(|(adapter, _)| adapter == "replay"));
+        assert!(reads(&counts, "replay-1", "hwmon.fast") >= 4);
+        assert!(
+            counts
+                .reads
+                .keys()
+                .all(|(adapter, _)| adapter == "replay-1")
+        );
     }
 
     #[test]
@@ -1909,6 +1931,27 @@ mod tests {
                 (next_ms, "nvml/fast".to_owned()),
             ];
             assert_eq!(asked[..4], first);
+        }
+    }
+
+    /// The first rates come a quarter of a period after the first readings,
+    /// or with the beat that follows closely on that.
+    #[test]
+    fn what_is_cheap_to_read_is_soon_read_again_for_the_first_rates() {
+        let config = Config::defaults().unwrap();
+        for (up_ms, reads_ms) in [
+            (100, [101, 350, 1_000]),
+            (600, [601, 1_000, 2_000]),
+            (900, [901, 1_150, 2_000]),
+        ] {
+            let mut bench = bench(&["network"], &config);
+            bench.now += up_ms * MS;
+            bench.host_up("network");
+            let asked: Vec<_> = asked(&mut bench, 2_200)
+                .into_iter()
+                .map(|(at, _)| (at - START_NS) / MS)
+                .collect();
+            assert_eq!(asked[..3], reads_ms, "up at {up_ms} ms");
         }
     }
 

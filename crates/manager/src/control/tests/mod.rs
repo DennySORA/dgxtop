@@ -75,11 +75,18 @@ fn ready_harness(options: &HarnessOptions) -> Harness {
     harness.host_up("procfs", 1, Some(5000));
     let reads = harness.answer_discovery(&Vec::new());
     assert_eq!(reads.len(), 0);
+    answer_reads(&mut harness);
+    harness
+}
+
+/// Answers the reads that wait, and those that follow on them, with an
+/// empty reading.
+fn answer_reads(harness: &mut Harness) {
     loop {
         let jobs = harness.ports.adapters.take();
         let plans = harness.ports.collectors.take();
         if jobs.is_empty() && plans.is_empty() {
-            return harness;
+            return;
         }
         for job in jobs {
             if let AdapterJob::Read(plan) = job {
@@ -89,7 +96,7 @@ fn ready_harness(options: &HarnessOptions) -> Harness {
         }
         harness.settle();
         for plan in plans {
-            commit(&mut harness, &plan, 1);
+            commit(harness, &plan, 1);
         }
     }
 }

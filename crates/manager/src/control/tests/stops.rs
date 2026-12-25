@@ -142,14 +142,7 @@ fn every_outcome_is_told_in_words() {
         // Past the least time between two early reads.
         harness.ports.clock.advance_ms(250);
         harness.settle();
-        for job in harness.ports.adapters.take() {
-            if let AdapterJob::Read(plan) = job {
-                let now = harness.now_ns();
-                harness.ingest(batch_reply(&plan, Vec::new(), false, now));
-            }
-        }
-        harness.settle();
-        harness.ports.adapters.take();
+        answer_reads(&mut harness);
         report(&mut harness, &target, outcome.clone());
         let results = harness.results();
         assert_eq!(results.len(), 1, "{results:?}");
