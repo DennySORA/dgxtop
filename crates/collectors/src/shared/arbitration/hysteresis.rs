@@ -1,13 +1,16 @@
 //! Step 8: switching hysteresis between healthy sources.
 //!
 //! A healthy current source is replaced by a better challenger only after the
-//! challenger won `switch_successes` consecutive rounds AND has been winning
-//! for at least `switch_min_hold_ms` (measured from its first win in the
+//! challenger won [`REQUIRED_STREAK`] consecutive rounds AND has been winning
+//! for at least [`MIN_HOLD_NS`] (measured from its first win in the
 //! streak). An unhealthy (failed, stale, missing) current source is replaced
 //! immediately. Hysteresis never delays a hard-failure fallback.
 
 use dgxtop_core::canonical::SelectionMemo;
 use dgxtop_core::identity::SourceId;
+
+const REQUIRED_STREAK: u32 = 3;
+const MIN_HOLD_NS: u64 = 5_000_000_000;
 
 pub(super) struct Input<'a> {
     pub memo: Option<&'a SelectionMemo>,
@@ -16,8 +19,6 @@ pub(super) struct Input<'a> {
     /// The memo's current source is eligible this round.
     pub current_healthy: bool,
     pub now_boot_ns: u64,
-    pub required_streak: u32,
-    pub min_hold_ns: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +48,7 @@ pub(super) fn decide(input: &Input<'_>) -> Verdict {
 }
 
 /// Memo of a source held without a pending challenger.
-pub(super) const fn settled(selected: SourceId, since_boot_ns: u64) -> SelectionMemo {
+const fn settled(selected: SourceId, since_boot_ns: u64) -> SelectionMemo {
     SelectionMemo {
         selected: Some(selected),
         selected_since_boot_ns: since_boot_ns,
@@ -78,7 +79,7 @@ fn challenge(input: &Input<'_>, memo: &SelectionMemo, selected: &SourceId) -> Ve
         input.now_boot_ns
     };
     let held_for = input.now_boot_ns.saturating_sub(since);
-    if streak >= input.required_streak && held_for >= input.min_hold_ns {
+    if streak >= REQUIRED_STREAK && held_for >= MIN_HOLD_NS {
         return switch_to(input.best, input.now_boot_ns);
     }
     Verdict {
@@ -112,8 +113,6 @@ mod tests {
             best,
             current_healthy: healthy,
             now_boot_ns: now,
-            required_streak: 3,
-            min_hold_ns: 5 * SECOND,
         }
     }
 

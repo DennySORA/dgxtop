@@ -1,6 +1,6 @@
 //! Execution of one collection plan on the collector pool. Shared by the
-//! composition root, the integration rigs and the benches, so a panicking
-//! or unknown collector is reported the same way everywhere.
+//! composition root and the integration rigs, so a panicking or unknown
+//! collector is reported the same way everywhere.
 
 use std::sync::Arc;
 
@@ -9,9 +9,9 @@ use dgxtop_core::isolated::isolated;
 use dgxtop_core::ports::{Collector, IngestionCompletion};
 
 /// The failure message of a collector that panicked on a plan.
-pub const COLLECTOR_PANICKED: &str = "collector panicked";
+const COLLECTOR_PANICKED: &str = "collector panicked";
 /// The failure message of a plan no registered collector owns.
-pub const UNKNOWN_COLLECTOR: &str = "unknown collector";
+const UNKNOWN_COLLECTOR: &str = "unknown collector";
 
 /// Runs `plan` on its collector in `registry`. A panic is caught: the
 /// collectors are pure, so nothing they hold can be left half-changed, and
@@ -37,18 +37,9 @@ pub fn run_collection(
     )
 }
 
-/// Whether `completion` reports a collector that panicked.
-#[must_use]
-pub fn is_collector_panic(completion: &IngestionCompletion) -> bool {
-    matches!(
-        completion,
-        IngestionCompletion::CollectorFailed { message, .. } if message == COLLECTOR_PANICKED
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use dgxtop_core::canonical::{
         CatalogSnapshot, CollectionBatch, CollectionLimits, CollectorState, PolicySnapshot,
@@ -113,14 +104,6 @@ mod tests {
             catalog: Arc::new(CatalogSnapshot::default()),
             policy: Arc::new(PolicySnapshot {
                 revision: 1,
-                switch_successes: 3,
-                switch_min_hold_ms: 5000,
-                temperature_disagreement_deg_c: 8.0,
-                relative_tolerance_percent: 10.0,
-                alignment_tolerance_ms: 250,
-                excluded_sources: BTreeSet::new(),
-                pinned_sources: BTreeMap::new(),
-                stale_factor: 3,
                 effective_periods_ms: BTreeMap::new(),
                 namespace: Namespace::Live,
             }),
@@ -160,7 +143,6 @@ mod tests {
             panic!("expected a batch, got {completion:?}");
         };
         assert_eq!(batch.batch_id, plan.batch_id);
-        assert!(!is_collector_panic(&completion));
     }
 
     /// A panic is caught and reported as the plan's failure, never unwound
@@ -174,7 +156,6 @@ mod tests {
         assert_eq!(collector_id.as_str(), "cpu");
         assert_eq!(batch_id, plan.batch_id);
         assert_eq!(message, COLLECTOR_PANICKED);
-        assert!(is_collector_panic(&completion));
     }
 
     /// A plan no collector owns fails as unknown (an empty registry too).
@@ -184,7 +165,6 @@ mod tests {
             let plan = plan_for("disk");
             let completion = run_collection(&registry, &plan);
             assert_eq!(failure_of(&completion).2, UNKNOWN_COLLECTOR);
-            assert!(!is_collector_panic(&completion));
         }
     }
 }

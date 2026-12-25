@@ -421,11 +421,9 @@ fn processes_that_left_and_orphan_explanations_leave_the_snapshot() {
         policy_revision: 1,
         selection_state: SelectionState::Unavailable,
         selected_source: None,
-        pinned_source: None,
         candidates: Vec::new(),
         conflict_spread: None,
         tolerance: None,
-        switch: None,
         reason_codes: vec!["no_candidate".to_owned()],
     }];
     harness.commit_batch(batch, SECOND);

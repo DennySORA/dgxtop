@@ -1,7 +1,7 @@
 //! Deterministic fixtures for collector tests: plans, policies, catalogs and
 //! observation shortcuts. Nothing here touches real drivers or files.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dgxtop_core::canonical::{
@@ -24,18 +24,9 @@ use uuid::Uuid;
 pub(crate) const SECOND: u64 = 1_000_000_000;
 pub(crate) const MILLISECOND: u64 = 1_000_000;
 
-/// Default policy (config defaults: 3 wins, 5 s hold, 8 °C, 250 ms, factor 3).
 pub(crate) fn policy() -> PolicySnapshot {
     PolicySnapshot {
         revision: 1,
-        switch_successes: 3,
-        switch_min_hold_ms: 5000,
-        temperature_disagreement_deg_c: 8.0,
-        relative_tolerance_percent: 10.0,
-        alignment_tolerance_ms: 250,
-        excluded_sources: BTreeSet::new(),
-        pinned_sources: BTreeMap::new(),
-        stale_factor: 3,
         effective_periods_ms: BTreeMap::new(),
         namespace: Namespace::Live,
     }

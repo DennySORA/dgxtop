@@ -59,8 +59,7 @@ pub(crate) fn assess(
     }
 }
 
-/// Mapping, namespace, policy exclusion, read status, driver fault and
-/// quality: everything except unit and freshness. Shared with formulas and
+/// Mapping, namespace, read status, driver fault and quality: everything except unit and freshness. Shared with formulas and
 /// counters, which validate their inputs the same way.
 pub(crate) fn check_admission(
     candidate: &Candidate<'_>,
@@ -71,7 +70,7 @@ pub(crate) fn check_admission(
     check_quality(candidate.observation)
 }
 
-/// Mapping, namespace, policy exclusion, driver fault and read status.
+/// Mapping, namespace, driver fault and read status.
 fn check_source(
     candidate: &Candidate<'_>,
     key: &MetricKey,
@@ -79,7 +78,6 @@ fn check_source(
 ) -> Result<(), RejectReason> {
     check_mapping(candidate, key)?;
     check_namespace(candidate.observation, policy.namespace)?;
-    check_policy(candidate, policy)?;
     check_fault(candidate.observation)?;
     check_read(candidate.observation)
 }
@@ -106,19 +104,6 @@ pub(crate) fn check_namespace(
     let mislabeled = from_replay && kind_namespace == Namespace::Live;
     if mislabeled || kind_namespace != policy {
         Err(RejectReason::DifferentNamespace)
-    } else {
-        Ok(())
-    }
-}
-
-fn check_policy(candidate: &Candidate<'_>, policy: &PolicySnapshot) -> Result<(), RejectReason> {
-    let excluded = policy.excluded_sources.contains(candidate.source_id())
-        || candidate
-            .input_source_ids
-            .iter()
-            .any(|input| policy.excluded_sources.contains(input));
-    if excluded {
-        Err(RejectReason::Excluded)
     } else {
         Ok(())
     }

@@ -3,12 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::identity::MetricKey;
 use dgxtop_core::metric::Scalar;
 use dgxtop_core::quality::Freshness;
 
-use crate::shared::arbitration::Selection;
+use crate::shared::arbitration::{ALIGNMENT_TOLERANCE_NS, Selection};
 use crate::shared::context::Session;
 use crate::shared::counter_inputs::is_fresh;
 use crate::shared::reasons;
@@ -67,8 +66,7 @@ pub(crate) fn aligned_inputs(
     let times = inputs.iter().map(Selection::sample_time_boot_ns);
     let earliest = times.clone().min().unwrap_or(0);
     let latest = times.max().unwrap_or(0);
-    let tolerance = ms_to_ns(u64::from(session.policy().alignment_tolerance_ms));
-    if latest - earliest > tolerance {
+    if latest - earliest > ALIGNMENT_TOLERANCE_NS {
         return Err(reasons::INPUTS_NOT_ALIGNED);
     }
     Ok(inputs)

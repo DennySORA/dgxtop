@@ -606,8 +606,8 @@ impl<'a> Session<'a> {
         Some(outcome)
     }
 
-    /// Memos are kept only where hysteresis can matter: several candidates,
-    /// a pin, or an existing memo.
+    /// Memos are kept only where hysteresis can matter: several candidates
+    /// or an existing memo.
     fn remember_memo(
         &mut self,
         key: &MetricKey,
@@ -615,9 +615,8 @@ impl<'a> Session<'a> {
         candidate_count: usize,
         had_memo: bool,
     ) {
-        let pinned = self.plan.policy.pinned_sources.contains_key(key);
         match memo {
-            Some(memo) if candidate_count >= 2 || had_memo || pinned => {
+            Some(memo) if candidate_count >= 2 || had_memo => {
                 self.next_state.selections.insert(key.clone(), memo);
             }
             _ => {

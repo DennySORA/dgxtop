@@ -12,14 +12,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::identity::{MetricKey, OriginRelation, SourceId};
 use dgxtop_core::metric::{self, CanonicalUnit, NativeUnit, Scalar, ids, native};
 use dgxtop_core::naming::entity;
 use dgxtop_core::observation::Observation;
 use dgxtop_core::quality::{Freshness, RawKind, ReadStatus};
 
-use crate::shared::arbitration::{self, Candidate, CatalogMapping, Deadlines};
+use crate::shared::arbitration::{
+    self, ALIGNMENT_TOLERANCE_NS, Candidate, CatalogMapping, Deadlines,
+};
 use crate::shared::context::{Record, Session, carries_formula};
 use crate::shared::counter_inputs::{self, Step};
 use crate::shared::output::Subject;
@@ -317,7 +318,7 @@ fn cluster_sum(
     };
     let p_watts = valid_watts(session, p).map_err(|code| (code, evidence.clone()))?;
     let e_watts = valid_watts(session, e).map_err(|code| (code, evidence.clone()))?;
-    if !aligned(session, p, e) {
+    if !aligned(p, e) {
         return Err((reasons::INPUTS_NOT_ALIGNED, evidence));
     }
     let total =
@@ -363,13 +364,13 @@ fn valid_watts(session: &Session<'_>, record: Record<'_>) -> Result<Scalar, &'st
     .map_err(|reason| reasons::reject_code(&reason, record.observation.native_unit.as_str()))
 }
 
-fn aligned(session: &Session<'_>, p: Record<'_>, e: Record<'_>) -> bool {
-    let tolerance = ms_to_ns(u64::from(session.policy().alignment_tolerance_ms));
+const fn aligned(p: Record<'_>, e: Record<'_>) -> bool {
     let (p, e) = (p.observation, e.observation);
-    match (p.device_sample_boot_ns, e.device_sample_boot_ns) {
-        (Some(a), Some(b)) => a.abs_diff(b) <= tolerance,
-        _ => p.read_finished_boot_ns.abs_diff(e.read_finished_boot_ns) <= tolerance,
-    }
+    let apart = match (p.device_sample_boot_ns, e.device_sample_boot_ns) {
+        (Some(a), Some(b)) => a.abs_diff(b),
+        _ => p.read_finished_boot_ns.abs_diff(e.read_finished_boot_ns),
+    };
+    apart <= ALIGNMENT_TOLERANCE_NS
 }
 
 fn sum_observation(

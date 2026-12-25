@@ -232,11 +232,9 @@ pub(crate) fn explanation_for(
         policy_revision: 1,
         selection_state,
         selected_source,
-        pinned_source: None,
         candidates,
         conflict_spread: None,
         tolerance: None,
-        switch: None,
         reason_codes: Vec::new(),
     }
 }

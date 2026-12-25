@@ -57,14 +57,6 @@ impl Pipeline {
         let catalog = discover_all(&mut adapter, &adapter_id, clock.now_boot_ns());
         let policy = PolicySnapshot {
             revision: 1,
-            switch_successes: 3,
-            switch_min_hold_ms: 5000,
-            temperature_disagreement_deg_c: 8.0,
-            relative_tolerance_percent: 10.0,
-            alignment_tolerance_ms: 250,
-            excluded_sources: BTreeSet::new(),
-            pinned_sources: BTreeMap::new(),
-            stale_factor: 3,
             effective_periods_ms: BTreeMap::new(),
             namespace: Namespace::Replay,
         };

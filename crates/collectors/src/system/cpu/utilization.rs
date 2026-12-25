@@ -12,11 +12,11 @@
 //! field bases advance together, so a paged read never mixes intervals; a
 //! field moving backwards (e.g. iowait) yields warmup, never a negative.
 
-use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::identity::MetricKey;
 use dgxtop_core::metric::{Scalar, ids, native};
 use dgxtop_core::quality::Freshness;
 
+use crate::shared::arbitration::ALIGNMENT_TOLERANCE_NS;
 use crate::shared::context::{Record, Session};
 use crate::shared::counter::{self, CounterReading};
 use crate::shared::counter_inputs;
@@ -95,7 +95,7 @@ fn evaluate(session: &mut Session<'_>, fields: &Fields<'_>) -> Evaluation {
         Ok(values) => values,
         Err(code) => return Evaluation::Unavailable(code),
     };
-    if !one_sample_set(session, records.iter().map(Record::sample_time_boot_ns)) {
+    if !one_sample_set(records.iter().map(Record::sample_time_boot_ns)) {
         return Evaluation::Wait;
     }
     let readings: Vec<CounterReading<'_>> = records
@@ -149,10 +149,10 @@ fn validated_values(
 }
 
 /// All times within the alignment tolerance: one read of `/proc/stat`.
-fn one_sample_set(session: &Session<'_>, times: impl Iterator<Item = u64> + Clone) -> bool {
+fn one_sample_set(times: impl Iterator<Item = u64> + Clone) -> bool {
     let earliest = times.clone().min().unwrap_or(0);
     let latest = times.max().unwrap_or(0);
-    latest - earliest <= ms_to_ns(u64::from(session.policy().alignment_tolerance_ms))
+    latest - earliest <= ALIGNMENT_TOLERANCE_NS
 }
 
 /// Advances the eight bases together and computes the breakdown when every
@@ -182,7 +182,7 @@ fn advance_together(
     if let Some(gap) = gap {
         return Evaluation::Unavailable(gap.reason_code());
     }
-    if !one_sample_set(session, starts.iter().copied()) {
+    if !one_sample_set(starts.iter().copied()) {
         return Evaluation::Unavailable(reasons::INCOMPLETE_SAMPLE_SET);
     }
     Breakdown::from_deltas(deltas).map_or(

@@ -3,7 +3,7 @@
 
 use dgxtop_core::canonical::{
     CandidateDisposition, CandidateExplanation, CanonicalValue, Explanation, PolicySnapshot,
-    RejectReason, SelectionMemo, SwitchExplanation,
+    RejectReason, SelectionMemo,
 };
 use dgxtop_core::identity::{MetricKey, SourceId};
 use dgxtop_core::metric::MetricDescriptor;
@@ -31,16 +31,15 @@ pub(super) struct Parts<'r, 'c, 'a> {
 
 pub(super) fn build(parts: Parts<'_, '_, '_>) -> Outcome {
     let state = selection_state(&parts.decision);
-    let memo = next_memo(&parts);
     Outcome {
         canonical: canonical_value(&parts, state),
-        explanation: explanation(&parts, state, memo.as_ref()),
+        explanation: explanation(&parts, state),
         selection: selection(&parts),
         has_namespace_evidence: parts
             .assessed
             .iter()
             .any(|entry| entry.rejection() != Some(&RejectReason::DifferentNamespace)),
-        memo,
+        memo: next_memo(&parts),
         dropped_candidates: parts.dropped,
     }
 }
@@ -50,7 +49,7 @@ const fn selection_state(decision: &Decision) -> SelectionState {
         Decision::Selected { degraded: true, .. } => SelectionState::Degraded,
         Decision::Selected { .. } => SelectionState::Selected,
         Decision::Conflict => SelectionState::Conflict,
-        Decision::Unavailable { .. } => SelectionState::Unavailable,
+        Decision::Unavailable => SelectionState::Unavailable,
     }
 }
 
@@ -60,7 +59,7 @@ fn canonical_value(parts: &Parts<'_, '_, '_>, state: SelectionState) -> Canonica
             index, degraded, ..
         } => selected_value(parts, *index, *degraded, state),
         Decision::Conflict => conflict_value(parts),
-        Decision::Unavailable { pinned } => unavailable_value(parts, *pinned),
+        Decision::Unavailable => unavailable_value(parts),
     }
 }
 
@@ -133,12 +132,7 @@ fn conflict_value(parts: &Parts<'_, '_, '_>) -> CanonicalValue {
     )
 }
 
-fn unavailable_value(parts: &Parts<'_, '_, '_>, pinned: bool) -> CanonicalValue {
-    let codes = if pinned {
-        pinned_codes(parts)
-    } else {
-        unavailable_codes(parts)
-    };
+fn unavailable_value(parts: &Parts<'_, '_, '_>) -> CanonicalValue {
     let in_namespace = || {
         parts
             .assessed
@@ -155,27 +149,8 @@ fn unavailable_value(parts: &Parts<'_, '_, '_>, pinned: bool) -> CanonicalValue 
         SelectionState::Unavailable,
         freshness,
         read_finished,
-        codes,
+        unavailable_codes(parts),
     )
-}
-
-fn pinned_codes(parts: &Parts<'_, '_, '_>) -> Vec<String> {
-    let pinned_rejection = parts
-        .policy
-        .pinned_sources
-        .get(parts.key)
-        .and_then(|pinned| {
-            parts
-                .assessed
-                .iter()
-                .find(|entry| entry.candidate.source_id() == pinned)
-        })
-        .and_then(|entry| {
-            entry.rejection().map(|reason| {
-                reasons::reject_code(reason, entry.candidate.observation.native_unit.as_str())
-            })
-        });
-    reasons::bounded(std::iter::once(reasons::PINNED_SOURCE_UNAVAILABLE).chain(pinned_rejection))
 }
 
 fn unavailable_codes(parts: &Parts<'_, '_, '_>) -> Vec<String> {
@@ -275,16 +250,12 @@ fn candidate_ids(parts: &Parts<'_, '_, '_>) -> Vec<SourceId> {
     }))
 }
 
-fn explanation(
-    parts: &Parts<'_, '_, '_>,
-    state: SelectionState,
-    memo: Option<&SelectionMemo>,
-) -> Explanation {
+fn explanation(parts: &Parts<'_, '_, '_>, state: SelectionState) -> Explanation {
     let selected_source = match &parts.decision {
         Decision::Selected { index, .. } => {
             Some(parts.assessed[*index].candidate.source_id().clone())
         }
-        Decision::Conflict | Decision::Unavailable { .. } => None,
+        Decision::Conflict | Decision::Unavailable => None,
     };
     let compared = parts.consistency.comparisons > 0;
     Explanation {
@@ -292,14 +263,12 @@ fn explanation(
         policy_revision: parts.policy.revision,
         selection_state: state,
         selected_source,
-        pinned_source: parts.policy.pinned_sources.get(parts.key).cloned(),
         candidates: display_order(parts)
             .into_iter()
             .map(|index| candidate_explanation(parts, index))
             .collect(),
         conflict_spread: parts.consistency.spread.filter(|_| compared),
         tolerance: parts.consistency.tolerance.filter(|_| compared),
-        switch: memo.and_then(|memo| switch_explanation(memo, parts.policy)),
         reason_codes: explanation_codes(parts),
     }
 }
@@ -318,8 +287,7 @@ fn explanation_codes(parts: &Parts<'_, '_, '_>) -> Vec<String> {
         .flatten()
         .collect(),
         Decision::Conflict => vec![reasons::SOURCE_DISAGREEMENT],
-        Decision::Unavailable { pinned: true } => vec![reasons::PINNED_SOURCE_UNAVAILABLE],
-        Decision::Unavailable { pinned: false } => vec![reasons::NO_ELIGIBLE_CANDIDATE],
+        Decision::Unavailable => vec![reasons::NO_ELIGIBLE_CANDIDATE],
     };
     let limit = (!parts.dropped.is_empty()).then_some(reasons::CANDIDATE_LIMIT_EXCEEDED);
     reasons::bounded(
@@ -398,23 +366,13 @@ fn disposition(parts: &Parts<'_, '_, '_>, index: usize) -> CandidateDisposition 
     }
 }
 
-fn switch_explanation(memo: &SelectionMemo, policy: &PolicySnapshot) -> Option<SwitchExplanation> {
-    memo.selected.as_ref().map(|_| SwitchExplanation {
-        challenger: memo.challenger.clone(),
-        challenger_streak: memo.challenger_streak,
-        required_streak: policy.switch_successes.max(1),
-        held_since_boot_ns: memo.selected_since_boot_ns,
-        min_hold_ms: policy.switch_min_hold_ms,
-    })
-}
-
 /// A round without a value (conflict or unavailable) ends the current
 /// selection: the next valid round selects afresh, and nobody's winning
 /// streak survives a round that withheld the value.
 fn next_memo(parts: &Parts<'_, '_, '_>) -> Option<SelectionMemo> {
     match &parts.decision {
         Decision::Selected { memo, .. } => Some(memo.clone()),
-        Decision::Conflict | Decision::Unavailable { .. } => None,
+        Decision::Conflict | Decision::Unavailable => None,
     }
 }
 

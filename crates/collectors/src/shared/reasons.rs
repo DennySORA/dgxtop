@@ -2,9 +2,6 @@
 //! explanations, process rows and collection failures.
 //!
 //! Codes are bounded (`1..=80` bytes) machine strings in `UPPER_SNAKE_CASE`.
-//! [`PINNED_SOURCE_UNAVAILABLE`] keeps the spelling of the arbitration
-//! contract so the pin outcome is searchable by
-//! the same name the policy documents use.
 
 use dgxtop_core::canonical::RejectReason;
 use dgxtop_core::metric::native;
@@ -50,8 +47,6 @@ pub const COUNTER_NOT_INTEGER: &str = "COUNTER_NOT_INTEGER";
 pub const NO_ELIGIBLE_CANDIDATE: &str = "NO_ELIGIBLE_CANDIDATE";
 /// Independent confirmed origins disagree beyond tolerance.
 pub const SOURCE_DISAGREEMENT: &str = "SOURCE_DISAGREEMENT";
-/// The pinned source cannot serve the key; no other source is substituted.
-pub const PINNED_SOURCE_UNAVAILABLE: &str = "pinned_source_unavailable";
 /// A valid fallback is selected because the preferred source failed.
 pub const PREFERRED_SOURCE_FAILED: &str = "PREFERRED_SOURCE_FAILED";
 /// Alignment was judged on read (receipt) time only: weaker evidence.
@@ -79,7 +74,6 @@ pub const INVALID_VALUE: &str = "INVALID_VALUE";
 pub const UNKNOWN_UNIT: &str = "UNKNOWN_UNIT";
 /// The backend unit is declared but its definition is not verified (KB vs KiB).
 pub const UNIT_UNVERIFIED: &str = "UNIT_UNVERIFIED";
-pub const EXCLUDED_BY_POLICY: &str = "EXCLUDED_BY_POLICY";
 pub const UNPROVEN_PURPOSE: &str = "UNPROVEN_PURPOSE";
 pub const NAMESPACE_MISMATCH: &str = "NAMESPACE_MISMATCH";
 pub const SOURCE_KEY_MISMATCH: &str = "SOURCE_KEY_MISMATCH";
@@ -168,7 +162,6 @@ pub fn reject_code(reason: &RejectReason, native_unit: &str) -> &'static str {
             UNIT_UNVERIFIED
         }
         RejectReason::UnknownUnit => UNKNOWN_UNIT,
-        RejectReason::Excluded => EXCLUDED_BY_POLICY,
         RejectReason::UnprovenPurpose => UNPROVEN_PURPOSE,
         RejectReason::Hysteresis => HELD_BY_HYSTERESIS,
     }
@@ -210,7 +203,6 @@ mod tests {
             INTERVAL_EXCEEDS_STALE_WINDOW,
             UNCONFIRMED_ORIGIN_DISAGREEMENT,
             VALUE_UNCHANGED_SINCE_LAST_READ,
-            PINNED_SOURCE_UNAVAILABLE,
             FORMULA_GB10_CLUSTER_SUM,
             FORMULA_GB10_CLUSTER_MAX,
         ];

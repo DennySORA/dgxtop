@@ -9,8 +9,6 @@
 
 use std::collections::BTreeSet;
 
-use dgxtop_core::canonical::PolicySnapshot;
-use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::observation::Observation;
 use dgxtop_core::quality::RawKind;
@@ -19,6 +17,14 @@ use super::Assessed;
 use super::assess::confirmed_origin;
 use super::ranking::Ranking;
 use crate::shared::reasons;
+
+/// Readings this close in time are of the same moment.
+pub(crate) const ALIGNMENT_TOLERANCE_NS: u64 = 250_000_000;
+/// Two temperatures of the same thing further apart than this contradict
+/// each other, in degrees Celsius.
+const TEMPERATURE_TOLERANCE_DEG_C: f64 = 8.0;
+/// The same for other gauges, as a share of the larger one.
+const RELATIVE_TOLERANCE: f64 = 0.1;
 
 /// Findings of the pairwise comparison.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -53,14 +59,8 @@ pub(crate) fn check(
     assessed: &[Assessed<'_, '_>],
     ranking: &Ranking,
     unit: CanonicalUnit,
-    policy: &PolicySnapshot,
 ) -> Consistency {
-    let comparer = Comparer {
-        assessed,
-        unit,
-        policy,
-        tolerance_ns: ms_to_ns(u64::from(policy.alignment_tolerance_ms)),
-    };
+    let comparer = Comparer { assessed, unit };
     let mut report = Consistency::default();
     for (position, &left) in ranking.order.iter().enumerate() {
         for &right in &ranking.order[position + 1..] {
@@ -77,8 +77,6 @@ pub(crate) fn check(
 struct Comparer<'r, 'c, 'a> {
     assessed: &'r [Assessed<'c, 'a>],
     unit: CanonicalUnit,
-    policy: &'r PolicySnapshot,
-    tolerance_ns: u64,
 }
 
 impl Comparer<'_, '_, '_> {
@@ -87,11 +85,8 @@ impl Comparer<'_, '_, '_> {
         if !comparable(first) || !comparable(second) {
             return;
         }
-        let Some(alignment) = alignment(
-            first.candidate.observation,
-            second.candidate.observation,
-            self.tolerance_ns,
-        ) else {
+        let Some(alignment) = alignment(first.candidate.observation, second.candidate.observation)
+        else {
             return;
         };
         let (Some(a), Some(b)) = (first.value(), second.value()) else {
@@ -99,7 +94,7 @@ impl Comparer<'_, '_, '_> {
         };
         let (a, b) = (a.to_f64_lossy(), b.to_f64_lossy());
         let spread = (a - b).abs();
-        let tolerance = tolerance_for(self.unit, a, b, self.policy);
+        let tolerance = tolerance_for(self.unit, a, b);
         report.comparisons += 1;
         if report.spread.is_none_or(|largest| spread > largest) {
             report.spread = Some(spread);
@@ -152,23 +147,23 @@ fn comparable(entry: &Assessed<'_, '_>) -> bool {
     entry.candidate.raw_kind != RawKind::Counter
 }
 
-fn alignment(first: &Observation, second: &Observation, tolerance_ns: u64) -> Option<Alignment> {
-    match (first.device_sample_boot_ns, second.device_sample_boot_ns) {
-        (Some(a), Some(b)) => (a.abs_diff(b) <= tolerance_ns).then_some(Alignment::DeviceTime),
-        _ => (first
-            .read_finished_boot_ns
-            .abs_diff(second.read_finished_boot_ns)
-            <= tolerance_ns)
-            .then_some(Alignment::ReadTime),
-    }
+fn alignment(first: &Observation, second: &Observation) -> Option<Alignment> {
+    let (apart, alignment) = match (first.device_sample_boot_ns, second.device_sample_boot_ns) {
+        (Some(a), Some(b)) => (a.abs_diff(b), Alignment::DeviceTime),
+        _ => (
+            first
+                .read_finished_boot_ns
+                .abs_diff(second.read_finished_boot_ns),
+            Alignment::ReadTime,
+        ),
+    };
+    (apart <= ALIGNMENT_TOLERANCE_NS).then_some(alignment)
 }
 
-/// Temperatures use the absolute diagnostic tolerance; other gauges a
-/// percentage of the larger magnitude.
-fn tolerance_for(unit: CanonicalUnit, a: f64, b: f64, policy: &PolicySnapshot) -> f64 {
+fn tolerance_for(unit: CanonicalUnit, a: f64, b: f64) -> f64 {
     if unit == CanonicalUnit::DegC {
-        policy.temperature_disagreement_deg_c.max(0.0)
+        TEMPERATURE_TOLERANCE_DEG_C
     } else {
-        policy.relative_tolerance_percent.max(0.0) / 100.0 * a.abs().max(b.abs())
+        RELATIVE_TOLERANCE * a.abs().max(b.abs())
     }
 }

@@ -26,6 +26,7 @@ use dgxtop_core::observation::Observation;
 use dgxtop_core::quality::{Quality, RawKind, SampleKind};
 
 pub(crate) use assess::{Assessment, assess, check_admission, check_namespace};
+pub(crate) use consistency::ALIGNMENT_TOLERANCE_NS;
 
 use self::consistency::Consistency;
 use self::ranking::Ranking;
@@ -157,14 +158,11 @@ pub(crate) enum Decision {
     Selected {
         index: usize,
         degraded: bool,
-        pinned: bool,
         held_challenger: Option<usize>,
         memo: SelectionMemo,
     },
     Conflict,
-    Unavailable {
-        pinned: bool,
-    },
+    Unavailable,
 }
 
 /// Arbitrates one key. See the module documentation for the steps.
@@ -180,9 +178,8 @@ pub fn arbitrate(request: Request<'_>) -> Outcome {
         max_candidates,
         notes,
     } = request;
-    let pinned = policy.pinned_sources.get(key);
     let current = memo.and_then(|memo| memo.selected.as_ref());
-    let (kept, dropped) = limit_candidates(candidates, max_candidates, pinned, current);
+    let (kept, dropped) = limit_candidates(candidates, max_candidates, current);
     let assessed: Vec<Assessed<'_, '_>> = kept
         .iter()
         .map(|candidate| Assessed {
@@ -191,15 +188,13 @@ pub fn arbitrate(request: Request<'_>) -> Outcome {
         })
         .collect();
     let ranking = ranking::rank(&assessed);
-    let consistency = consistency::check(&assessed, &ranking, descriptor.unit, policy);
+    let consistency = consistency::check(&assessed, &ranking, descriptor.unit);
     let decision = decide(&DecisionInput {
         assessed: &assessed,
         ranking: &ranking,
         consistency: &consistency,
-        pinned,
         memo,
         now_boot_ns,
-        policy,
     });
     outcome::build(outcome::Parts {
         key,
@@ -216,13 +211,12 @@ pub fn arbitrate(request: Request<'_>) -> Outcome {
     })
 }
 
-/// Keeps at most `limit` candidates: the pinned source and the current
-/// selection first, then by profile rank, newest read and source id. One
-/// candidate per source id (the newest reading wins).
+/// Keeps at most `limit` candidates: the current selection first, then by
+/// profile rank, newest read and source id. One candidate per source id (the
+/// newest reading wins).
 fn limit_candidates<'a>(
     mut candidates: Vec<Candidate<'a>>,
     max_candidates: usize,
-    pinned: Option<&SourceId>,
     current: Option<&SourceId>,
 ) -> (Vec<Candidate<'a>>, Vec<SourceId>) {
     candidates.sort_by(|left, right| {
@@ -232,7 +226,7 @@ fn limit_candidates<'a>(
     });
     candidates.dedup_by(|later, earlier| later.source_id() == earlier.source_id());
     candidates.sort_by(|left, right| {
-        retention_priority(left, pinned, current).cmp(&retention_priority(right, pinned, current))
+        retention_priority(left, current).cmp(&retention_priority(right, current))
     });
     let limit = max_candidates.clamp(1, MAX_CANDIDATES_PER_SERIES);
     let dropped = if candidates.len() > limit {
@@ -258,12 +252,10 @@ const fn reading_order(observation: &Observation) -> (u64, u64, u32) {
 
 fn retention_priority<'c>(
     candidate: &'c Candidate<'_>,
-    pinned: Option<&SourceId>,
     current: Option<&SourceId>,
-) -> (bool, bool, u16, Reverse<u64>, &'c SourceId) {
+) -> (bool, u16, Reverse<u64>, &'c SourceId) {
     let source = candidate.source_id();
     (
-        pinned != Some(source),
         current != Some(source),
         candidate.profile_rank,
         Reverse(candidate.observation.read_finished_boot_ns),
@@ -275,23 +267,18 @@ struct DecisionInput<'r, 'c, 'a> {
     assessed: &'r [Assessed<'c, 'a>],
     ranking: &'r Ranking,
     consistency: &'r Consistency,
-    pinned: Option<&'r SourceId>,
     memo: Option<&'r SelectionMemo>,
     now_boot_ns: u64,
-    policy: &'r PolicySnapshot,
 }
 
-/// Steps 7–8: conflict wins over everything (a pin never hides it), then a
-/// pin, then hysteresis among healthy candidates.
+/// Steps 7–8: a conflict wins over everything, then hysteresis among healthy
+/// candidates.
 fn decide(input: &DecisionInput<'_, '_, '_>) -> Decision {
     if !input.consistency.conflicting.is_empty() {
         return Decision::Conflict;
     }
-    if let Some(pinned) = input.pinned {
-        return decide_pinned(input, pinned);
-    }
     let Some(&best) = input.ranking.representatives().first() else {
-        return Decision::Unavailable { pinned: false };
+        return Decision::Unavailable;
     };
     let current_index = input
         .memo
@@ -303,8 +290,6 @@ fn decide(input: &DecisionInput<'_, '_, '_>) -> Decision {
         best: input.assessed[best].candidate.source_id(),
         current_healthy,
         now_boot_ns: input.now_boot_ns,
-        required_streak: input.policy.switch_successes.max(1),
-        min_hold_ns: dgxtop_core::clock::ms_to_ns(u64::from(input.policy.switch_min_hold_ms)),
     });
     let index = index_of(input.assessed, &verdict.selected).unwrap_or(best);
     let held_challenger = verdict
@@ -314,28 +299,8 @@ fn decide(input: &DecisionInput<'_, '_, '_>) -> Decision {
     Decision::Selected {
         index,
         degraded: is_degraded(input.assessed, index),
-        pinned: false,
         held_challenger,
         memo: verdict.memo,
-    }
-}
-
-fn decide_pinned(input: &DecisionInput<'_, '_, '_>, pinned: &SourceId) -> Decision {
-    match index_of(input.assessed, pinned) {
-        Some(index) if input.assessed[index].is_eligible() => {
-            let since = input
-                .memo
-                .filter(|memo| memo.selected.as_ref() == Some(pinned))
-                .map_or(input.now_boot_ns, |memo| memo.selected_since_boot_ns);
-            Decision::Selected {
-                index,
-                degraded: false,
-                pinned: true,
-                held_challenger: None,
-                memo: hysteresis::settled(pinned.clone(), since),
-            }
-        }
-        _ => Decision::Unavailable { pinned: true },
     }
 }
 
@@ -362,7 +327,7 @@ fn is_degraded(assessed: &[Assessed<'_, '_>], selected: usize) -> bool {
 }
 
 /// Rejections that mean "this source could not deliver", as opposed to
-/// "this source does not serve this key here" (scope, namespace, policy).
+/// "this source does not serve this key here" (scope, namespace).
 pub(crate) const fn is_failure(reason: &RejectReason) -> bool {
     matches!(
         reason,

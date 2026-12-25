@@ -1,7 +1,5 @@
 //! Arbitration engine tests (AT03, AT04).
 
-use std::collections::BTreeMap;
-
 use dgxtop_core::canonical::{CandidateDisposition, PolicySnapshot, RejectReason, SelectionMemo};
 use dgxtop_core::identity::MetricKey;
 use dgxtop_core::metric::{descriptor, ids, native};
@@ -749,151 +747,6 @@ fn catalog_mapping_mismatch_and_unproven_purpose_are_rejected() {
     );
 }
 
-#[test]
-fn excluded_source_keeps_its_evidence_and_reason() {
-    let a = millidegrees(&package(), "hwmon", "hwmon:a", 68000.0).build();
-    let b = millidegrees(&package(), "thermal", "thermal:b", 67000.0).build();
-    let mut policy = policy();
-    policy.excluded_sources.insert(source_id("hwmon:a"));
-    let key = package();
-    let outcome = run(
-        &key,
-        vec![candidate(&a, 0), candidate(&b, 1)],
-        &policy,
-        None,
-        NOW,
-    );
-    assert_eq!(outcome.canonical.source_id, Some(source_id("thermal:b")));
-    assert_eq!(
-        outcome.canonical.selection_state,
-        SelectionState::Selected,
-        "a user exclusion is not a failure"
-    );
-    assert_eq!(
-        disposition_of(&outcome, "hwmon:a"),
-        CandidateDisposition::Rejected(RejectReason::Excluded)
-    );
-}
-
-// ----- pins ---------------------------------------------------------------
-
-fn pinned_policy(source: &str) -> PolicySnapshot {
-    let mut policy = policy();
-    policy.pinned_sources = BTreeMap::from([(package(), source_id(source))]);
-    policy
-}
-
-#[test]
-fn valid_pin_overrides_the_ranking() {
-    let a = millidegrees(&package(), "hwmon", "hwmon:a", 68000.0).build();
-    let b = millidegrees(&package(), "thermal", "thermal:b", 67000.0).build();
-    let policy = pinned_policy("thermal:b");
-    let key = package();
-    let outcome = run(
-        &key,
-        vec![candidate(&a, 0), candidate(&b, 9)],
-        &policy,
-        None,
-        NOW,
-    );
-    assert_valid(&outcome);
-    assert_eq!(outcome.canonical.source_id, Some(source_id("thermal:b")));
-    assert_eq!(
-        outcome.explanation.pinned_source,
-        Some(source_id("thermal:b"))
-    );
-}
-
-#[test]
-fn unusable_pin_is_unavailable_and_never_silently_replaced() {
-    let key = package();
-    let good = millidegrees(&package(), "thermal", "thermal:b", 67000.0).build();
-    let unusable = [
-        millidegrees(&package(), "hwmon", "hwmon:a", 68000.0)
-            .reason(reasons::SENSOR_FAULT)
-            .build(),
-        millidegrees(&package(), "hwmon", "hwmon:a", 68000.0)
-            .read_at(NOW - 10 * SECOND)
-            .build(),
-        millidegrees(&package(), "hwmon", "hwmon:a", 68000.0)
-            .unit("mV")
-            .build(),
-        millidegrees(&package(), "hwmon", "hwmon:a", 68000.0)
-            .quality(Quality::Suspect)
-            .build(),
-        millidegrees(&package(), "hwmon", "hwmon:a", 68000.0)
-            .failed(ReadStatus::Timeout)
-            .build(),
-    ];
-    let policy = pinned_policy("hwmon:a");
-    for pinned in &unusable {
-        let outcome = run(
-            &key,
-            vec![candidate(pinned, 0), candidate(&good, 1)],
-            &policy,
-            None,
-            NOW,
-        );
-        assert_valid(&outcome);
-        assert_eq!(
-            outcome.canonical.selection_state,
-            SelectionState::Unavailable
-        );
-        assert_eq!(outcome.canonical.value, None);
-        assert_eq!(
-            outcome.canonical.reason_codes[0],
-            reasons::PINNED_SOURCE_UNAVAILABLE
-        );
-        assert_eq!(
-            disposition_of(&outcome, "thermal:b"),
-            CandidateDisposition::Standby,
-            "the alternative is suggested, not substituted"
-        );
-    }
-    let mismatched = Candidate {
-        mapping: CatalogMapping::KeyMismatch,
-        ..candidate(&unusable[0], 0)
-    };
-    let outcome = run(
-        &key,
-        vec![mismatched, candidate(&good, 1)],
-        &policy,
-        None,
-        NOW,
-    );
-    assert_eq!(
-        outcome.canonical.selection_state,
-        SelectionState::Unavailable
-    );
-    let outcome = run(&key, vec![candidate(&good, 1)], &policy, None, NOW);
-    assert_eq!(
-        outcome.canonical.reason_codes,
-        vec![reasons::PINNED_SOURCE_UNAVAILABLE.to_owned()],
-        "a missing pinned source is unavailable too"
-    );
-}
-
-#[test]
-fn pin_never_hides_a_conflict() {
-    let a = millidegrees(&package(), "hwmon", "hwmon:a", 68000.0)
-        .origin("o1")
-        .build();
-    let b = millidegrees(&package(), "thermal", "thermal:b", 42000.0)
-        .origin("o2")
-        .build();
-    let policy = pinned_policy("hwmon:a");
-    let key = package();
-    let outcome = run(
-        &key,
-        vec![candidate(&a, 0), candidate(&b, 0)],
-        &policy,
-        None,
-        NOW,
-    );
-    assert_eq!(outcome.canonical.selection_state, SelectionState::Conflict);
-    assert_eq!(outcome.canonical.value, None);
-}
-
 // ----- hysteresis through the full engine ---------------------------------
 
 #[test]
@@ -935,7 +788,6 @@ fn healthy_source_switches_only_after_three_wins_and_five_seconds() {
             disposition_of(&outcome, "hwmon:a"),
             CandidateDisposition::Rejected(RejectReason::Hysteresis)
         );
-        assert!(outcome.explanation.switch.is_some());
         memo = outcome.memo;
     }
     // Wins in rounds 0..=5: 5 s after the first win, with >= 3 wins.

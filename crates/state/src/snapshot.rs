@@ -361,11 +361,9 @@ mod tests {
             policy_revision: 1,
             selection_state: SelectionState::Selected,
             selected_source: Some(source_id("nvml:0:temp")),
-            pinned_source: None,
             candidates: vec![],
             conflict_spread: None,
             tolerance: None,
-            switch: None,
             reason_codes: vec![reason.to_owned()],
         }
     }

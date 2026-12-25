@@ -4,7 +4,7 @@
 //! tables, bounded collector state, collection plans/batches, store
 //! acknowledgements and immutable snapshots.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -22,6 +22,7 @@ use crate::metric::{CanonicalUnit, NativeUnit, Scalar};
 use crate::naming::{attributes, entity};
 use crate::observation::{EntityRecord, Observation, ObservationBatch, SourceDescriptor};
 use crate::quality::{Freshness, Namespace, Quality, ReadStatus, SampleKind, SelectionState};
+use crate::sampling::stale_deadline;
 
 pub mod index;
 
@@ -204,7 +205,6 @@ pub enum RejectReason {
     Stale,
     InvalidValue,
     UnknownUnit,
-    Excluded,
     UnprovenPurpose,
     Hysteresis,
 }
@@ -221,7 +221,6 @@ impl RejectReason {
             Self::Stale => "stale",
             Self::InvalidValue => "invalid_value",
             Self::UnknownUnit => "unknown_unit",
-            Self::Excluded => "excluded_by_policy",
             Self::UnprovenPurpose => "unproven_purpose",
             Self::Hysteresis => "held_by_hysteresis",
         }
@@ -267,16 +266,6 @@ pub struct CandidateExplanation {
     pub suspect_reasons: Vec<String>,
 }
 
-/// Hysteresis state exposed for diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SwitchExplanation {
-    pub challenger: Option<SourceId>,
-    pub challenger_streak: u32,
-    pub required_streak: u32,
-    pub held_since_boot_ns: u64,
-    pub min_hold_ms: u32,
-}
-
 /// Explainable arbitration result for one `MetricKey`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Explanation {
@@ -284,12 +273,10 @@ pub struct Explanation {
     pub policy_revision: u32,
     pub selection_state: SelectionState,
     pub selected_source: Option<SourceId>,
-    pub pinned_source: Option<SourceId>,
     pub candidates: Vec<CandidateExplanation>,
     /// Spread between conflicting independent origins (canonical unit).
     pub conflict_spread: Option<f64>,
     pub tolerance: Option<f64>,
-    pub switch: Option<SwitchExplanation>,
     pub reason_codes: Vec<String>,
 }
 
@@ -542,19 +529,10 @@ impl CatalogSnapshot {
     }
 }
 
-/// Versioned arbitration policy handed to collectors.
-#[derive(Debug, Clone, PartialEq)]
+/// What the collectors judge a reading by, with a revision for each change.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicySnapshot {
     pub revision: u32,
-    pub switch_successes: u32,
-    pub switch_min_hold_ms: u32,
-    pub temperature_disagreement_deg_c: f64,
-    /// Engineering default for non-temperature gauges (percent of magnitude).
-    pub relative_tolerance_percent: f64,
-    pub alignment_tolerance_ms: u32,
-    pub excluded_sources: BTreeSet<SourceId>,
-    pub pinned_sources: BTreeMap<MetricKey, SourceId>,
-    pub stale_factor: u32,
     /// Effective period per `adapter_id/read_group` (milliseconds).
     pub effective_periods_ms: BTreeMap<String, u32>,
     /// Namespace accepted into canonical state (live, or replay in `--replay`).
@@ -587,10 +565,7 @@ impl PolicySnapshot {
         read_boot_ns: u64,
     ) -> u64 {
         let period = self.period_ms(adapter.as_str(), read_group).unwrap_or(1000);
-        let basis = u64::from(period.max(update_interval_ms.unwrap_or(0)));
-        read_boot_ns.saturating_add(
-            u64::from(self.stale_factor.max(1)).saturating_mul(crate::clock::ms_to_ns(basis)),
-        )
+        stale_deadline(read_boot_ns, period.max(update_interval_ms.unwrap_or(0)))
     }
 }
 
@@ -973,14 +948,6 @@ mod tests {
     fn fresh_deadline_uses_max_of_period_and_update_interval() {
         let policy = PolicySnapshot {
             revision: 1,
-            switch_successes: 3,
-            switch_min_hold_ms: 5000,
-            temperature_disagreement_deg_c: 8.0,
-            relative_tolerance_percent: 10.0,
-            alignment_tolerance_ms: 250,
-            excluded_sources: BTreeSet::new(),
-            pinned_sources: BTreeMap::new(),
-            stale_factor: 3,
             effective_periods_ms: BTreeMap::from([("hwmon/fast".to_owned(), 1000)]),
             namespace: Namespace::Live,
         };
@@ -999,14 +966,6 @@ mod tests {
     fn periods_are_matched_exactly_even_when_adapter_ids_share_a_prefix() {
         let policy = PolicySnapshot {
             revision: 1,
-            switch_successes: 3,
-            switch_min_hold_ms: 5000,
-            temperature_disagreement_deg_c: 8.0,
-            relative_tolerance_percent: 10.0,
-            alignment_tolerance_ms: 250,
-            excluded_sources: BTreeSet::new(),
-            pinned_sources: BTreeMap::new(),
-            stale_factor: 1,
             effective_periods_ms: BTreeMap::from([
                 ("replay/fast".to_owned(), 100),
                 ("replay-1/fast".to_owned(), 200),
@@ -1016,7 +975,7 @@ mod tests {
             namespace: Namespace::Live,
         };
         let period = |adapter: &str, group: &str| {
-            policy.fresh_deadline(&AdapterId::new(adapter).unwrap(), group, None, 0) / 1_000_000
+            policy.fresh_deadline(&AdapterId::new(adapter).unwrap(), group, None, 0) / 3_000_000
         };
         assert_eq!(period("replay", "fast"), 100);
         assert_eq!(period("replay-1", "fast"), 200);
