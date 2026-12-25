@@ -6,7 +6,8 @@
 #![cfg(test)]
 
 use dgxtop_core::ports::ProcessHistoryInput;
-use dgxtop_core::process_model::{ProcessHistoryModel, RunRequest, WriteProgress};
+use dgxtop_core::process_history::{EndCause, RunBucket, RunEnd};
+use dgxtop_core::process_model::{ProcessHistoryModel, RunRequest, RunRow, WriteProgress};
 use dgxtop_core::testing::{gpu_process, process_table, test_process_key};
 use dgxtop_core::tiers::BarSize;
 
@@ -65,15 +66,16 @@ fn a_committed_table_goes_to_the_process_actor_once() {
     assert!(ticks >= plans.len() - 1, "{inputs:?}");
 }
 
-/// The run the History view opened is asked of the actor with the
-/// session's frame, at its bar size and plot width.
+/// The run the History view opened is asked of the actor with the next
+/// frame, at its bar size and plot width.
 #[test]
 fn the_opened_run_is_asked_of_the_process_actor() {
     let mut harness = harness();
     let opened = test_process_key(9);
-    harness
-        .submit(navigation(ViewKind::History, Some(opened.clone()), ""))
-        .unwrap();
+    harness.show(|state| {
+        state.view = ViewKind::History;
+        state.selected_process = Some(opened.clone());
+    });
     harness.ports.clock.advance_ms(100);
     harness.settle();
     let shown: Vec<RunRequest> = harness
@@ -128,12 +130,16 @@ fn a_deletion_of_runs_is_handed_to_the_process_actor() {
     let mut harness = harness();
     harness.ports.process_inputs.take();
     let runs = vec![test_process_key(9), test_process_key(10)];
-    let delete = harness
-        .submit(CommandBody::DeleteRuns { runs: runs.clone() })
-        .unwrap();
+    harness.submit(Command::DeleteRuns(runs.clone()));
     harness.settle();
-    let result = harness.result_for(delete);
-    assert_eq!(result.status, CommandStatus::Completed, "{result:?}");
+    assert_eq!(
+        harness.results(),
+        [CommandResult {
+            about: About::Deletion,
+            level: BannerLevel::Info,
+            text: "deleted 2 runs from the Process History".into(),
+        }]
+    );
     let deleted: Vec<Vec<ProcessKey>> = harness
         .ports
         .process_inputs
@@ -146,31 +152,62 @@ fn a_deletion_of_runs_is_handed_to_the_process_actor() {
         .collect();
     assert_eq!(deleted, vec![runs]);
     harness.ports.process_inputs.set_busy(true);
-    let busy = harness
-        .submit(CommandBody::DeleteRuns {
-            runs: vec![test_process_key(9)],
+    let without = ready_harness(&HarnessOptions::default());
+    for mut refusing in [harness, without] {
+        refusing.submit(Command::DeleteRuns(vec![test_process_key(9)]));
+        refusing.settle();
+        let results = refusing.results();
+        assert_ne!(results[0].level, BannerLevel::Info, "{results:?}");
+        assert!(results[0].text.starts_with("runs not deleted: "));
+    }
+}
+
+/// Every ended run the filter keeps goes (D-128), found in the whole list
+/// the process actor published; with none there is nothing to hand over.
+#[test]
+fn a_deletion_of_every_run_finds_the_ended_ones_itself() {
+    let mut harness = harness();
+    let run = |pid, name: &str, ended: bool| RunRow {
+        key: test_process_key(pid),
+        name: name.to_owned(),
+        started_utc_ns: 0,
+        runtime_ns: 1,
+        live: !ended,
+        end: ended.then_some(RunEnd {
+            utc_ns: 1,
+            cause: EndCause::Exit(0),
+        }),
+        gpus: Vec::new(),
+        whole: RunBucket::new(0),
+    };
+    harness.ports.process_history.publish(ProcessHistoryModel {
+        revision: 1,
+        runs: vec![
+            run(1, "train", true),
+            run(2, "train", false),
+            run(3, "serve", true),
+        ],
+        ..ProcessHistoryModel::default()
+    });
+    for (filter, text) in [
+        ("train", "deleted 1 run from the Process History"),
+        ("nothing", "no ended run to delete"),
+    ] {
+        harness.submit(Command::DeleteAllRuns {
+            filter: filter.into(),
+        });
+        harness.settle();
+        assert_eq!(harness.told(), [text]);
+    }
+    let deleted: Vec<Vec<ProcessKey>> = harness
+        .ports
+        .process_inputs
+        .take()
+        .into_iter()
+        .filter_map(|input| match input {
+            ProcessHistoryInput::Delete(keys) => Some(keys),
+            _ => None,
         })
-        .unwrap();
-    harness.settle();
-    let result = harness.result_for(busy);
-    assert_eq!(result.status, CommandStatus::Rejected);
-    assert_eq!(
-        result.code,
-        ResultCode::Error(ErrorCode::Busy),
-        "{result:?}"
-    );
-    let mut without = ready_harness(&HarnessOptions::default());
-    let off = without
-        .submit(CommandBody::DeleteRuns {
-            runs: vec![test_process_key(9)],
-        })
-        .unwrap();
-    without.settle();
-    let result = without.result_for(off);
-    assert_eq!(result.status, CommandStatus::Rejected);
-    assert_eq!(
-        result.code,
-        ResultCode::Error(ErrorCode::Unavailable),
-        "{result:?}"
-    );
+        .collect();
+    assert_eq!(deleted, vec![vec![test_process_key(1)]]);
 }

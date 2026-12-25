@@ -29,8 +29,6 @@ pub const fn visible_modules(view: ViewKind) -> &'static [&'static str] {
         ViewKind::GpuDetail => &[GPU],
         ViewKind::History => &[HISTORY],
         ViewKind::Settings => &[SETTINGS],
-        // Retired views: the wire keeps their values, nothing is shown (D-91).
-        ViewKind::Processes | ViewKind::Sources | ViewKind::Actions => &[],
     }
 }
 
@@ -107,13 +105,6 @@ mod tests {
     use super::*;
     use dgxtop_core::config::BUILTIN_MODULES;
 
-    fn all_enabled() -> Vec<String> {
-        BUILTIN_MODULES
-            .iter()
-            .map(|module| (*module).to_owned())
-            .collect()
-    }
-
     #[test]
     fn every_view_shows_registered_modules_only() {
         for view in ViewKind::ALL {
@@ -124,19 +115,12 @@ mod tests {
         assert_eq!(visible_modules(ViewKind::Overview).len(), 6);
     }
 
-    /// The retired views show nothing and disable nothing (D-91).
     #[test]
-    fn retired_views_show_nothing() {
-        for view in [ViewKind::Processes, ViewKind::Sources, ViewKind::Actions] {
-            assert!(visible_modules(view).is_empty(), "{view:?}");
-            let plan = ViewPlan::new(view, &all_enabled());
-            assert!(plan.disabled().is_empty(), "{view:?}");
-        }
-        let overview = ViewPlan::new(ViewKind::Overview, &all_enabled());
-        assert!(overview.shows(PROCESSES));
-        let without_cpu = ViewPlan::new(ViewKind::Overview, &[GPU.to_owned()]);
-        assert!(without_cpu.shows(GPU));
-        assert!(without_cpu.disabled().contains(&CPU));
+    fn a_plan_shows_the_enabled_modules_of_its_view_and_names_the_others() {
+        let plan = ViewPlan::new(ViewKind::Overview, &[GPU.to_owned(), HISTORY.to_owned()]);
+        assert!(plan.shows(GPU));
+        assert!(!plan.shows(HISTORY), "another view's");
+        assert_eq!(plan.disabled(), [CPU, MEMORY, DISK, NETWORK, PROCESSES]);
     }
 
     #[test]

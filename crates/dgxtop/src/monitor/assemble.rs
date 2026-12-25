@@ -229,8 +229,8 @@ impl Wiring {
             ledger: self.ledger.clone(),
             ingress: self.ingress.clone(),
         };
-        let mut manager = Manager::with_channels(setup, ports, channels)?;
-        let session = manager.open_session()?;
+        let manager = Manager::with_channels(setup, ports, channels)?;
+        let session = manager.session();
         let readers = LiveReaders {
             snapshots,
             catalog: manager.catalog_reader(),

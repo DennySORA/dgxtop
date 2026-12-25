@@ -46,12 +46,10 @@ use crate::canonical::{
     StoreAck,
 };
 use crate::clock::TimeProvider;
-use crate::commands::{CommandEnvelope, CommandRejection, CommandResult};
+use crate::commands::{Command, CommandResult};
 use crate::config::{Config, ConfigError, SamplingConfig, ValidationIssue};
 use crate::errors::{ErrorDetail, InfraError};
-use crate::identity::{
-    AdapterId, CollectorId, EntityId, MetricKey, ProcessKey, SessionId, SourceId,
-};
+use crate::identity::{AdapterId, CollectorId, EntityId, MetricKey, ProcessKey, SourceId};
 use crate::observation::{
     AdapterManifest, CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan,
 };
@@ -661,7 +659,7 @@ pub enum ProcessHistoryCompletion {
 /// What the history's process actor takes (D-79).
 ///
 /// From the Manager the committed tables, the commits between them, the
-/// signals dgxtop sent and the runs sessions show; from the probe and the
+/// signals dgxtop sent and the runs the screen shows; from the probe and the
 /// stores what they did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProcessHistoryInput {
@@ -677,9 +675,9 @@ pub enum ProcessHistoryInput {
         key: ProcessKey,
         signal: Signal,
     },
-    /// A session shows this run.
+    /// The screen shows this run.
     Show(RunRequest),
-    /// A session deleted these runs (D-108): the ended ones leave the list
+    /// The user deleted these runs (D-108): the ended ones leave the list
     /// and the stores; a run still running stays.
     Delete(Vec<ProcessKey>),
     /// At shutdown: whatever is left goes to the stores.
@@ -744,14 +742,11 @@ pub enum StateJob {
     ApplySampling(SamplingConfig),
 }
 
-/// One Overview History read of a session's history view (D-82).
+/// One Overview History read of the history view (D-82).
 #[derive(Debug, Clone)]
 pub struct HistoryJob {
     pub request_id: Uuid,
     pub request: OverviewRequest,
-    pub session_id: SessionId,
-    /// Session generation; results for an older generation are dropped.
-    pub session_generation: u64,
     pub deadline_boot_ns: u64,
     pub cancel: CancelFlag,
 }
@@ -856,11 +851,9 @@ pub enum ControlCompletion {
         outcome: ArchiveOutcome,
         status: Option<PersistenceStatus>,
     },
-    /// An Overview History read for a session's history view (D-82).
+    /// An Overview History read for the history view (D-82).
     History {
         request_id: Uuid,
-        session_id: SessionId,
-        session_generation: u64,
         result: Result<OverviewAnswer, ErrorDetail>,
     },
 }
@@ -871,27 +864,25 @@ pub trait Wake: Send + Sync {
     fn wake(&self);
 }
 
-/// UI-facing session handle implemented by the Manager.
+/// The screen's end of the Manager.
 pub trait SessionPort: Send {
-    fn session_id(&self) -> &SessionId;
     /// `wake` is called whenever a projection, a result or the Manager's
     /// stop is there to be taken, so the frontend waits instead of asking.
     fn wake_with(&self, wake: Arc<dyn Wake>);
-    /// Non-blocking: `Ok` means accepted (a result slot is reserved), never
-    /// "completed"; a full queue is rejected immediately with `Busy`.
+    /// Hands over a command without waiting for it to be done.
     ///
     /// # Errors
     ///
-    /// Returns a `CommandRejection` when the command is refused before it is
-    /// queued; its code says why.
-    fn submit(&self, command: CommandEnvelope) -> Result<(), CommandRejection>;
+    /// Returns a `DispatchError` when too many commands wait already or the
+    /// Manager stopped; nothing happens then.
+    fn submit(&self, command: Command) -> Result<(), DispatchError>;
     /// Latest pending projection (at most one is ever pending).
     fn take_projection(&self) -> Option<Arc<ViewModel>>;
-    /// Command results delivered independently of projections.
+    /// What there is to tell about the commands, at most `max` at a time.
     fn drain_results(&self, max: usize) -> Vec<CommandResult>;
-    /// Out-of-band shutdown request; does not queue behind normal commands.
+    /// Asks the Manager to stop; it never waits behind the commands.
     fn request_shutdown(&self, reason: &str);
-    /// The Manager asked every frontend to stop.
+    /// The Manager stops, and the frontend with it.
     fn shutdown_requested(&self) -> bool;
     /// Pure viewport change (affects projection windowing only).
     fn set_viewport(&self, columns: u16, rows: u16);

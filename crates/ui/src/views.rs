@@ -1,14 +1,12 @@
 //! Views the interface offers, as tabs in order (D-36, D-75, D-91).
 //!
 //! Process work (select, sort, filter, terminate) happens in the overview's
-//! process table; a pending confirmation is a banner in every view and each
-//! signal's outcome a notice. The Processes, Sources and Actions view kinds
-//! stay in the command contract but are removed: no tab shows them and the
-//! Manager refuses them (D-91).
+//! process table; its question stands over every view and each signal's
+//! outcome is a notice.
 //!
-//! The view kinds are fixed by the command contract, so the three history
-//! tabs are one view, `History`, on pages of its module: the whole
-//! machine's resources, one GPU's (D-148) and the GPU processes (D-75).
+//! The three history tabs are one view, `History`, on pages of its module:
+//! the whole machine's resources, one GPU's (D-148) and the GPU processes
+//! (D-75).
 
 use dgxtop_core::commands::ViewKind;
 
@@ -94,17 +92,16 @@ impl Tab {
             .find(|tab| tab.control_id() == control_id)
     }
 
-    /// The tab showing `view` on history `page`; `None` for a hidden view.
+    /// The tab showing `view` on history `page`.
     #[must_use]
-    pub const fn of(view: ViewKind, page: u8) -> Option<Self> {
+    pub const fn of(view: ViewKind, page: u8) -> Self {
         match view {
-            ViewKind::Overview => Some(Self::Overview),
-            ViewKind::GpuDetail => Some(Self::Gpu),
-            ViewKind::History if page == OVERVIEW_HISTORY_PAGE => Some(Self::OverviewHistory),
-            ViewKind::History if page == GPU_HISTORY_PAGE => Some(Self::GpuHistory),
-            ViewKind::History => Some(Self::ProcessHistory),
-            ViewKind::Settings => Some(Self::Settings),
-            ViewKind::Processes | ViewKind::Sources | ViewKind::Actions => None,
+            ViewKind::Overview => Self::Overview,
+            ViewKind::GpuDetail => Self::Gpu,
+            ViewKind::History if page == OVERVIEW_HISTORY_PAGE => Self::OverviewHistory,
+            ViewKind::History if page == GPU_HISTORY_PAGE => Self::GpuHistory,
+            ViewKind::History => Self::ProcessHistory,
+            ViewKind::Settings => Self::Settings,
         }
     }
 
@@ -118,53 +115,42 @@ impl Tab {
     }
 }
 
-/// The tab after `tab`, wrapping; from a hidden view, the first.
-pub fn next_tab(tab: Option<Tab>) -> Tab {
-    let next = tab.map_or(0, Tab::number) % OFFERED_TABS.len();
-    OFFERED_TABS[next]
+/// The tab after `tab`, wrapping.
+#[must_use]
+pub fn next_tab(tab: Tab) -> Tab {
+    OFFERED_TABS[tab.number() % OFFERED_TABS.len()]
 }
 
-/// The tab before `tab`, wrapping; from a hidden view, the first.
+/// The tab before `tab`, wrapping.
 #[must_use]
-pub fn previous_tab(tab: Option<Tab>) -> Tab {
-    tab.map_or_else(
-        || OFFERED_TABS[0],
-        |tab| OFFERED_TABS[(tab.number() + OFFERED_TABS.len() - 2) % OFFERED_TABS.len()],
-    )
+pub fn previous_tab(tab: Tab) -> Tab {
+    OFFERED_TABS[(tab.number() + OFFERED_TABS.len() - 2) % OFFERED_TABS.len()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_retired_views_are_not_offered() {
-        assert_eq!(Tab::of(ViewKind::Sources, 0), None);
-        assert_eq!(Tab::of(ViewKind::Processes, 0), None);
-        assert_eq!(Tab::of(ViewKind::Actions, 0), None);
-        assert_eq!(Tab::Overview.number(), 1);
-        assert_eq!(Tab::Settings.number(), 6);
-    }
-
     /// The three history tabs are one view on pages of its module (D-75,
     /// D-148): the whole machine, one GPU, then the runs and an opened run.
     #[test]
     fn the_history_tabs_are_pages_of_one_view() {
-        assert_eq!(Tab::of(ViewKind::History, 0), Some(Tab::OverviewHistory));
-        assert_eq!(Tab::of(ViewKind::History, 1), Some(Tab::ProcessHistory));
-        assert_eq!(Tab::of(ViewKind::History, 2), Some(Tab::ProcessHistory));
+        assert_eq!(Tab::of(ViewKind::History, 0), Tab::OverviewHistory);
+        assert_eq!(Tab::of(ViewKind::History, 1), Tab::ProcessHistory);
+        assert_eq!(Tab::of(ViewKind::History, 2), Tab::ProcessHistory);
         assert_eq!(
             Tab::of(ViewKind::History, GPU_HISTORY_PAGE),
-            Some(Tab::GpuHistory)
+            Tab::GpuHistory
         );
         assert!(is_chart_page(OVERVIEW_HISTORY_PAGE) && is_chart_page(GPU_HISTORY_PAGE));
         assert!(!is_chart_page(PROCESS_LIST_PAGE) && !is_chart_page(RUN_PAGE));
         assert_eq!(Tab::ProcessHistory.view(), ViewKind::History);
         assert_eq!(Tab::GpuHistory.view(), ViewKind::History);
-        assert_eq!(next_tab(Some(Tab::OverviewHistory)), Tab::GpuHistory);
-        assert_eq!(next_tab(Some(Tab::GpuHistory)), Tab::ProcessHistory);
-        assert_eq!(previous_tab(Some(Tab::Overview)), Tab::Settings);
-        assert_eq!(next_tab(None), Tab::Overview);
+        assert_eq!(next_tab(Tab::OverviewHistory), Tab::GpuHistory);
+        assert_eq!(next_tab(Tab::GpuHistory), Tab::ProcessHistory);
+        assert_eq!(previous_tab(Tab::Overview), Tab::Settings);
+        assert_eq!(next_tab(Tab::Settings), Tab::Overview);
+        assert_eq!((Tab::Overview.number(), Tab::Settings.number()), (1, 6));
         for tab in OFFERED_TABS {
             assert_eq!(Tab::for_control(tab.control_id()), Some(tab));
         }

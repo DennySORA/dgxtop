@@ -1,4 +1,4 @@
-//! When a session's next projection is built.
+//! When the screen's next projection is built.
 //!
 //! Three things ask for a frame, each paced on its own:
 //! * **input** (a view update, a viewport, a configuration or action
@@ -35,7 +35,7 @@ pub(crate) struct FramePacing {
     pub(crate) cycle_settling: bool,
 }
 
-/// What one session asks of the next frame.
+/// What the screen asks of the next frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FrameDemand {
     input: bool,
@@ -45,8 +45,8 @@ pub(crate) struct FrameDemand {
 }
 
 impl FrameDemand {
-    /// A new session asks for its first frame at once.
-    pub(crate) fn new_session() -> Self {
+    /// A new screen asks for its first frame at once.
+    pub(crate) fn first_frame() -> Self {
         Self {
             input: true,
             ..Self::default()
@@ -133,7 +133,7 @@ mod tests {
     }
 
     fn after_frame_at(now_ns: u64) -> FrameDemand {
-        let mut demand = FrameDemand::new_session();
+        let mut demand = FrameDemand::first_frame();
         demand.on_data(now_ns);
         demand.on_frame(now_ns);
         demand
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn a_new_session_gets_its_first_frame_at_once() {
-        assert_eq!(FrameDemand::new_session().due_ns(&pacing(true)), 0);
+        assert_eq!(FrameDemand::first_frame().due_ns(&pacing(true)), 0);
     }
 
     /// Six collectors commit within a few milliseconds: one frame, once
@@ -251,7 +251,7 @@ mod tests {
         demand.on_skipped(1_000 * MS);
         assert!(demand.wants_content());
         assert_eq!(demand.due_ns(&pacing(false)), 1_250 * MS);
-        let mut input = FrameDemand::new_session();
+        let mut input = FrameDemand::first_frame();
         input.on_skipped(500 * MS);
         assert_eq!(input.due_ns(&pacing(false)), 550 * MS);
     }

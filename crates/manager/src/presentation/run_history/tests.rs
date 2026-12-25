@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use dgxtop_core::identity::{EntityId, ProcessKey, SessionId};
+use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::process_history::RunDetails;
 use dgxtop_core::process_model::TrackedProcess;
 use dgxtop_core::testing::test_process_key;
@@ -352,15 +352,10 @@ fn a_run_being_read_is_loading_without_bars() {
 #[test]
 fn a_session_asks_for_the_run_its_history_opened() {
     let mut session = SessionState {
-        session_id: SessionId::new("session-1").unwrap(),
         view: ViewKind::History,
-        selected_entity_id: None,
         selected_process: Some(key(1)),
-        filter: String::new(),
-        sort: dgxtop_core::commands::SortKey::GpuMemory,
-        ascending: false,
-        overview_bar: BarSize::OneMinute,
         process_bar: BarSize::OneHour,
+        ..SessionState::default()
     };
     let asked = run_request(&session, (160, 50)).unwrap();
     assert_eq!((asked.key, asked.bar), (key(1), BarSize::OneHour));

@@ -38,27 +38,19 @@ impl ControlCore {
             ControlCompletion::Config { request_id, result } => {
                 self.on_config_result(request_id, result, now_ns);
             }
-            ControlCompletion::Stop(report) => self.on_stop(&report),
+            ControlCompletion::Stop(report) => self.on_stop(report),
             ControlCompletion::Archive {
                 revision,
                 outcome,
                 status,
             } => {
                 if self.archive.on_outcome(revision, &outcome, status) {
-                    self.sessions.mark_all_data_changed(now_ns);
+                    self.screen.mark_data_changed(now_ns);
                 }
             }
-            ControlCompletion::History {
-                request_id,
-                session_id,
-                session_generation,
-                result,
-            } => {
-                if let Some(session) =
-                    self.history
-                        .on_result(request_id, &session_id, session_generation, result)
-                {
-                    self.sessions.mark_dirty(&session);
+            ControlCompletion::History { request_id, result } => {
+                if self.history.on_result(request_id, result) {
+                    self.screen.mark_dirty();
                 }
             }
         }
@@ -106,12 +98,10 @@ impl ControlCore {
             PersistOutcome::Applied(change) => {
                 self.apply_config_change(&change, now_ns);
                 if change.reply_pending {
-                    let result =
-                        applied_result(&change, self.scheduler.effective_fast_interval_ms());
-                    self.finish(result);
+                    self.tell_setting(&applied_result(&change));
                 }
             }
-            PersistOutcome::Failed(_, result) => self.finish(result),
+            PersistOutcome::Failed(result) => self.tell_setting(&result),
             PersistOutcome::LateFailure => self.logger.log(
                 LogLevel::Warn,
                 "manager.config",
@@ -119,7 +109,8 @@ impl ControlCore {
             ),
             PersistOutcome::Stale => {}
         }
-        self.sessions.mark_all_dirty();
+        self.screen.mark_dirty();
+        self.save_next_setting(now_ns);
     }
 
     /// The infallible part of a durable configuration change: new epoch when
@@ -385,7 +376,7 @@ impl ControlCore {
             );
         }
         if outcome.change.is_some() {
-            self.sessions.mark_all_dirty();
+            self.screen.mark_dirty();
         }
         match outcome.next_page.filter(|_| !outcome.complete) {
             Some(page) => {
@@ -471,7 +462,7 @@ impl ControlCore {
             CommitOutcome::Committed => {
                 let snapshot = self.ingestion.snapshots().latest();
                 self.forward_process_table(&snapshot);
-                self.sessions.mark_all_data_changed(now);
+                self.screen.mark_data_changed(now);
                 self.pump_collectors(now);
             }
             CommitOutcome::Retrying { gaps, .. } => {
@@ -533,7 +524,7 @@ impl ControlCore {
             None => {}
         }
         if update.state_changed {
-            self.sessions.mark_all_dirty();
+            self.screen.mark_dirty();
         }
     }
 }

@@ -2,15 +2,14 @@
 //! actor what it needs and reads what it publishes, and holds none of its
 //! data. A committed table goes once (every commit of a cycle carries the
 //! snapshot's table); a commit without a new one lets a finished probe be
-//! followed by the next; a run a session shows is asked for until the
+//! followed by the next; the run the screen shows is asked for until the
 //! model answers it.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dgxtop_core::action::Signal;
 use dgxtop_core::canonical::ProcessTable;
-use dgxtop_core::identity::{ProcessKey, SessionId};
+use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::ports::{Dispatch, ProcessHistoryInput, ProcessHistoryReader};
 use dgxtop_core::process_model::{ProcessHistoryModel, ProcessTableSample, RunRequest};
 
@@ -51,8 +50,8 @@ pub(crate) struct ProcessHistoryLink {
     runs: Arc<dyn ProcessHistoryReader>,
     /// The table handed over last (cycle, read time).
     last_table: Option<(u64, u64)>,
-    /// What each session asked for last, and when.
-    asked: BTreeMap<SessionId, (RunRequest, u64)>,
+    /// The run asked for last, and when.
+    asked: Option<(RunRequest, u64)>,
     flushes: u64,
     /// A flush asked for and refused for a full queue, sent again while the
     /// shutdown waits.
@@ -74,7 +73,7 @@ impl ProcessHistoryLink {
             inputs,
             runs,
             last_table: None,
-            asked: BTreeMap::new(),
+            asked: None,
             flushes: 0,
             flush_owed: false,
             seen_revision: 0,
@@ -120,26 +119,26 @@ impl ProcessHistoryLink {
         });
     }
 
-    /// `session` shows `request` (`None`: no run): asked for while the
+    /// The screen shows `request` (`None`: no run): asked for while the
     /// model does not answer it, at most once a second.
-    pub(crate) fn show(&mut self, session: &SessionId, request: Option<RunRequest>, now_ns: u64) {
+    pub(crate) fn show(&mut self, request: Option<RunRequest>, now_ns: u64) {
         let Some(request) = request else {
-            self.asked.remove(session);
+            self.asked = None;
             return;
         };
         if self.inputs.is_none() || self.runs.latest().answers(&request) {
             return;
         }
-        let due = self.asked.get(session).is_none_or(|(asked, at)| {
+        let due = self.asked.as_ref().is_none_or(|(asked, at)| {
             *asked != request || now_ns.saturating_sub(*at) >= ASK_AGAIN_NS
         });
         if due {
             self.send(ProcessHistoryInput::Show(request.clone()));
-            self.asked.insert(session.clone(), (request, now_ns));
+            self.asked = Some((request, now_ns));
         }
     }
 
-    /// A session deletes `runs` (D-108); the actor drops the ended ones.
+    /// The user deletes `runs` (D-108); the actor drops the ended ones.
     pub(crate) fn delete(&self, runs: Vec<ProcessKey>) -> Deletion {
         let Some(inputs) = &self.inputs else {
             return Deletion::Off;
@@ -148,11 +147,6 @@ impl ProcessHistoryLink {
             Ok(()) => Deletion::Sent,
             Err(_) => Deletion::Busy,
         }
-    }
-
-    /// A session closed.
-    pub(crate) fn forget(&mut self, session: &SessionId) {
-        self.asked.remove(session);
     }
 
     /// At shutdown: whatever is left goes to the stores.

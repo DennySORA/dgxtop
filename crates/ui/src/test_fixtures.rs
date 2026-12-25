@@ -8,7 +8,7 @@ use dgxtop_core::action::{PersistenceKind, PersistenceStatus};
 use dgxtop_core::canonical::GpuUsageKind;
 use dgxtop_core::commands::{SortKey, ViewKind};
 use dgxtop_core::config::{Theme, ValueOrigin};
-use dgxtop_core::identity::{ModuleId, ProcessKey, SessionId};
+use dgxtop_core::identity::{ModuleId, ProcessKey};
 use dgxtop_core::metric::{CanonicalUnit, Scalar};
 use dgxtop_core::quality::{Quality, SampleKind};
 pub(crate) use dgxtop_core::testing::entity_id as entity;
@@ -858,10 +858,6 @@ pub(crate) fn settings_view() -> SettingsView {
     }
 }
 
-/// Request id used by fixtures. The `uuid` crate is not a dependency of
-/// this crate, so values are built through core-visible trait conversions.
-pub(crate) const TEST_REQUEST_ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
-
 pub(crate) fn header() -> HeaderView {
     HeaderView {
         host_name: "spark-01".into(),
@@ -902,15 +898,9 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
         generated_boot_ns: 5_000_000_000,
         header: header(),
         session: SessionState {
-            session_id: SessionId::new("tui").unwrap(),
             view,
-            selected_entity_id: None,
             selected_process: Some(process_key(4242, 90_100)),
-            filter: String::new(),
-            sort: SortKey::GpuMemory,
-            ascending: false,
-            overview_bar: dgxtop_core::tiers::BarSize::OneMinute,
-            process_bar: dgxtop_core::tiers::BarSize::Auto,
+            ..SessionState::default()
         },
         modules: full_modules(),
         banners: Vec::new(),

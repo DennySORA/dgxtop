@@ -87,10 +87,7 @@ pub(super) fn warnings(
     hidden: &HiddenBanners,
     registry_warnings: &[String],
 ) -> Vec<Warning> {
-    let shown = model
-        .banners
-        .iter()
-        .filter(|banner| banner.level != BannerLevel::Confirmation && hidden.shows(banner));
+    let shown = model.banners.iter().filter(|banner| hidden.shows(banner));
     let mut warnings: Vec<Warning> = shown.map(Warning::of).collect();
     warnings.extend(overload(model));
     warnings.extend(registry_warnings.iter().map(|warning| Warning {
@@ -161,7 +158,7 @@ fn draw_toast(cells: &mut Buffer, level: BannerLevel, lines: &[String], theme: &
     let color = theme.banner_color(level);
     let mark = match level {
         BannerLevel::Info => "●",
-        BannerLevel::Warning | BannerLevel::Confirmation => "▲",
+        BannerLevel::Warning => "▲",
         BannerLevel::Error => "✕",
     };
     paint_card(cells, color.into(), theme);

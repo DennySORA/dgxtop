@@ -14,7 +14,7 @@ use crate::budget::BytePermit;
 use crate::canonical::GpuUsageKind;
 use crate::commands::{SortKey, ViewKind};
 use crate::config::{Theme, ValueOrigin};
-use crate::identity::{EntityId, MetricKey, ModuleId, ProcessKey, SessionId};
+use crate::identity::{EntityId, MetricKey, ModuleId, ProcessKey};
 use crate::metric::{CanonicalUnit, Scalar};
 use crate::process_history::{RunEnd, RunInfo, RunMetric};
 use crate::quality::{Quality, SampleKind};
@@ -966,8 +966,6 @@ pub enum BannerLevel {
     Info,
     Warning,
     Error,
-    /// Pending destructive confirmation: never clipped.
-    Confirmation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1024,10 +1022,19 @@ pub struct HeaderView {
     pub total_power: MetricCell,
 }
 
-/// Per-session view state; the single authoritative copy lives in the Manager.
+/// What the screen shows, as the user last asked for it. The selection
+/// belongs to the view:
+///
+/// * Overview: `selected_process` is the process table's, `selected_entity_id`
+///   the GPU whose processes show (`None`: every GPU's) and `filter` keeps the
+///   processes whose name holds it;
+/// * GPU: `selected_entity_id` is the GPU shown;
+/// * History: `selected_process` is the run under the Process History's
+///   cursor, of any boot, and `filter` keeps the runs whose name or PID hold
+///   it;
+/// * Settings: `selected_entity_id` is the module under the cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
-    pub session_id: SessionId,
     pub view: ViewKind,
     pub selected_entity_id: Option<EntityId>,
     pub selected_process: Option<ProcessKey>,
@@ -1036,10 +1043,24 @@ pub struct SessionState {
     pub ascending: bool,
     /// The bar sizes of the Overview History (never `Auto`) and of the
     /// Process History (D-78, D-80).
-    #[serde(default = "BarSize::overview_default")]
     pub overview_bar: BarSize,
-    #[serde(default)]
     pub process_bar: BarSize,
+}
+
+impl Default for SessionState {
+    /// What the screen starts with.
+    fn default() -> Self {
+        Self {
+            view: ViewKind::Overview,
+            selected_entity_id: None,
+            selected_process: None,
+            filter: String::new(),
+            sort: SortKey::GpuMemory,
+            ascending: false,
+            overview_bar: BarSize::overview_default(),
+            process_bar: BarSize::default(),
+        }
+    }
 }
 
 /// Module-level sub-projections (only subscribed/visible topics are filled).
@@ -1057,7 +1078,7 @@ pub struct ModuleViews {
     pub settings: Option<Arc<SettingsView>>,
 }
 
-/// One immutable projection for one session.
+/// One immutable projection.
 #[derive(Debug, Serialize)]
 pub struct ViewModel {
     pub frame_revision: u64,
@@ -1119,8 +1140,8 @@ impl std::io::Write for ByteCounter {
     }
 }
 
-/// Latest-only projection slot: at most one pending projection per session;
-/// the renderer holds the active one. Publishing replaces the pending one.
+/// Latest-only projection slot: at most one projection waits to be taken;
+/// publishing replaces it.
 #[derive(Debug, Default)]
 pub struct ProjectionSlot {
     pending: Mutex<Option<Arc<ViewModel>>>,
@@ -1145,13 +1166,6 @@ impl ProjectionSlot {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
-    }
-
-    pub fn has_pending(&self) -> bool {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
     }
 }
 
@@ -1181,17 +1195,7 @@ mod tests {
                 theme: Theme::Dark,
                 total_power: MetricCell::missing(CanonicalUnit::Watts, CellState::Unavailable),
             },
-            session: SessionState {
-                session_id: SessionId::new("s").unwrap(),
-                view: ViewKind::Overview,
-                selected_entity_id: None,
-                selected_process: None,
-                filter: String::new(),
-                sort: SortKey::GpuMemory,
-                ascending: false,
-                overview_bar: BarSize::OneMinute,
-                process_bar: BarSize::Auto,
-            },
+            session: SessionState::default(),
             modules: ModuleViews::default(),
             banners: Vec::new(),
             enabled_modules: Vec::new(),

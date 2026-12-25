@@ -332,15 +332,14 @@ impl ModuleRegistry {
 }
 
 /// View → module mapping of the detail views. `Overview` is composed from
-/// every overview-slot module instead, and the retired Processes, Sources
-/// and Actions views have none (D-91).
+/// every overview-slot module instead.
 #[must_use]
 pub const fn detail_module_id(view: ViewKind) -> Option<&'static str> {
     match view {
         ViewKind::GpuDetail => Some("gpu"),
         ViewKind::History => Some("history"),
         ViewKind::Settings => Some("settings"),
-        ViewKind::Overview | ViewKind::Processes | ViewKind::Sources | ViewKind::Actions => None,
+        ViewKind::Overview => None,
     }
 }
 

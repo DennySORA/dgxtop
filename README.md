@@ -281,7 +281,7 @@ The code is a Rust workspace of eleven crates around one shared contract crate.
 | `dgxtop-history` | Overview History, Process History and what each keeps |
 | `dgxtop-compression` | Bars from 1 minute to 24 hours |
 | `dgxtop-store` | SQLite databases and files |
-| `dgxtop-manager` | Scheduling, settings, sessions, process actions and views |
+| `dgxtop-manager` | Scheduling, settings, the screen's commands and what every view shows |
 | `dgxtop-ui` | Screens, widgets and the key map |
 
 </details>

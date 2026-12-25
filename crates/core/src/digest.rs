@@ -14,20 +14,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     text
 }
 
-/// Hex SHA-256 of the canonical JSON encoding of a serializable value.
-///
-/// `serde_json` emits struct fields in declaration order, so identical payloads
-/// produce identical digests within one binary version.
-///
-/// # Errors
-///
-/// Returns a `serde_json::Error` when the value cannot be written as, or read
-/// from, JSON.
-pub fn sha256_json<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error> {
-    let encoded = serde_json::to_vec(value)?;
-    Ok(sha256_hex(&encoded))
-}
-
 fn hex_digit(nibble: u8) -> char {
     char::from(if nibble < 10 {
         b'0' + nibble

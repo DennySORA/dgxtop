@@ -14,15 +14,14 @@ use crossbeam_channel::{Sender, TrySendError};
 use dgxtop::live_store::LiveStore;
 use dgxtop_core::budget::{ByteLedger, BytePermit, MIB, Partition, QueueGate, QueueTicket};
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::commands::CommandBody;
+use dgxtop_core::commands::{About, Command, Setting};
 use dgxtop_core::config::Config;
 use dgxtop_core::errors::{ErrorCode, ErrorDetail};
-use dgxtop_core::identity::SessionId;
 use dgxtop_core::ports::{ConfigRepository, ControlCompletion, IngestionCompletion, Logger};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::testing::FakeClock;
 use dgxtop_core::testing::MemoryLogger;
-use dgxtop_core::view::{HostState, HostStatus, OverloadState, ViewModel};
+use dgxtop_core::view::{BannerLevel, HostState, HostStatus, OverloadState, ViewModel};
 use dgxtop_manager::{INGESTION_INBOX_CAPACITY, ManagerChannels, ManagerInboxes, ManagerPorts};
 use dgxtop_store::config::FileConfigRepository;
 use dgxtop_store::fs::RealFileSystem;
@@ -145,8 +144,6 @@ impl OverloadRig {
             .control
             .try_send(ControlCompletion::History {
                 request_id: Uuid::new_v4(),
-                session_id: SessionId::new("session-wake").expect("session id"),
-                session_generation: 0,
                 result: Err(ErrorDetail::new(ErrorCode::Cancelled, "wake")),
             })
             .unwrap_or_default();
@@ -283,13 +280,10 @@ fn at30_overload_escalates_recovers_one_level_per_30s_and_keeps_control_flowing(
     wait_until("the ingestion inbox to saturate", FRAME_WAIT, || {
         rig.inboxes.ingestion.len() * 4 >= INGESTION_INBOX_CAPACITY * 3
     });
-    let applied = rig.manager.execute(CommandBody::SetSamplingInterval {
-        interval_ms: 2_000,
-        expected_config_revision: 1,
-    });
+    let interval = Command::Set(Setting::Interval(2_000));
+    let applied = rig.manager.execute(interval, &About::Setting);
     let pushed = flood.stop();
-    assert!(applied.code.is_ok(), "{applied:?}");
-    assert_eq!(applied.config_revision, Some(2));
+    assert_eq!(applied.level, BannerLevel::Info, "{applied:?}");
     assert!(
         pushed > u64::try_from(INGESTION_INBOX_CAPACITY).expect("fits"),
         "only {pushed} telemetry completions"

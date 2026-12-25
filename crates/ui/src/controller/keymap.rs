@@ -218,7 +218,7 @@ pub static KEYMAP: &[KeyBinding] = &[
     binding("q", "quit (in filter input q is text)", Some("quit"), ModeSet::NOT_FILTER, ViewScope::All, &[KeyPattern::char('q')], KeyAction::Quit),
     binding("Ctrl-C", "quit from any mode, including filter input", None, ModeSet::ALL, ViewScope::All, &[KeyPattern::ctrl('c')], KeyAction::Quit),
     binding("Esc", "dismiss notices, hide the banners that may be hidden (a slowed GPU) and the Process History's marks; with none, the Overview's other panels again after z", None, ModeSet::NORMAL, ViewScope::All, &[KeyPattern::key(KeyCode::Esc)], KeyAction::DismissNotices),
-    binding("+/-", "faster / slower sampling (SetSamplingInterval with the settings revision)", Some("interval"), ModeSet::NORMAL, ViewScope::All, &[KeyPattern::char('+'), KeyPattern::char('=')], KeyAction::FasterInterval),
+    binding("+/-", "faster / slower sampling", Some("interval"), ModeSet::NORMAL, ViewScope::All, &[KeyPattern::char('+'), KeyPattern::char('=')], KeyAction::FasterInterval),
     binding("-", "slower sampling", None, ModeSet::NORMAL, ViewScope::All, &[KeyPattern::char('-')], KeyAction::SlowerInterval),
     binding("0", "the live view: every GPU in large digits / back (Esc or another view too)", Some("live"), ModeSet::NORMAL, ViewScope::All, &[KeyPattern::char('0')], KeyAction::ToggleLive),
     binding("Tab", "next view", Some("view"), ModeSet::NORMAL, ViewScope::All, &[KeyPattern::key(KeyCode::Tab)], KeyAction::NextView),

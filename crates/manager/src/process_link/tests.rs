@@ -34,10 +34,6 @@ fn sample(table: ProcessTable) -> ProcessTableSample {
     table_sample(table, CatalogSnapshot::default(), 1_000)
 }
 
-fn session() -> SessionId {
-    SessionId::new("session-test").unwrap()
-}
-
 fn request(bar: BarSize) -> RunRequest {
     RunRequest {
         key: test_process_key(9),
@@ -70,18 +66,16 @@ fn a_table_goes_once_and_a_refused_one_with_the_next_commit() {
 #[test]
 fn a_shown_run_is_asked_for_until_answered() {
     let mut rig = rig();
-    rig.link.show(&session(), Some(request(BarSize::Auto)), 0);
-    rig.link
-        .show(&session(), Some(request(BarSize::Auto)), 500_000_000);
+    rig.link.show(Some(request(BarSize::Auto)), 0);
+    rig.link.show(Some(request(BarSize::Auto)), 500_000_000);
     assert_eq!(rig.inputs.take().len(), 1, "once a second");
-    rig.link
-        .show(&session(), Some(request(BarSize::OneHour)), 600_000_000);
+    rig.link.show(Some(request(BarSize::OneHour)), 600_000_000);
     assert_eq!(rig.inputs.take().len(), 1, "another size at once");
     rig.link
-        .show(&session(), Some(request(BarSize::OneHour)), 1_700_000_000);
+        .show(Some(request(BarSize::OneHour)), 1_700_000_000);
     assert_eq!(rig.inputs.take().len(), 1, "again a second later");
-    rig.link.show(&session(), None, 1_800_000_000);
-    rig.link.show(&session(), None, 1_900_000_000);
+    rig.link.show(None, 1_800_000_000);
+    rig.link.show(None, 1_900_000_000);
     assert!(rig.inputs.is_empty(), "nothing shown, nothing asked");
 }
 

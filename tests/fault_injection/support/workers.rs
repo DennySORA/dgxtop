@@ -145,7 +145,7 @@ pub fn spawn_history_pool(
         usize::try_from(config.runtime.history_workers).unwrap_or(1),
         usize::try_from(config.queues.history_requests).unwrap_or(4),
         move |job: HistoryJob| {
-            completions.control(run_history_job(history.as_ref(), job, clock.as_ref()));
+            completions.control(run_history_job(history.as_ref(), &job, clock.as_ref()));
         },
     )
     .expect("spawn history pool")

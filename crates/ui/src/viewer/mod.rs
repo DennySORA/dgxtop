@@ -220,7 +220,7 @@ impl Viewer {
         );
         messages::draw_notices(canvas, body, &input.ui.notices, theme);
         messages::draw_question(canvas, body, input.ui, theme);
-        report.place = tab.map(|tab| Place {
+        report.place = Some(Place {
             tab: tab.number(),
             body,
             ground: theme.ground,

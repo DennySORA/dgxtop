@@ -19,18 +19,15 @@ pub fn run_config_job(repository: &mut dyn ConfigRepository, job: ConfigJob) -> 
     ControlCompletion::Config { request_id, result }
 }
 
-/// Runs one Overview History read for a session (D-82); the answer keeps
-/// the job's session and generation so a stale one is dropped.
+/// Runs one Overview History read (D-82).
 pub fn run_history_job(
     history: &dyn OverviewReader,
-    job: HistoryJob,
+    job: &HistoryJob,
     clock: &dyn TimeProvider,
 ) -> ControlCompletion {
     let result = history.read(&job.request, job.deadline_boot_ns, &job.cancel, clock);
     ControlCompletion::History {
         request_id: job.request_id,
-        session_id: job.session_id,
-        session_generation: job.session_generation,
         result,
     }
 }
@@ -42,7 +39,6 @@ mod tests {
     use dgxtop_core::config::Config;
     use dgxtop_core::errors::{ErrorCode, ErrorDetail};
     use dgxtop_core::history::SeriesInEveryBoot;
-    use dgxtop_core::identity::SessionId;
     use dgxtop_core::metric::ids;
     use dgxtop_core::overview_history::{OverviewAnswer, OverviewRequest};
     use dgxtop_core::ports::{
@@ -148,33 +144,24 @@ mod tests {
                 spans_ns: Vec::new(),
                 at_utc_ns: 0,
             },
-            session_id: SessionId::new("session-acme").unwrap(),
-            session_generation: 2,
             deadline_boot_ns,
             cancel: CancelFlag::new(),
         }
     }
 
-    /// A history read answers under the job's request, session and
-    /// generation, its error included.
+    /// A history read answers under the job's request, its error included.
     #[test]
-    fn a_history_job_answers_under_its_session_and_generation() {
+    fn a_history_job_answers_under_its_request() {
         let clock = FakeClock::new(1_000);
         for (deadline, answered) in [(2_000, true), (1_000, false)] {
             let job = history_job(deadline);
             let request = job.request_id;
-            let ControlCompletion::History {
-                request_id,
-                session_id,
-                session_generation,
-                result,
-            } = run_history_job(&DeadlineHistory, job, clock.as_ref())
+            let ControlCompletion::History { request_id, result } =
+                run_history_job(&DeadlineHistory, &job, clock.as_ref())
             else {
                 panic!("a history job answers a history completion");
             };
             assert_eq!(request_id, request);
-            assert_eq!(session_id.as_str(), "session-acme");
-            assert_eq!(session_generation, 2);
             assert_eq!(result.is_ok(), answered);
         }
     }

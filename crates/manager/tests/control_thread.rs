@@ -1,12 +1,12 @@
 //! Public-API tests with a real control thread (`Manager::run`): bounded
-//! shutdown in real time (AT39) and a cross-thread command flood (AT23).
+//! shutdown in real time and a control thread that panics (AT39).
 //! Every port is a fake from `dgxtop_core::testing`; no real I/O happens.
 
 // A test-only crate: its helpers may unwrap and panic, so a broken fixture
 // fails loudly (`allow-*-in-tests` reaches the whole crate).
 #![cfg(test)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,23 +14,20 @@ use std::time::{Duration, Instant};
 use dgxtop_core::action::{Actor, PersistenceKind, PersistenceStatus, Signal, StopRequest};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, ImmutableSnapshot};
-use dgxtop_core::commands::{CommandBody, CommandEnvelope, SortKey, ViewKind};
+use dgxtop_core::commands::{Command, Setting};
 use dgxtop_core::config::Config;
-use dgxtop_core::errors::{ErrorCode, ResultCode};
 use dgxtop_core::identity::{AdapterId, CollectorId, PidNamespace};
 use dgxtop_core::observation::{AdapterManifest, AdapterOperation, Isolation};
 use dgxtop_core::ports::{
-    AdapterJob, Collector, ConfigJob, Dispatch, DispatchError, IngestionCompletion, SessionPort,
-    SnapshotReader,
+    Collector, ConfigJob, Dispatch, DispatchError, SessionPort, SnapshotReader,
 };
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::testing::{
     CapturingDispatch, FakeClock, adapter_id, boot_id, host_id, test_process_key,
 };
-use dgxtop_core::view::{HostState, HostStatus};
 use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::testing::inert_ports;
-use dgxtop_manager::{Manager, ManagerInboxes, ManagerPorts, ManagerSetup};
+use dgxtop_manager::{Manager, ManagerPorts, ManagerSetup};
 
 #[derive(Default)]
 struct Snapshots(Mutex<Arc<ImmutableSnapshot>>);
@@ -75,10 +72,7 @@ impl Collector for NoopCollector {
 
 struct Fixture {
     manager: Manager,
-    inboxes: ManagerInboxes,
     config_jobs: CapturingDispatch<ConfigJob>,
-    adapters: CapturingDispatch<AdapterJob>,
-    ledger: ByteLedger,
 }
 
 fn manifest() -> AdapterManifest {
@@ -114,9 +108,7 @@ fn fixture_with_stops(stops: Box<dyn Dispatch<StopRequest>>) -> Fixture {
     let config = Config::defaults().unwrap();
     let ledger = ByteLedger::for_memory_limit_mib(256);
     let config_jobs = CapturingDispatch::new();
-    let adapters = CapturingDispatch::new();
     let ports = ManagerPorts {
-        adapters: Box::new(adapters.clone()),
         collector_registry: vec![Arc::new(NoopCollector(CollectorId::new("cpu").unwrap()))],
         config: Box::new(config_jobs.clone()),
         stops,
@@ -146,77 +138,49 @@ fn fixture_with_stops(stops: Box<dyn Dispatch<StopRequest>>) -> Fixture {
         facts: HostFacts::default(),
         namespace: Namespace::Live,
     };
-    let (manager, inboxes) = Manager::new(setup, ports).unwrap();
+    let (manager, _inboxes) = Manager::new(setup, ports).unwrap();
     Fixture {
         manager,
-        inboxes,
         config_jobs,
-        adapters,
-        ledger,
     }
 }
 
-fn navigation(session: &dyn SessionPort) -> CommandEnvelope {
-    CommandEnvelope::new(
-        session.session_id().clone(),
-        CommandBody::UpdateViewSession {
-            view: ViewKind::Overview,
-            selected_entity_id: None,
-            selected_process: None,
-            filter: String::new(),
-            sort: SortKey::Pid,
-            ascending: true,
-            frame_revision: 0,
-            overview_bar: None,
-            process_bar: None,
-        },
-    )
-}
-
 #[test]
-fn at39_a_control_thread_that_panics_still_tells_every_session_to_stop() {
-    let mut fixture = fixture_with_stops(Box::new(PanickingStops));
-    let session = fixture.manager.open_session().unwrap();
+fn at39_a_control_thread_that_panics_still_tells_the_screen_to_stop() {
+    let manager = fixture_with_stops(Box::new(PanickingStops)).manager;
+    let session = manager.session();
     assert!(!session.shutdown_requested());
     session
-        .submit(CommandEnvelope::new(
-            session.session_id().clone(),
-            CommandBody::StopProcess {
-                target: test_process_key(4242),
-                signal: Signal::Sigkill,
-            },
-        ))
+        .submit(Command::StopProcess {
+            target: test_process_key(4242),
+            signal: Signal::Sigkill,
+        })
         .unwrap();
-    let manager = fixture.manager;
     let outcome = thread::spawn(move || manager.run()).join();
     assert!(
         outcome.is_err(),
         "the injected failure panics the control thread"
     );
-    // Frontends must stop (and restore the terminal) instead of showing a
-    // frozen view of a dead Manager.
+    // The frontend must stop (and restore the terminal) instead of showing
+    // a frozen view of a dead Manager.
     assert!(session.shutdown_requested());
 }
 
 #[test]
 fn at39_run_shuts_down_within_three_seconds_despite_a_hung_config_worker() {
-    let mut fixture = fixture();
-    let session = fixture.manager.open_session().unwrap();
-    let trigger = fixture.manager.shutdown_trigger();
-    let manager = fixture.manager;
+    let Fixture {
+        manager,
+        config_jobs,
+    } = fixture();
+    let session = manager.session();
+    let trigger = manager.shutdown_trigger();
     let runner = thread::spawn(move || manager.run());
     // A configuration change whose persist receipt never arrives.
-    let envelope = CommandEnvelope::new(
-        session.session_id().clone(),
-        CommandBody::SetSamplingInterval {
-            interval_ms: 2000,
-            expected_config_revision: 1,
-        },
-    );
-    let persist_id = envelope.request_id;
-    session.submit(envelope).unwrap();
+    session
+        .submit(Command::Set(Setting::Interval(2000)))
+        .unwrap();
     let waited = Instant::now();
-    while fixture.config_jobs.is_empty() {
+    while config_jobs.is_empty() {
         assert!(
             waited.elapsed() < Duration::from_secs(5),
             "persist dispatched"
@@ -232,99 +196,11 @@ fn at39_run_shuts_down_within_three_seconds_despite_a_hung_config_worker() {
         "bounded: {elapsed:?}"
     );
     assert!(summary.timed_out);
-    assert!(
-        summary
-            .unfinished
-            .iter()
-            .any(|entry| entry.contains("config persist"))
-    );
+    assert_eq!(summary.unfinished.len(), 1);
     assert!(session.shutdown_requested());
-    let results = session.drain_results(16);
-    let persist = results
-        .iter()
-        .find(|result| result.request_id == persist_id)
-        .expect("the accepted command got its one result");
-    assert_eq!(persist.code, ResultCode::from(ErrorCode::PersistFailed));
-    // After run() returned, submissions fail fast instead of hanging.
-    let late = session.submit(navigation(&session)).unwrap_err();
-    assert_eq!(late.code, ErrorCode::Unavailable);
-}
-
-#[test]
-fn at23_flood_from_another_thread_is_busy_and_every_accepted_command_is_answered() {
-    let mut fixture = fixture();
-    let session = fixture.manager.open_session().unwrap();
-    let trigger = fixture.manager.shutdown_trigger();
-    fixture
-        .inboxes
-        .ingestion
-        .send(IngestionCompletion::HostStatus(HostStatus {
-            adapter_id: "procfs".into(),
-            state: HostState::Healthy,
-            generation: 1,
-            pid: Some(5000),
-            last_success_boot_ns: None,
-            timeouts_total: 0,
-            consecutive_failures: 0,
-            restarts_total: 0,
-            backoff_until_boot_ns: None,
-            detail: None,
-        }))
-        .unwrap();
-    let manager = fixture.manager;
-    let runner = thread::spawn(move || manager.run());
-    let started = Instant::now();
-    let mut accepted = BTreeSet::new();
-    let mut answered = BTreeSet::new();
-    let mut busy = 0u32;
-    for round in 0..100_000u32 {
-        let envelope = navigation(&session);
-        let request_id = envelope.request_id;
-        match session.submit(envelope) {
-            Ok(()) => {
-                accepted.insert(request_id);
-            }
-            Err(rejection) => {
-                assert_eq!(rejection.code, ErrorCode::Busy);
-                busy += 1;
-            }
-        }
-        if round % 64 == 0 {
-            for result in session.drain_results(usize::MAX) {
-                assert!(accepted.contains(&result.request_id));
-                assert!(answered.insert(result.request_id), "one result each");
-            }
-        }
-    }
-    let submit_time = started.elapsed();
-    assert!(
-        submit_time < Duration::from_secs(30),
-        "submit never blocks: {submit_time:?}"
-    );
-    // The control loop kept dispatching work while commands flooded in.
-    let waited = Instant::now();
-    while fixture.adapters.is_empty() {
-        assert!(
-            waited.elapsed() < Duration::from_secs(5),
-            "discovery dispatched"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-    // Shutdown is out of band and not starved by the flood.
-    trigger.trigger("flood done");
-    let summary = runner.join().unwrap();
-    assert!(!summary.timed_out);
-    for result in session.drain_results(usize::MAX) {
-        assert!(answered.insert(result.request_id), "one result each");
-    }
-    assert_eq!(answered, accepted, "every accepted command answered once");
-    assert!(
-        busy > 0,
-        "a 100 000 command flood must hit the bounded queue"
-    );
+    // After run() returned, a command fails at once instead of waiting.
     assert_eq!(
-        fixture.ledger.used(Partition::Reserve),
-        0,
-        "command payload bytes released"
+        session.submit(Command::Set(Setting::Interval(1000))),
+        Err(DispatchError::Closed)
     );
 }

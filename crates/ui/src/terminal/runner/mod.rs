@@ -86,7 +86,6 @@ macro_rules! context {
         ControllerContext {
             model: $tui.model.as_deref(),
             hit_map: &$tui.hit_map,
-            frame_revision: $tui.hit_map.frame_revision(),
             now: $now,
         }
     };
@@ -186,15 +185,13 @@ impl TuiLoop {
             Err(error) => return Err(error),
         }
         let now = self.clock.now();
-        self.controller
-            .finish_input_batch(&context!(self, now), &*self.session);
+        self.controller.finish_input_batch(&*self.session);
         if self.controller.quit_requested() {
             self.session.request_shutdown("user");
             return Ok(Some(TuiExitReason::UserQuit));
         }
         for result in self.session.drain_results(RESULTS_PER_STEP) {
-            self.controller
-                .on_result(&result, &context!(self, now), &*self.session);
+            self.controller.on_result(&result, now);
         }
         if self.session.shutdown_requested() {
             return Ok(Some(TuiExitReason::ManagerShutdown));
@@ -259,7 +256,7 @@ impl TuiLoop {
             self.received_at = now;
             self.stage.beat(now);
             if let Some(model) = self.model.as_deref() {
-                self.controller.on_projection(model, &context!(self, now));
+                self.controller.on_projection(model, now, &*self.session);
             }
         }
         self.open(now);

@@ -1,14 +1,12 @@
-//! Due timers of one control iteration: session lifecycle, config deadlines, scheduling, collector jobs, history refreshes, overload
-//! sampling, state maintenance and projection frames.
+//! Due timers of one control iteration: config deadlines, scheduling,
+//! collector jobs, history refreshes, overload sampling, state maintenance
+//! and the next frame.
 
-use dgxtop_core::canonical::{CatalogSnapshot, GapRecord, ImmutableSnapshot};
+use dgxtop_core::canonical::GapRecord;
 use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::commands::ViewKind;
-use dgxtop_core::identity::SessionId;
 use dgxtop_core::ports::LogLevel;
-use dgxtop_core::process_model::ProcessHistoryModel;
-use dgxtop_core::view::{HostStatus, IntervalView, ViewModel};
-use std::sync::Arc;
+use dgxtop_core::view::ViewModel;
 
 use super::{ControlCore, MAINTAIN_NS, QueueLevels};
 use crate::ingestion::PumpContext;
@@ -18,28 +16,13 @@ use crate::presentation::{
 };
 use crate::projection::PublishOutcome;
 use crate::scheduler::{DispatchContext, RequestKind, TickReport};
-use crate::slowdown::GpuSlowdown;
-
-/// Inputs shared by every frame built in one pass.
-struct FrameInputs {
-    snapshot: Arc<ImmutableSnapshot>,
-    catalog: Arc<CatalogSnapshot>,
-    hosts: Vec<HostStatus>,
-    intervals: Vec<IntervalView>,
-    enabled_modules: Vec<String>,
-    /// What the history's process actor published last.
-    processes: Arc<ProcessHistoryModel>,
-    /// The GPUs their driver slows down now or did a moment ago (D-146).
-    slowdowns: Vec<GpuSlowdown>,
-}
 
 impl ControlCore {
     pub(crate) fn run_timers(&mut self, levels: QueueLevels) {
         let now_ns = self.clock.now_boot_ns();
-        self.reap_closed_sessions();
-        if let Some((_, result)) = self.config.expire(now_ns) {
-            self.finish(result);
-            self.sessions.mark_all_dirty();
+        if let Some(result) = self.config.expire(now_ns) {
+            self.tell_setting(&result);
+            self.screen.mark_dirty();
         }
         if !self.is_running() {
             return;
@@ -51,15 +34,20 @@ impl ControlCore {
         }
         self.pump_collectors(now_ns);
         self.tick_history(now_ns);
-        // The process actor published what a session may show.
+        // The process actor published what the screen may show.
         if self.process_history.take_changed() {
             self.followed.take_live_runs(&self.process_history.model());
             self.scheduler.ask_about(self.followed.pids());
-            self.sessions.mark_all_data_changed(now_ns);
+            self.screen.mark_data_changed(now_ns);
         }
         self.sample_overload(now_ns, levels);
         self.periodic(now_ns);
-        self.publish_frames(now_ns);
+        if self.screen.follow_viewport() {
+            self.sync_history(now_ns);
+        }
+        if now_ns >= self.screen.next_frame_ns(&self.frame_pacing()) {
+            self.publish_frame(now_ns);
+        }
     }
 
     /// Dispatches one coalesced job to every idle collector with inputs.
@@ -84,21 +72,9 @@ impl ControlCore {
         }
     }
 
-    fn reap_closed_sessions(&mut self) {
-        for session_id in self.sessions.reap_closed() {
-            self.history.close_session(&session_id);
-            self.process_history.forget(&session_id);
-            self.logger.log(
-                LogLevel::Info,
-                "manager.sessions",
-                &format!("session {session_id} closed"),
-            );
-        }
-    }
-
     fn tick_scheduler(&mut self, now_ns: u64) {
         self.scheduler
-            .show_gpu_details(self.sessions.shows(ViewKind::GpuDetail), now_ns);
+            .show_gpu_details(self.screen.shows(ViewKind::GpuDetail), now_ns);
         let context = DispatchContext {
             catalog_revision: self.catalog.revision(),
             defer_metadata: self.overload.defer_metadata(),
@@ -142,24 +118,23 @@ impl ControlCore {
         }
     }
 
-    /// Picks the history charts of sessions on the history view from a new
-    /// snapshot (D-46), then refreshes and dispatches their queries.
+    /// Picks the charts of the view that shows from a new snapshot (D-46),
+    /// then refreshes and dispatches their reads.
     fn tick_history(&mut self, now_ns: u64) {
         let snapshot = self.ingestion.snapshots().latest();
         if self.history.wants_charts(snapshot.revision) {
             let catalog = self.catalog.snapshot();
-            let dirty = self.history.update_charts(
+            let changed = self.history.update_charts(
                 snapshot.revision,
                 |request| history_charts(&snapshot, &catalog, now_ns, request),
                 now_ns,
             );
-            for session_id in &dirty {
-                self.sessions.mark_data_changed(session_id, now_ns);
+            if changed {
+                self.screen.mark_data_changed(now_ns);
             }
         }
-        let tick = self.history.tick(now_ns, self.overload.limit_history());
-        for session_id in &tick.dirty {
-            self.sessions.mark_dirty(session_id);
+        if self.history.tick(now_ns, self.overload.limit_history()) {
+            self.screen.mark_dirty();
         }
     }
 
@@ -195,7 +170,7 @@ impl ControlCore {
         {
             self.refresh_policy();
         }
-        self.sessions.mark_all_dirty();
+        self.screen.mark_dirty();
     }
 
     fn periodic(&mut self, now_ns: u64) {
@@ -209,62 +184,29 @@ impl ControlCore {
         }
     }
 
-    fn publish_frames(&mut self, now_ns: u64) {
-        for session_id in self.sessions.viewport_changes() {
-            self.sync_history(&session_id, now_ns);
-        }
-        let due = self.sessions.due_for_frame(now_ns, &self.frame_pacing());
-        if due.is_empty() {
-            return;
-        }
-        let snapshot = self.ingestion.snapshots().latest();
-        let slowdowns = self.slowdowns.observe(&snapshot, now_ns);
-        let inputs = FrameInputs {
-            snapshot,
-            slowdowns,
-            catalog: self.catalog.snapshot(),
-            hosts: self.hosts.statuses(),
-            intervals: self.scheduler.intervals(),
-            enabled_modules: self.config.effective().viewer.enabled_modules.clone(),
-            processes: self.process_history.model(),
-        };
-        for session_id in due {
-            self.publish_frame(&session_id, &inputs, now_ns);
-        }
-    }
-
-    fn publish_frame(&mut self, session_id: &SessionId, inputs: &FrameInputs, now_ns: u64) {
-        let Some(shared) = self.sessions.shared(session_id).cloned() else {
-            return;
-        };
-        // The run the session shows is asked of the process actor until
-        // its model answers it (the frame draws the latest answer meanwhile).
-        let shown = self
-            .sessions
-            .state(session_id)
-            .and_then(|state| run_request(state, shared.viewport()));
-        self.process_history.show(session_id, shown, now_ns);
+    fn publish_frame(&mut self, now_ns: u64) {
+        // The run the screen shows is asked of the process actor until its
+        // model answers it; the frame draws the latest answer meanwhile.
+        let shown = run_request(self.screen.state(), self.screen.viewport());
+        self.process_history.show(shown, now_ns);
         let frame_revision = self.presentation.next_frame_revision();
         // The frame budget is admitted before the model is built (AT21).
-        let outcome = match self.presentation.reserve_frame(&shared) {
+        let outcome = match self.presentation.reserve_frame(self.screen.session()) {
             Ok(permit) => {
-                let Some((model, measured_bytes)) =
-                    self.build_model(session_id, frame_revision, inputs, now_ns)
-                else {
-                    return;
-                };
-                self.presentation
-                    .publish_reserved(model, measured_bytes, permit, &shared)
+                let (model, measured_bytes) = self.build_model(frame_revision, now_ns);
+                self.presentation.publish_reserved(
+                    model,
+                    measured_bytes,
+                    permit,
+                    self.screen.session(),
+                )
             }
             Err(skipped) => skipped,
         };
         match outcome {
-            PublishOutcome::Published { .. } => {
-                self.sessions
-                    .record_frame(session_id, frame_revision, now_ns);
-            }
+            PublishOutcome::Published { .. } => self.screen.on_frame(now_ns),
             PublishOutcome::TooLarge { bytes } | PublishOutcome::LedgerFull { bytes } => {
-                self.sessions.frame_skipped(session_id, now_ns);
+                self.screen.on_skipped(now_ns);
                 self.logger.log(
                     LogLevel::Warn,
                     "manager.presentation",
@@ -274,42 +216,37 @@ impl ControlCore {
         }
     }
 
-    fn build_model(
-        &self,
-        session_id: &SessionId,
-        frame_revision: u64,
-        inputs: &FrameInputs,
-        now_ns: u64,
-    ) -> Option<(ViewModel, usize)> {
-        let state = self.sessions.state(session_id)?;
-        let shared = self.sessions.shared(session_id)?;
-        let context = PresentationContext {
+    fn build_model(&mut self, frame_revision: u64, now_ns: u64) -> (ViewModel, usize) {
+        let snapshot = self.ingestion.snapshots().latest();
+        // The GPUs their driver slows down now or did a moment ago (D-146).
+        let slowdowns = self.slowdowns.observe(&snapshot, now_ns);
+        let effective = self.config.effective();
+        build_view_model_measured(&PresentationContext {
             frame_revision,
             now_boot_ns: now_ns,
-            snapshot: &inputs.snapshot,
-            catalog: &inputs.catalog,
-            session: state,
-            viewport: shared.viewport(),
+            snapshot: &snapshot,
+            catalog: &self.catalog.snapshot(),
+            session: self.screen.state(),
+            viewport: self.screen.viewport(),
             settings: SettingsInputs {
                 saved: self.config.saved(),
-                effective: self.config.effective(),
+                effective,
                 origins: self.config.origins(),
                 restart_pending: self.config.restart_pending(),
                 pending: self.config.pending_label(),
                 last_result: self.config.last_result(),
                 status: self.config.status(),
             },
-            hosts: &inputs.hosts,
-            intervals: &inputs.intervals,
+            hosts: &self.hosts.statuses(),
+            intervals: &self.scheduler.intervals(),
             overload: self.overload.state(),
-            history: self.history.view(session_id),
+            history: self.history.view(),
             trends: self.trends.as_ref(),
-            processes: &inputs.processes,
+            processes: &self.process_history.model(),
             facts: &self.facts,
-            enabled_modules: &inputs.enabled_modules,
+            enabled_modules: &effective.viewer.enabled_modules,
             archive: self.archive.status(),
-            slowdowns: &inputs.slowdowns,
-        };
-        Some(build_view_model_measured(&context))
+            slowdowns: &slowdowns,
+        })
     }
 }

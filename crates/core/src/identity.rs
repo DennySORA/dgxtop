@@ -251,13 +251,6 @@ bounded_identity!(
     256
 );
 bounded_identity!(
-    /// Routing key of one view session; never an authority grant.
-    SessionId,
-    "session_id",
-    1,
-    128
-);
-bounded_identity!(
     /// Display module identity from the compile-time registry.
     ModuleId,
     "module_id",
@@ -406,35 +399,11 @@ impl MetricKey {
         }
     }
 
-    /// Compact selector `metric_id|scope|entity_id` used inside view sessions
-    /// (host and boot are implicit there). `metric_id` cannot contain `|`.
+    /// `metric_id|scope|entity_id`: the series within this boot of this
+    /// host, for a message.
     #[must_use]
     pub fn series_selector(&self) -> String {
         format!("{}|{}|{}", self.metric_id, self.scope, self.entity_id)
-    }
-
-    /// Rebuilds a key from a selector produced by [`MetricKey::series_selector`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an `IdentityError` when the value breaks the rules of its kind:
-    /// its length, a control character or its syntax.
-    pub fn from_series_selector(
-        host_id: &HostId,
-        boot_id: &BootId,
-        selector: &str,
-    ) -> Result<Self, IdentityError> {
-        let mut parts = selector.splitn(3, '|');
-        let metric = parts.next().unwrap_or_default();
-        let scope = parts.next().unwrap_or_default();
-        let entity = parts.next().unwrap_or_default();
-        Ok(Self {
-            host_id: host_id.clone(),
-            boot_id: boot_id.clone(),
-            entity_id: EntityId::new(entity)?,
-            metric_id: MetricId::new(metric)?,
-            scope: Scope::new(scope)?,
-        })
     }
 }
 
@@ -740,17 +709,5 @@ mod tests {
         assert!(invalid.validate().is_err());
         assert!(OriginIdentity::unknown().validate().is_ok());
         assert!(OriginIdentity::unknown().confirmed_id().is_none());
-    }
-
-    #[test]
-    fn series_selector_round_trips() {
-        let original = key("gpu:GPU-1", "gpu.temperature", "gpu");
-        let selector = original.series_selector();
-        let back = MetricKey::from_series_selector(&original.host_id, &original.boot_id, &selector)
-            .unwrap();
-        assert_eq!(back, original);
-        assert!(
-            MetricKey::from_series_selector(&original.host_id, &original.boot_id, "bad").is_err()
-        );
     }
 }

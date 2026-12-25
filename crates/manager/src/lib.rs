@@ -2,12 +2,12 @@
 //!
 //! Application layer: sampling scheduler, device catalog, quality policy,
 //! ingestion (single logical writer), history, configuration, ending a
-//! process, presentation pacing and view sessions — all driven by
-//! one control thread that never blocks on I/O. Depends only on
-//! `dgxtop-core` ports; the composition root supplies the implementations.
+//! process and what the screen shows — all driven by one control thread that
+//! never blocks on I/O. Depends only on `dgxtop-core` ports; the composition
+//! root supplies the implementations.
 //!
 //! Entry points: [`Manager::new`] (with [`ManagerSetup`] and
-//! [`ManagerPorts`]), [`Manager::open_session`] (a [`SessionHandle`]
+//! [`ManagerPorts`]), [`Manager::session`] (a [`SessionHandle`]
 //! implementing `dgxtop_core::ports::SessionPort`),
 //! [`Manager::shutdown_trigger`] and [`Manager::run`].
 
@@ -27,8 +27,8 @@ mod policy;
 pub mod presentation;
 mod process_link;
 mod projection;
-mod results;
 mod scheduler;
+mod screen;
 mod session;
 mod setup;
 mod shutdown;
@@ -37,7 +37,6 @@ mod slowdown;
 mod test_support;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-mod views;
 
 pub use error::ManagerError;
 pub use manager::{Manager, ManagerChannels};

@@ -19,16 +19,16 @@ fn harness() -> Harness {
     })
 }
 
-/// Asks to kill `target`; returns the request's id.
-fn kill(harness: &mut Harness, target: &ProcessKey) -> Uuid {
-    let request = harness
-        .submit(CommandBody::StopProcess {
-            target: target.clone(),
-            signal: Signal::Sigkill,
-        })
-        .unwrap();
+fn kill_command(target: &ProcessKey) -> Command {
+    Command::StopProcess {
+        target: target.clone(),
+        signal: Signal::Sigkill,
+    }
+}
+
+fn kill(harness: &mut Harness, target: &ProcessKey) {
+    harness.submit(kill_command(target));
     harness.settle();
-    request
 }
 
 fn report(harness: &mut Harness, target: &ProcessKey, outcome: StopOutcome) {
@@ -61,7 +61,7 @@ fn a_stop_goes_to_its_worker_with_the_rules_in_force() {
     let mut harness = harness();
     let target = test_process_key(4242);
     harness.ports.process_inputs.take();
-    let request = kill(&mut harness, &target);
+    kill(&mut harness, &target);
     let sent = harness.ports.stops.take();
     assert_eq!(sent.len(), 1);
     assert_eq!(
@@ -78,9 +78,14 @@ fn a_stop_goes_to_its_worker_with_the_rules_in_force() {
     );
     assert_eq!(sent[0].actor, harness_actor());
     report(&mut harness, &target, StopOutcome::Sent);
-    let result = harness.result_for(request);
-    assert_eq!(result.status, CommandStatus::InProgress);
-    assert_eq!(result.message, "pid 4242: signal sent (exit not observed)");
+    assert_eq!(
+        harness.results(),
+        [CommandResult {
+            about: About::Stop(target.clone()),
+            level: BannerLevel::Info,
+            text: "pid 4242: signal sent (exit not observed)".into(),
+        }]
+    );
     assert!(harness.ports.process_inputs.take().iter().any(|input| {
         matches!(input, ProcessHistoryInput::Signal { key, signal: Signal::Sigkill } if *key == target)
     }));
@@ -93,7 +98,7 @@ fn a_stop_goes_to_its_worker_with_the_rules_in_force() {
 fn an_observed_exit_reads_the_process_table_at_once() {
     let mut harness = harness();
     let target = test_process_key(4242);
-    let request = kill(&mut harness, &target);
+    kill(&mut harness, &target);
     report(&mut harness, &target, StopOutcome::Sent);
     // Right after the slot's own read of the processes.
     let plan = next_read_of(&mut harness, groups::PROCESS);
@@ -104,10 +109,7 @@ fn an_observed_exit_reads_the_process_table_at_once() {
     harness.results();
     report(&mut harness, &target, StopOutcome::Exited);
     assert_eq!(reads(&harness), vec![groups::PROCESS.to_owned()]);
-    assert_eq!(
-        harness.result_for(request).message,
-        "pid 4242: exit observed"
-    );
+    assert_eq!(harness.told(), ["pid 4242: exit observed"]);
 }
 
 /// What the worker found is said in words, and a process found gone is
@@ -116,27 +118,27 @@ fn an_observed_exit_reads_the_process_table_at_once() {
 fn every_outcome_is_told_in_words() {
     let mut harness = harness();
     let target = test_process_key(4242);
-    for (outcome, status, message, rereads) in [
+    for (outcome, level, text, rereads) in [
         (
             StopOutcome::StillRunning,
-            CommandStatus::Unknown,
+            BannerLevel::Warning,
             "pid 4242: still running",
             false,
         ),
         (
             StopOutcome::Refused(Refusal::OtherUser),
-            CommandStatus::Rejected,
+            BannerLevel::Error,
             "signal not sent to pid 4242: ",
             false,
         ),
         (
             StopOutcome::Refused(Refusal::Exited),
-            CommandStatus::Rejected,
+            BannerLevel::Error,
             "signal not sent to pid 4242: ",
             true,
         ),
     ] {
-        let request = kill(&mut harness, &target);
+        kill(&mut harness, &target);
         // Past the least time between two early reads.
         harness.ports.clock.advance_ms(250);
         harness.settle();
@@ -149,9 +151,10 @@ fn every_outcome_is_told_in_words() {
         harness.settle();
         harness.ports.adapters.take();
         report(&mut harness, &target, outcome.clone());
-        let result = harness.result_for(request);
-        assert_eq!(result.status, status, "{outcome:?}");
-        assert!(result.message.starts_with(message), "{result:?}");
+        let results = harness.results();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].level, level, "{outcome:?}");
+        assert!(results[0].text.starts_with(text), "{results:?}");
         assert_eq!(
             reads(&harness).contains(&groups::PROCESS.to_owned()),
             rereads,
@@ -165,12 +168,10 @@ fn every_outcome_is_told_in_words() {
 fn a_stop_no_worker_takes_is_refused() {
     let mut harness = harness();
     harness.ports.stops.set_busy(true);
-    let request = kill(&mut harness, &test_process_key(4242));
-    let result = harness.result_for(request);
-    assert_eq!(result.status, CommandStatus::Rejected);
+    kill(&mut harness, &test_process_key(4242));
     assert_eq!(
-        result.message,
-        "signal not sent to pid 4242: too many processes are being ended"
+        harness.told(),
+        ["signal not sent to pid 4242: too many processes are being ended"]
     );
 }
 
@@ -180,12 +181,7 @@ fn a_stop_no_worker_takes_is_refused() {
 fn a_stop_asked_for_before_the_quit_is_still_sent() {
     let mut harness = harness();
     let target = test_process_key(4242);
-    harness
-        .submit(CommandBody::StopProcess {
-            target: target.clone(),
-            signal: Signal::Sigkill,
-        })
-        .unwrap();
+    harness.submit(kill_command(&target));
     harness.session.request_shutdown("quit");
     harness.step();
     let sent = harness.ports.stops.take();

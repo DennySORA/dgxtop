@@ -1,24 +1,46 @@
 //! The history views' keys beyond the run cursor: on the GPU History the
 //! GPU its panels show (D-107, D-148; its bands and the Overview History's
-//! scroll with [`super::paging`]); on the Process History the marks and the deletion of
-//! runs (D-108), which asks to confirm before anything is sent. `a` marks
-//! every ended run the filter keeps, the ones beyond the projected rows too
-//! (D-128), until a mark changes one by one.
+//! scroll with [`super::paging`]); on the Process History the marks and the
+//! deletion of runs (D-108), which asks to confirm before anything is sent.
+//! `a` marks every ended run the filter keeps, the ones beyond the projected
+//! rows too (D-128), until a mark changes one by one.
 
-use std::time::Duration;
-
-use dgxtop_core::commands::{CommandResult, CommandStatus, delete_run_batches};
-use dgxtop_core::config::MIN_COMMAND_BYTES;
+use dgxtop_core::commands::Command;
 use dgxtop_core::identity::{EntityId, ModuleId, ProcessKey};
 use dgxtop_core::view::{BannerLevel, ProcessHistoryView, RunRowView};
 
-use super::deletion::{RunDeletion, RunSet};
 use super::keymap::KeyAction;
 use super::navigation::{self, Movement};
-use super::requests::RequestKind;
-use super::{Asked, CommandSink, Controller, ControllerContext, InputMode};
-use crate::format::counted;
+use super::{Asked, Controller, ControllerContext, InputMode};
 use crate::modules::{HISTORY_MODULE_ID, history_gpus};
+
+/// The runs a deletion asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RunSet {
+    /// The marked ones listed, or the one under the cursor.
+    Listed(Vec<ProcessKey>),
+    /// Every ended run `filter` keeps (D-128): `count` of them as far as
+    /// the projection says, most beyond its rows.
+    Every { filter: String, count: usize },
+}
+
+impl RunSet {
+    pub(super) const fn len(&self) -> usize {
+        match self {
+            Self::Listed(runs) => runs.len(),
+            Self::Every { count, .. } => *count,
+        }
+    }
+
+    pub(super) fn command(&self) -> Command {
+        match self {
+            Self::Listed(runs) => Command::DeleteRuns(runs.clone()),
+            Self::Every { filter, .. } => Command::DeleteAllRuns {
+                filter: filter.clone(),
+            },
+        }
+    }
+}
 
 impl Controller {
     /// `↑`/`↓` on the GPU History: the GPU its panels show; nothing on a
@@ -109,11 +131,7 @@ impl Controller {
             self.marked_every = None;
         } else {
             self.marked.extend(ended);
-            self.marked_every = Some(
-                self.drafts
-                    .current(context.model, context.now)
-                    .map_or_default(|fields| fields.filter),
-            );
+            self.marked_every = Some(self.wanted.state().filter.clone());
         }
         self.bump();
     }
@@ -133,11 +151,6 @@ impl Controller {
     pub(super) fn ask_delete(&mut self, context: &ControllerContext<'_>) {
         let page = self.history_page();
         if crate::views::is_chart_page(page) {
-            return;
-        }
-        if let Some(deletion) = &self.deletion {
-            let text = format!("still deleting: {} left", counted(deletion.left(), "run"));
-            self.notify(BannerLevel::Info, text, context.now);
             return;
         }
         let Some(runs) = process_history(context) else {
@@ -200,140 +213,36 @@ impl Controller {
         }));
     }
 
-    /// y/Enter on the deletion prompt: sends the deletion's first command
-    /// (see [`RunDeletion`]) and goes back to the list.
-    pub(super) fn confirm_delete<S: CommandSink + ?Sized>(
-        &mut self,
-        runs: &RunSet,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let batches = match runs {
-            RunSet::Listed(runs) => delete_run_batches(sink.session_id(), runs, MIN_COMMAND_BYTES)
-                .into_iter()
-                .map(RunSet::Listed)
-                .collect(),
-            RunSet::Every { .. } => vec![runs.clone()],
-        };
-        self.deletion = Some(RunDeletion::new(batches));
-        self.send_next_deletion(context, sink);
+    /// The deletion of `runs` was sent; an opened run among them closes.
+    pub(super) fn runs_leave(&mut self, runs: RunSet) {
+        self.deleting = Some(runs);
         if self.history_page() == crate::views::RUN_PAGE {
             self.set_history_page(crate::views::PROCESS_LIST_PAGE);
         }
-        self.bump();
     }
 
-    /// The deletion's next command, or once all were answered its outcome.
-    fn send_next_deletion<S: CommandSink + ?Sized>(
-        &mut self,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let Some(deletion) = self.deletion.as_mut() else {
-            return;
-        };
-        let Some(batch) = deletion.next_batch() else {
-            let deleted = deletion.deleted();
-            self.deletion = None;
-            let text = format!(
-                "deleted {} from the Process History",
-                counted(deleted, "run")
-            );
-            self.notify(BannerLevel::Info, text, context.now);
-            return;
-        };
-        match self.submit(batch.body(), RequestKind::DeleteRuns, context, sink) {
-            Some(request_id) => {
-                if let Some(deletion) = self.deletion.as_mut() {
-                    deletion.sent(request_id, batch);
-                }
-            }
-            // The submission said why; the runs left keep their marks.
-            None => self.stop_deletion(batch.len(), context.now),
-        }
-    }
-
-    /// A result of the deletion's command: the next leaves when it
-    /// completed; otherwise the deletion stops (its notice says why).
-    pub(super) fn on_deletion_result<S: CommandSink + ?Sized>(
-        &mut self,
-        request_id: u128,
-        result: &CommandResult,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let Some(batch) = self
-            .deletion
-            .as_mut()
-            .and_then(|deletion| deletion.answered(request_id))
-        else {
-            return;
-        };
-        if result.status != CommandStatus::Completed {
-            self.stop_deletion(batch.len(), context.now);
-            return;
-        }
-        match &batch {
-            RunSet::Listed(runs) => self.marked.retain(|key| !runs.contains(key)),
-            RunSet::Every { .. } => {
+    /// The deletion was answered: the marks of the runs that are `gone` go
+    /// with them; those of a refused deletion stay.
+    pub(super) fn runs_left(&mut self, gone: bool) {
+        match self.deleting.take().filter(|_| gone) {
+            Some(RunSet::Listed(runs)) => self.marked.retain(|key| !runs.contains(key)),
+            Some(RunSet::Every { .. }) => {
                 self.marked.clear();
                 self.marked_every = None;
             }
+            None => {}
         }
-        if let Some(deletion) = self.deletion.as_mut() {
-            deletion.count_deleted(batch.len());
-        }
-        self.bump();
-        self.send_next_deletion(context, sink);
-    }
-
-    /// A deletion whose command got no answer in time stops: whether that
-    /// command deleted its runs is unknown, so nothing more is sent.
-    pub(super) fn expire_deletion(&mut self, now: Duration) {
-        let Some(awaited) = self.deletion.as_ref().and_then(RunDeletion::awaited) else {
-            return;
-        };
-        if !self.requests.tracks(awaited) {
-            let left = self.deletion.as_ref().map_or(0, RunDeletion::left);
-            self.deletion = None;
-            let text = format!(
-                "no answer to the deletion; it stopped with {} not known deleted",
-                counted(left, "run")
-            );
-            self.notify(BannerLevel::Warning, text, now);
-        }
-    }
-
-    /// Ends the deletion before its end: `unsent` runs of the command just
-    /// refused and the runs still waiting stay, marks and all.
-    fn stop_deletion(&mut self, unsent: usize, now: Duration) {
-        let Some(deletion) = self.deletion.take() else {
-            return;
-        };
-        let left = deletion.left() + unsent;
-        let text = format!(
-            "the deletion stopped: {} deleted, {} not",
-            counted(deletion.deleted(), "run"),
-            left
-        );
-        self.notify(BannerLevel::Warning, text, now);
     }
 
     /// The run under the Process History's cursor (see `navigate_history`).
-    fn history_cursor_run<'a>(
-        &mut self,
-        context: &ControllerContext<'a>,
-    ) -> Option<&'a RunRowView> {
+    fn history_cursor_run<'a>(&self, context: &ControllerContext<'a>) -> Option<&'a RunRowView> {
         let runs = process_history(context)?;
         let history = ModuleId::new(HISTORY_MODULE_ID).ok()?;
         let last = runs.runs.len().checked_sub(1)?;
-        let selected = self
-            .drafts
-            .current(context.model, context.now)
-            .and_then(|fields| fields.selected_process);
+        let selected = self.wanted.state().selected_process.as_ref();
         let scroll = usize::from(self.scroll.get(&history).copied().unwrap_or(0));
         let cursor = selected
-            .and_then(|key| runs.runs.iter().position(|run| run.key == key))
+            .and_then(|key| runs.runs.iter().position(|run| run.key == *key))
             .unwrap_or_else(|| scroll.min(last));
         runs.runs.get(cursor)
     }

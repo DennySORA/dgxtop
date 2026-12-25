@@ -297,7 +297,7 @@ impl Wiring {
                 effective.queues.history_requests,
             ),
             move |job: HistoryJob| {
-                completions.control(run_history_job(history.as_ref(), job, clock.as_ref()));
+                completions.control(run_history_job(history.as_ref(), &job, clock.as_ref()));
             },
         )
     }

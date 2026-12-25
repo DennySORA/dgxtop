@@ -8,12 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use dgxtop_core::commands::{
-    CommandBody, CommandEnvelope, CommandRejection, CommandResult, ViewKind,
-};
-use dgxtop_core::identity::SessionId;
+use dgxtop_core::commands::{Command, CommandResult, ViewKind};
 use dgxtop_core::metric::CanonicalUnit;
-use dgxtop_core::ports::{SessionPort, TerminalTransport, Wake};
+use dgxtop_core::ports::{DispatchError, SessionPort, TerminalTransport, Wake};
 use dgxtop_core::view::{CellState, ViewModel};
 
 use super::*;
@@ -154,7 +151,7 @@ impl TerminalTransport for FakeTransport {
 
 #[derive(Default)]
 struct SessionState {
-    submitted: Vec<CommandEnvelope>,
+    submitted: Vec<Command>,
     slot: Option<Arc<ViewModel>>,
     results: VecDeque<CommandResult>,
     shutdown_reasons: Vec<String>,
@@ -164,18 +161,13 @@ struct SessionState {
 }
 
 struct FakeSession {
-    id: SessionId,
     state: Arc<Mutex<SessionState>>,
 }
 
 impl SessionPort for FakeSession {
-    fn session_id(&self) -> &SessionId {
-        &self.id
-    }
-
     fn wake_with(&self, _wake: Arc<dyn Wake>) {}
 
-    fn submit(&self, command: CommandEnvelope) -> Result<(), CommandRejection> {
+    fn submit(&self, command: Command) -> Result<(), DispatchError> {
         self.state.lock().unwrap().submitted.push(command);
         Ok(())
     }
@@ -234,7 +226,6 @@ impl Rig {
         }));
         let tui = TuiLoop::new(
             Box::new(FakeSession {
-                id: SessionId::new("tui").unwrap(),
                 state: Arc::clone(&session),
             }),
             Box::new(FakeTransport {
@@ -303,14 +294,8 @@ impl Rig {
         self.transport.lock().unwrap().accepted.clone()
     }
 
-    fn submitted_bodies(&self) -> Vec<CommandBody> {
-        self.session
-            .lock()
-            .unwrap()
-            .submitted
-            .iter()
-            .map(|envelope| envelope.body.clone())
-            .collect()
+    fn submitted(&self) -> Vec<Command> {
+        self.session.lock().unwrap().submitted.clone()
     }
 }
 
@@ -489,12 +474,9 @@ fn input_and_q_still_work_while_output_is_blocked_for_30_seconds() {
     let session = rig.session.lock().unwrap();
     assert_eq!(session.takes, 1, "nothing is drawn that cannot be shown");
     assert!(session.slot.is_some());
-    let moved = |body: &CommandBody| matches!(body, CommandBody::UpdateViewSession { .. });
+    let moved = |command: &Command| matches!(command, Command::Show(_));
     assert!(
-        session
-            .submitted
-            .iter()
-            .any(|envelope| moved(&envelope.body)),
+        session.submitted.iter().any(moved),
         "keys were turned into commands while blocked"
     );
     drop(session);
@@ -515,11 +497,8 @@ fn a_signal_leaves_only_once_its_question_is_answered() {
     rig.script.key('K');
     rig.steps_until(20, |rig| rig.tui.controller.mode() == ModeKind::Confirm);
     assert_eq!(rig.tui.controller.mode(), ModeKind::Confirm);
-    assert_eq!(rig.submitted_bodies().len(), 0);
+    assert_eq!(rig.submitted(), []);
     rig.script.key('y');
-    rig.steps_until(20, |rig| !rig.submitted_bodies().is_empty());
-    assert!(matches!(
-        rig.submitted_bodies()[..],
-        [CommandBody::StopProcess { .. }]
-    ));
+    rig.steps_until(20, |rig| !rig.submitted().is_empty());
+    assert!(matches!(rig.submitted()[..], [Command::StopProcess { .. }]));
 }

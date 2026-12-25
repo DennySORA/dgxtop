@@ -23,9 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use dgxtop_core::action::{PersistenceState, PersistenceStatus};
 use dgxtop_core::canonical::CatalogSnapshot;
 use dgxtop_core::clock::NANOS_PER_SECOND;
-use dgxtop_core::commands::CommandResult;
 use dgxtop_core::config::{BUILTIN_MODULES, Config, ValidationIssue, ValueOrigin, is_known_module};
-use dgxtop_core::errors::{ErrorCode, ErrorDetail};
+use dgxtop_core::errors::{ErrorCode, ResultCode};
 use dgxtop_core::identity::ModuleId;
 use dgxtop_core::ports::{ConfigJob, Dispatch, DispatchError, PersistError};
 use dgxtop_core::text::sanitize_message;
@@ -74,17 +73,39 @@ impl ConfigRequest {
     }
 }
 
+/// What became of a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettingAnswer {
+    pub(crate) code: ResultCode,
+    pub(crate) message: String,
+}
+
+impl SettingAnswer {
+    fn done(message: &str) -> Self {
+        Self {
+            code: ResultCode::OK,
+            message: message.to_owned(),
+        }
+    }
+
+    fn refused(code: ErrorCode, message: &str) -> Self {
+        Self {
+            code: ResultCode::Error(code),
+            message: sanitize_message(message),
+        }
+    }
+}
+
 /// Immediate answer or "wait for the persist receipt".
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfigDecision {
-    Reply(CommandResult),
+    Reply(SettingAnswer),
     Pending,
 }
 
 /// A configuration that became durable and is now saved + effective.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AppliedChange {
-    pub(crate) request_id: Uuid,
     /// Effective configuration before the swap.
     pub(crate) previous: Config,
     pub(crate) revision: u32,
@@ -98,8 +119,8 @@ pub(crate) struct AppliedChange {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PersistOutcome {
     Applied(Box<AppliedChange>),
-    /// Old configuration kept; this is the command's result.
-    Failed(Uuid, CommandResult),
+    /// Old configuration kept; this is the command's answer.
+    Failed(SettingAnswer),
     /// Failure of a persist whose command was already answered.
     LateFailure,
     /// No persist with this request id is pending.
@@ -214,29 +235,22 @@ impl ConfigurationService {
         catalog: &CatalogSnapshot,
         now_ns: u64,
     ) -> ConfigDecision {
-        match self.stage(request_id, request, catalog) {
+        match self.stage(request, catalog) {
             Ok(Some((candidate, description))) => {
                 self.persist(request_id, candidate, description, now_ns)
             }
-            Ok(None) => {
-                let mut result = CommandResult::completed(request_id, "configuration unchanged");
-                result.config_revision = Some(self.saved.revision);
-                ConfigDecision::Reply(result)
-            }
-            Err(result) => ConfigDecision::Reply(*result),
+            Ok(None) => ConfigDecision::Reply(SettingAnswer::done("configuration unchanged")),
+            Err(answer) => ConfigDecision::Reply(answer),
         }
     }
 
     /// Validates a request into `(candidate, description)`; `None` = no-op.
     fn stage(
         &self,
-        request_id: Uuid,
         request: ConfigRequest,
         catalog: &CatalogSnapshot,
-    ) -> Result<Option<(Config, String)>, Box<CommandResult>> {
-        let reject = |code: ErrorCode, message: &str| {
-            Box::new(CommandResult::rejected(request_id, code, message))
-        };
+    ) -> Result<Option<(Config, String)>, SettingAnswer> {
+        let reject = SettingAnswer::refused;
         if self.pending.is_some() {
             return Err(reject(
                 ErrorCode::Busy,
@@ -246,15 +260,13 @@ impl ConfigurationService {
         if let Some(expected) = request.expected_revision()
             && expected != self.saved.revision
         {
-            let mut result = reject(
+            return Err(reject(
                 ErrorCode::Conflict,
                 &format!(
                     "configuration revision is {}, command expected {expected}",
                     self.saved.revision
                 ),
-            );
-            result.config_revision = Some(self.saved.revision);
-            return Err(result);
+            ));
         }
         let (candidate, description) = match request {
             ConfigRequest::SetInterval { interval_ms, .. } => {
@@ -315,8 +327,7 @@ impl ConfigurationService {
                 DispatchError::Closed => ErrorCode::Unavailable,
                 DispatchError::Busy | DispatchError::Capacity(_) => ErrorCode::Busy,
             };
-            return ConfigDecision::Reply(CommandResult::rejected(
-                request_id,
+            return ConfigDecision::Reply(SettingAnswer::refused(
                 code,
                 &format!("config worker refused the change: {error}"),
             ));
@@ -362,7 +373,6 @@ impl ConfigurationService {
                     receipt.revision, pending.description
                 ));
                 PersistOutcome::Applied(Box::new(AppliedChange {
-                    request_id,
                     previous,
                     revision: receipt.revision,
                     uncertain: None,
@@ -370,15 +380,14 @@ impl ConfigurationService {
                 }))
             }
             Err(PersistError::Uncertain { message, on_disk }) => {
-                self.uncertain(request_id, &pending, &message, on_disk)
+                self.uncertain(&pending, &message, on_disk)
             }
-            Err(error) => self.failed(request_id, &pending, &error),
+            Err(error) => self.failed(&pending, &error),
         }
     }
 
     fn uncertain(
         &mut self,
-        request_id: Uuid,
         pending: &PendingPersist,
         message: &str,
         on_disk: Option<Box<Config>>,
@@ -393,7 +402,6 @@ impl ConfigurationService {
                 "commit uncertain; adopted on-disk revision {revision}"
             ));
             PersistOutcome::Applied(Box::new(AppliedChange {
-                request_id,
                 previous,
                 revision,
                 uncertain: Some(sanitize_message(message)),
@@ -410,24 +418,16 @@ impl ConfigurationService {
             if pending.answered {
                 return PersistOutcome::LateFailure;
             }
-            let detail = ErrorDetail::new(
+            PersistOutcome::Failed(SettingAnswer::refused(
                 ErrorCode::PersistFailed,
-                format!(
+                &format!(
                     "commit outcome uncertain (commit_uncertain): {message}; the on-disk configuration could not be reloaded and is unknown; the running configuration is kept"
                 ),
-            )
-            .with_request(request_id)
-            .uncertain();
-            PersistOutcome::Failed(request_id, CommandResult::from_error(request_id, &detail))
+            ))
         }
     }
 
-    fn failed(
-        &mut self,
-        request_id: Uuid,
-        pending: &PendingPersist,
-        error: &PersistError,
-    ) -> PersistOutcome {
+    fn failed(&mut self, pending: &PendingPersist, error: &PersistError) -> PersistOutcome {
         let code = match error {
             PersistError::Conflict { .. } => ErrorCode::Conflict,
             PersistError::Invalid(_) => ErrorCode::ValidationFailed,
@@ -444,33 +444,25 @@ impl ConfigurationService {
         if pending.answered {
             return PersistOutcome::LateFailure;
         }
-        let mut result = CommandResult::rejected(request_id, code, &message);
-        result.config_revision = Some(self.saved.revision);
-        PersistOutcome::Failed(request_id, result)
+        PersistOutcome::Failed(SettingAnswer::refused(code, &message))
     }
 
     /// Answers a persist that exceeded its timeout (outcome unknown).
-    pub(crate) fn expire(&mut self, now_ns: u64) -> Option<(Uuid, CommandResult)> {
+    pub(crate) fn expire(&mut self, now_ns: u64) -> Option<SettingAnswer> {
         let pending = self.pending.as_mut()?;
         if pending.answered || now_ns < pending.deadline_ns {
             return None;
         }
         pending.answered = true;
-        let request_id = pending.request_id;
         self.status = self.file_status(
             PersistenceState::Failed,
             Some("config worker did not answer"),
         );
         self.last_result = Some("save outcome unknown: config worker did not answer".to_owned());
-        let detail = ErrorDetail::new(
+        Some(SettingAnswer::refused(
             ErrorCode::PersistFailed,
             "persist outcome unknown (commit_uncertain): config worker did not answer in time; configuration unchanged in memory",
-        )
-        .with_request(request_id)
-        .uncertain();
-        let mut result = CommandResult::from_error(request_id, &detail);
-        result.config_revision = Some(self.saved.revision);
-        Some((request_id, result))
+        ))
     }
 
     pub(crate) fn next_deadline(&self) -> Option<u64> {
@@ -478,11 +470,6 @@ impl ConfigurationService {
             .as_ref()
             .filter(|pending| !pending.answered)
             .map(|pending| pending.deadline_ns)
-    }
-
-    /// Request id of a persist still waiting for its receipt (shutdown summary).
-    pub(crate) fn pending_request(&self) -> Option<Uuid> {
-        self.pending.as_ref().map(|pending| pending.request_id)
     }
 
     /// Swaps in a durable configuration; returns the previous effective one.
@@ -520,22 +507,19 @@ impl ConfigurationService {
     }
 }
 
-/// Result of a successfully applied change.
-pub(crate) fn applied_result(change: &AppliedChange, effective_interval_ms: u32) -> CommandResult {
-    let mut result = change.uncertain.as_ref().map_or_else(|| CommandResult::completed(change.request_id, "configuration applied"), |message| {
-            let detail = ErrorDetail::new(
+/// Answer of a successfully applied change.
+pub(crate) fn applied_result(change: &AppliedChange) -> SettingAnswer {
+    change.uncertain.as_ref().map_or_else(
+        || SettingAnswer::done("configuration applied"),
+        |message| {
+            SettingAnswer::refused(
                 ErrorCode::PersistFailed,
-                format!(
+                &format!(
                     "commit outcome uncertain (commit_uncertain): {message}; adopted the on-disk configuration"
                 ),
             )
-            .with_request(change.request_id)
-            .uncertain();
-            CommandResult::from_error(change.request_id, &detail)
-        });
-    result.config_revision = Some(change.revision);
-    result.effective_interval_ms = Some(effective_interval_ms);
-    result
+        },
+    )
 }
 
 fn restart_paths(running: &Config, saved: &Config) -> Vec<String> {
@@ -692,7 +676,6 @@ mod tests {
     use crate::test_support::source_descriptor;
     use dgxtop_core::action::PersistenceKind;
     use dgxtop_core::config::{PinnedSource, Theme};
-    use dgxtop_core::errors::ResultCode;
     use dgxtop_core::ports::PersistReceipt;
     use dgxtop_core::testing::{CapturingDispatch, metric_key, source_id};
     use std::sync::Arc;
@@ -874,10 +857,7 @@ mod tests {
         assert_eq!(bench.service.saved().revision, 2);
         assert_eq!(bench.service.effective().sampling.interval_ms, 2000);
         assert!(!bench.service.has_pending());
-        let result = applied_result(&change, 2000);
-        assert!(result.code.is_ok());
-        assert_eq!(result.config_revision, Some(2));
-        assert_eq!(result.effective_interval_ms, Some(2000));
+        assert!(applied_result(&change).code.is_ok());
         // A duplicate receipt is stale.
         assert_eq!(
             bench.service.on_persist_result(id, Ok(receipt(2))),
@@ -1032,7 +1012,7 @@ mod tests {
         };
         assert_eq!(change.revision, 2);
         assert_eq!(bench.service.saved().sampling.interval_ms, 500);
-        let result = applied_result(&change, 500);
+        let result = applied_result(&change);
         assert_eq!(result.code, ResultCode::from(ErrorCode::PersistFailed));
         assert!(result.message.contains("commit_uncertain"));
         assert_eq!(bench.service.status().state, PersistenceState::Degraded);
@@ -1096,7 +1076,7 @@ mod tests {
             &catalog(),
             NOW,
         );
-        let PersistOutcome::Failed(_, result) = bench.service.on_persist_result(
+        let PersistOutcome::Failed(result) = bench.service.on_persist_result(
             id,
             Err(PersistError::Uncertain {
                 message: "reload failed".into(),
@@ -1177,11 +1157,10 @@ mod tests {
             bench.service.next_deadline(),
             Some(NOW + PERSIST_TIMEOUT_NS)
         );
-        let (expired_id, result) = bench.service.expire(NOW + PERSIST_TIMEOUT_NS).unwrap();
-        assert_eq!(expired_id, id);
+        let result = bench.service.expire(NOW + PERSIST_TIMEOUT_NS).unwrap();
         assert!(result.message.contains("commit_uncertain"));
         assert!(bench.service.next_deadline().is_none());
-        assert_eq!(bench.service.pending_request(), Some(id));
+        assert!(bench.service.has_pending());
         let PersistOutcome::Applied(change) = bench.service.on_persist_result(id, Ok(receipt(2)))
         else {
             panic!();

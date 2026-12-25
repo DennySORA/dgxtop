@@ -39,7 +39,7 @@ const TOTAL_POWER_RANK: u8 = 90;
 pub(super) struct Header<'a> {
     pub model: &'a ViewModel,
     /// The tab shown; `None` for a view without one.
-    pub tab: Option<Tab>,
+    pub tab: Tab,
     pub projection_age_ms: u64,
     /// The module id stamped on the tabs' hit targets.
     pub chrome_id: Option<&'a ModuleId>,
@@ -90,7 +90,7 @@ impl Header<'_> {
         let numbers_only = all > usize::from(area.width);
         let mut x = area.x;
         for tab in OFFERED_TABS {
-            let shown = Some(tab) == self.tab;
+            let shown = tab == self.tab;
             let label = if numbers_only && !shown {
                 format!(" {} ", tab.number())
             } else {

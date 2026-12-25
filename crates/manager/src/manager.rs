@@ -1,5 +1,5 @@
-//! The public Manager: construction, sessions, shutdown trigger and the
-//! single control thread.
+//! The public Manager: construction, the screen's session, the shutdown
+//! trigger and the single control thread.
 //!
 //! One iteration, within `runtime.control_slice_ms`:
 //! 1. the out-of-band shutdown flag, and with it every command sent
@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Select, Sender, bounded};
 use dgxtop_core::clock::until;
+use dgxtop_core::commands::Command;
 use dgxtop_core::ports::{CatalogReader, ControlCompletion, IngestionCompletion};
 
 use crate::control::{ControlCore, QueueLevels};
 use crate::error::ManagerError;
-use crate::session::{CommandInbox, InboxParts, Outstanding, QueuedCommand, SessionHandle};
+use crate::session::{Session, SessionHandle};
 use crate::setup::{
     CONTROL_INBOX_CAPACITY, INGESTION_INBOX_CAPACITY, ManagerInboxes, ManagerPorts, ManagerSetup,
     validate,
@@ -38,9 +39,8 @@ const CONTROL_BATCH: usize = 8;
 const COMMAND_BATCH: usize = 8;
 /// Ingestion completions per iteration.
 const INGESTION_BATCH: usize = 4;
-/// Longest idle sleep. Everything that needs the loop either arrives on a
-/// channel or has a deadline; this only bounds what neither covers, such
-/// as reaping a session whose handles were dropped.
+/// Longest idle sleep. Everything that needs the loop arrives on a channel
+/// or has a deadline; this bounds what a deadline computed wrong would cost.
 const IDLE_TICK: Duration = Duration::from_millis(500);
 /// Shortest sleep when nothing is ready, so an overdue deadline can never
 /// turn into a busy spin.
@@ -49,7 +49,7 @@ const MIN_WAIT: Duration = Duration::from_millis(1);
 struct Receivers {
     ingestion: Receiver<IngestionCompletion>,
     control: Receiver<ControlCompletion>,
-    commands: Receiver<QueuedCommand>,
+    commands: Receiver<Command>,
     wake: Receiver<()>,
 }
 
@@ -94,14 +94,16 @@ impl ManagerChannels {
     }
 }
 
-/// The application layer. Construct with [`Manager::new`], open sessions,
-/// then move it to its own thread and call [`Manager::run`].
+/// The application layer. Construct with [`Manager::new`], take its
+/// [`Manager::session`], then move it to its own thread and call
+/// [`Manager::run`].
 pub struct Manager {
     core: ControlCore,
     receivers: Receivers,
     summary: Option<ShutdownSummary>,
-    // Held so the inboxes never disconnect (a disconnected receiver would
-    // always be "ready" and spin the select).
+    // Held with the senders below so the inboxes never disconnect (a
+    // disconnected receiver would always be "ready" and spin the select).
+    session: SessionHandle,
     _ingestion_sender: Sender<IngestionCompletion>,
     _control_sender: Sender<ControlCompletion>,
 }
@@ -115,8 +117,7 @@ impl std::fmt::Debug for Manager {
 impl Manager {
     /// # Errors
     ///
-    /// Returns a `ManagerError` when the setup is invalid, the session limit is
-    /// reached or the Manager is shutting down.
+    /// Returns a `ManagerError` when the setup is invalid.
     pub fn new(
         setup: ManagerSetup,
         ports: ManagerPorts,
@@ -133,38 +134,23 @@ impl Manager {
     ///
     /// # Errors
     ///
-    /// Returns a `ManagerError` when the setup is invalid, the session limit is
-    /// reached or the Manager is shutting down.
+    /// Returns a `ManagerError` when the setup is invalid.
     pub fn with_channels(
         setup: ManagerSetup,
         ports: ManagerPorts,
         channels: ManagerChannels,
     ) -> Result<Self, ManagerError> {
         validate(&setup, &ports)?;
-        let effective = &setup.effective_config;
         let ManagerChannels {
             ingestion_sender,
             ingestion,
             control_sender,
             control,
         } = channels;
-        let command_capacity = usize::try_from(effective.queues.commands)
-            .unwrap_or(1)
-            .max(1);
-        let (command_sender, commands) = bounded(command_capacity);
         let (wake_sender, wake) = bounded(1);
         let shutdown = Arc::new(ShutdownSignal::new(wake_sender));
-        let outstanding = Arc::new(Outstanding::new(
-            usize::try_from(effective.runtime.max_pending_requests).unwrap_or(1),
-        ));
-        let inbox = Arc::new(CommandInbox::new(InboxParts {
-            sender: command_sender,
-            outstanding,
-            command_byte_cap: effective.effective_command_bytes(),
-            ledger: ports.ledger.clone(),
-            shutdown: Arc::clone(&shutdown),
-        }));
-        let core = ControlCore::new(setup, ports, inbox, shutdown);
+        let (screen_session, session, commands) = Session::open(Arc::clone(&shutdown));
+        let core = ControlCore::new(setup, ports, screen_session, shutdown);
         let manager = Self {
             core,
             receivers: Receivers {
@@ -174,20 +160,17 @@ impl Manager {
                 wake,
             },
             summary: None,
+            session,
             _ingestion_sender: ingestion_sender,
             _control_sender: control_sender,
         };
         Ok(manager)
     }
 
-    /// Opens a view session (at most `viewer.max_sessions`).
-    ///
-    /// # Errors
-    ///
-    /// Returns a `ManagerError` when the setup is invalid, the session limit is
-    /// reached or the Manager is shutting down.
-    pub fn open_session(&mut self) -> Result<SessionHandle, ManagerError> {
-        self.core.open_session()
+    /// The screen's end: what it asks for goes in, what it shows comes out.
+    #[must_use]
+    pub fn session(&self) -> SessionHandle {
+        self.session.clone()
     }
 
     /// Clonable, thread-safe shutdown request (e.g. for a signal watcher).
@@ -266,7 +249,7 @@ impl Manager {
             ingestion: fill(&self.receivers.ingestion),
         };
         self.core.run_timers(levels);
-        if let Some(summary) = self.core.progress_shutdown(&self.receivers.commands) {
+        if let Some(summary) = self.core.progress_shutdown() {
             self.summary = Some(summary);
         }
         Iteration {
@@ -311,10 +294,10 @@ impl Manager {
 
 impl Drop for Manager {
     /// Runs on a normal return of [`Manager::run`] and while a panic unwinds
-    /// the control thread (fail-stop): every frontend then stops
-    /// and restores its terminal instead of showing a frozen view.
+    /// the control thread (fail-stop): the frontend then stops and restores
+    /// its terminal instead of showing a frozen view.
     fn drop(&mut self) {
-        self.core.release_sessions();
+        self.core.release_screen();
     }
 }
 

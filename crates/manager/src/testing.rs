@@ -53,8 +53,8 @@ mod tests {
     use crate::Manager;
     use crate::test_support::{FakeSnapshots, HarnessOptions, harness_setup};
 
-    /// The inert ports alone start a Manager and open a session: nothing
-    /// is attached that a suite did not ask for.
+    /// The inert ports alone start a Manager: nothing is attached that a
+    /// suite did not ask for.
     #[test]
     fn a_manager_starts_on_the_inert_ports_alone() {
         let ledger = ByteLedger::for_memory_limit_mib(256);
@@ -67,8 +67,6 @@ mod tests {
         );
         assert!(ports.process_history.is_none());
         assert!(ports.collector_registry.is_empty());
-        let (mut manager, _inboxes) =
-            Manager::new(harness_setup(&HarnessOptions::default()), ports).unwrap();
-        assert!(manager.open_session().is_ok());
+        assert!(Manager::new(harness_setup(&HarnessOptions::default()), ports).is_ok());
     }
 }

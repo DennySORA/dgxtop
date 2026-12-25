@@ -12,7 +12,7 @@ mod shutdown;
 mod stop;
 mod timers;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,17 +20,15 @@ use dgxtop_core::action::{Actor, StopRequest};
 use dgxtop_core::budget::{ByteLedger, QueueGate};
 use dgxtop_core::canonical::GapRecord;
 use dgxtop_core::clock::{TimeProvider, ms_to_ns};
-use dgxtop_core::commands::CommandResult;
+use dgxtop_core::commands::Setting;
 use dgxtop_core::config::Config;
-use dgxtop_core::identity::{AdapterId, BootId, HostId, ProcessKey, SessionId};
+use dgxtop_core::identity::AdapterId;
 use dgxtop_core::naming::{self, adapters, groups};
 use dgxtop_core::ports::{CatalogReader, Dispatch, LogLevel, Logger, TrendReader};
-use uuid::Uuid;
 
 use crate::archive::ArchiveTracker;
 use crate::catalog::DeviceCatalog;
 use crate::config::ConfigurationService;
-use crate::error::ManagerError;
 use crate::followed::FollowedProcesses;
 use crate::history::{HistoryService, HistorySettings};
 use crate::hosts::HostTable;
@@ -41,13 +39,12 @@ use crate::policy::QualityPolicyService;
 use crate::presentation::HostFacts;
 use crate::process_link::ProcessHistoryLink;
 use crate::projection::PresentationService;
-use crate::results::ResultCache;
 use crate::scheduler::SamplingScheduler;
-use crate::session::{CommandInbox, SessionHandle, SessionShared};
+use crate::screen::Screen;
+use crate::session::Session;
 use crate::setup::{ManagerPorts, ManagerSetup};
 use crate::shutdown::{ShutdownSignal, ShutdownTrigger};
 use crate::slowdown::GpuSlowdowns;
-use crate::views::ViewSessionService;
 
 /// Total time the shutdown waits for the configuration and the histories.
 const SHUTDOWN_WAIT_NS: u64 = 3_000_000_000;
@@ -87,8 +84,6 @@ pub(crate) struct QueueLevels {
 pub(crate) struct ControlCore {
     clock: Arc<dyn TimeProvider>,
     logger: Arc<dyn Logger>,
-    host_id: HostId,
-    boot_id: BootId,
     facts: HostFacts,
     hosts: HostTable,
     catalog: DeviceCatalog,
@@ -105,20 +100,18 @@ pub(crate) struct ControlCore {
     followed: FollowedProcesses,
     history: HistoryService,
     config: ConfigurationService,
+    /// Changes asked for while another is being saved.
+    settings_waiting: VecDeque<Setting>,
+    /// The change being saved.
+    setting_saved: Option<Setting>,
     actor: Actor,
     stops: Box<dyn Dispatch<StopRequest>>,
-    /// The processes being ended, and the command that asked for each.
-    stopping: Vec<(ProcessKey, Uuid)>,
-    sessions: ViewSessionService,
+    screen: Screen,
     presentation: PresentationService,
     archive: ArchiveTracker,
     overload: OverloadController,
     /// The GPUs their driver slows down, held past each reading (D-146).
     slowdowns: GpuSlowdowns,
-    results: ResultCache,
-    /// The session each accepted command's single result goes to.
-    routes: BTreeMap<Uuid, SessionId>,
-    inbox: Arc<CommandInbox>,
     shutdown: Arc<ShutdownSignal>,
     ingress: QueueGate,
     ledger: ByteLedger,
@@ -155,7 +148,7 @@ impl ControlCore {
     pub(crate) fn new(
         setup: ManagerSetup,
         ports: ManagerPorts,
-        inbox: Arc<CommandInbox>,
+        session: Session,
         shutdown: Arc<ShutdownSignal>,
     ) -> Self {
         let now = ports.clock.now_boot_ns();
@@ -181,11 +174,7 @@ impl ControlCore {
             fast_ms,
         );
         let process_history = ProcessHistoryLink::new(ports.process_history);
-        let catalog = DeviceCatalog::new(
-            setup.host_id.clone(),
-            setup.boot_id.clone(),
-            effective.store.max_sources,
-        );
+        let catalog = DeviceCatalog::new(setup.host_id, setup.boot_id, effective.store.max_sources);
         let config = ConfigurationService::new(
             ports.config,
             setup.saved_config,
@@ -199,7 +188,7 @@ impl ControlCore {
             process_period_ms: process_ms,
             process_history,
             followed: FollowedProcesses::default(),
-            sessions: ViewSessionService::new(effective.viewer.max_sessions),
+            screen: Screen::new(session),
             presentation: PresentationService::new(
                 ports.ledger.clone(),
                 effective.runtime.max_projection_bytes,
@@ -207,15 +196,9 @@ impl ControlCore {
             archive: ArchiveTracker::default(),
             overload: OverloadController::new(&effective.runtime, now),
             slowdowns: GpuSlowdowns::default(),
-            results: ResultCache::new(
-                usize::try_from(effective.runtime.result_cache_entries).unwrap_or(128),
-                ms_to_ns(u64::from(effective.runtime.result_cache_ttl_ms)),
-            ),
             slice: Duration::from_millis(u64::from(effective.runtime.control_slice_ms)),
             clock: ports.clock,
             logger: ports.logger,
-            host_id: setup.host_id,
-            boot_id: setup.boot_id,
             facts: setup.facts,
             catalog,
             policy,
@@ -223,11 +206,10 @@ impl ControlCore {
             ingestion,
             history,
             config,
+            settings_waiting: VecDeque::new(),
+            setting_saved: None,
             actor: setup.actor,
             stops: ports.stops,
-            stopping: Vec::new(),
-            routes: BTreeMap::new(),
-            inbox,
             shutdown,
             ingress: ports.ingress,
             ledger: ports.ledger,
@@ -256,21 +238,6 @@ impl ControlCore {
         matches!(self.phase, Phase::Finished)
     }
 
-    pub(crate) fn open_session(&mut self) -> Result<SessionHandle, ManagerError> {
-        if !self.is_running() || self.shutdown.is_requested() {
-            return Err(ManagerError::ShuttingDown);
-        }
-        let session_id = SessionId::new(format!("session-{}", Uuid::new_v4().simple()))
-            .map_err(|error| ManagerError::InvalidSetup(error.to_string()))?;
-        let shared = Arc::new(SessionShared::new(
-            session_id.clone(),
-            self.inbox.outstanding(),
-        ));
-        self.sessions.open(Arc::clone(&shared))?;
-        self.history.open_session(&session_id);
-        Ok(SessionHandle::new(shared, Arc::clone(&self.inbox)))
-    }
-
     pub(crate) fn shutdown_trigger(&self) -> ShutdownTrigger {
         ShutdownTrigger::new(Arc::clone(&self.shutdown))
     }
@@ -280,11 +247,11 @@ impl ControlCore {
         self.catalog.reader()
     }
 
-    /// The control thread is gone (normally or by a panic): no session may
-    /// keep waiting for it.
-    pub(crate) fn release_sessions(&self) {
+    /// The control thread is gone (normally or by a panic): the screen may
+    /// not keep waiting for it.
+    pub(crate) fn release_screen(&self) {
         self.shutdown.request("manager stopped");
-        self.sessions.mark_shutdown_requested_all();
+        self.screen.session().end();
     }
 
     /// The frame pacing in force: the viewer's frame rate for the current
@@ -304,7 +271,7 @@ impl ControlCore {
 
     /// Earliest instant at which some timer or deadline needs the loop.
     pub(crate) fn next_deadline(&self) -> Option<u64> {
-        let frame = self.sessions.next_frame_ns(&self.frame_pacing());
+        let frame = self.screen.next_frame_ns(&self.frame_pacing());
         let draining = match &self.phase {
             Phase::Draining(draining) => Some(draining.deadline_ns),
             _ => None,
@@ -316,7 +283,7 @@ impl ControlCore {
             running.then(|| self.history.next_deadline()).flatten(),
             running.then_some(self.timers.next_overload_ns),
             running.then_some(self.timers.next_maintain_ns),
-            running.then_some(frame).flatten(),
+            running.then_some(frame),
             self.config.next_deadline(),
             draining,
         ]
@@ -334,31 +301,6 @@ impl ControlCore {
                 self.scheduler
                     .request_early_read(&adapter_id, groups::PROCESS, now);
             }
-        }
-    }
-
-    /// Delivers the single result of an accepted command.
-    fn finish(&mut self, result: CommandResult) {
-        let request_id = result.request_id;
-        let Some(session_id) = self.routes.remove(&request_id) else {
-            self.logger.log(
-                LogLevel::Warn,
-                "manager.commands",
-                &format!("result for unknown request {request_id} dropped"),
-            );
-            return;
-        };
-        let now = self.clock.now_boot_ns();
-        self.results.complete(request_id, &result, now);
-        self.deliver(&session_id, result);
-    }
-
-    /// Hands a result to a session mailbox (or releases its slot when the
-    /// session is already gone, so the outstanding bound never leaks).
-    fn deliver(&self, session_id: &SessionId, result: CommandResult) {
-        match self.sessions.shared(session_id) {
-            Some(shared) => shared.deliver(result),
-            None => self.inbox.release_orphan_slot(),
         }
     }
 

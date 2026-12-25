@@ -212,7 +212,7 @@ impl ThemePalette {
     pub(crate) const fn banner_color(&self, level: BannerLevel) -> Color {
         match level {
             BannerLevel::Info => self.primary,
-            BannerLevel::Warning | BannerLevel::Confirmation => self.warning,
+            BannerLevel::Warning => self.warning,
             BannerLevel::Error => self.danger,
         }
     }

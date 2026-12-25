@@ -9,11 +9,8 @@ use dgxtop_core::canonical::{
     CandidateDisposition, CandidateExplanation, CanonicalSample, CatalogSnapshot, DomainSnapshot,
     Explanation, ImmutableSnapshot, LastGood, ProcessGpuLink, ProcessRow, SnapshotEntry,
 };
-use dgxtop_core::commands::{SortKey, ViewKind};
 use dgxtop_core::config::{Config, ValueOrigin};
-use dgxtop_core::identity::{
-    EntityId, MetricKey, OriginIdentity, Pid, PidNamespace, ProcessKey, SessionId,
-};
+use dgxtop_core::identity::{EntityId, MetricKey, OriginIdentity, Pid, PidNamespace, ProcessKey};
 use dgxtop_core::metric::{NativeUnit, Scalar};
 use dgxtop_core::naming::collector_id;
 use dgxtop_core::observation::EntityRecord;
@@ -374,17 +371,7 @@ impl Fixture {
                 ..ImmutableSnapshot::default()
             },
             catalog,
-            session: SessionState {
-                session_id: SessionId::new("session-1").unwrap(),
-                view: ViewKind::Overview,
-                selected_entity_id: None,
-                selected_process: None,
-                filter: String::new(),
-                sort: SortKey::GpuMemory,
-                ascending: false,
-                overview_bar: dgxtop_core::tiers::BarSize::OneMinute,
-                process_bar: dgxtop_core::tiers::BarSize::Auto,
-            },
+            session: SessionState::default(),
             viewport: (160, 50),
             saved: config.clone(),
             effective: config,

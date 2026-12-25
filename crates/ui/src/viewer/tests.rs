@@ -557,23 +557,6 @@ fn settings_view_shows_origins_restart_and_pending() {
     }
 }
 
-/// The retired views (D-91) have no module: a session left on one shows a
-/// note and the offered tabs, never a panic.
-#[test]
-fn retired_views_render_a_note() {
-    for view in [ViewKind::Processes, ViewKind::Sources, ViewKind::Actions] {
-        for size in [(160, 50), (80, 24), (40, 10)] {
-            let rendered = render(&model(view), size);
-            assert!(
-                rendered.contains("no display module is registered"),
-                "{view:?} {size:?}\n{}",
-                rendered.text()
-            );
-            assert_eq!(rendered.report.module_errors.len(), 0);
-        }
-    }
-}
-
 /// A question stands over the view it was asked from: what it is about,
 /// what `y` does and that `n` does nothing, at every size.
 #[test]

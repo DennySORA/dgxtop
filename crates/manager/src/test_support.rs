@@ -9,12 +9,12 @@ use crate::testing::inert_ports;
 use dgxtop_core::action::{Actor, PersistenceKind, PersistenceStatus, StopRequest};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, CollectorState, ImmutableSnapshot};
-use dgxtop_core::commands::{CommandBody, CommandEnvelope, CommandRejection, CommandResult};
-use dgxtop_core::config::{Config, ValueOrigin};
+use dgxtop_core::commands::{Command, CommandResult};
+use dgxtop_core::config::{Config, Theme, ValueOrigin};
 use dgxtop_core::identity::PidNamespace;
 use dgxtop_core::identity::{AdapterId, CollectorId};
 use dgxtop_core::identity::{MetricKey, OriginIdentity, ProfileId};
-use dgxtop_core::metric::NativeUnit;
+use dgxtop_core::metric::{CanonicalUnit, NativeUnit};
 use dgxtop_core::naming::is_replay_adapter;
 use dgxtop_core::observation::CatalogDelta;
 use dgxtop_core::observation::{AdapterManifest, AdapterOperation, Isolation, SourceDescriptor};
@@ -31,10 +31,12 @@ use dgxtop_core::testing::{
 };
 use dgxtop_core::testing::{ObservationBuilder, batch_of, metric_key};
 use dgxtop_core::testing::{adapter_id, read_group, source_id};
-use dgxtop_core::view::{HostState, HostStatus};
+use dgxtop_core::view::{
+    CellState, HeaderView, HostState, HostStatus, MetricCell, ModuleViews, OverloadState,
+    SessionState, ViewModel,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use uuid::Uuid;
 
 /// A valid manifest for `adapter` with the given minimum sample period.
 pub(crate) fn manifest(adapter: &str, minimum_ms: u32) -> AdapterManifest {
@@ -224,6 +226,37 @@ pub(crate) use dgxtop_core::testing::{
     snapshot_entry as sample_entry, snapshot_of as committed_snapshot,
 };
 
+/// A projection of nothing.
+pub(crate) fn empty_model(frame_revision: u64) -> ViewModel {
+    ViewModel {
+        frame_revision,
+        snapshot_revision: 1,
+        generated_boot_ns: 0,
+        header: HeaderView {
+            host_name: "host".into(),
+            kernel: None,
+            uptime_s: None,
+            version: "0".into(),
+            namespace_label: None,
+            overload: OverloadState::Normal,
+            configured_interval_ms: 1000,
+            effective_interval_ms: 1000,
+            hosts_healthy: 0,
+            hosts_total: 0,
+            read_only: false,
+            any_user: false,
+            theme: Theme::Dark,
+            total_power: MetricCell::missing(CanonicalUnit::Watts, CellState::Unavailable),
+        },
+        session: SessionState::default(),
+        modules: ModuleViews::default(),
+        banners: Vec::new(),
+        enabled_modules: Vec::new(),
+        folded: Vec::new(),
+        permit: None,
+    }
+}
+
 /// Boot time at which every harness starts.
 pub(crate) const HARNESS_START_NS: u64 = 1_000_000_000_000;
 
@@ -366,8 +399,8 @@ pub(crate) struct Harness {
 impl Harness {
     pub(crate) fn new(options: &HarnessOptions) -> Self {
         let (manager_ports, ports) = harness_ports(options);
-        let (mut manager, inboxes) = Manager::new(harness_setup(options), manager_ports).unwrap();
-        let session = manager.open_session().unwrap();
+        let (manager, inboxes) = Manager::new(harness_setup(options), manager_ports).unwrap();
+        let session = manager.session();
         let mut harness = Self {
             manager,
             inboxes,
@@ -396,27 +429,27 @@ impl Harness {
         dgxtop_core::clock::TimeProvider::now_boot_ns(&*self.ports.clock)
     }
 
-    pub(crate) fn envelope(&self, body: CommandBody) -> CommandEnvelope {
-        CommandEnvelope::new(self.session.session_id().clone(), body)
+    pub(crate) fn submit(&self, command: Command) {
+        self.session.submit(command).unwrap();
     }
 
-    pub(crate) fn submit(&self, body: CommandBody) -> Result<Uuid, CommandRejection> {
-        let envelope = self.envelope(body);
-        let request_id = envelope.request_id;
-        self.session.submit(envelope).map(|()| request_id)
+    /// Shows what `change` makes of a fresh screen.
+    pub(crate) fn show(&self, change: impl FnOnce(&mut SessionState)) {
+        let mut state = SessionState::default();
+        change(&mut state);
+        self.submit(Command::Show(state));
     }
 
     pub(crate) fn results(&self) -> Vec<CommandResult> {
         self.session.drain_results(usize::MAX)
     }
 
-    pub(crate) fn result_for(&self, request_id: Uuid) -> CommandResult {
-        let results = self.results();
-        results
-            .iter()
-            .find(|result| result.request_id == request_id)
-            .cloned()
-            .unwrap_or_else(|| panic!("no result for {request_id}: {results:?}"))
+    /// The words told since the last look.
+    pub(crate) fn told(&self) -> Vec<String> {
+        self.results()
+            .into_iter()
+            .map(|result| result.text)
+            .collect()
     }
 
     pub(crate) fn ingest(&self, completion: IngestionCompletion) {

@@ -10,12 +10,11 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use dgxtop_core::action::Signal;
-use dgxtop_core::commands::{
-    CommandBody, CommandEnvelope, CommandRejection, CommandResult, ViewKind,
-};
-use dgxtop_core::errors::ErrorCode;
-use dgxtop_core::identity::{EntityId, ModuleId, ProcessKey, SessionId};
-use dgxtop_core::view::{BannerLevel, ViewModel};
+use dgxtop_core::commands::{About, Command, CommandResult, Setting, ViewKind};
+use dgxtop_core::identity::{EntityId, ModuleId, ProcessKey};
+use dgxtop_core::ports::DispatchError;
+use dgxtop_core::tiers::BarSize;
+use dgxtop_core::view::{BannerLevel, SessionState, ViewModel};
 use ratatui::layout::Rect;
 
 use super::*;
@@ -24,35 +23,17 @@ use crate::stage::at_rest;
 use crate::test_fixtures;
 use crate::viewer::{RenderInput, Viewer};
 
+/// Keeps what was sent; a full queue while `busy`.
+#[derive(Default)]
 struct FakeSink {
-    session: SessionId,
-    submitted: RefCell<Vec<CommandEnvelope>>,
+    submitted: RefCell<Vec<Command>>,
     busy: Cell<bool>,
 }
 
-impl FakeSink {
-    fn new() -> Self {
-        Self {
-            session: SessionId::new("tui").unwrap(),
-            submitted: RefCell::new(Vec::new()),
-            busy: Cell::new(false),
-        }
-    }
-}
-
 impl CommandSink for FakeSink {
-    fn session_id(&self) -> &SessionId {
-        &self.session
-    }
-
-    fn submit(&self, command: CommandEnvelope) -> Result<(), CommandRejection> {
-        command.validate_syntax().unwrap();
+    fn submit(&self, command: Command) -> Result<(), DispatchError> {
         if self.busy.get() {
-            return Err(CommandRejection {
-                request_id: command.request_id,
-                code: ErrorCode::Busy,
-                message: "queue full".into(),
-            });
+            return Err(DispatchError::Busy);
         }
         self.submitted.borrow_mut().push(command);
         Ok(())
@@ -86,11 +67,17 @@ impl Harness {
         Self::with_model(test_fixtures::view_model(view, 5))
     }
 
+    /// As if the keys had led to what `model` shows.
     fn with_model(model: ViewModel) -> Self {
         let hit_map = render_hit_map(&model, &UiState::default());
+        let mut controller = Controller::new();
+        controller
+            .wanted
+            .change(|wanted| *wanted = model.session.clone());
+        controller.wanted.send(&FakeSink::default());
         Self {
-            controller: Controller::new(),
-            sink: FakeSink::new(),
+            controller,
+            sink: FakeSink::default(),
             model,
             hit_map,
             now: Duration::from_secs(1),
@@ -101,7 +88,6 @@ impl Harness {
         let context = ControllerContext {
             model: Some(&self.model),
             hit_map: &self.hit_map,
-            frame_revision: self.hit_map.frame_revision(),
             now: self.now,
         };
         self.controller.handle_event(event, &context, &self.sink);
@@ -116,89 +102,61 @@ impl Harness {
     }
 
     fn batch(&mut self) {
-        let context = ControllerContext {
-            model: Some(&self.model),
-            hit_map: &self.hit_map,
-            frame_revision: self.hit_map.frame_revision(),
-            now: self.now,
-        };
-        self.controller.finish_input_batch(&context, &self.sink);
+        self.controller.finish_input_batch(&self.sink);
     }
 
-    fn deliver(&mut self, result: &CommandResult) {
-        let context = ControllerContext {
-            model: Some(&self.model),
-            hit_map: &self.hit_map,
-            frame_revision: self.hit_map.frame_revision(),
-            now: self.now,
+    fn deliver(&mut self, about: About, level: BannerLevel, text: &str) {
+        let result = CommandResult {
+            about,
+            level,
+            text: text.to_owned(),
         };
-        self.controller.on_result(result, &context, &self.sink);
+        self.controller.on_result(&result, self.now);
     }
 
     /// Makes a new projection active (re-renders its `HitMap`).
     fn project(&mut self, model: ViewModel) {
         self.model = model;
         self.hit_map = render_hit_map(&self.model, &self.controller.ui_state(self.now));
-        let context = ControllerContext {
-            model: Some(&self.model),
-            hit_map: &self.hit_map,
-            frame_revision: self.hit_map.frame_revision(),
-            now: self.now,
-        };
-        self.controller.on_projection(&self.model, &context);
+        self.controller
+            .on_projection(&self.model, self.now, &self.sink);
     }
 
-    fn submitted(&self) -> Vec<CommandBody> {
-        self.sink
-            .submitted
-            .borrow()
-            .iter()
-            .map(|envelope| envelope.body.clone())
+    fn submitted(&self) -> Vec<Command> {
+        self.sink.submitted.borrow().clone()
+    }
+
+    fn forget(&self) {
+        self.sink.submitted.borrow_mut().clear();
+    }
+
+    /// The view asked for last.
+    fn last_session(&self) -> SessionState {
+        self.submitted()
+            .into_iter()
+            .rev()
+            .find_map(|command| match command {
+                Command::Show(state) => Some(state),
+                _ => None,
+            })
+            .expect("a view was asked for")
+    }
+
+    /// The bar sizes asked for last (D-80).
+    fn last_bars(&self) -> (BarSize, BarSize) {
+        let session = self.last_session();
+        (session.overview_bar, session.process_bar)
+    }
+
+    /// The settings sent so far.
+    fn settings(&self) -> Vec<Setting> {
+        self.submitted()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::Set(setting) => Some(setting),
+                _ => None,
+            })
             .collect()
-    }
-
-    fn take(&self) -> Vec<CommandEnvelope> {
-        std::mem::take(&mut *self.sink.submitted.borrow_mut())
-    }
-
-    fn last_session(&self) -> (ViewKind, Option<EntityId>, Option<ProcessKey>, String, u64) {
-        self.submitted()
-            .into_iter()
-            .rev()
-            .find_map(|body| match body {
-                CommandBody::UpdateViewSession {
-                    view,
-                    selected_entity_id,
-                    selected_process,
-                    filter,
-                    frame_revision,
-                    ..
-                } => Some((
-                    view,
-                    selected_entity_id,
-                    selected_process,
-                    filter,
-                    frame_revision,
-                )),
-                _ => None,
-            })
-            .expect("an UpdateViewSession was submitted")
-    }
-
-    /// The bar sizes of the last `UpdateViewSession` (D-80).
-    fn last_bars(&self) -> (dgxtop_core::tiers::BarSize, dgxtop_core::tiers::BarSize) {
-        self.submitted()
-            .into_iter()
-            .rev()
-            .find_map(|body| match body {
-                CommandBody::UpdateViewSession {
-                    overview_bar,
-                    process_bar,
-                    ..
-                } => Some((overview_bar?, process_bar?)),
-                _ => None,
-            })
-            .expect("an UpdateViewSession with bar sizes was submitted")
     }
 
     /// The question on the screen, if one is.
@@ -213,8 +171,8 @@ impl Harness {
     fn signals(&self) -> Vec<(ProcessKey, Signal)> {
         self.submitted()
             .into_iter()
-            .filter_map(|body| match body {
-                CommandBody::StopProcess { target, signal } => Some((target, signal)),
+            .filter_map(|command| match command {
+                Command::StopProcess { target, signal } => Some((target, signal)),
                 _ => None,
             })
             .collect()
@@ -472,10 +430,10 @@ fn history_process_pages_navigate_and_select_the_run() {
         "two runs: the cursor stops at the last"
     );
     let training = test_fixtures::process_history_view().runs[1].key.clone();
-    let (view, _, selected, _, _) = harness.last_session();
-    assert_eq!(view, ViewKind::History);
+    let session = harness.last_session();
+    assert_eq!(session.view, ViewKind::History);
     assert_eq!(
-        selected,
+        session.selected_process,
         Some(training),
         "the run under the cursor is selected"
     );
@@ -486,10 +444,9 @@ fn history_process_pages_navigate_and_select_the_run() {
     harness.keys(&[key('3')]);
     assert_eq!(state(&harness).0, 0);
     assert!(
-        harness
-            .submitted()
-            .iter()
-            .all(|command| format!("{command:?}").contains("History")),
+        harness.submitted().iter().all(
+            |command| matches!(command, Command::Show(state) if state.view == ViewKind::History)
+        ),
         "{:?}",
         harness.submitted()
     );
@@ -503,7 +460,10 @@ fn the_cursor_follows_the_selected_run_when_the_list_moves() {
     let mut harness = Harness::new(ViewKind::History);
     harness.keys(&[key('5'), key('j')]);
     let training = test_fixtures::process_history_view().runs[1].key.clone();
-    assert_eq!(harness.last_session().2, Some(training.clone()));
+    assert_eq!(
+        harness.last_session().selected_process,
+        Some(training.clone())
+    );
     // A newer run arrives at the top: the selected run is third now.
     let runs = Arc::make_mut(harness.model.modules.process_history.as_mut().unwrap());
     let mut newer = runs.runs[1].clone();
@@ -511,23 +471,22 @@ fn the_cursor_follows_the_selected_run_when_the_list_moves() {
     runs.runs.insert(0, newer);
     harness.keys(&[code(KeyCode::Enter)]);
     assert_eq!(
-        harness.last_session().2,
+        harness.last_session().selected_process,
         Some(training),
         "Enter opens the selected run"
     );
     harness.keys(&[code(KeyCode::Enter), key('k')]);
     assert_eq!(
-        harness.last_session().2.unwrap().pid.get(),
+        harness.last_session().selected_process.unwrap().pid.get(),
         42,
         "up from the selected run, not from the row the cursor had"
     );
 }
 
 /// `w`/`W` step the Overview History's bar size (D-78) and an opened
-/// run's (D-77); the session's filter keeps both.
+/// run's (D-77).
 #[test]
 fn w_steps_the_window_or_an_opened_runs_bar_size() {
-    use dgxtop_core::tiers::BarSize;
     let mut harness = Harness::new(ViewKind::History);
     let bars = |harness: &Harness| harness.last_bars();
     harness.keys(&[key('w')]);
@@ -551,11 +510,6 @@ fn w_steps_the_window_or_an_opened_runs_bar_size() {
         bars(&harness),
         (BarSize::OneDay, BarSize::OneDay),
         "the overview wraps past 1m to a day, the run's stays"
-    );
-    assert_eq!(
-        harness.last_session().3,
-        "",
-        "the filter carries no bar (D-80)"
     );
 }
 
@@ -632,9 +586,13 @@ fn the_live_view_comes_and_goes_and_shields_the_panels() {
     assert!(!live(&harness), "a tab");
 
     harness.keys(&[key('4'), key('0')]);
-    assert_eq!(harness.last_session().0, ViewKind::Overview);
+    assert_eq!(harness.last_session().view, ViewKind::Overview);
     harness.keys(&[key('0')]);
-    assert_eq!(harness.last_session().0, ViewKind::History, "where it was");
+    assert_eq!(
+        harness.last_session().view,
+        ViewKind::History,
+        "where it was"
+    );
     let state = harness.controller.ui_state(harness.now);
     assert!(
         state
@@ -781,7 +739,10 @@ fn j_and_k_select_by_process_key_across_a_reordered_projection() {
         .map(|row| row.key.clone())
         .collect();
     harness.keys(&[key('j')]);
-    assert_eq!(harness.last_session().2, Some(first_rows[1].clone()));
+    assert_eq!(
+        harness.last_session().selected_process,
+        Some(first_rows[1].clone())
+    );
     // The Manager applies the selection and the list is re-sorted.
     let mut reordered = processes_model(ViewKind::Overview, 5, 0, 5, 0);
     let processes = Arc::make_mut(reordered.modules.processes.as_mut().unwrap());
@@ -790,47 +751,75 @@ fn j_and_k_select_by_process_key_across_a_reordered_projection() {
     processes.selected_index = Some(3);
     reordered.session.selected_process = Some(first_rows[1].clone());
     harness.project(reordered);
-    harness.take();
+    harness.forget();
     harness.keys(&[key('j')]);
     assert_eq!(
-        harness.last_session().2,
+        harness.last_session().selected_process,
         Some(first_rows[0].clone()),
         "the next row in the new order, by identity"
     );
-    harness.take();
+    harness.forget();
     harness.keys(&[key('k')]);
-    assert_eq!(harness.last_session().2, Some(first_rows[1].clone()));
+    assert_eq!(
+        harness.last_session().selected_process,
+        Some(first_rows[1].clone())
+    );
 }
 
+/// A newer projection reorders the rows while the user still looks at the
+/// frame before it: a click selects the process drawn there.
 #[test]
-fn a_click_on_a_stale_hitmap_keeps_the_clicked_identity_and_old_revision() {
+fn a_click_selects_the_process_drawn_under_it() {
     let mut harness = Harness::with_model(processes_model(ViewKind::Overview, 5, 0, 5, 0));
-    let stale_map = harness.hit_map.clone();
-    let clicked = stale_map
+    let clicked = harness
+        .hit_map
         .targets()
         .iter()
         .find(|target| target.control_id == controls::PROCESS_ROW)
         .unwrap()
         .clone();
-    // A newer projection (revision 6) reorders the rows, but the user is
-    // still looking at the frame of revision 5.
-    let mut newer = processes_model(ViewKind::Overview, 5, 0, 5, 0);
-    newer.frame_revision = 6;
-    Arc::make_mut(newer.modules.processes.as_mut().unwrap())
+    Arc::make_mut(harness.model.modules.processes.as_mut().unwrap())
         .rows
         .reverse();
-    harness.model = newer;
-    harness.hit_map = stale_map;
     harness.keys(&[click(clicked.rect.x + 1, clicked.rect.y)]);
-    let (_, _, selected, _, frame_revision) = harness.last_session();
-    assert_eq!(
-        selected, clicked.process_key,
-        "never retargeted to the row now at that position"
-    );
-    assert_eq!(
-        frame_revision, 5,
-        "sent with the old revision so the Manager can reject it"
-    );
+    assert_eq!(harness.last_session().selected_process, clicked.process_key);
+}
+
+/// With a full queue no key is lost: the view leaves with the next batch,
+/// once.
+#[test]
+fn a_view_a_full_queue_refused_is_sent_later() {
+    let mut harness = Harness::new(ViewKind::Overview);
+    harness.sink.busy.set(true);
+    harness.keys(&[key('2')]);
+    harness.sink.busy.set(false);
+    harness.batch();
+    assert_eq!(harness.last_session().view, ViewKind::GpuDetail);
+    harness.batch();
+    assert_eq!(harness.submitted().len(), 1);
+}
+
+/// `End` in a list longer than the rows a projection holds goes toward its
+/// last row projection by projection, and stops there.
+#[test]
+fn a_far_selection_goes_on_with_every_projection() {
+    let mut harness = Harness::with_model(processes_model(ViewKind::Overview, 5, 0, 12, 0));
+    harness.keys(&[code(KeyCode::End)]);
+    let selected = |harness: &Harness| harness.last_session().selected_process.unwrap();
+    let seen_last = |harness: &Harness| {
+        let processes = harness.model.modules.processes.as_ref().unwrap();
+        processes.rows.last().unwrap().key.clone()
+    };
+    assert_eq!(selected(&harness), seen_last(&harness));
+    harness.forget();
+    harness.project(processes_model(ViewKind::Overview, 5, 4, 12, 0));
+    assert_eq!(selected(&harness), seen_last(&harness), "one window on");
+    harness.forget();
+    harness.project(processes_model(ViewKind::Overview, 4, 8, 12, 0));
+    assert_eq!(selected(&harness), seen_last(&harness));
+    harness.forget();
+    harness.project(processes_model(ViewKind::Overview, 4, 8, 12, 3));
+    assert_eq!(harness.submitted(), [], "the last row is selected");
 }
 
 #[test]
@@ -844,11 +833,11 @@ fn tab_clicks_and_keys_switch_views() {
         .unwrap()
         .clone();
     harness.keys(&[click(tab.rect.x, tab.rect.y)]);
-    assert_eq!(harness.last_session().0, ViewKind::History);
+    assert_eq!(harness.last_session().view, ViewKind::History);
     let mut harness = Harness::new(ViewKind::Overview);
     harness.keys(&[code(KeyCode::Tab), code(KeyCode::Tab)]);
     assert_eq!(
-        harness.last_session().0,
+        harness.last_session().view,
         ViewKind::History,
         "bursts build on the staged view and skip hidden views"
     );
@@ -858,9 +847,9 @@ fn tab_clicks_and_keys_switch_views() {
     harness.keys(&[key('7')]);
     assert_eq!(harness.submitted().len(), sent, "7 is not a view key");
     harness.keys(&[key('6'), code(KeyCode::Tab)]);
-    assert_eq!(harness.last_session().0, ViewKind::Overview, "Tab wraps");
+    assert_eq!(harness.last_session().view, ViewKind::Overview, "Tab wraps");
     harness.keys(&[code(KeyCode::F(2))]);
-    assert_eq!(harness.last_session().0, ViewKind::Settings);
+    assert_eq!(harness.last_session().view, ViewKind::Settings);
 }
 
 #[test]
@@ -911,10 +900,10 @@ fn filter_enter_applies_and_esc_clears() {
         key('k'),
         code(KeyCode::Enter),
     ]);
-    assert_eq!(harness.last_session().3, "wk");
+    assert_eq!(harness.last_session().filter, "wk");
     assert_eq!(harness.controller.mode(), ModeKind::Normal);
     harness.keys(&[key('/'), code(KeyCode::Esc)]);
-    assert_eq!(harness.last_session().3, "");
+    assert_eq!(harness.last_session().filter, "");
     assert_eq!(harness.controller.mode(), ModeKind::Normal);
 }
 
@@ -938,89 +927,63 @@ fn filter_input_is_bounded_to_256_bytes() {
             .any(|notice| notice.text.contains("256"))
     );
     harness.keys(&[code(KeyCode::Enter)]);
-    assert_eq!(harness.last_session().3.len(), 256);
+    assert_eq!(harness.last_session().filter.len(), 256);
 }
 
+/// Each `+` or `-` goes on from the interval asked for last, though no
+/// projection shows it yet; one no projection ever shows is forgotten.
 #[test]
-fn interval_keys_require_the_settings_revision() {
+fn quick_presses_of_the_interval_keys_add_up() {
     let mut harness = Harness::new(ViewKind::Overview);
-    harness.model.modules.settings = None;
-    harness.keys(&[key('+')]);
-    assert_eq!(harness.submitted().len(), 0);
-    assert!(
-        harness.controller.ui_state(harness.now).notices[0]
-            .text
-            .contains("revision unknown")
-    );
-    let mut harness = Harness::new(ViewKind::Overview);
-    harness.keys(&[key('+')]);
+    harness.keys(&[key('+'), key('+'), key('-')]);
     assert_eq!(
-        harness.submitted(),
-        vec![CommandBody::SetSamplingInterval {
-            interval_ms: 500,
-            expected_config_revision: 7
-        }]
+        harness.settings(),
+        [500, 250, 500].map(Setting::Interval),
+        "from the 1000 ms shown"
     );
+    harness.now += Duration::from_secs(3);
+    harness.forget();
     harness.keys(&[key('-')]);
+    assert_eq!(harness.settings(), [Setting::Interval(2_000)]);
+    let mut slowest = test_fixtures::view_model(ViewKind::Overview, 6);
+    slowest.header.configured_interval_ms = 60_000;
+    harness.project(slowest);
+    harness.now += Duration::from_secs(3);
+    harness.forget();
+    harness.keys(&[key('-')]);
+    assert_eq!(harness.settings(), []);
     assert_eq!(
-        harness.submitted().len(),
-        1,
-        "one interval change at a time"
+        notice_texts(&harness),
+        ["sampling interval is already the slowest step"]
     );
 }
 
-/// What became of the signal is told in the Manager's words, a process
-/// that goes on running as a warning and a refusal as an error; while a
-/// notice shows, something on the screen ends by itself.
+/// What became of the signal is told in the Manager's words, the later
+/// ones in place of the first; while a notice shows, something on the
+/// screen ends by itself.
 #[test]
 fn what_became_of_a_signal_is_told() {
     let mut harness = Harness::new(ViewKind::Overview);
     assert!(!harness.controller.is_timed());
-    harness.keys(&[code(KeyCode::F(9)), key('y')]);
-    let id = harness.take().pop().unwrap().request_id;
-    for (result, level) in [
+    let target = test_fixtures::process_key(4242, 90_100);
+    for (level, text) in [
         (
-            CommandResult::in_progress(id, "pid 4242: signal sent (exit not observed)"),
             BannerLevel::Info,
+            "pid 4242: signal sent (exit not observed)",
         ),
-        (
-            CommandResult::completed(id, "pid 4242: exit observed"),
-            BannerLevel::Info,
-        ),
-        (
-            CommandResult::unknown(id, "pid 4242: still running"),
-            BannerLevel::Warning,
-        ),
-        (
-            CommandResult::rejected(
-                id,
-                ErrorCode::CapabilityDenied,
-                "signal not sent to pid 4242: it belongs to another user",
-            ),
-            BannerLevel::Error,
-        ),
+        (BannerLevel::Warning, "pid 4242: still running"),
+        (BannerLevel::Info, "pid 4242: exit observed"),
     ] {
-        let mut harness = Harness::new(ViewKind::Overview);
-        harness.keys(&[code(KeyCode::F(9)), key('y')]);
-        let sent = harness.take().pop().unwrap().request_id;
-        let text = result.message.clone();
-        harness.deliver(&CommandResult {
-            request_id: sent,
-            ..result
-        });
+        harness.deliver(About::Stop(target.clone()), level, text);
         let notices = harness.controller.ui_state(harness.now).notices;
-        assert!(
-            notices
-                .iter()
-                .any(|notice| notice.text == text && notice.level == level),
-            "{notices:?}"
-        );
-        assert!(harness.controller.is_timed());
-        harness
-            .controller
-            .tick(harness.now + Duration::from_secs(60));
-        assert!(!harness.controller.is_timed());
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!((notices[0].level, notices[0].text.as_str()), (level, text));
     }
+    assert!(harness.controller.is_timed());
+    harness
+        .controller
+        .tick(harness.now + Duration::from_secs(60));
+    assert!(!harness.controller.is_timed());
 }
 
 /// The History module's id.
@@ -1079,42 +1042,14 @@ fn marked_pids(harness: &Harness) -> Vec<i32> {
         .collect()
 }
 
-/// Answers each `DeleteRuns` sent with `status` until none is left
-/// unanswered (the next command leaves once the last is answered); the
-/// commands' runs.
-fn answer_deletions(harness: &mut Harness, completed: bool) -> Vec<Vec<ProcessKey>> {
-    let mut answered = Vec::new();
-    loop {
-        let sent: Vec<CommandEnvelope> = harness
-            .take()
-            .into_iter()
-            .filter(|envelope| {
-                matches!(
-                    envelope.body,
-                    CommandBody::DeleteRuns { .. } | CommandBody::DeleteAllRuns { .. }
-                )
-            })
-            .collect();
-        if sent.is_empty() {
-            return answered;
-        }
-        for envelope in sent {
-            assert!(
-                envelope.encoded_len() <= dgxtop_core::config::MIN_COMMAND_BYTES,
-                "every command fits any Manager"
-            );
-            answered.push(match envelope.body {
-                CommandBody::DeleteRuns { runs } => runs,
-                _ => Vec::new(),
-            });
-            let result = if completed {
-                CommandResult::completed(envelope.request_id, "deleting")
-            } else {
-                CommandResult::rejected(envelope.request_id, ErrorCode::Busy, "busy")
-            };
-            harness.deliver(&result);
-        }
-    }
+/// The Manager's answer to a deletion: the runs are gone, or why not.
+fn answer_deletion(harness: &mut Harness, gone: bool) {
+    let (level, text) = if gone {
+        (BannerLevel::Info, "deleted 1 run from the Process History")
+    } else {
+        (BannerLevel::Warning, "runs not deleted: busy")
+    };
+    harness.deliver(About::Deletion, level, text);
 }
 
 /// The texts of the notices shown.
@@ -1133,10 +1068,8 @@ fn deletions(harness: &Harness) -> Vec<Vec<i32>> {
     harness
         .submitted()
         .into_iter()
-        .filter_map(|body| match body {
-            CommandBody::DeleteRuns { runs } => {
-                Some(runs.iter().map(|key| key.pid.get()).collect())
-            }
+        .filter_map(|command| match command {
+            Command::DeleteRuns(runs) => Some(runs.iter().map(|key| key.pid.get()).collect()),
             _ => None,
         })
         .collect()
@@ -1206,12 +1139,12 @@ fn up_and_down_pick_the_gpu_the_gpu_history_shows() {
         "the Process History has no GPU panels"
     );
     assert!(
-        harness.submitted().iter().all(|body| !matches!(
-            body,
-            CommandBody::UpdateViewSession {
+        harness.submitted().iter().all(|command| !matches!(
+            command,
+            Command::Show(SessionState {
                 selected_entity_id: Some(_),
                 ..
-            }
+            })
         )),
         "the pick is presentation only: {:?}",
         harness.submitted()
@@ -1306,7 +1239,7 @@ fn the_arrows_scroll_the_overview_history() {
         harness
             .submitted()
             .iter()
-            .all(|body| matches!(body, CommandBody::UpdateViewSession { .. }))
+            .all(|command| matches!(command, Command::Show(_)))
     );
 }
 
@@ -1367,17 +1300,26 @@ fn the_process_history_goes_to_its_first_and_last_run() {
     };
     harness.keys(&[key('5'), shift('G')]);
     assert_eq!(state(&harness), (1, 1));
-    assert_eq!(harness.last_session().2.unwrap().pid.get(), 41);
+    assert_eq!(
+        harness.last_session().selected_process.unwrap().pid.get(),
+        41
+    );
     harness.keys(&[key('g')]);
     assert_eq!(state(&harness), (1, 0));
-    assert_eq!(harness.last_session().2.unwrap().pid.get(), 42);
+    assert_eq!(
+        harness.last_session().selected_process.unwrap().pid.get(),
+        42
+    );
     harness.keys(&[code(KeyCode::End), code(KeyCode::Enter)]);
     assert_eq!(state(&harness), (2, 1));
     page_frame(&mut harness, &history_module(), (1, 1));
     harness.keys(&[code(KeyCode::Home)]);
     assert_eq!(state(&harness), (2, 1), "the run stays open");
     assert_eq!(history_offset(&harness), 0, "at its first page");
-    assert_eq!(harness.last_session().2.unwrap().pid.get(), 41);
+    assert_eq!(
+        harness.last_session().selected_process.unwrap().pid.get(),
+        41
+    );
 }
 
 /// Space marks the run under the cursor and goes to the next; `a` marks
@@ -1394,7 +1336,7 @@ fn runs_are_marked_one_by_one_or_all_at_once() {
     harness.keys(&[key('5'), key(' ')]);
     assert_eq!(marked_pids(&harness), vec![42]);
     assert_eq!(
-        harness.last_session().2.unwrap().pid.get(),
+        harness.last_session().selected_process.unwrap().pid.get(),
         41,
         "the cursor went to the next run"
     );
@@ -1453,14 +1395,7 @@ fn d_deletes_the_ended_runs_it_asked_about() {
     harness.keys(&[key('d'), key('y')]);
     assert_eq!(deletions(&harness), vec![vec![42]]);
     assert_eq!(harness.controller.mode(), ModeKind::Normal);
-    harness.keys(&[key('d')]);
-    assert!(
-        notice_texts(&harness).contains(&"still deleting: 1 run left".to_owned()),
-        "one deletion at a time: {:?}",
-        notice_texts(&harness)
-    );
-    assert_eq!(harness.controller.mode(), ModeKind::Normal);
-    answer_deletions(&mut harness, true);
+    answer_deletion(&mut harness, true);
     // The running run under the cursor: nothing to ask.
     harness.keys(&[key('j'), key('d')]);
     assert_eq!(harness.controller.mode(), ModeKind::Normal);
@@ -1481,6 +1416,7 @@ fn d_deletes_the_ended_runs_it_asked_about() {
             every: false,
         })
     );
+    harness.forget();
     harness.keys(&[code(KeyCode::Enter)]);
     assert_eq!(deletions(&harness), vec![vec![42]]);
     assert_eq!(
@@ -1488,12 +1424,12 @@ fn d_deletes_the_ended_runs_it_asked_about() {
         vec![41, 42],
         "marks go once the deletion is answered"
     );
-    answer_deletions(&mut harness, true);
+    answer_deletion(&mut harness, true);
     assert_eq!(marked_pids(&harness), vec![41]);
 }
 
 /// On an opened run `d` deletes that run, whatever is marked, then the
-/// page goes back to the list; the result is said in a notice (D-108).
+/// page goes back to the list (D-108).
 #[test]
 fn an_opened_run_is_deleted_alone_and_the_list_comes_back() {
     let mut harness = Harness::new(ViewKind::History);
@@ -1509,18 +1445,7 @@ fn an_opened_run_is_deleted_alone_and_the_list_comes_back() {
         })
     );
     harness.keys(&[key('y')]);
-    let sent = harness.take();
-    let deletion = sent
-        .iter()
-        .find(|envelope| matches!(envelope.body, CommandBody::DeleteRuns { .. }))
-        .expect("DeleteRuns sent");
-    let CommandBody::DeleteRuns { runs } = &deletion.body else {
-        unreachable!()
-    };
-    assert_eq!(
-        runs.iter().map(|key| key.pid.get()).collect::<Vec<_>>(),
-        [42]
-    );
+    assert_eq!(deletions(&harness), [[42]]);
     assert_eq!(
         harness
             .controller
@@ -1530,67 +1455,14 @@ fn an_opened_run_is_deleted_alone_and_the_list_comes_back() {
             .copied(),
         Some(views::PROCESS_LIST_PAGE)
     );
-    harness.deliver(&CommandResult::completed(
-        deletion.request_id,
-        "deleting 1 run; running ones stay",
-    ));
-    let notices = harness.controller.ui_state(harness.now).notices;
-    assert!(
-        notices
-            .iter()
-            .any(|notice| notice.text == "deleted 1 run from the Process History"),
-        "{notices:?}"
-    );
-}
-
-/// A deletion of many runs goes out a command at a time, each command
-/// within the smallest byte cap a Manager has, the next once the last is
-/// answered; its outcome is told once, at the end (D-108).
-#[test]
-fn a_large_deletion_is_sent_a_bounded_command_at_a_time() {
-    let mut model = test_fixtures::view_model(ViewKind::History, 5);
-    let runs = Arc::make_mut(model.modules.process_history.as_mut().unwrap());
-    let ended = runs.runs[0].clone();
-    runs.runs = (0..300)
-        .map(|index| {
-            let mut run = ended.clone();
-            run.key.pid = dgxtop_core::identity::Pid::new(1_000 + index).unwrap();
-            run
-        })
-        .collect();
-    runs.opened = None;
-    let mut harness = Harness::with_model(model);
-    // `a`, then a run unmarked and marked again: marks one by one (D-128).
-    harness.keys(&[key('5'), key('a'), key(' '), key('k'), key(' '), key('d')]);
-    assert_eq!(
-        harness.controller.ui_state(harness.now).mode,
-        ModeView::Question(Question::DeleteRuns {
-            runs: 300,
-            running: 0,
-            every: false,
-        })
-    );
-    harness.keys(&[key('y')]);
-    assert_eq!(deletions(&harness).len(), 1, "one command at a time");
-    let answered = answer_deletions(&mut harness, true);
-    assert!(answered.len() > 1, "{} commands", answered.len());
-    let pids: Vec<i32> = answered.concat().iter().map(|key| key.pid.get()).collect();
-    assert_eq!(pids, (1_000..1_300).collect::<Vec<_>>(), "every run once");
-    assert_eq!(marked_pids(&harness).len(), 0);
-    let notices = notice_texts(&harness);
-    assert_eq!(
-        notices
-            .iter()
-            .filter(|text| text.starts_with("deleted"))
-            .collect::<Vec<_>>(),
-        ["deleted 300 runs from the Process History"]
-    );
+    answer_deletion(&mut harness, true);
+    assert_eq!(marked_pids(&harness), vec![41], "the marks stay");
 }
 
 /// `a` marks every ended run the filter keeps, the ones beyond the
 /// projected rows too (D-128): `d` asks for all of them and sends one
 /// `DeleteAllRuns` of the filter, which the Manager expands; a mark changed
-/// one by one afterwards makes the marks explicit again.
+/// one by one afterwards asks for the marked runs again.
 #[test]
 fn a_then_d_deletes_every_ended_run_beyond_the_list_too() {
     let mut model = test_fixtures::view_model(ViewKind::History, 5);
@@ -1608,29 +1480,12 @@ fn a_then_d_deletes_every_ended_run_beyond_the_list_too() {
         })
     );
     harness.keys(&[key('y')]);
-    let sent: Vec<CommandBody> = harness
-        .submitted()
-        .into_iter()
-        .filter(|body| {
-            matches!(
-                body,
-                CommandBody::DeleteRuns { .. } | CommandBody::DeleteAllRuns { .. }
-            )
-        })
-        .collect();
-    assert_eq!(
-        sent,
-        vec![CommandBody::DeleteAllRuns {
-            filter: String::new()
-        }]
-    );
-    answer_deletions(&mut harness, true);
+    let every = Command::DeleteAllRuns {
+        filter: String::new(),
+    };
+    assert_eq!(harness.submitted().last(), Some(&every));
+    answer_deletion(&mut harness, true);
     assert_eq!(marked_pids(&harness).len(), 0);
-    assert!(
-        notice_texts(&harness).contains(&"deleted 599 runs from the Process History".to_owned()),
-        "{:?}",
-        notice_texts(&harness)
-    );
     harness.keys(&[key('a'), key(' '), key('k'), key(' '), key('d')]);
     assert_eq!(
         harness.controller.ui_state(harness.now).mode,
@@ -1643,73 +1498,20 @@ fn a_then_d_deletes_every_ended_run_beyond_the_list_too() {
     );
 }
 
-/// A command of the deletion refused stops it: the runs not deleted keep
-/// their marks, and the notices say why and how many (D-108).
+/// The runs of a deletion that did not happen keep their marks, so `d`
+/// asks for the same ones again (D-108).
 #[test]
-fn a_refused_deletion_stops_and_keeps_the_marks() {
-    let mut model = test_fixtures::view_model(ViewKind::History, 5);
-    let runs = Arc::make_mut(model.modules.process_history.as_mut().unwrap());
-    let ended = runs.runs[0].clone();
-    runs.runs = (0..100)
-        .map(|index| {
-            let mut run = ended.clone();
-            run.key.pid = dgxtop_core::identity::Pid::new(2_000 + index).unwrap();
-            run
-        })
-        .collect();
-    runs.opened = None;
-    let mut harness = Harness::with_model(model);
-    harness.keys(&[key('5'), key('a'), key('d'), key('y')]);
-    let refused = answer_deletions(&mut harness, false);
-    assert_eq!(refused.len(), 1, "nothing more is sent");
-    assert_eq!(marked_pids(&harness).len(), 100);
-    let notices = notice_texts(&harness);
-    assert!(
-        notices
-            .iter()
-            .any(|text| text.starts_with("runs not deleted: ")),
-        "{notices:?}"
-    );
-    assert!(
-        notices
-            .iter()
-            .any(|text| text == "the deletion stopped: 0 runs deleted, 100 not"),
-        "{notices:?}"
-    );
-    harness.keys(&[key('d')]);
-    assert_eq!(
-        harness.controller.ui_state(harness.now).mode,
-        ModeView::Question(Question::DeleteRuns {
-            runs: 100,
-            running: 0,
-            every: true,
-        }),
-        "asked again"
-    );
-}
-
-/// A deletion's command without an answer in time stops the deletion:
-/// whether it deleted its runs is unknown, so nothing more is sent.
-#[test]
-fn an_unanswered_deletion_stops_with_a_warning() {
+fn a_refused_deletion_keeps_the_marks() {
     let mut harness = Harness::new(ViewKind::History);
-    harness.keys(&[key('5'), key('d'), key('y')]);
-    assert_eq!(deletions(&harness).len(), 1);
-    harness.now += Duration::from_secs(61);
-    harness.controller.tick(harness.now);
-    let notices = notice_texts(&harness);
-    assert!(
-        notices.iter().any(|text| {
-            text == "no answer to the deletion; it stopped with 1 run not known deleted"
-        }),
-        "{notices:?}"
-    );
+    harness.keys(&[key('5'), key('a'), key('d')]);
+    let asked = harness.question();
+    assert!(asked.is_some());
+    harness.keys(&[key('y')]);
+    answer_deletion(&mut harness, false);
+    assert_eq!(marked_pids(&harness), vec![42]);
+    assert_eq!(notice_texts(&harness), ["runs not deleted: busy"]);
     harness.keys(&[key('d')]);
-    assert_eq!(
-        harness.controller.mode(),
-        ModeKind::Confirm,
-        "a new deletion may be asked"
-    );
+    assert_eq!(harness.question(), asked);
 }
 
 /// K and F9 act on the row the user selected last, though the frame still
@@ -1794,7 +1596,10 @@ fn the_gpu_view_turns_the_pages_of_its_sections() {
     assert_eq!(page(&harness), 0);
     assert!(harness.submitted().is_empty(), "{:?}", harness.submitted());
     harness.keys(&[code(KeyCode::Right)]);
-    assert!(harness.last_session().1.is_some(), "→ picks the next GPU");
+    assert!(
+        harness.last_session().selected_entity_id.is_some(),
+        "→ picks the next GPU"
+    );
 }
 
 /// In the filter input Ctrl-B/F/A/E move the cursor like ←/→/Home/End, for
@@ -1835,7 +1640,7 @@ fn an_opened_run_turns_its_pages_and_never_switches_the_run() {
             .copied()
     };
     harness.keys(&[key('5'), code(KeyCode::Enter)]);
-    let opened = harness.last_session().2;
+    let opened = harness.last_session().selected_process;
     page_frame(&mut harness, &history_module(), (0, 2));
     harness.keys(&[code(KeyCode::Down)]);
     assert_eq!(history_offset(&harness), 1);
@@ -1862,7 +1667,11 @@ fn an_opened_run_turns_its_pages_and_never_switches_the_run() {
     page_frame(&mut harness, &history_module(), (1, 1));
     harness.keys(&[code(KeyCode::PageUp)]);
     assert_eq!(history_offset(&harness), 0);
-    assert_eq!(harness.last_session().2, opened, "the run stays selected");
+    assert_eq!(
+        harness.last_session().selected_process,
+        opened,
+        "the run stays selected"
+    );
     assert_eq!(tab(&harness), Some(views::RUN_PAGE), "and open");
     // Back on the list and into the next run: its first page.
     page_frame(&mut harness, &history_module(), (0, 1));
@@ -1874,7 +1683,7 @@ fn an_opened_run_turns_its_pages_and_never_switches_the_run() {
         0,
         "the next run starts at its first page"
     );
-    assert_ne!(harness.last_session().2, opened);
+    assert_ne!(harness.last_session().selected_process, opened);
     page_frame(&mut harness, &history_module(), (0, 1));
     harness.keys(&[code(KeyCode::PageDown), key('3')]);
     assert_eq!(
@@ -1886,16 +1695,15 @@ fn an_opened_run_turns_its_pages_and_never_switches_the_run() {
         harness
             .submitted()
             .iter()
-            .all(|body| matches!(body, CommandBody::UpdateViewSession { .. })),
+            .all(|command| matches!(command, Command::Show(_))),
         "turning pages sends nothing: {:?}",
         harness.submitted()
     );
 }
 
 /// `/` on the Process History filters its runs by name or PID (D-113): the
-/// History session carries the filter, the list starts at its first
-/// match, an opened run leaves for the list, and the Overview History has
-/// no list to filter.
+/// list starts at its first match, an opened run leaves for the list, and
+/// the Overview History has no list to filter.
 #[test]
 fn slash_filters_the_process_historys_runs() {
     let mut harness = Harness::new(ViewKind::History);
@@ -1918,9 +1726,15 @@ fn slash_filters_the_process_historys_runs() {
         "the run leaves for the list"
     );
     harness.keys(&[key('c'), key('o'), key('m'), code(KeyCode::Enter)]);
-    let (view, _, selected, filter, _) = harness.last_session();
-    assert_eq!((view, filter.as_str()), (ViewKind::History, "com"));
-    assert_eq!(selected, None, "the list starts at its first match");
+    let session = harness.last_session();
+    assert_eq!(
+        (session.view, session.filter.as_str()),
+        (ViewKind::History, "com")
+    );
+    assert_eq!(
+        session.selected_process, None,
+        "the list starts at its first match"
+    );
     assert_eq!(
         harness
             .controller
@@ -1931,7 +1745,7 @@ fn slash_filters_the_process_historys_runs() {
         Some(0)
     );
     harness.keys(&[key('/'), code(KeyCode::Esc)]);
-    assert_eq!(harness.last_session().3, "", "Esc clears it");
+    assert_eq!(harness.last_session().filter, "", "Esc clears it");
 }
 
 /// The panels folded now, in order.
@@ -1945,71 +1759,23 @@ fn folded_now(harness: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// The saves of folded panels sent and not yet taken.
-fn fold_saves(harness: &Harness) -> Vec<(u128, Vec<String>)> {
-    harness
-        .sink
-        .submitted
-        .borrow()
-        .iter()
-        .filter_map(|envelope| match &envelope.body {
-            CommandBody::SetFolded { panels } => {
-                Some((envelope.request_id.as_u128(), panels.clone()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// The last fold save sent.
-fn last_fold_save(harness: &Harness) -> CommandEnvelope {
-    harness
-        .sink
-        .submitted
-        .borrow()
-        .iter()
-        .rev()
-        .find(|envelope| matches!(envelope.body, CommandBody::SetFolded { .. }))
-        .cloned()
-        .expect("a fold save")
-}
-
 /// `i`/`n` fold the Overview's disk I/O and network panels on the next
-/// frame, and the set is saved through the Manager one command at a time,
-/// a busy save tried again; `o` unfolds them (D-114).
+/// frame, `o` unfolds them, and every change is saved (D-114).
 #[test]
-fn overview_panels_fold_at_once_and_are_saved_one_save_at_a_time() {
+fn overview_panels_fold_at_once_and_are_saved() {
     let mut harness = Harness::new(ViewKind::Overview);
-    harness.keys(&[key('i')]);
-    assert_eq!(folded_now(&harness), ["disk"]);
-    let saves = fold_saves(&harness);
-    assert_eq!(saves.len(), 1);
-    assert_eq!(saves[0].1, ["disk"]);
     harness.keys(&[key('n')]);
-    assert_eq!(folded_now(&harness), ["disk", "network"], "shown at once");
-    assert_eq!(fold_saves(&harness).len(), 1, "one save at a time");
-    let first = last_fold_save(&harness);
-    harness.deliver(&CommandResult::completed(first.request_id, "saved"));
-    let saves = fold_saves(&harness);
-    assert_eq!(saves.len(), 2);
-    assert_eq!(saves[1].1, ["disk", "network"], "the rest follows");
-    let busy = last_fold_save(&harness);
-    harness.deliver(&CommandResult::rejected(
-        busy.request_id,
-        ErrorCode::Busy,
-        "busy",
-    ));
-    harness.keys(&[]);
-    assert_eq!(fold_saves(&harness).len(), 2, "a moment later");
-    harness.now += Duration::from_millis(300);
-    harness.keys(&[]);
-    assert_eq!(fold_saves(&harness).len(), 3, "tried again");
-    let again = last_fold_save(&harness);
-    harness.deliver(&CommandResult::completed(again.request_id, "saved"));
+    assert_eq!(folded_now(&harness), ["network"]);
+    harness.keys(&[key('i')]);
+    assert_eq!(folded_now(&harness), ["disk", "network"]);
     harness.keys(&[key('o')]);
     assert_eq!(folded_now(&harness).len(), 0);
-    let saves = fold_saves(&harness);
-    assert_eq!(saves.last().unwrap().1, Vec::<String>::new());
+    let saved =
+        |panels: &[&str]| Setting::Folded(panels.iter().map(|panel| (*panel).to_owned()).collect());
+    assert_eq!(
+        harness.settings(),
+        [saved(&["network"]), saved(&["disk", "network"]), saved(&[])]
+    );
 }
 
 /// The saved folds show from the first projection, nothing sent; a key
@@ -2022,7 +1788,7 @@ fn saved_folds_show_at_start_and_history_panels_fold_on_their_page() {
     model.folded = vec!["history.disk".to_owned()];
     harness.project(model);
     assert_eq!(folded_now(&harness), ["history.disk"]);
-    assert!(fold_saves(&harness).is_empty(), "nothing to save");
+    assert_eq!(harness.settings(), [], "nothing to save");
     harness.keys(&[key('c'), key('i')]);
     assert_eq!(folded_now(&harness), ["history.cpu"]);
     harness.keys(&[key('5'), key('m'), key('o')]);

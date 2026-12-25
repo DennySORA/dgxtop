@@ -1,250 +1,150 @@
-//! Command routing (`CommandPort`). Semantic validation lives in the owning
-//! services; this module checks idempotency, records the result route and
-//! maps the typed command to its service. Every accepted command gets
-//! exactly one result.
+//! What the user asks for, handed to the part that does it.
 
-use dgxtop_core::commands::{CommandBody, CommandEnvelope, CommandResult};
-use dgxtop_core::errors::ErrorCode;
-use dgxtop_core::identity::{ProcessKey, SessionId};
-use dgxtop_core::tiers::BarSize;
+use dgxtop_core::commands::{About, Command, CommandResult, Setting};
+use dgxtop_core::identity::ProcessKey;
+use dgxtop_core::view::BannerLevel;
 use uuid::Uuid;
 
 use super::ControlCore;
-use crate::config::{ConfigDecision, ConfigRequest};
+use crate::config::{ConfigDecision, ConfigRequest, SettingAnswer};
 use crate::presentation::ended_runs_kept;
 use crate::process_link::Deletion;
-use crate::results::CacheLookup;
-use crate::session::QueuedCommand;
-use crate::views::{ViewContext, ViewUpdate};
-
-/// Why `ReplaceConfig` is refused (D-91): settings change one field at a
-/// time through their own commands.
-pub(crate) const REPLACE_CONFIG_REFUSED: &str = "ReplaceConfig is not supported (D-91); change \
-     settings with SetSamplingInterval or SetModuleEnabled";
 
 impl ControlCore {
-    pub(crate) fn on_command(&mut self, queued: QueuedCommand) {
-        let QueuedCommand { envelope, _permit } = queued;
+    pub(crate) fn on_command(&mut self, command: Command) {
         if !self.is_running() {
-            self.reject_for_shutdown(&envelope);
-            return;
-        }
-        if !self.sessions.contains(&envelope.session_id) {
-            // The session closed while the command was queued: its authority
-            // ended with it, so nothing takes effect.
-            let result = CommandResult::rejected(
-                envelope.request_id,
-                ErrorCode::Unavailable,
-                "session closed",
-            );
-            self.deliver(&envelope.session_id, result);
+            // The screen that asked is closing as well.
             return;
         }
         let now_ns = self.clock.now_boot_ns();
-        let request_id = envelope.request_id;
-        let digest = envelope.payload_digest();
-        match self.results.lookup(request_id, &digest, now_ns) {
-            CacheLookup::Miss => {}
-            CacheLookup::Completed(result) => {
-                self.deliver(&envelope.session_id, result);
-                return;
-            }
-            CacheLookup::InProgress => {
-                let result = CommandResult::in_progress(request_id, "request already in progress");
-                self.deliver(&envelope.session_id, result);
-                return;
-            }
-            CacheLookup::Conflict => {
-                let result = CommandResult::rejected(
-                    request_id,
-                    ErrorCode::Conflict,
-                    "request_id reused with a different payload",
-                );
-                self.deliver(&envelope.session_id, result);
-                return;
-            }
-        }
-        self.results.begin(request_id, digest);
-        self.routes.insert(request_id, envelope.session_id.clone());
-        self.dispatch_command(envelope, now_ns);
-    }
-
-    /// Answers a command accepted before shutdown started.
-    pub(super) fn reject_for_shutdown(&self, envelope: &CommandEnvelope) {
-        let result = CommandResult::rejected(
-            envelope.request_id,
-            ErrorCode::Unavailable,
-            "dgxtop is shutting down",
-        );
-        self.deliver(&envelope.session_id, result);
-    }
-
-    fn dispatch_command(&mut self, envelope: CommandEnvelope, now_ns: u64) {
-        let request_id = envelope.request_id;
-        let session_id = envelope.session_id;
-        match envelope.body {
-            CommandBody::SetSamplingInterval {
-                interval_ms,
-                expected_config_revision,
-            } => self.submit_config(
-                request_id,
-                ConfigRequest::SetInterval {
-                    interval_ms,
-                    expected_revision: expected_config_revision,
-                },
-                now_ns,
-            ),
-            // The wire keeps the command (command.schema.json); no frontend
-            // sends it, so it is refused before validating any candidate.
-            CommandBody::ReplaceConfig { .. } => self.finish(CommandResult::rejected(
-                request_id,
-                ErrorCode::Unsupported,
-                REPLACE_CONFIG_REFUSED,
-            )),
-            CommandBody::SetModuleEnabled {
-                module_id,
-                enabled,
-                expected_config_revision,
-            } => self.submit_config(
-                request_id,
-                ConfigRequest::SetModule {
-                    module_id,
-                    enabled,
-                    expected_revision: expected_config_revision,
-                },
-                now_ns,
-            ),
-            CommandBody::UpdateViewSession {
-                view,
-                selected_entity_id,
-                selected_process,
-                filter,
-                sort,
-                ascending,
-                frame_revision,
-                overview_bar,
-                process_bar,
-            } => self.update_view(
-                request_id,
-                &session_id,
-                ViewUpdate {
-                    view,
-                    selected_entity_id,
-                    selected_process,
-                    filter,
-                    sort,
-                    ascending,
-                    frame_revision,
-                    overview_bar: overview_bar.unwrap_or(BarSize::overview_default()),
-                    process_bar: process_bar.unwrap_or_default(),
-                },
-                now_ns,
-            ),
-            CommandBody::StopProcess { target, signal } => {
-                self.stop_process(request_id, target, signal);
-            }
-            CommandBody::DeleteRuns { runs } => self.delete_runs(request_id, runs),
-            CommandBody::DeleteAllRuns { filter } => self.delete_all_runs(request_id, &filter),
-            CommandBody::SetFolded { panels } => {
-                self.submit_config(request_id, ConfigRequest::Folds { panels }, now_ns);
-            }
-            // The session refuses it before the queue (D-93); kept total.
-            CommandBody::Shutdown { .. } => self.finish(CommandResult::rejected(
-                request_id,
-                ErrorCode::Unsupported,
-                "Shutdown is not a queued command; quit through request_shutdown",
-            )),
-        }
-    }
-
-    /// Hands a deletion of Process History runs to the process actor
-    /// (D-108); the list loses the ended ones with the actor's next model.
-    fn delete_runs(&mut self, request_id: Uuid, runs: Vec<ProcessKey>) {
-        let count = runs.len();
-        let result = match self.process_history.delete(runs) {
-            Deletion::Sent => CommandResult::completed(
-                request_id,
-                &format!("deleting the ended runs of the {count} asked for; a running run stays"),
-            ),
-            Deletion::Busy => CommandResult::rejected(
-                request_id,
-                ErrorCode::Busy,
-                "the process history is busy; nothing was deleted",
-            ),
-            Deletion::Off => CommandResult::rejected(
-                request_id,
-                ErrorCode::Unavailable,
-                "no process history to delete from",
-            ),
-        };
-        self.finish(result);
-    }
-
-    /// Deletes every ended run `filter` keeps (D-128), found in the whole
-    /// run list the process actor published, so the runs a projection does
-    /// not carry go too.
-    fn delete_all_runs(&mut self, request_id: Uuid, filter: &str) {
-        let runs = ended_runs_kept(&self.process_history.model(), filter);
-        if runs.is_empty() {
-            let result = CommandResult::completed(request_id, "no ended run to delete");
-            self.finish(result);
-            return;
-        }
-        self.delete_runs(request_id, runs);
-    }
-
-    fn submit_config(&mut self, request_id: Uuid, request: ConfigRequest, now_ns: u64) {
-        let catalog = self.catalog.snapshot();
-        match self.config.submit(request_id, request, &catalog, now_ns) {
-            ConfigDecision::Reply(result) => self.finish(result),
-            // The settings view shows the pending change until the receipt.
-            ConfigDecision::Pending => self.sessions.mark_all_dirty(),
-        }
-    }
-
-    fn update_view(
-        &mut self,
-        request_id: Uuid,
-        session_id: &SessionId,
-        update: ViewUpdate,
-        now_ns: u64,
-    ) {
-        let snapshot = self.ingestion.snapshots().latest();
-        let catalog = self.catalog.snapshot();
-        let context = ViewContext {
-            host_id: &self.host_id,
-            boot_id: &self.boot_id,
-            table: &snapshot.process_table,
-            catalog: &catalog,
-        };
-        match self.sessions.update(session_id, update, &context) {
-            Ok(changed) => {
-                // The run the Process History tab opened is asked of the
-                // process actor with the session's next frame (D-76).
-                if changed {
-                    self.sync_history(session_id, now_ns);
+        match command {
+            Command::Show(state) => {
+                if self.screen.show(state) {
+                    self.sync_history(now_ns);
                 }
-                self.finish(CommandResult::completed(request_id, "view updated"));
             }
-            Err(detail) => self.finish(CommandResult::from_error(request_id, &detail)),
+            Command::StopProcess { target, signal } => self.stop_process(target, signal),
+            Command::Set(setting) => {
+                self.settings_waiting.push_back(setting);
+                self.save_next_setting(now_ns);
+            }
+            Command::DeleteRuns(runs) => self.delete_runs(runs),
+            Command::DeleteAllRuns { filter } => {
+                // The whole run list of the process actor, not the part a
+                // projection carries (D-128).
+                let runs = ended_runs_kept(&self.process_history.model(), &filter);
+                self.delete_runs(runs);
+            }
         }
     }
 
-    /// Re-derives the history selection of a session (view, selector,
-    /// window, viewport columns).
-    pub(super) fn sync_history(&mut self, session_id: &SessionId, now_ns: u64) {
-        let (Some(state), Some(shared)) = (
-            self.sessions.state(session_id),
-            self.sessions.shared(session_id),
-        ) else {
+    pub(super) fn tell(&self, about: About, level: BannerLevel, text: String) {
+        self.screen
+            .session()
+            .tell(CommandResult { about, level, text });
+    }
+
+    /// Hands runs of the Process History to the process actor to delete
+    /// (D-108); the list loses the ended ones with the actor's next model.
+    fn delete_runs(&self, runs: Vec<ProcessKey>) {
+        if runs.is_empty() {
+            self.tell(
+                About::Deletion,
+                BannerLevel::Info,
+                "no ended run to delete".to_owned(),
+            );
+            return;
+        }
+        let count = match runs.len() {
+            1 => "1 run".to_owned(),
+            count => format!("{count} runs"),
+        };
+        let (level, text) = match self.process_history.delete(runs) {
+            Deletion::Sent => (
+                BannerLevel::Info,
+                format!("deleted {count} from the Process History"),
+            ),
+            Deletion::Busy => (
+                BannerLevel::Warning,
+                "runs not deleted: the process history is busy; try again".to_owned(),
+            ),
+            Deletion::Off => (
+                BannerLevel::Error,
+                "runs not deleted: there is no process history".to_owned(),
+            ),
+        };
+        self.tell(About::Deletion, level, text);
+    }
+
+    /// Changes the next setting that waits; one is saved at a time.
+    pub(super) fn save_next_setting(&mut self, now_ns: u64) {
+        while !self.config.has_pending() {
+            let Some(setting) = self.settings_waiting.pop_front() else {
+                return;
+            };
+            let expected_revision = self.config.saved().revision;
+            let request = match setting.clone() {
+                Setting::Interval(interval_ms) => ConfigRequest::SetInterval {
+                    interval_ms,
+                    expected_revision,
+                },
+                Setting::Module { id, shown } => ConfigRequest::SetModule {
+                    module_id: id,
+                    enabled: shown,
+                    expected_revision,
+                },
+                Setting::Folded(panels) => ConfigRequest::Folds { panels },
+            };
+            let catalog = self.catalog.snapshot();
+            let decision = self
+                .config
+                .submit(Uuid::new_v4(), request, &catalog, now_ns);
+            self.setting_saved = Some(setting);
+            if let ConfigDecision::Reply(answer) = decision {
+                self.tell_setting(&answer);
+            }
+            self.screen.mark_dirty();
+        }
+    }
+
+    /// Says what became of the setting being saved. The panels fold on the
+    /// screen the moment their key is pressed, so only a failure is news.
+    pub(super) fn tell_setting(&mut self, answer: &SettingAnswer) {
+        let Some(setting) = self.setting_saved.take() else {
             return;
         };
-        let columns = shared.viewport().0;
-        if self
-            .history
-            .sync_session(session_id, state, columns, now_ns)
-        {
-            self.sessions.mark_dirty(session_id);
+        let done = answer.code.is_ok();
+        let why = &answer.message;
+        let text = match setting {
+            Setting::Interval(interval_ms) if done => {
+                let effective = self.scheduler.effective_fast_interval_ms();
+                format!("sampling interval: configured {interval_ms} ms, effective {effective} ms")
+            }
+            Setting::Interval(_) => format!("interval not changed: {why}"),
+            Setting::Module { id, shown } => {
+                let action = if shown { "enabled" } else { "disabled" };
+                if done {
+                    format!("module {id} {action}")
+                } else {
+                    format!("module {id} not {action}: {why}")
+                }
+            }
+            Setting::Folded(_) if done => return,
+            Setting::Folded(_) => format!("folded panels not saved: {why}"),
+        };
+        let level = if done {
+            BannerLevel::Info
+        } else {
+            BannerLevel::Error
+        };
+        self.tell(About::Setting, level, text);
+    }
+
+    /// Re-derives what the history reads from the view and its columns.
+    pub(super) fn sync_history(&mut self, now_ns: u64) {
+        let columns = self.screen.viewport().0;
+        if self.history.show(self.screen.state(), columns, now_ns) {
+            self.screen.mark_dirty();
         }
     }
 }

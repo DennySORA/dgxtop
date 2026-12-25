@@ -3,29 +3,25 @@
 //! the shutdown trigger. Ports default to inert capturing fakes; each
 //! scenario swaps in the real workers it exercises.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dgxtop_core::action::Actor;
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
-use dgxtop_core::canonical::ImmutableSnapshot;
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::commands::{
-    CommandBody, CommandEnvelope, CommandRejection, CommandResult, SortKey, ViewKind,
-};
+use dgxtop_core::commands::{About, Command, CommandResult, ViewKind};
 use dgxtop_core::config::Config;
 use dgxtop_core::identity::{BootId, HostId, PidNamespace};
 use dgxtop_core::observation::AdapterManifest;
-use dgxtop_core::ports::{LoadOrigin, SessionPort, SnapshotReader};
+use dgxtop_core::ports::{LoadOrigin, SessionPort};
 use dgxtop_core::quality::Namespace;
-use dgxtop_core::view::ViewModel;
+use dgxtop_core::view::{SessionState, ViewModel};
 use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::{
     Manager, ManagerChannels, ManagerPorts, ManagerSetup, SessionHandle, ShutdownSummary,
     ShutdownTrigger,
 };
-use uuid::Uuid;
 
 use super::probes::wait_until;
 
@@ -105,43 +101,17 @@ pub fn ingress_gate(config: &Config, ledger: &ByteLedger) -> QueueGate {
 /// config or stop traffic reaches a real worker.
 pub use dgxtop_manager::testing::inert_ports;
 
-/// A state nothing was ever read into.
-#[derive(Debug, Default)]
-pub struct EmptySnapshots(Arc<ImmutableSnapshot>);
-
-impl SnapshotReader for EmptySnapshots {
-    fn latest(&self) -> Arc<ImmutableSnapshot> {
-        Arc::clone(&self.0)
-    }
-}
-
-pub const fn navigation(view: ViewKind) -> CommandBody {
-    CommandBody::UpdateViewSession {
-        view,
-        selected_entity_id: None,
-        selected_process: None,
-        filter: String::new(),
-        sort: SortKey::Pid,
-        ascending: true,
-        frame_revision: 0,
-        overview_bar: None,
-        process_bar: None,
-    }
-}
-
 /// The Manager running `Manager::run` on its own thread.
 pub struct RunningManager {
     pub session: SessionHandle,
     pub trigger: ShutdownTrigger,
     thread: Option<JoinHandle<ShutdownSummary>>,
-    results: Mutex<Vec<CommandResult>>,
 }
 
 impl RunningManager {
     pub fn start(setup: ManagerSetup, ports: ManagerPorts, channels: ManagerChannels) -> Self {
-        let mut manager =
-            Manager::with_channels(setup, ports, channels).expect("valid manager setup");
-        let session = manager.open_session().expect("open a view session");
+        let manager = Manager::with_channels(setup, ports, channels).expect("valid manager setup");
+        let session = manager.session();
         let trigger = manager.shutdown_trigger();
         let thread = std::thread::Builder::new()
             .name("fault-manager".to_owned())
@@ -151,57 +121,33 @@ impl RunningManager {
             session,
             trigger,
             thread: Some(thread),
-            results: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn envelope(&self, body: CommandBody) -> CommandEnvelope {
-        CommandEnvelope::new(self.session.session_id().clone(), body)
+    pub fn submit(&self, command: Command) {
+        self.session.submit(command).expect("a queued command");
     }
 
-    pub fn try_submit(&self, body: CommandBody) -> Result<Uuid, CommandRejection> {
-        let envelope = self.envelope(body);
-        let request_id = envelope.request_id;
-        self.session.submit(envelope).map(|()| request_id)
-    }
-
-    pub fn submit(&self, body: CommandBody) -> Uuid {
-        self.try_submit(body)
-            .unwrap_or_else(|rejection| panic!("command refused at submission: {rejection}"))
-    }
-
-    /// Waits for the single result of `request_id`.
-    pub fn result_for(&self, request_id: Uuid, timeout: Duration) -> CommandResult {
-        let deadline = Instant::now() + timeout;
+    /// Submits `command` and waits for what is said about it.
+    pub fn execute(&self, command: Command, about: &About) -> CommandResult {
+        self.submit(command);
+        let deadline = Instant::now() + RESULT_WAIT;
         loop {
-            {
-                let mut book = self.results.lock().unwrap_or_else(PoisonError::into_inner);
-                book.extend(self.session.drain_results(usize::MAX));
-                if let Some(position) = book
-                    .iter()
-                    .position(|result| result.request_id == request_id)
-                {
-                    return book.remove(position);
-                }
+            let results = self.session.drain_results(usize::MAX);
+            if let Some(result) = results.into_iter().find(|result| result.about == *about) {
+                return result;
             }
-            assert!(
-                Instant::now() < deadline,
-                "no result for {request_id} within {timeout:?}"
-            );
+            assert!(Instant::now() < deadline, "no result about {about:?}");
             std::thread::sleep(POLL_STEP);
         }
     }
 
-    /// Submits and waits for the result.
-    pub fn execute(&self, body: CommandBody) -> CommandResult {
-        let request_id = self.submit(body);
-        self.result_for(request_id, RESULT_WAIT)
-    }
-
-    /// Switches the session's view (decides which module views are filled).
+    /// Switches the view (decides which module views are filled).
     pub fn show(&self, view: ViewKind) {
-        let result = self.execute(navigation(view));
-        assert!(result.code.is_ok(), "navigation refused: {result:?}");
+        self.submit(Command::Show(SessionState {
+            view,
+            ..SessionState::default()
+        }));
     }
 
     /// Newest projection accepted by `accept`, waiting for fresh frames.

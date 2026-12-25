@@ -1,6 +1,5 @@
 use super::*;
 use dgxtop_core::clock::NANOS_PER_SECOND;
-use dgxtop_core::commands::SortKey;
 use dgxtop_core::errors::ErrorCode;
 use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::process_model::MemoryPart;
@@ -23,7 +22,6 @@ struct Bench {
     service: HistoryService,
     port: CapturingDispatch<HistoryJob>,
     clock: Arc<FakeClock>,
-    session: SessionId,
 }
 
 fn bench(max_inflight: usize) -> Bench {
@@ -34,7 +32,7 @@ fn bench(max_inflight: usize) -> Bench {
 fn bench_at(max_inflight: usize, utc_offset_s: i32) -> Bench {
     let port = CapturingDispatch::new();
     let clock = FakeClock::new(NOW);
-    let mut service = HistoryService::new(
+    let service = HistoryService::new(
         Box::new(port.clone()),
         clock.clone(),
         &HistorySettings {
@@ -46,28 +44,19 @@ fn bench_at(max_inflight: usize, utc_offset_s: i32) -> Bench {
         },
         1000,
     );
-    let session = SessionId::new("s1").unwrap();
-    service.open_session(&session);
     Bench {
         service,
         port,
         clock,
-        session,
     }
 }
 
-/// The session on `view` with the Overview History's bar size `bar`.
+/// `view` with the Overview History's bar size `bar`.
 fn state(view: ViewKind, bar: &str) -> SessionState {
     SessionState {
-        session_id: SessionId::new("s1").unwrap(),
         view,
-        selected_entity_id: None,
-        selected_process: None,
-        filter: String::new(),
-        sort: SortKey::GpuMemory,
-        ascending: false,
-        overview_bar: BarSize::parse(bar).unwrap_or(BarSize::OneMinute),
-        process_bar: BarSize::Auto,
+        overview_bar: BarSize::parse(bar).unwrap(),
+        ..SessionState::default()
     }
 }
 
@@ -142,21 +131,17 @@ impl Bench {
         i64::try_from(self.clock.now_utc_ns()).unwrap()
     }
 
-    /// The session on the history view with `charts` picked.
+    /// Shows the history view with `charts` picked.
     fn open(&mut self, bar: &str, charts: &[HistoryChartSpec]) {
         self.service
-            .sync_session(&self.session, &state(ViewKind::History, bar), COLUMNS, NOW);
+            .show(&state(ViewKind::History, bar), COLUMNS, NOW);
         let picked = picks(charts.to_vec());
-        self.service.update_charts(1, move |_| picked.clone(), NOW);
+        self.service.update_charts(1, move |_| picked, NOW);
     }
 
-    fn answer(&mut self, job: &HistoryJob, answer: OverviewAnswer) -> Option<SessionId> {
-        self.service.on_result(
-            job.request_id,
-            &self.session,
-            job.session_generation,
-            Ok(answer),
-        )
+    /// Whether the answer changed the view.
+    fn answer(&mut self, job: &HistoryJob, answer: OverviewAnswer) -> bool {
+        self.service.on_result(job.request_id, Ok(answer))
     }
 
     fn sent(&mut self, now: u64) -> Vec<HistoryJob> {
@@ -195,7 +180,7 @@ fn every_chart_reads_the_same_local_clock_bars() {
         assert_eq!(from, end - BARS * HOUR, "a bar per column");
         assert_eq!(at, now);
     }
-    let view = bench.service.view(&bench.session);
+    let view = bench.service.view();
     assert_eq!(view.window_label, "1h");
     assert_eq!(view.requested_span_ns, (BARS * HOUR).unsigned_abs());
     assert_eq!(view.end_utc_ns, u64::try_from(local_hour + HOUR).unwrap());
@@ -215,14 +200,10 @@ fn a_round_is_drawn_once_all_its_answers_arrived() {
     let open = end - HOUR;
     // Two hours ago a 45-minute hour, an hour ago nothing, now 20 minutes.
     let answered = vec![bar(open - 2 * HOUR, 45, 30.0), bar(open, 20, 60.0)];
-    assert_eq!(bench.answer(&jobs[0], bars_answer(from, answered)), None);
-    assert!(
-        bench.service.view(&bench.session).charts[0].pending,
-        "not drawn yet"
-    );
-    let done = bench.answer(&jobs[1], bars_answer(from, Vec::new()));
-    assert_eq!(done, Some(bench.session.clone()));
-    let view = bench.service.view(&bench.session);
+    assert!(!bench.answer(&jobs[0], bars_answer(from, answered)));
+    assert!(bench.service.view().charts[0].pending, "not drawn yet");
+    assert!(bench.answer(&jobs[1], bars_answer(from, Vec::new())));
+    let view = bench.service.view();
     let chart = &view.charts[0];
     assert!(!chart.pending);
     let spans: Vec<(i64, i64, Option<f64>)> = chart
@@ -244,7 +225,7 @@ fn a_round_is_drawn_once_all_its_answers_arrived() {
     assert_eq!(view.charts[1].covered_ns, Some(0), "nothing recorded");
     assert_eq!(view.start_utc_ns, u64::try_from(from).unwrap());
     // A late answer of the same round is stale.
-    assert_eq!(bench.answer(&jobs[0], bars_answer(from, Vec::new())), None);
+    assert!(!bench.answer(&jobs[0], bars_answer(from, Vec::new())));
 }
 
 /// Every round reads a chart's whole window: the history's sizes are its
@@ -278,7 +259,7 @@ fn every_round_reads_the_whole_window_and_draws_its_answer() {
         &next,
         answer_of(vec![bar(open, 21, 41.0)], whole, Vec::new()),
     );
-    let chart = &bench.service.view(&bench.session).charts[0];
+    let chart = &bench.service.view().charts[0];
     let means: Vec<Option<f64>> = chart.points.iter().map(|point| point.mean).collect();
     assert_eq!(means, vec![Some(41.0)], "the latest answer only");
     assert_eq!(chart.covered_ns, Some(90 * 60 * SECOND));
@@ -314,7 +295,7 @@ fn a_memory_chart_carries_the_parts_the_history_joined() {
         &jobs[1],
         answer_of(Vec::new(), OverviewBucket::new(from), vec![part]),
     );
-    let view = bench.service.view(&bench.session);
+    let view = bench.service.view();
     assert_eq!(view.charts[0].parts.len(), 0);
     let parts: Vec<(u8, Vec<Option<f64>>)> = view.charts[1]
         .parts
@@ -349,11 +330,7 @@ fn the_history_view_reads_its_charts_only() {
 fn the_gpu_view_reads_the_days_its_power_bars_scale_to() {
     let mut bench = bench(4);
     let on = |view| state(view, "1m");
-    assert!(
-        bench
-            .service
-            .sync_session(&bench.session, &on(ViewKind::GpuDetail), COLUMNS, NOW)
-    );
+    assert!(bench.service.show(&on(ViewKind::GpuDetail), COLUMNS, NOW));
     let power = gpu_series(HistoryChartKind::GpuPower, "gpu.power.draw");
     bench.service.update_charts(
         1,
@@ -368,16 +345,12 @@ fn the_gpu_view_reads_the_days_its_power_bars_scale_to() {
     let (tier, from, end, _) = bars_request(&jobs[0]);
     assert_eq!((tier, end - from), (Tier::OneDay, 30 * 24 * HOUR));
     let days = vec![bar(from, 60, 40.0), bar(from + 24 * HOUR, 60, 80.0)];
-    assert!(bench.answer(&jobs[0], bars_answer(from, days)).is_some());
-    let view = bench.service.view(&bench.session);
+    assert!(bench.answer(&jobs[0], bars_answer(from, days)));
+    let view = bench.service.view();
     assert_eq!(view.charts[0].peak, Some(85.0), "the days' highest draw");
     assert!(bench.sent(NOW + 30 * SECOND).is_empty());
     assert_eq!(bench.sent(NOW + 61 * SECOND).len(), 1, "a minute later");
-    assert!(
-        bench
-            .service
-            .sync_session(&bench.session, &on(ViewKind::History), COLUMNS, NOW)
-    );
+    assert!(bench.service.show(&on(ViewKind::History), COLUMNS, NOW));
     assert!(bench.service.wants_charts(1), "picked again for the view");
     bench.service.update_charts(
         1,
@@ -399,16 +372,13 @@ fn a_new_series_restarts_the_reads_and_a_new_scale_only_redraws() {
     let first = bench.sent(NOW);
     let mut rescaled = cpu();
     rescaled.scale_max = Some(50.0);
-    let dirty = bench
+    let changed = bench
         .service
-        .update_charts(2, move |_| picks(vec![rescaled.clone()]), NOW);
-    assert_eq!(dirty.len(), 1);
+        .update_charts(2, move |_| picks(vec![rescaled]), NOW);
+    assert!(changed);
     assert!(first.iter().all(|job| !job.cancel.is_cancelled()));
-    assert_eq!(
-        bench.service.view(&bench.session).charts[0].scale_max,
-        Some(50.0)
-    );
-    // The pick receives what the session shows, and a new device restarts.
+    assert_eq!(bench.service.view().charts[0].scale_max, Some(50.0));
+    // The pick receives what shows now, and a new device restarts.
     bench.service.update_charts(
         3,
         |request| {
@@ -418,15 +388,14 @@ fn a_new_series_restarts_the_reads_and_a_new_scale_only_redraws() {
         NOW,
     );
     assert!(first[0].cancel.is_cancelled());
-    assert_eq!(bench.answer(&first[0], bars_answer(0, Vec::new())), None);
-    let view = bench.service.view(&bench.session);
+    assert!(!bench.answer(&first[0], bars_answer(0, Vec::new())));
+    let view = bench.service.view();
     assert_eq!(view.charts.len(), 1);
     assert!(view.charts[0].pending);
     assert!(
-        bench
+        !bench
             .service
-            .update_charts(4, |request| picks(request.shown.to_vec()), NOW)
-            .is_empty(),
+            .update_charts(4, |request| picks(request.shown.to_vec()), NOW),
         "an unchanged pick changes nothing"
     );
 }
@@ -438,23 +407,19 @@ fn timeouts_and_errors_show_on_their_chart_and_leaving_cancels() {
     let job = bench.sent(NOW).pop().unwrap();
     // Overdue: the slot is reclaimed and the error shows on the chart.
     let later = NOW + 400 * NANOS_PER_MILLI;
-    let tick = bench.service.tick(later, false);
-    assert_eq!(tick.expired, 1);
+    let next = bench.sent(later).pop();
+    let next = next.expect("the next read uses the freed slot");
     assert!(job.cancel.is_cancelled());
-    assert_eq!(tick.dispatched, 1, "the next read uses the freed slot");
-    let next = bench.port.take().pop().unwrap();
     assert_eq!(
         next.request.series().metric_id.as_str(),
         "disk.read.bytes_per_second"
     );
-    let done = bench.service.on_result(
+    let over = bench.service.on_result(
         next.request_id,
-        &bench.session,
-        next.session_generation,
         Err(ErrorDetail::new(ErrorCode::Unavailable, "history stopped")),
     );
-    assert!(done.is_some(), "the round is over: drawn");
-    let view = bench.service.view(&bench.session);
+    assert!(over, "the round is over: drawn");
+    let view = bench.service.view();
     let errors: Vec<Option<&str>> = view
         .charts
         .iter()
@@ -465,27 +430,16 @@ fn timeouts_and_errors_show_on_their_chart_and_leaving_cancels() {
         vec![Some("history read timed out"), Some("history stopped")]
     );
     assert!(view.charts.iter().all(|chart| !chart.pending));
-    assert!(bench.service.sync_session(
-        &bench.session,
-        &state(ViewKind::Overview, ""),
-        COLUMNS,
-        later
-    ));
-    assert!(!bench.service.sync_session(
-        &bench.session,
-        &state(ViewKind::Overview, ""),
-        COLUMNS,
-        later
-    ));
-    assert!(!bench.service.wants_charts(9), "only sessions on the view");
+    let overview = state(ViewKind::Overview, "1m");
+    assert!(bench.service.show(&overview, COLUMNS, later));
+    assert!(!bench.service.show(&overview, COLUMNS, later));
+    assert!(!bench.service.wants_charts(9), "only a view that reads");
     assert!(
         bench.sent(later + 120 * SECOND).is_empty(),
         "other views read nothing"
     );
     bench.service.cancel_all();
     assert_eq!(bench.service.inflight_count(), 0);
-    bench.service.close_session(&bench.session);
-    assert_eq!(bench.service.view(&bench.session).charts.len(), 0);
 }
 
 /// Where the history before this run comes from follows what the history
@@ -494,7 +448,7 @@ fn timeouts_and_errors_show_on_their_chart_and_leaving_cancels() {
 fn the_disk_state_follows_the_history() {
     let mut bench = bench(4);
     bench.open("1m", &[cpu()]);
-    assert_eq!(bench.service.view(&bench.session).disk, DiskHistory::On);
+    assert_eq!(bench.service.view().disk, DiskHistory::On);
     let job = bench.sent(NOW).pop().unwrap();
     let failing = OverviewAnswer::Bars(OverviewBars {
         bars: Vec::new(),
@@ -505,7 +459,7 @@ fn the_disk_state_follows_the_history() {
     });
     bench.answer(&job, failing);
     assert_eq!(
-        bench.service.view(&bench.session).disk,
+        bench.service.view().disk,
         DiskHistory::Failed("history tiers: disk full".to_owned())
     );
     bench.clock.advance_ns(61 * SECOND);
@@ -518,11 +472,11 @@ fn the_disk_state_follows_the_history() {
         store_issue: None,
     });
     bench.answer(&job, off);
-    assert_eq!(bench.service.view(&bench.session).disk, DiskHistory::Off);
+    assert_eq!(bench.service.view().disk, DiskHistory::Off);
 }
 
-/// A throttled session refreshes three times slower; the bars' refresh
-/// follows their size between 5 s and a minute.
+/// While throttled the charts refresh three times slower; the bars'
+/// refresh follows their size between 5 s and a minute.
 #[test]
 fn refreshes_follow_the_bar_size_and_slow_down_when_throttled() {
     let mut bench = bench(4);

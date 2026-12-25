@@ -17,12 +17,12 @@ use std::time::Duration;
 
 use dgxtop_core::canonical::ImmutableSnapshot;
 use dgxtop_core::clock::{TimeProvider, ms_to_ns};
-use dgxtop_core::commands::{CommandBody, CommandEnvelope, SortKey, ViewKind};
+use dgxtop_core::commands::{Command, ViewKind};
 use dgxtop_core::config::SamplingConfig;
 use dgxtop_core::ports::{CatalogReader, SessionPort, SnapshotReader};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::snapshot_report::{ReportContext, SnapshotReport};
-use dgxtop_core::view::HostStatus;
+use dgxtop_core::view::{HostStatus, SessionState};
 use dgxtop_manager::presentation::HostFacts;
 
 /// Longest wait for the first commit: hosts start and discover within a
@@ -59,20 +59,12 @@ pub(super) fn read_slow_groups_soon(sampling: &mut SamplingConfig) -> u32 {
 /// Shows the GPU view to nobody: what only that view shows is read while
 /// it is open (D-152), and the document holds it as well.
 pub(super) fn look_at_the_gpus(session: &dyn SessionPort) {
-    let view = CommandBody::UpdateViewSession {
+    let gpus = SessionState {
         view: ViewKind::GpuDetail,
-        selected_entity_id: None,
-        selected_process: None,
-        filter: String::new(),
-        sort: SortKey::GpuMemory,
-        ascending: false,
-        frame_revision: 0,
-        overview_bar: None,
-        process_bar: None,
+        ..SessionState::default()
     };
-    let command = CommandEnvelope::new(session.session_id().clone(), view);
     // A refusal leaves those values out of the document, which then says so.
-    session.submit(command).unwrap_or_default();
+    session.submit(Command::Show(gpus)).unwrap_or_default();
 }
 
 /// Why no document was taken.
