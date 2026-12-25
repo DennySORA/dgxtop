@@ -39,7 +39,11 @@ impl FakeTree {
         ));
         fs::remove_dir_all(&root).unwrap_or_default();
         fs::create_dir_all(&root).unwrap();
-        Self { root }
+        // What the adapters resolve lies under the root itself, also when
+        // the target folder is reached through a link.
+        Self {
+            root: root.canonicalize().unwrap(),
+        }
     }
 
     pub fn root(&self) -> &Path {
