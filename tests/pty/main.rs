@@ -235,8 +235,9 @@ fn replay_starts_shows_simulated_label_and_quits_with_q() {
         session.text()
     );
     assert!(
-        session.text().to_lowercase().contains("replay"),
-        "replay namespace not labeled"
+        session.wait_for_text("REPLAY", STARTUP),
+        "replay namespace not labeled: {}",
+        session.text()
     );
     session.send(b"q");
     let status = session
