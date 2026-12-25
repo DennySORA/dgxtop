@@ -99,6 +99,9 @@ redundant_pub_crate = "allow"
 # `mul_add` is a library call on the x86-64 baseline the releases target
 # (no FMA), and it would change the rounding of the sums the history keeps.
 suboptimal_flops = "allow"
+# It asks for `hypot`, which needs glibc 2.35; the releases run from 2.34 on
+# (`clippy.toml` forbids the call).
+imprecise_flops = "allow"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"

@@ -5,3 +5,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-print-in-tests = true
+disallowed-methods = [
+    { path = "f32::hypot", reason = "needs glibc 2.35, the releases run from 2.34 on" },
+    { path = "f64::hypot", reason = "needs glibc 2.35, the releases run from 2.34 on" },
+]

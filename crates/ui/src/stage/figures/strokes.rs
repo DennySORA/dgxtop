@@ -129,7 +129,10 @@ impl Path {
 
     /// The path as points at equal distances.
     fn stroke(&self) -> Stroke {
-        let long = |(from, to): (Point, Point)| ((to.0 - from.0) * ASPECT).hypot(to.1 - from.1);
+        let long = |(from, to): (Point, Point)| {
+            let (across, down) = ((to.0 - from.0) * ASPECT, to.1 - from.1);
+            (across * across + down * down).sqrt()
+        };
         let pieces: Vec<(Point, Point)> = self
             .0
             .iter()
