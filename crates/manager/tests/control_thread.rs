@@ -17,7 +17,6 @@ use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, ImmutableSnapshot}
 use dgxtop_core::commands::{Command, Setting};
 use dgxtop_core::config::Config;
 use dgxtop_core::identity::{AdapterId, CollectorId, PidNamespace};
-use dgxtop_core::observation::{AdapterManifest, AdapterOperation, Isolation};
 use dgxtop_core::ports::{
     Collector, ConfigJob, Dispatch, DispatchError, SessionPort, SnapshotReader,
 };
@@ -74,21 +73,6 @@ struct Fixture {
     config_jobs: CapturingDispatch<ConfigJob>,
 }
 
-fn manifest() -> AdapterManifest {
-    AdapterManifest {
-        api_version: 1,
-        adapter_id: adapter_id("procfs"),
-        implementation: "procfs-fake".into(),
-        isolation: Isolation::PersistentProcess,
-        operations: vec![AdapterOperation::Discover, AdapterOperation::Read],
-        max_inflight: 1,
-        runtime_library: None,
-        minimum_sample_ms: 100,
-        source_limit: 2048,
-        sample_namespace: Namespace::Live,
-    }
-}
-
 /// A port whose first use panics: an invariant failure injected into the
 /// control thread.
 struct PanickingStops;
@@ -133,7 +117,7 @@ fn fixture_with_stops(stops: Box<dyn Dispatch<StopRequest>>) -> Fixture {
             uid: Some(1000),
             any_user: false,
         },
-        adapters: vec![manifest()],
+        adapters: vec![adapter_id("procfs")],
         facts: HostFacts::default(),
         namespace: Namespace::Live,
     };

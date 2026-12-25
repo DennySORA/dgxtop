@@ -14,7 +14,7 @@ use crate::presentation::{
     PresentationContext, SettingsInputs, build_view_model_measured, history_charts, run_request,
 };
 use crate::projection::PublishOutcome;
-use crate::scheduler::{DispatchContext, RequestKind, TickReport};
+use crate::scheduler::{RequestKind, TickReport};
 
 impl ControlCore {
     pub(crate) fn run_timers(&mut self, levels: QueueLevels) {
@@ -71,11 +71,7 @@ impl ControlCore {
     fn tick_scheduler(&mut self, now_ns: u64) {
         self.scheduler
             .show_gpu_details(self.screen.shows(ViewKind::GpuDetail), now_ns);
-        let context = DispatchContext {
-            catalog_revision: self.catalog.revision(),
-            defer_metadata: self.overload.defer_metadata(),
-        };
-        let report = self.scheduler.tick(now_ns, context);
+        let report = self.scheduler.tick(now_ns, self.overload.defer_metadata());
         self.handle_tick_report(report, now_ns);
     }
 

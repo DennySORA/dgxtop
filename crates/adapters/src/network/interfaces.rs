@@ -23,7 +23,6 @@ use crate::procfs::records::{
 
 pub(crate) const NET_CLASS: &str = "/sys/class/net";
 pub(crate) const FAMILY_INTERFACE: &str = "interface";
-const DRIVER: &str = "sysfs-net";
 /// `ARPHRD_LOOPBACK` in `/sys/class/net/<if>/type`.
 const ARPHRD_LOOPBACK: u64 = 772;
 /// Entity attribute marking the loopback interface (presentation may hide it).
@@ -180,7 +179,7 @@ pub(crate) fn add_interface(
     };
     // A rename keeps the ifindex but is still treated as a new incarnation:
     // re-starting a rate is harmless, continuing a foreign counter is not.
-    let Some(incarnation) = builder.incarnation(&entity_id, &format!("{ifname}#{ifindex}")) else {
+    let Some(generation) = builder.generation_of(&entity_id, &format!("{ifname}#{ifindex}")) else {
         return;
     };
     let sources = interface_sources(builder, discovery.keys, &entity_id, ifname, ifindex);
@@ -191,7 +190,7 @@ pub(crate) fn add_interface(
         display_name: ifname.to_owned(),
         attributes: interface_attributes(discovery.files, ifname),
     };
-    builder.add(FAMILY_INTERFACE, parts, incarnation, sources);
+    builder.add(FAMILY_INTERFACE, parts, generation, sources);
 }
 
 fn interface_attributes(files: &dyn SystemFiles, ifname: &str) -> Vec<Attribute> {
@@ -234,7 +233,6 @@ fn interface_sources(
     NET_COUNTERS
         .into_iter()
         .filter_map(|counter| {
-            let path = interface_path(ifname, &format!("statistics/{}", counter.file()));
             let origin = format!("sysfs:{}:{}", entity_id.as_str(), counter.file());
             let spec = SourceSpec {
                 device_id: &device,
@@ -245,11 +243,8 @@ fn interface_sources(
                 group: groups::FAST,
                 native_unit: counter.native_unit(),
                 raw_kind: RawKind::Counter,
-                driver: DRIVER,
-                device_path: &path,
                 origin: &origin,
                 update_interval_ms: None,
-                label: Some(ifname),
                 rank: 0,
             };
             let locator = NetLocator {

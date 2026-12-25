@@ -1022,7 +1022,7 @@ proptest! {
         let mut shuffled = baseline.clone();
         let mut state = seed;
         for index in (1..shuffled.len()).rev() {
-            state = dgxtop_core::clock::splitmix64(state);
+            state = dgxtop_core::testing::splitmix64(state);
             let other = usize::try_from(state % (index as u64 + 1)).unwrap();
             shuffled.swap(index, other);
         }

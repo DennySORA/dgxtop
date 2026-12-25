@@ -9,13 +9,14 @@ use dgxtop_core::canonical::{
     CollectorState, CommittedSamples, PolicySnapshot,
 };
 use dgxtop_core::identity::{
-    AdapterId, CollectorId, EntityId, MetricKey, OriginIdentity, ProfileId, ReadGroup, SourceId,
+    AdapterId, CollectorId, EntityId, MetricKey, OriginIdentity, ReadGroup, SourceId,
 };
 use dgxtop_core::metric::NativeUnit;
 use dgxtop_core::observation::{
-    Attribute, BatchStatus, EntityKind, EntityRecord, Observation, SourceDescriptor,
+    Attribute, BatchStatus, EntityKind, EntityRecord, Observation, ObservationBatch,
+    SourceDescriptor,
 };
-use dgxtop_core::ports::{Collector, IngressBatch};
+use dgxtop_core::ports::Collector;
 use dgxtop_core::quality::{Namespace, RawKind, SampleKind};
 use dgxtop_core::testing::{ObservationBuilder, batch_of, boot_id, host_id};
 use uuid::Uuid;
@@ -75,7 +76,7 @@ pub(crate) struct PlanBuilder {
     catalog: CatalogSnapshot,
     state: CollectorState,
     state_revision: u64,
-    inputs: Vec<Arc<IngressBatch>>,
+    inputs: Vec<Arc<ObservationBatch>>,
     limits: CollectionLimits,
     committed: CommittedSamples,
 }
@@ -146,7 +147,7 @@ impl PlanBuilder {
 
     pub fn batch(mut self, adapter: &str, group: &str, records: Vec<Observation>) -> Self {
         let batch = batch_of(adapter, group, self.cycle, records);
-        self.inputs.push(Arc::new(IngressBatch::new(batch, None)));
+        self.inputs.push(Arc::new(batch));
         self
     }
 
@@ -162,7 +163,7 @@ impl PlanBuilder {
         let mut batch = batch_of(adapter, group, self.cycle, records);
         batch.status = status;
         batch.error_code = error_code.map(str::to_owned);
-        self.inputs.push(Arc::new(IngressBatch::new(batch, None)));
+        self.inputs.push(Arc::new(batch));
         self
     }
 
@@ -223,26 +224,18 @@ impl<'a> SourceSpec<'a> {
         SourceDescriptor {
             source_id: SourceId::new(self.source).unwrap_or_else(|error| panic!("{error}")),
             adapter_id: AdapterId::new(self.adapter).unwrap_or_else(|error| panic!("{error}")),
-            slot: 0,
             generation: 1,
             entity_id: entity,
-            device_id: "device".to_owned(),
             channel: "channel".to_owned(),
             metric: self.key.clone(),
             origin: self.origin.clone(),
-            driver: "test-driver".to_owned(),
-            api_version: None,
-            device_path: "test:///device".to_owned(),
             native_unit: NativeUnit::new(self.native_unit)
                 .unwrap_or_else(|error| panic!("{error}")),
             raw_kind: self.raw_kind,
             sample_kind: SampleKind::Measured,
             read_group: ReadGroup::new(self.read_group).unwrap_or_else(|error| panic!("{error}")),
             update_interval_ms: None,
-            profile_id: ProfileId::new("test-profile").unwrap_or_else(|error| panic!("{error}")),
-            profile_revision: 1,
             profile_rank: self.rank,
-            label: None,
             counter_modulus: self.modulus,
         }
     }
@@ -282,7 +275,6 @@ pub(crate) fn host_entity(clk_tck: &str) -> EntityRecord {
         kind: EntityKind::Host,
         parent_id: None,
         generation: 1,
-        discovered_boot_ns: 0,
         removed_boot_ns: None,
         display_name: "host".to_owned(),
         attributes: vec![Attribute {

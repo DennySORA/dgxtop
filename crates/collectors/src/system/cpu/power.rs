@@ -386,10 +386,6 @@ fn sum_observation(
     observation.read_status = ReadStatus::Ok;
     observation.sample_kind = values::derived_kind(evidence);
     observation.quality = values::weakest_quality(evidence);
-    observation.read_started_boot_ns = p
-        .observation
-        .read_started_boot_ns
-        .min(e.observation.read_started_boot_ns);
     observation.read_finished_boot_ns = p
         .observation
         .read_finished_boot_ns

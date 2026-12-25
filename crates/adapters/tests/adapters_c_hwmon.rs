@@ -11,16 +11,14 @@ use std::io;
 use std::sync::Arc;
 
 use dgxtop_adapters::common::{CountingFiles, SystemFiles};
-use dgxtop_adapters::hwmon::{self, HwmonAdapter};
+use dgxtop_adapters::hwmon::HwmonAdapter;
 use dgxtop_adapters::registry::AdapterOptions;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::OriginRelation;
 use dgxtop_core::metric::ids;
 use dgxtop_core::observation::BatchStatus;
 use dgxtop_core::ports::TelemetryPort;
-use dgxtop_core::quality::{
-    Availability, Namespace, Quality, RawKind, ReadStatus, SampleKind, Support,
-};
+use dgxtop_core::quality::{Availability, Quality, RawKind, ReadStatus, SampleKind, Support};
 use support::*;
 
 const ADAPTER: &str = "hwmon";
@@ -101,9 +99,7 @@ fn coretemp_package_and_cores_map_to_cpu_metrics_with_confirmed_origins() {
         package.origin.origin_id.as_ref().unwrap().as_str(),
         "x86_pkg_therm:0"
     );
-    assert_eq!(package.profile_id.as_str(), "hwmon-coretemp");
     assert_eq!(package.profile_rank, 0);
-    assert_eq!(package.label.as_deref(), Some("Package id 0"));
     assert_eq!(package.native_unit.as_str(), "mdegC");
     assert_eq!(package.raw_kind, RawKind::Gauge);
     assert_eq!(package.read_group.as_str(), "fast");
@@ -127,14 +123,7 @@ fn coretemp_package_and_cores_map_to_cpu_metrics_with_confirmed_origins() {
         .expect("shared package entity");
     assert_eq!(entity.attribute("physical_package"), Some("0"));
 
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     let package_reading = record(&readings, &source_id(CORETEMP_KEY, "temp1"));
     assert_eq!(package_reading.read_status, ReadStatus::Ok);
     assert_eq!(value_of(package_reading), 68000.0);
@@ -151,14 +140,7 @@ fn zero_celsius_is_kept_as_a_valid_reading() {
     let clock = clock();
     let mut hwmon = adapter(&sysfs, &clock, &AdapterOptions::default());
     discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     let zero = record(&readings, &source_id(CORETEMP_KEY, "temp3"));
     assert_eq!(zero.read_status, ReadStatus::Ok);
     assert_eq!(zero.value.unwrap().to_f64_lossy(), 0.0);
@@ -199,14 +181,7 @@ fn unproven_channels_are_neither_catalogued_nor_read() {
             .iter()
             .all(|page| page.entities.is_empty() && page.capabilities.is_empty())
     );
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     assert_eq!(readings, [] as [dgxtop_core::observation::Observation; 0]);
     for value in ["_input", "_average"] {
         assert_eq!(
@@ -252,7 +227,6 @@ fn thermal_zone_mirrors_are_left_to_the_thermal_adapter() {
             "fast",
             cycle,
             deadline(&clock),
-            &Vec::new(),
         ));
         assert_eq!(readings.len(), 1, "only the package sensor is read");
         discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
@@ -277,14 +251,7 @@ fn fault_flag_keeps_value_but_marks_quality_invalid() {
     let clock = clock();
     let mut hwmon = adapter(&sysfs, &clock, &AdapterOptions::default());
     discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     let faulted = record(&readings, &source_id(CORETEMP_KEY, "temp1"));
     assert_eq!(faulted.read_status, ReadStatus::Ok);
     assert_eq!(value_of(faulted), 68000.0);
@@ -304,14 +271,7 @@ fn alarm_flag_keeps_high_reading_and_quality() {
     let clock = clock();
     let mut hwmon = adapter(&sysfs, &clock, &AdapterOptions::default());
     discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     let hot = record(&readings, &source_id(CORETEMP_KEY, "temp1"));
     assert_eq!(hot.read_status, ReadStatus::Ok);
     assert_eq!(value_of(hot), 105_000.0);
@@ -322,7 +282,7 @@ fn alarm_flag_keeps_high_reading_and_quality() {
 }
 
 #[test]
-fn renumbered_hwmon_keeps_source_ids_and_slots_and_bumps_generation() {
+fn renumbered_hwmon_keeps_source_ids_and_bumps_generation() {
     let sysfs = FakeSysfs::new("hwmon-renumber");
     coretemp(&sysfs, 3);
     let clock = clock();
@@ -340,25 +300,12 @@ fn renumbered_hwmon_keeps_source_ids_and_slots_and_bumps_generation() {
     assert_eq!(before.len(), after.len());
     for old in &before {
         let new = source(&after, old.source_id.as_str());
-        assert_eq!(
-            new.slot, old.slot,
-            "slot of {} must be stable",
-            old.source_id
-        );
         assert!(
             new.generation > old.generation,
             "re-created device needs a new generation"
         );
-        assert!(new.device_path.ends_with("hwmon7"));
     }
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        2,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 2, deadline(&clock)));
     assert_eq!(
         value_of(record(&readings, &source_id(CORETEMP_KEY, "temp1"))),
         68000.0
@@ -397,7 +344,6 @@ fn gb10_labels_map_clusters_and_platform_power() {
     assert_eq!(cpu_p_key.metric_id.as_str(), ids::CPU_POWER_CLUSTER);
     assert_eq!(cpu_p_key.entity_id.as_str(), "cpu.package.0");
     assert_eq!(cpu_p_key.scope.as_str(), "cluster:p");
-    assert_eq!(cpu_p.profile_id.as_str(), "nvidia-gb10-hwmon");
     assert_eq!(cpu_p.native_unit.as_str(), "uW");
     assert_eq!(cpu_p.profile_rank, 0);
 
@@ -432,14 +378,7 @@ fn gb10_labels_map_clusters_and_platform_power() {
         );
     }
 
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     let reading = record(&readings, &source_id(key, "power1"));
     assert_eq!(
         reading.quality,
@@ -517,14 +456,7 @@ fn amd_tctl_is_usable_fallback_without_tdie() {
         &source_id("zenpower@pci0000:00/0000:00:18.3", "temp1"),
     );
     assert_eq!(tctl.profile_rank, 1);
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     assert_eq!(readings[0].quality, Quality::Usable);
 }
 
@@ -562,7 +494,6 @@ fn unsupported_channel_is_reprobed_at_most_once_per_interval() {
             "fast",
             cycle,
             deadline(&clock),
-            &Vec::new(),
         ));
         let core = record(&readings, &source_id(CORETEMP_KEY, "temp2"));
         assert_eq!(core.read_status, ReadStatus::Unsupported);
@@ -576,14 +507,7 @@ fn unsupported_channel_is_reprobed_at_most_once_per_interval() {
     );
 
     clock.advance_ms(60_000);
-    read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        6,
-        deadline(&clock),
-        &Vec::new(),
-    );
+    read_all(&mut hwmon, ADAPTER, "fast", 6, deadline(&clock));
     assert_eq!(
         counting.reads_of(&value_path),
         2,
@@ -602,28 +526,14 @@ fn reprobe_recovers_a_channel_after_the_interval() {
     let clock = clock();
     let mut hwmon = HwmonAdapter::new(time(&clock), host(), files, &AdapterOptions::default());
     discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
-    let first = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let first = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     assert_eq!(
         record(&first, &source_id(CORETEMP_KEY, "temp2")).read_status,
         ReadStatus::PermissionDenied
     );
     faulty.heal(&value_path);
     clock.advance_ms(60_001);
-    let healed = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        2,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let healed = records(&read_all(&mut hwmon, ADAPTER, "fast", 2, deadline(&clock)));
     let core = record(&healed, &source_id(CORETEMP_KEY, "temp2"));
     assert_eq!(core.read_status, ReadStatus::Ok);
     assert_eq!(value_of(core), 65000.0);
@@ -649,28 +559,14 @@ fn paging_bounds_catalog_pages_and_read_batches() {
     }
     assert_eq!(sources(&pages).len(), 8);
 
-    let batches = read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    );
+    let batches = read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock));
     assert_eq!(batches.len(), 3);
     assert_eq!(batches[0].records.len(), 3);
     assert_eq!(batches[0].error_code.as_deref(), Some("PAGE_CONTINUES"));
     assert_eq!(batches[0].status, BatchStatus::Partial);
     assert_eq!(batches[2].records.len(), 2);
     assert_eq!(batches[2].status, BatchStatus::Ok);
-    let missing = hwmon.read(&read_plan(
-        ADAPTER,
-        "fast",
-        99,
-        1,
-        deadline(&clock),
-        Vec::new(),
-    ));
+    let missing = hwmon.read(&read_plan(ADAPTER, "fast", 99, 1, deadline(&clock)));
     assert_eq!(missing.status, BatchStatus::Failed);
     assert_eq!(missing.error_code.as_deref(), Some("PAGE_SNAPSHOT_MISSING"));
 }
@@ -717,14 +613,7 @@ fn vanished_device_reads_removed_then_is_removed_from_the_catalog() {
     let gone_id = source_id(SECOND_PACKAGE_KEY, "temp1");
 
     sysfs.remove_hwmon(1, SECOND_PACKAGE_DEVICE);
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     let gone = record(&readings, &gone_id);
     assert_eq!(gone.read_status, ReadStatus::Removed);
     assert!(gone.value.is_none());
@@ -737,14 +626,7 @@ fn vanished_device_reads_removed_then_is_removed_from_the_catalog() {
         last.removed_entities.is_empty(),
         "shared entities are never removed"
     );
-    let after = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        2,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let after = records(&read_all(&mut hwmon, ADAPTER, "fast", 2, deadline(&clock)));
     assert!(
         after
             .iter()
@@ -763,14 +645,7 @@ fn missing_hwmon_class_is_unavailable_and_empty() {
         [] as [dgxtop_core::observation::SourceDescriptor; 0]
     );
     assert_eq!(pages[0].availability, Some(Availability::Unavailable));
-    let batch = hwmon.read(&read_plan(
-        ADAPTER,
-        "fast",
-        1,
-        0,
-        deadline(&clock),
-        Vec::new(),
-    ));
+    let batch = hwmon.read(&read_plan(ADAPTER, "fast", 1, 0, deadline(&clock)));
     assert_eq!(
         batch.records,
         [] as [dgxtop_core::observation::Observation; 0]
@@ -795,19 +670,12 @@ fn unreadable_class_directory_keeps_the_previous_catalog() {
     );
     assert_eq!(failed.error_code.as_deref(), Some("HWMON_CLASS_IO_ERROR_5"));
     assert_eq!(failed.generation, generation);
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     assert_eq!(readings.len(), 3, "sources stay readable");
 }
 
 #[test]
-fn labels_are_sanitized() {
+fn control_characters_in_a_label_do_not_hide_the_package() {
     let sysfs = FakeSysfs::new("hwmon-labels");
     let directory = sysfs.hwmon(0, CORETEMP_DEVICE, "coretemp");
     sysfs.write(
@@ -820,7 +688,10 @@ fn labels_are_sanitized() {
     let (_, pages) = discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
     let catalog = sources(&pages);
     let descriptor = source(&catalog, &source_id(CORETEMP_KEY, "temp1"));
-    assert_eq!(descriptor.label.as_deref(), Some("Package id 0"));
+    assert_eq!(
+        descriptor.metric.as_ref().unwrap().metric_id.as_str(),
+        ids::CPU_TEMPERATURE_PACKAGE
+    );
 }
 
 #[test]
@@ -843,30 +714,6 @@ fn source_limit_truncates_and_reports_the_limit() {
         Some("SOURCE_LIMIT_EXCEEDED")
     );
     assert_eq!(hwmon.source_count(), 2);
-}
-
-#[test]
-fn plans_with_slots_read_only_those_sources() {
-    let sysfs = FakeSysfs::new("hwmon-slots");
-    coretemp(&sysfs, 0);
-    let clock = clock();
-    let mut hwmon = adapter(&sysfs, &clock, &AdapterOptions::default());
-    let (_, pages) = discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
-    let package = source(&sources(&pages), &source_id(CORETEMP_KEY, "temp1")).slot;
-    let batches = read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &[package, 999],
-    );
-    let readings = records(&batches);
-    assert_eq!(readings.len(), 1);
-    assert_eq!(
-        batches[0].error_code.as_deref(),
-        Some("UNKNOWN_SOURCE_SLOT")
-    );
 }
 
 /// A proven power device's energy counters and fans are not read (D-92);
@@ -910,14 +757,7 @@ fn garbage_values_fail_without_numbers() {
     let clock = clock();
     let mut hwmon = adapter(&sysfs, &clock, &AdapterOptions::default());
     discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
-    let readings = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     assert_eq!(readings[0].read_status, ReadStatus::Error);
     assert!(readings[0].value.is_none());
     assert_eq!(readings[0].reason_codes, vec!["PARSE_ERROR".to_owned()]);
@@ -930,62 +770,11 @@ fn invalid_requests_fail_without_records() {
     let clock = clock();
     let mut hwmon = adapter(&sysfs, &clock, &AdapterOptions::default());
     discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
-    let expired = hwmon.read(&read_plan(
-        ADAPTER,
-        "fast",
-        1,
-        0,
-        clock.now_boot_ns() - 1,
-        Vec::new(),
-    ));
+    let expired = hwmon.read(&read_plan(ADAPTER, "fast", 1, 0, clock.now_boot_ns() - 1));
     assert_eq!(expired.status, BatchStatus::Failed);
     assert_eq!(expired.error_code.as_deref(), Some("DEADLINE_EXPIRED"));
-    let unknown = hwmon.read(&read_plan(
-        ADAPTER,
-        "capacity",
-        1,
-        0,
-        deadline(&clock),
-        Vec::new(),
-    ));
+    let unknown = hwmon.read(&read_plan(ADAPTER, "capacity", 1, 0, deadline(&clock)));
     assert_eq!(unknown.error_code.as_deref(), Some("UNKNOWN_READ_GROUP"));
-    let wrong_adapter = hwmon.read(&read_plan(
-        "thermal",
-        "fast",
-        1,
-        0,
-        deadline(&clock),
-        Vec::new(),
-    ));
-    assert_eq!(
-        wrong_adapter.error_code.as_deref(),
-        Some("ADAPTER_ID_MISMATCH")
-    );
-    hwmon.shutdown();
-    let after = hwmon.read(&read_plan(
-        ADAPTER,
-        "fast",
-        2,
-        0,
-        deadline(&clock),
-        Vec::new(),
-    ));
-    assert_eq!(after.error_code.as_deref(), Some("ADAPTER_SHUT_DOWN"));
-}
-
-#[test]
-fn manifest_is_a_valid_live_host_process() {
-    let manifest = hwmon::manifest();
-    manifest.validate().unwrap();
-    assert_eq!(manifest.adapter_id.as_str(), "hwmon");
-    assert_eq!(manifest.sample_namespace, Namespace::Live);
-    assert_eq!(manifest.minimum_sample_ms, 1000);
-    assert_eq!(manifest.source_limit, 2048);
-    assert_eq!(manifest.runtime_library, None);
-    assert_eq!(
-        manifest.isolation,
-        dgxtop_core::observation::Isolation::PersistentProcess
-    );
 }
 
 #[test]
@@ -996,7 +785,6 @@ fn hotplug_churn_keeps_identity_and_generations_monotonic() {
     let clock = clock();
     let mut hwmon = adapter(&sysfs, &clock, &AdapterOptions::default());
     let (mut generation, _) = discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
-    let mut slot = None;
     let mut source_generation = 0;
     for round in 0..1000u32 {
         let present = round % 2 == 0;
@@ -1017,7 +805,6 @@ fn hotplug_churn_keeps_identity_and_generations_monotonic() {
             let catalog = sources(&pages);
             assert_eq!(catalog.len(), 1, "only the re-plugged device is upserted");
             let descriptor = source(&catalog, &plugged_id);
-            assert_eq!(*slot.get_or_insert(descriptor.slot), descriptor.slot);
             assert!(descriptor.generation > source_generation, "new incarnation");
             source_generation = descriptor.generation;
         } else {

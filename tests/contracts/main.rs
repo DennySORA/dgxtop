@@ -15,9 +15,6 @@ use dgxtop_core::canonical::{CanonicalSample, CanonicalValue};
 use dgxtop_core::config::Config;
 use dgxtop_core::identity::SourceId;
 use dgxtop_core::metric::{CanonicalUnit, Scalar};
-use dgxtop_core::observation::{
-    AdapterManifest, IpcRequest, IpcRequestKind, Observation, ObservationBatch,
-};
 use dgxtop_core::quality::{Freshness, Quality, SampleKind, SelectionState};
 use serde_json::{Value, json};
 
@@ -82,24 +79,6 @@ macro_rules! example_round_trip {
 }
 
 example_round_trip!(
-    example_observation_cpu_package,
-    "observation.cpu-package.json",
-    "observation.schema.json",
-    Observation
-);
-example_round_trip!(
-    example_observation_conflicting,
-    "observation.conflicting-source.json",
-    "observation.schema.json",
-    Observation
-);
-example_round_trip!(
-    example_observation_batch,
-    "observation-batch.partial.json",
-    "observation-batch.schema.json",
-    ObservationBatch
-);
-example_round_trip!(
     example_canonical_conflict,
     "canonical.conflict.json",
     "canonical.schema.json",
@@ -127,18 +106,6 @@ fn example_config_reference() {
     dgxtop_core::config::remove_retired_keys(&mut expected);
     assert_eq!(reencoded, expected);
 }
-example_round_trip!(
-    example_ipc_request,
-    "ipc-request.read.json",
-    "ipc-request.schema.json",
-    IpcRequest
-);
-example_round_trip!(
-    example_adapter_manifest,
-    "adapter-manifest.nvml.json",
-    "adapter-manifest.schema.json",
-    AdapterManifest
-);
 
 #[test]
 fn display_module_example_matches_schema() {
@@ -244,36 +211,6 @@ fn canonical_samples_follow_schema_conditionals() {
 }
 
 #[test]
-fn ipc_requests_for_every_kind_are_schema_valid() {
-    let mut request: IpcRequest =
-        serde_json::from_value(load_json("examples/ipc-request.read.json")).unwrap();
-    assert_valid("ipc-request.schema.json", &to_value(&request));
-    for kind in [IpcRequestKind::Discover, IpcRequestKind::Shutdown] {
-        request.kind = kind;
-        request.source_slots.clear();
-        request.validate().unwrap();
-        assert_valid("ipc-request.schema.json", &to_value(&request));
-    }
-}
-
-#[test]
-fn u64_values_are_decimal_strings_up_to_max() {
-    let mut observation: Observation =
-        serde_json::from_value(load_json("examples/observation.cpu-package.json")).unwrap();
-    observation.value = Some(Scalar::from_u64(u64::MAX));
-    observation.cycle_id = u64::MAX;
-    let encoded = to_value(&observation);
-    assert_eq!(encoded["value"]["value"], "18446744073709551615");
-    assert_valid("observation.schema.json", &encoded);
-    let back: Observation = serde_json::from_value(encoded).unwrap();
-    assert_eq!(back.value.unwrap().as_u64(), Some(u64::MAX));
-
-    let mut overflow = load_json("examples/observation.cpu-package.json");
-    overflow["cycle_id"] = json!("18446744073709551616");
-    assert!(serde_json::from_value::<Observation>(overflow).is_err());
-}
-
-#[test]
 fn unknown_fields_are_rejected_by_rust_and_schema() {
     let mut config = load_json("examples/config.reference.json");
     config["runtime"]["turbo"] = json!(true);
@@ -282,32 +219,11 @@ fn unknown_fields_are_rejected_by_rust_and_schema() {
 }
 
 #[test]
-fn failed_reads_carry_null_values_in_both_layers() {
-    let batch = load_json("examples/observation-batch.partial.json");
-    let parsed: ObservationBatch = serde_json::from_value(batch).unwrap();
-    let failed = &parsed.records[1];
-    assert!(failed.value.is_none());
-    let mut zero_filled = to_value(failed);
-    zero_filled["value"] = json!({"type": "f64", "value": 0.0});
-    assert_invalid("observation.schema.json", &zero_filled);
-    assert!(
-        serde_json::from_value::<Observation>(zero_filled)
-            .unwrap()
-            .validate()
-            .is_err()
-    );
-}
-
-#[test]
 fn every_schema_compiles() {
     for name in [
-        "adapter-manifest.schema.json",
         "canonical.schema.json",
         "config.schema.json",
         "display-module.schema.json",
-        "ipc-request.schema.json",
-        "observation-batch.schema.json",
-        "observation.schema.json",
     ] {
         let _ = validator(name);
     }

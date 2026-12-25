@@ -18,23 +18,21 @@ use dgxtop_core::commands::{About, Command, CommandResult, Setting, ViewKind};
 use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::naming::groups;
 use dgxtop_core::observation::{
-    BatchStatus, IPC_PROTOCOL_VERSION, Observation, ObservationBatch, PAGE_CONTINUES, ReadPlan,
-    split_page,
+    BatchStatus, Observation, ObservationBatch, PAGE_CONTINUES, ReadPlan, split_page,
 };
 use dgxtop_core::overview_history::OverviewBucket;
 use dgxtop_core::ports::{
-    AdapterJob, ConfigJob, ControlCompletion, DispatchError, IngestionCompletion, IngressBatch,
-    PersistError, PersistReceipt, SessionPort, StateJob,
+    AdapterJob, ConfigJob, ControlCompletion, DispatchError, IngestionCompletion, PersistError,
+    PersistReceipt, SessionPort, StateJob,
 };
-use dgxtop_core::testing::{boot_id, metric_key};
+use dgxtop_core::testing::{adapter_id, boot_id, metric_key};
 use dgxtop_core::view::{BannerLevel, DiskHistory, SessionState};
 use uuid::Uuid;
 
 use crate::error::ManagerError;
 use crate::manager::Manager;
 use crate::test_support::{
-    Harness, HarnessOptions, committed_snapshot, harness_ports, harness_setup, manifest,
-    sample_entry,
+    Harness, HarnessOptions, committed_snapshot, harness_ports, harness_setup, sample_entry,
 };
 
 const MS: u64 = 1_000_000;
@@ -46,12 +44,7 @@ fn batch_reply(
     now: u64,
 ) -> IngestionCompletion {
     let batch = ObservationBatch {
-        protocol_version: IPC_PROTOCOL_VERSION,
         adapter_id: plan.adapter_id.clone(),
-        host_generation: plan.host_generation,
-        catalog_revision: plan.catalog_revision,
-        config_revision: plan.config_revision,
-        request_id: plan.request_id,
         cycle_id: plan.cycle_id,
         read_group: plan.read_group.clone(),
         started_boot_ns: now.saturating_sub(MS),
@@ -68,7 +61,7 @@ fn batch_reply(
         adapter_id: plan.adapter_id.clone(),
         request_id: plan.request_id,
         host_generation: plan.host_generation,
-        result: Ok(Arc::new(IngressBatch::new(batch, None))),
+        result: Ok(Arc::new(batch)),
     }
 }
 
@@ -360,7 +353,6 @@ fn at05_pages_accumulate_into_one_job_and_state_advances_only_after_the_ack() {
     let AdapterJob::Read(second) = &jobs[0] else {
         panic!("page request expected: {jobs:?}");
     };
-    assert_eq!(second.page, 1);
     assert_eq!(second.cycle_id, first.cycle_id);
     assert_eq!(second.read_group.as_str(), "cpu:1");
     assert!(
@@ -758,7 +750,7 @@ fn the_history_view_draws_its_charts_in_its_first_frame() {
 #[test]
 fn invalid_setups_are_rejected() {
     let duplicate = HarnessOptions {
-        adapters: vec![manifest("procfs", 100), manifest("procfs", 100)],
+        adapters: vec![adapter_id("procfs"), adapter_id("procfs")],
         ..HarnessOptions::default()
     };
     let (ports, _) = harness_ports(&duplicate);

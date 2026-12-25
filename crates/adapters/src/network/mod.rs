@@ -13,11 +13,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{HostId, ProfileId};
+use dgxtop_core::identity::HostId;
 use dgxtop_core::naming::{adapters, groups};
 use dgxtop_core::observation::{
-    AdapterManifest, Capability, CatalogDelta, DiscoverRequest, Observation, ObservationBatch,
-    ReadPlan, SourceDescriptor,
+    Capability, CatalogDelta, DiscoverRequest, Observation, ObservationBatch, ReadPlan,
 };
 use dgxtop_core::ports::TelemetryPort;
 use dgxtop_core::quality::{Availability, Support};
@@ -30,41 +29,16 @@ use crate::common::{RecordFactory, SystemFiles};
 #[cfg(any(test, feature = "testing"))]
 use crate::procfs::CatalogStats;
 use crate::procfs::availability_of;
-use crate::procfs::catalog::{
-    CatalogBook, CatalogConfig, KeyContext, LiveSource, Selected, SnapshotBuilder,
-};
+use crate::procfs::catalog::{CatalogBook, CatalogConfig, KeyContext, LiveSource, SnapshotBuilder};
 use crate::procfs::mechanics::{
-    GroupPagers, PlanTarget, ReadSnapshot, ReprobeGate, invariant, io_failure, namespace_link,
-    plan_target, rejected_discovery, rejected_plan,
+    GroupPagers, PlanTarget, ReadSnapshot, ReprobeGate, io_failure, namespace_link, plan_target,
+    rejected_discovery, rejected_plan,
 };
-use crate::procfs::records::removed_record;
-use crate::registry::{AdapterOptions, compile_time_adapter_id, kernel_file_manifest};
+use crate::registry::{AdapterOptions, compile_time_adapter_id};
 
 pub use self::interfaces::LOOPBACK_ATTRIBUTE;
 
-/// Profile of the kernel-defined sysfs network statistics.
-pub const PROFILE_ID: &str = "linux-sysfs-net";
-pub const PROFILE_REVISION: u32 = 1;
-const IMPLEMENTATION: &str = "NetworkAdapter";
-const MINIMUM_SAMPLE_MS: u32 = 100;
 const NET_NAMESPACE_PATH: &str = "/proc/self/ns/net";
-
-/// Static manifest with default options.
-#[must_use]
-pub fn manifest() -> AdapterManifest {
-    manifest_with(&AdapterOptions::default())
-}
-
-/// Manifest for `options` (source limit = `min(max_sources`, 2048)).
-#[must_use]
-pub fn manifest_with(options: &AdapterOptions) -> AdapterManifest {
-    kernel_file_manifest(
-        adapters::NETWORK,
-        IMPLEMENTATION,
-        MINIMUM_SAMPLE_MS,
-        options,
-    )
-}
 
 /// Read-only network interface telemetry adapter.
 pub struct NetworkAdapter {
@@ -72,12 +46,10 @@ pub struct NetworkAdapter {
     host_id: HostId,
     files: Arc<dyn SystemFiles>,
     options: AdapterOptions,
-    manifest: AdapterManifest,
     book: CatalogBook<NetLocator>,
     net_namespace: Option<String>,
     read_gate: ReprobeGate,
     pagers: GroupPagers,
-    shut_down: bool,
 }
 
 impl std::fmt::Debug for NetworkAdapter {
@@ -97,8 +69,6 @@ impl NetworkAdapter {
     ) -> Self {
         let config = CatalogConfig {
             adapter_id: compile_time_adapter_id(adapters::NETWORK),
-            profile_id: invariant(ProfileId::new(PROFILE_ID), PROFILE_ID),
-            profile_revision: PROFILE_REVISION,
             source_limit: usize::try_from(options.source_limit()).unwrap_or(usize::MAX),
             page_size: options.effective_page_size(),
         };
@@ -106,12 +76,10 @@ impl NetworkAdapter {
             clock,
             host_id,
             files,
-            manifest: manifest_with(&options),
             book: CatalogBook::new(config),
             net_namespace: None,
             read_gate: ReprobeGate::new(options.unsupported_probe_ms),
             pagers: GroupPagers::default(),
-            shut_down: false,
             options,
         }
     }
@@ -123,7 +91,7 @@ impl NetworkAdapter {
         self.book.stats()
     }
 
-    fn discover_snapshot(&mut self, request: &DiscoverRequest, now_boot_ns: u64) -> CatalogDelta {
+    fn discover_snapshot(&mut self, request: &DiscoverRequest) -> CatalogDelta {
         let keys = KeyContext {
             host_id: self.host_id.clone(),
             boot_id: self.clock.boot_id(),
@@ -137,7 +105,7 @@ impl NetworkAdapter {
             net_namespace,
             ..
         } = self;
-        let mut builder = book.begin_snapshot(now_boot_ns);
+        let mut builder = book.begin_snapshot();
         let availability = if let Some(namespace) = net_namespace.as_deref() {
             let discovery = InterfaceDiscovery {
                 keys: &keys,
@@ -173,17 +141,13 @@ impl NetworkAdapter {
             ..
         } = self;
         pagers.serve(plan, target, page_size, now_boot_ns, || {
-            let selection = book.select(groups::FAST, &plan.source_slots);
+            let sources = book.sources_of(groups::FAST);
             let context = InterfaceRead {
                 plan,
                 files: &**files,
                 clock: &**clock,
             };
-            let mut snapshot = read_selection(&context, &selection.sources, read_gate);
-            if selection.unknown_slots > 0 {
-                snapshot.final_error = Some("UNKNOWN_SOURCE_SLOT".to_owned());
-            }
-            snapshot
+            read_sources(&context, &sources, read_gate)
         })
     }
 }
@@ -220,57 +184,36 @@ fn statistics_capability(availability: Availability) -> Capability {
         entity_id: None,
         support,
         reason: None,
-        min_interval_ms: None,
     }
 }
 
-/// Selected live counters grouped per interface (first-seen order) and the
-/// sources the parent still holds although their interface is gone.
-struct GroupedSelection<'a> {
-    interfaces: Vec<Vec<&'a LiveSource<NetLocator>>>,
-    removed: Vec<&'a SourceDescriptor>,
-}
-
-fn group_by_interface<'a>(selection: &[Selected<'a, NetLocator>]) -> GroupedSelection<'a> {
+/// The counters of each interface, in the order the interfaces come up.
+fn group_by_interface<'a>(
+    sources: &[&'a LiveSource<NetLocator>],
+) -> Vec<Vec<&'a LiveSource<NetLocator>>> {
     let mut index: BTreeMap<(&'a str, u32), usize> = BTreeMap::new();
-    let mut grouped = GroupedSelection {
-        interfaces: Vec::new(),
-        removed: Vec::new(),
-    };
-    for selected in selection {
-        match selected {
-            Selected::Live(source) => {
-                let key = (source.locator.ifname.as_str(), source.locator.ifindex);
-                let position = *index.entry(key).or_insert_with(|| {
-                    grouped.interfaces.push(Vec::new());
-                    grouped.interfaces.len() - 1
-                });
-                grouped.interfaces[position].push(*source);
-            }
-            Selected::Removed(descriptor) => grouped.removed.push(*descriptor),
-        }
+    let mut interfaces: Vec<Vec<&'a LiveSource<NetLocator>>> = Vec::new();
+    for source in sources {
+        let key = (source.locator.ifname.as_str(), source.locator.ifindex);
+        let position = *index.entry(key).or_insert_with(|| {
+            interfaces.push(Vec::new());
+            interfaces.len() - 1
+        });
+        interfaces[position].push(*source);
     }
-    grouped
+    interfaces
 }
 
-fn read_selection(
+fn read_sources(
     context: &InterfaceRead<'_>,
-    selection: &[Selected<'_, NetLocator>],
+    sources: &[&LiveSource<NetLocator>],
     gate: &mut ReprobeGate,
 ) -> ReadSnapshot {
     let started_boot_ns = context.clock.now_boot_ns();
-    let grouped = group_by_interface(selection);
-    let mut records: Vec<Observation> = Vec::with_capacity(selection.len());
-    for interface in &grouped.interfaces {
+    let mut records: Vec<Observation> = Vec::with_capacity(sources.len());
+    for interface in &group_by_interface(sources) {
         records.extend(read_interface(context, interface, gate));
     }
-    let now = context.clock.now_boot_ns();
-    records.extend(
-        grouped
-            .removed
-            .iter()
-            .filter_map(|descriptor| removed_record(context.plan, descriptor, now)),
-    );
     ReadSnapshot {
         records,
         started_boot_ns,
@@ -280,27 +223,20 @@ fn read_selection(
 }
 
 impl TelemetryPort for NetworkAdapter {
-    fn manifest(&self) -> &AdapterManifest {
-        &self.manifest
-    }
-
     fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
         let now_boot_ns = self.clock.now_boot_ns();
-        let adapter_id = &self.manifest.adapter_id;
-        if let Some(code) = rejected_discovery(request, adapter_id, self.shut_down, now_boot_ns) {
-            return self.book.unavailable_page(request, code);
+        if let Some(code) = rejected_discovery(request, now_boot_ns) {
+            return self.book.unavailable_page(code);
         }
         if request.page > 0 {
             return self.book.serve_page(request);
         }
-        self.discover_snapshot(request, now_boot_ns)
+        self.discover_snapshot(request)
     }
 
     fn read(&mut self, plan: &ReadPlan) -> ObservationBatch {
         let now_boot_ns = self.clock.now_boot_ns();
-        if let Some(rejected) =
-            rejected_plan(plan, &self.manifest.adapter_id, self.shut_down, now_boot_ns)
-        {
+        if let Some(rejected) = rejected_plan(plan, now_boot_ns) {
             return rejected;
         }
         let target = plan_target(plan);
@@ -308,11 +244,5 @@ impl TelemetryPort for NetworkAdapter {
             return RecordFactory::failed_batch(plan, now_boot_ns, "UNKNOWN_READ_GROUP");
         }
         self.read_fast(plan, &target, now_boot_ns)
-    }
-
-    fn shutdown(&mut self) {
-        self.shut_down = true;
-        self.pagers.clear();
-        self.book.clear_pending();
     }
 }

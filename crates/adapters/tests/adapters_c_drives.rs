@@ -98,14 +98,7 @@ fn disk_records(
     hwmon: &mut HwmonAdapter,
     clock: &Arc<dgxtop_core::testing::FakeClock>,
 ) -> Vec<dgxtop_core::observation::Observation> {
-    records(&read_all(
-        hwmon,
-        ADAPTER,
-        "disk",
-        1,
-        deadline(clock),
-        &Vec::new(),
-    ))
+    records(&read_all(hwmon, ADAPTER, "disk", 1, deadline(clock)))
 }
 
 /// One `NVMe` drive (the GB10's layout): `Composite` is the temperature of
@@ -137,8 +130,6 @@ fn an_nvme_composite_is_the_temperature_of_its_namespace() {
     assert_eq!(source.read_group.as_str(), "disk");
     assert_eq!(source.channel, "temp1_input");
     assert_eq!(source.native_unit.as_str(), "mdegC");
-    assert_eq!(source.label.as_deref(), Some("Composite"));
-    assert_eq!(source.profile_id.as_str(), "hwmon-drive");
     assert_eq!(source.origin.relation, OriginRelation::Confirmed);
     assert_eq!(
         source.origin.origin_id.as_ref().unwrap().as_str(),
@@ -150,14 +141,7 @@ fn an_nvme_composite_is_the_temperature_of_its_namespace() {
     assert_eq!(readings[0].read_status, ReadStatus::Ok);
     assert_eq!(value_of(&readings[0]), 41_850.0);
     assert_eq!(readings[0].quality, Quality::Verified);
-    let fast = records(&read_all(
-        &mut hwmon,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let fast = records(&read_all(&mut hwmon, ADAPTER, "fast", 1, deadline(&clock)));
     assert!(
         fast.is_empty(),
         "drive temperatures are read in the disk group only"
@@ -254,7 +238,7 @@ fn a_drivetemp_sensor_is_the_temperature_of_its_scsi_disk() {
     let keys = drive_keys(&catalog);
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].1, "blockdev:8:0");
-    assert_eq!(catalog[0].driver, "drivetemp");
+    assert!(catalog[0].source_id.as_str().contains("drivetemp@"));
     let readings = disk_records(&mut hwmon_adapter, &clock);
     assert_eq!(value_of(&readings[0]), 33_000.0);
 }
@@ -388,14 +372,7 @@ fn an_unknown_read_group_fails() {
     let sysfs = FakeSysfs::new("drives-groups");
     let (mut hwmon, clock) = adapter_over(sysfs.files());
     discover(&mut hwmon, ADAPTER, 0, deadline(&clock));
-    let batch = hwmon.read(&read_plan(
-        ADAPTER,
-        "capacity",
-        1,
-        0,
-        deadline(&clock),
-        Vec::new(),
-    ));
+    let batch = hwmon.read(&read_plan(ADAPTER, "capacity", 1, 0, deadline(&clock)));
     assert_eq!(batch.status, BatchStatus::Failed);
     assert_eq!(batch.error_code.as_deref(), Some("UNKNOWN_READ_GROUP"));
 }

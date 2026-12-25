@@ -104,8 +104,6 @@ pub fn available_page(
     let end = start.saturating_add(MAX_CATALOG_PAGE).min(total);
     let complete = end >= total;
     let mut delta = CatalogDelta {
-        request_id: Some(request.request_id),
-        adapter_id: Some(request.adapter_id.clone()),
         generation,
         availability: Some(Availability::Available),
         complete,
@@ -151,15 +149,12 @@ fn entity_upserts(view: &CatalogView<'_>) -> Result<Vec<EntityRecord>, IdentityE
 /// Complete catalog page while NVML is unavailable: every capability is
 /// unsupported with the reason, and previously known devices are removed.
 pub fn unavailable_page(
-    request: &DiscoverRequest,
     generation: u32,
     availability: Availability,
     reason: &str,
     tombstones: &Tombstones,
 ) -> CatalogDelta {
     CatalogDelta {
-        request_id: Some(request.request_id),
-        adapter_id: Some(request.adapter_id.clone()),
         generation,
         availability: Some(availability),
         removed_sources: tombstones.sources(),
@@ -172,15 +167,8 @@ pub fn unavailable_page(
 }
 
 /// Incomplete page for a failed discovery step: nothing is removed.
-pub fn failed_page(
-    request: &DiscoverRequest,
-    generation: u32,
-    availability: Availability,
-    reason: &str,
-) -> CatalogDelta {
+pub fn failed_page(generation: u32, availability: Availability, reason: &str) -> CatalogDelta {
     CatalogDelta {
-        request_id: Some(request.request_id),
-        adapter_id: Some(request.adapter_id.clone()),
         generation,
         availability: Some(availability),
         complete: false,

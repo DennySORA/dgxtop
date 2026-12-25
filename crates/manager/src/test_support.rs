@@ -13,16 +13,14 @@ use dgxtop_core::commands::{Command, CommandResult};
 use dgxtop_core::config::{Config, Theme, ValueOrigin};
 use dgxtop_core::identity::PidNamespace;
 use dgxtop_core::identity::{AdapterId, CollectorId};
-use dgxtop_core::identity::{MetricKey, OriginIdentity, ProfileId};
+use dgxtop_core::identity::{MetricKey, OriginIdentity};
 use dgxtop_core::metric::{CanonicalUnit, NativeUnit};
-use dgxtop_core::naming::is_replay_adapter;
-use dgxtop_core::observation::CatalogDelta;
-use dgxtop_core::observation::{AdapterManifest, AdapterOperation, Isolation, SourceDescriptor};
+use dgxtop_core::observation::{CatalogDelta, ObservationBatch, SourceDescriptor};
 use dgxtop_core::ports::{
     AdapterJob, ConfigJob, ControlCompletion, IngestionCompletion, ProcessHistoryInput,
     ProcessHistoryReader, SessionPort, StateJob,
 };
-use dgxtop_core::ports::{Collector, IngressBatch, SnapshotReader};
+use dgxtop_core::ports::{Collector, SnapshotReader};
 use dgxtop_core::quality::Availability;
 use dgxtop_core::quality::{Namespace, RawKind, SampleKind};
 pub(crate) use dgxtop_core::testing::entity_id;
@@ -39,40 +37,10 @@ use dgxtop_core::view::{
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// A valid manifest for `adapter` with the given minimum sample period.
-pub(crate) fn manifest(adapter: &str, minimum_ms: u32) -> AdapterManifest {
-    let replay = is_replay_adapter(adapter);
-    AdapterManifest {
-        api_version: 1,
-        adapter_id: adapter_id(adapter),
-        implementation: format!("{adapter}-fake"),
-        isolation: if replay {
-            Isolation::InProcessReplay
-        } else {
-            Isolation::PersistentProcess
-        },
-        operations: vec![
-            AdapterOperation::Discover,
-            AdapterOperation::Read,
-            AdapterOperation::Shutdown,
-        ],
-        max_inflight: 1,
-        runtime_library: None,
-        minimum_sample_ms: minimum_ms,
-        source_limit: 2048,
-        sample_namespace: if replay {
-            Namespace::Replay
-        } else {
-            Namespace::Live
-        },
-    }
-}
-
 /// A source descriptor of `adapter` in read group `group`.
 pub(crate) fn source_descriptor(
     adapter: &str,
     source: &str,
-    slot: u32,
     group: &str,
     metric: Option<MetricKey>,
 ) -> SourceDescriptor {
@@ -82,25 +50,17 @@ pub(crate) fn source_descriptor(
     SourceDescriptor {
         source_id: source_id(source),
         adapter_id: adapter_id(adapter),
-        slot,
         generation: 1,
         entity_id,
-        device_id: "device".into(),
         channel: "channel".into(),
         metric,
         origin: OriginIdentity::unknown(),
-        driver: "fake".into(),
-        api_version: None,
-        device_path: "test:///device".into(),
         native_unit: NativeUnit::new("degC").unwrap(),
         raw_kind: RawKind::Gauge,
         sample_kind: SampleKind::Measured,
         read_group: read_group(group),
         update_interval_ms: None,
-        profile_id: ProfileId::new("test-profile").unwrap(),
-        profile_revision: 1,
         profile_rank: 0,
-        label: None,
         counter_modulus: None,
     }
 }
@@ -203,7 +163,7 @@ pub(crate) fn ingress_page(
     cycle_id: u64,
     records: usize,
     finished_ns: u64,
-) -> Arc<IngressBatch> {
+) -> Arc<ObservationBatch> {
     let key = metric_key("host", "cpu.load.1m", "host");
     let source = format!("{adapter}:test:load");
     let observations = (0..records)
@@ -214,10 +174,7 @@ pub(crate) fn ingress_page(
                 .build()
         })
         .collect();
-    Arc::new(IngressBatch::new(
-        batch_of(adapter, group, cycle_id, observations),
-        None,
-    ))
+    Arc::new(batch_of(adapter, group, cycle_id, observations))
 }
 
 /// A committed sample of `key` (no value means "unavailable") and a
@@ -284,7 +241,7 @@ pub(crate) struct HarnessOptions {
     pub(crate) saved: Config,
     pub(crate) effective: Config,
     pub(crate) origins: BTreeMap<String, ValueOrigin>,
-    pub(crate) adapters: Vec<AdapterManifest>,
+    pub(crate) adapters: Vec<AdapterId>,
     pub(crate) collectors: Vec<Arc<dyn Collector>>,
     /// Wires a fake process actor (D-79); off, the Manager has none.
     pub(crate) process_history: bool,
@@ -297,7 +254,7 @@ impl Default for HarnessOptions {
             saved: config.clone(),
             effective: config,
             origins: BTreeMap::new(),
-            adapters: vec![manifest("procfs", 100)],
+            adapters: vec![adapter_id("procfs")],
             collectors: vec![
                 Arc::new(FakeCollector::new("cpu", &[("procfs", "cpu")])),
                 Arc::new(FakeCollector::new("memory", &[("procfs", "memory")])),
@@ -482,8 +439,6 @@ impl Harness {
             match job {
                 AdapterJob::Discover(request) => {
                     let delta = CatalogDelta {
-                        request_id: Some(request.request_id),
-                        adapter_id: Some(request.adapter_id.clone()),
                         generation: 1,
                         availability: Some(Availability::Available),
                         sources: sources

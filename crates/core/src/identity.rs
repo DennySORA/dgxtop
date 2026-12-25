@@ -265,13 +265,6 @@ bounded_identity!(
     128
 );
 bounded_identity!(
-    /// Versioned source profile identity.
-    ProfileId,
-    "profile_id",
-    1,
-    256
-);
-bounded_identity!(
     /// Collector identity (`cpu`, `gpu`, `memory`, `disk`, `network`, `process`).
     CollectorId,
     "collector_id",

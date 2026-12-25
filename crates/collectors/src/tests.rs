@@ -147,13 +147,11 @@ fn unknown_and_unhandled_metrics_and_failed_batches_are_reported() {
         )
         .build();
     let mut failed = plan.clone();
-    let mut batch = (*failed.inputs[0]).batch().clone();
+    let mut batch = (*failed.inputs[0]).clone();
     batch.records.clear();
     batch.status = BatchStatus::Failed;
     batch.error_code = Some("HOST_TIMEOUT".to_owned());
-    failed.inputs = vec![std::sync::Arc::new(dgxtop_core::ports::IngressBatch::new(
-        batch, None,
-    ))];
+    failed.inputs = vec![std::sync::Arc::new(batch)];
     let reported = collect(memory.as_ref(), &plan);
     let codes: Vec<&str> = reported
         .failures

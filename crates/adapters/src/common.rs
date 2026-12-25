@@ -1,8 +1,8 @@
 //! Shared adapter mechanics.
 //!
 //! Root-relative filesystem access (injectable for fake trees and call
-//! counting), stable slot interning, consistent paging,
-//! unsupported-capability probe throttling and observation construction.
+//! counting), consistent paging, unsupported-capability probe throttling and
+//! observation construction.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dgxtop_core::clock::{TimeProvider, ms_to_ns};
-use dgxtop_core::identity::{AdapterId, ReadGroup, SourceId};
+use dgxtop_core::identity::{AdapterId, ReadGroup};
 use dgxtop_core::metric::Scalar;
 use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::observation::{
-    BatchStatus, IPC_PROTOCOL_VERSION, MAX_RECORDS_PER_BATCH, OBSERVATION_SCHEMA_VERSION,
-    Observation, ObservationBatch, PAGE_CONTINUES, Provenance, ReadPlan, SourceDescriptor,
+    BatchStatus, MAX_RECORDS_PER_BATCH, Observation, ObservationBatch, PAGE_CONTINUES, Provenance,
+    ReadPlan, SourceDescriptor,
 };
 use dgxtop_core::quality::{Quality, ReadStatus};
 
@@ -321,47 +321,6 @@ pub fn exact_i64_to_f64(value: i64) -> Option<f64> {
     }
 }
 
-/// Stable slot interning: a source keeps its slot for the lifetime of the
-/// catalog; slots of removed sources are never handed to another source.
-#[derive(Debug, Default, Clone)]
-pub struct SlotInterner {
-    slots: BTreeMap<SourceId, u32>,
-    next: u32,
-}
-
-impl SlotInterner {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Slot for `source`, allocating a fresh one on first sight.
-    pub fn slot_for(&mut self, source: &SourceId) -> Option<u32> {
-        if let Some(slot) = self.slots.get(source) {
-            return Some(*slot);
-        }
-        let slot = self.next;
-        self.next = self.next.checked_add(1)?;
-        self.slots.insert(source.clone(), slot);
-        Some(slot)
-    }
-
-    #[must_use]
-    pub fn existing(&self, source: &SourceId) -> Option<u32> {
-        self.slots.get(source).copied()
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-}
-
 /// Consistent paging of one read group: page 0 takes a fresh snapshot, later
 /// pages serve slices of that same snapshot for the same cycle.
 #[derive(Debug, Default)]
@@ -502,12 +461,8 @@ impl RecordFactory {
             source_id: descriptor.source_id.clone(),
             origin_id: descriptor.origin.origin_id.clone(),
             origin_relation: descriptor.origin.relation,
-            driver: non_empty(&descriptor.driver, "unknown").into(),
-            device_path: non_empty(&descriptor.device_path, "unknown").into(),
             channel: non_empty(&descriptor.channel, "value").into(),
             generation: descriptor.generation,
-            profile_id: descriptor.profile_id.clone(),
-            profile_revision: descriptor.profile_revision,
         }
     }
 
@@ -529,9 +484,7 @@ impl RecordFactory {
         reasons: Vec<String>,
     ) -> Observation {
         Observation {
-            schema_version: OBSERVATION_SCHEMA_VERSION,
             cycle_id: plan.cycle_id,
-            config_revision: plan.config_revision,
             key,
             provenance: Self::provenance(descriptor),
             sample_kind: descriptor.sample_kind,
@@ -539,7 +492,6 @@ impl RecordFactory {
             quality,
             native_unit: descriptor.native_unit.clone(),
             value: Some(value),
-            read_started_boot_ns: started_boot_ns,
             read_finished_boot_ns: finished_boot_ns.max(started_boot_ns),
             device_sample_boot_ns: None,
             source_update_interval_ms: descriptor.update_interval_ms,
@@ -564,9 +516,7 @@ impl RecordFactory {
             status
         };
         Observation {
-            schema_version: OBSERVATION_SCHEMA_VERSION,
             cycle_id: plan.cycle_id,
-            config_revision: plan.config_revision,
             key,
             provenance: Self::provenance(descriptor),
             sample_kind: descriptor.sample_kind,
@@ -574,7 +524,6 @@ impl RecordFactory {
             quality: Quality::Unknown,
             native_unit: descriptor.native_unit.clone(),
             value: None,
-            read_started_boot_ns: started_boot_ns,
             read_finished_boot_ns: finished_boot_ns.max(started_boot_ns),
             device_sample_boot_ns: None,
             source_update_interval_ms: descriptor.update_interval_ms,
@@ -604,12 +553,7 @@ impl RecordFactory {
             error_code
         };
         ObservationBatch {
-            protocol_version: IPC_PROTOCOL_VERSION,
             adapter_id: plan.adapter_id.clone(),
-            host_generation: plan.host_generation,
-            catalog_revision: plan.catalog_revision,
-            config_revision: plan.config_revision,
-            request_id: plan.request_id,
             cycle_id: plan.cycle_id,
             read_group: plan.read_group.clone(),
             started_boot_ns,
@@ -624,12 +568,7 @@ impl RecordFactory {
     #[must_use]
     pub fn failed_batch(plan: &ReadPlan, now_boot_ns: u64, error_code: &str) -> ObservationBatch {
         ObservationBatch {
-            protocol_version: IPC_PROTOCOL_VERSION,
             adapter_id: plan.adapter_id.clone(),
-            host_generation: plan.host_generation,
-            catalog_revision: plan.catalog_revision,
-            config_revision: plan.config_revision,
-            request_id: plan.request_id,
             cycle_id: plan.cycle_id,
             read_group: plan.read_group.clone(),
             started_boot_ns: now_boot_ns,
@@ -675,17 +614,6 @@ pub fn adapter(name: &str) -> Option<AdapterId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dgxtop_core::testing::source_id;
-
-    #[test]
-    fn interner_never_reuses_slots() {
-        let mut interner = SlotInterner::new();
-        let first = interner.slot_for(&source_id("a")).unwrap();
-        let second = interner.slot_for(&source_id("b")).unwrap();
-        assert_ne!(first, second);
-        assert_eq!(interner.slot_for(&source_id("a")), Some(first));
-        assert_eq!(interner.existing(&source_id("c")), None);
-    }
 
     #[test]
     fn probe_throttle_limits_reprobes() {

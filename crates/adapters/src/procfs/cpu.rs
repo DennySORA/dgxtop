@@ -20,12 +20,11 @@ use dgxtop_core::pressure::PressureResource;
 use dgxtop_core::quality::{Quality, RawKind, ReadStatus, Support};
 
 use super::catalog::{
-    EntityParts, Incarnation, KeyContext, LiveSource, Selected, SnapshotBuilder, SourceDraft,
-    SourceSpec, source_draft,
+    EntityParts, KeyContext, LiveSource, SnapshotBuilder, SourceDraft, SourceSpec, source_draft,
 };
 use super::host::host_entity_id;
 use super::locator::{
-    CurrentFrequency, DRIVER, FAMILY_CPU, LoadField, ProcfsLocator, RANK_CORE, RANK_CORE_FREQUENCY,
+    CurrentFrequency, FAMILY_CPU, LoadField, ProcfsLocator, RANK_CORE, RANK_CORE_FREQUENCY,
     RANK_HOST_WIDE,
 };
 use super::mechanics::{ReadSnapshot, ReprobeGate, TimedRead, invariant, io_failure, timed};
@@ -33,7 +32,7 @@ use super::parse::{CpuLabel, CpuTimes, STAT_COLUMNS, StatColumn, parse_cpu_times
 use super::pressure::PressureRead;
 use super::records::{
     ReadWindow, deferred_record, f64_field_record, failed_record, io_failed_record, ok_record,
-    removed_record, u64_field_record, u64_text_record,
+    u64_field_record, u64_text_record,
 };
 use crate::common::{SystemFiles, parse_u64};
 
@@ -247,7 +246,7 @@ fn aggregate_entity_id() -> EntityId {
 
 fn add_aggregate(builder: &mut SnapshotBuilder<'_, ProcfsLocator>, keys: &KeyContext) {
     let entity_id = aggregate_entity_id();
-    let Some(incarnation) = builder.incarnation(&entity_id, entity::CPU_AGGREGATE) else {
+    let Some(generation) = builder.generation_of(&entity_id, entity::CPU_AGGREGATE) else {
         return;
     };
     let scope = invariant(Scope::new(entity::SCOPE_HOST), entity::SCOPE_HOST);
@@ -259,7 +258,7 @@ fn add_aggregate(builder: &mut SnapshotBuilder<'_, ProcfsLocator>, keys: &KeyCon
         display_name: "All CPUs".to_owned(),
         attributes: Vec::new(),
     };
-    builder.add(FAMILY_CPU, parts, incarnation, sources);
+    builder.add(FAMILY_CPU, parts, generation, sources);
 }
 
 /// Adds `cpu.core.N`; returns whether cpufreq is supported for it.
@@ -274,11 +273,11 @@ fn add_core(
         builder.error("CPU_IDENTITY_INVALID");
         return false;
     };
-    let Some(incarnation) = builder.incarnation(&entity_id, &format!("cpu{cpu}")) else {
+    let Some(generation) = builder.generation_of(&entity_id, &format!("cpu{cpu}")) else {
         return false;
     };
     let mut sources = stat_sources(builder, keys, &entity_id, &scope, CpuLabel::Core(cpu));
-    let state = cache.state(prober, cpu, incarnation.generation);
+    let state = cache.state(prober, cpu, generation);
     let supported = match &state {
         CpufreqState::Supported {
             maximum_khz,
@@ -324,7 +323,7 @@ fn add_core(
             false
         }
     };
-    add_core_entity(builder, entity_id, cpu, incarnation, sources);
+    add_core_entity(builder, entity_id, cpu, generation, sources);
     supported
 }
 
@@ -332,7 +331,7 @@ fn add_core_entity(
     builder: &mut SnapshotBuilder<'_, ProcfsLocator>,
     entity_id: EntityId,
     cpu: u32,
-    incarnation: Incarnation,
+    generation: u32,
     sources: Vec<SourceDraft<ProcfsLocator>>,
 ) {
     let parts = EntityParts {
@@ -342,7 +341,7 @@ fn add_core_entity(
         display_name: format!("CPU {cpu}"),
         attributes: Vec::new(),
     };
-    builder.add(FAMILY_CPU, parts, incarnation, sources);
+    builder.add(FAMILY_CPU, parts, generation, sources);
 }
 
 fn stat_sources(
@@ -369,11 +368,8 @@ fn stat_sources(
                 group: groups::CPU,
                 native_unit: native::TICKS,
                 raw_kind: RawKind::Counter,
-                driver: DRIVER,
-                device_path: STAT_PATH,
                 origin: &origin,
                 update_interval_ms: None,
-                label: None,
                 rank,
             };
             source_draft(
@@ -444,11 +440,8 @@ fn frequency_sources(
                 group: groups::CPU,
                 native_unit: native::KHZ,
                 raw_kind,
-                driver: DRIVER,
-                device_path: &path,
                 origin: &origin,
                 update_interval_ms: None,
-                label: None,
                 rank: RANK_CORE_FREQUENCY,
             };
             source_draft(builder.config(), keys, &spec, locator)
@@ -467,7 +460,6 @@ fn core_capability(
         entity_id: Some(entity_id.clone()),
         support,
         reason: Some(reason.to_owned()),
-        min_interval_ms: None,
     }
 }
 
@@ -485,7 +477,6 @@ fn frequency_summary(supported: usize, online: usize) -> Capability {
         entity_id: None,
         support,
         reason: Some(reason),
-        min_interval_ms: None,
     }
 }
 
@@ -496,24 +487,18 @@ pub(crate) struct CpuRead<'a> {
     pub clock: &'a dyn TimeProvider,
 }
 
-/// Reads only the files the selected sources need.
+/// Reads only the files the sources need.
 pub(crate) fn read(
     context: &CpuRead<'_>,
-    selection: &[Selected<'_, ProcfsLocator>],
+    sources: &[&LiveSource<ProcfsLocator>],
     gate: &mut ReprobeGate,
 ) -> ReadSnapshot {
     let started_boot_ns = context.clock.now_boot_ns();
-    let shared = SharedCpuFiles::read(context, selection);
-    let mut records = Vec::with_capacity(selection.len());
-    for selected in selection {
-        let record = match selected {
-            Selected::Removed(descriptor) => {
-                removed_record(context.plan, descriptor, context.clock.now_boot_ns())
-            }
-            Selected::Live(source) => shared.record(context, source, gate),
-        };
-        records.extend(record);
-    }
+    let shared = SharedCpuFiles::read(context, sources);
+    let records = sources
+        .iter()
+        .filter_map(|source| shared.record(context, source, gate))
+        .collect();
     ReadSnapshot {
         records,
         started_boot_ns,
@@ -532,11 +517,9 @@ struct SharedCpuFiles {
 }
 
 impl SharedCpuFiles {
-    fn read(context: &CpuRead<'_>, selection: &[Selected<'_, ProcfsLocator>]) -> Self {
+    fn read(context: &CpuRead<'_>, sources: &[&LiveSource<ProcfsLocator>]) -> Self {
         let needs = |predicate: fn(&ProcfsLocator) -> bool| {
-            selection.iter().any(
-                |selected| matches!(selected, Selected::Live(source) if predicate(&source.locator)),
-            )
+            sources.iter().any(|source| predicate(&source.locator))
         };
         let stat = needs(|locator| matches!(locator, ProcfsLocator::Stat { .. }))
             .then(|| timed(context.clock, || context.files.read_to_string(STAT_PATH)));
@@ -557,7 +540,7 @@ impl SharedCpuFiles {
             load,
             pressure: PressureRead::of(
                 PressureResource::Cpu,
-                selection,
+                sources,
                 context.files,
                 context.clock,
             ),

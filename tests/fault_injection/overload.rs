@@ -15,6 +15,8 @@ use dgxtop_core::budget::{ByteLedger, BytePermit, MIB, Partition, QueueGate, Que
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::commands::{About, Command, Setting};
 use dgxtop_core::config::Config;
+use dgxtop_core::identity::AdapterId;
+use dgxtop_core::naming::adapters;
 use dgxtop_core::ports::{
     ConfigRepository, ControlCompletion, IngestionCompletion, Logger, PersistError,
 };
@@ -89,10 +91,10 @@ impl OverloadRig {
             trends,
             ..inert_ports(time, Arc::new(snapshots), &ledger, ingress.clone())
         };
-        // A real live manifest gives the scheduler its fast read groups (the
+        // A live adapter gives the scheduler its fast read groups (the
         // header projects their effective period); behind the inert adapter
-        // port the host never becomes dispatchable, so nothing is read.
-        let procfs = dgxtop_adapters::registry::live_manifest("procfs").expect("procfs manifest");
+        // port it never becomes dispatchable, so nothing is read.
+        let procfs = AdapterId::new(adapters::PROCFS).expect("adapter id");
         let setup = manager_setup(&config, &identity, vec![procfs], Namespace::Live);
         let manager = RunningManager::start(setup, ports, channels);
         Self {

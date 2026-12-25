@@ -17,7 +17,6 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use dgxtop_core::identity::ProfileId;
 use dgxtop_core::metric::{NativeUnit, native};
 use dgxtop_core::naming;
 use dgxtop_core::quality::RawKind;
@@ -424,7 +423,6 @@ impl DeviceDrafts<'_> {
             };
             let draft = self.source_draft(
                 channel,
-                label,
                 &mapping,
                 &channel.source_channel(),
                 naming::groups::FAST,
@@ -446,13 +444,7 @@ impl DeviceDrafts<'_> {
                     drive_temperature(self.device_key, channel.index, *disk).and_then(|mapping| {
                         let source_channel =
                             format!("{}@{}:{}", channel.base(), disk.major, disk.minor);
-                        self.source_draft(
-                            channel,
-                            label,
-                            &mapping,
-                            &source_channel,
-                            naming::groups::DISK,
-                        )
+                        self.source_draft(channel, &mapping, &source_channel, naming::groups::DISK)
                     });
                 push_draft(output, draft);
             }
@@ -462,7 +454,6 @@ impl DeviceDrafts<'_> {
     fn source_draft(
         &self,
         channel: &ChannelFiles,
-        label: Option<&str>,
         mapping: &Mapping,
         source_channel: &str,
         read_group: &'static str,
@@ -477,16 +468,11 @@ impl DeviceDrafts<'_> {
             entity_id: resolved.entity_id,
             record_key: resolved.record_key,
             origin: resolved.origin,
-            driver: self.metadata.name.clone(),
-            device_path: self.device.instance.clone(),
             channel: channel.attribute(),
             native_unit: NativeUnit::new(unit).ok()?,
             raw_kind,
-            profile_id: ProfileId::new(mapping.profile.id).ok()?,
-            profile_revision: mapping.profile.revision,
             profile_rank: mapping.rank,
             quality: mapping.quality,
-            label: label.map(str::to_owned),
             counter_modulus: None,
             update_interval_ms: self.metadata.update_interval_ms,
             read: self.read_spec(channel, format),

@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 
 use dgxtop_core::identity::AdapterId;
-use dgxtop_core::observation::AdapterManifest;
 use dgxtop_core::text::sanitize_display;
 use dgxtop_core::view::{HostState, HostStatus};
 
@@ -47,12 +46,12 @@ pub(crate) struct HostTable {
 }
 
 impl HostTable {
-    pub(crate) fn new(manifests: &[AdapterManifest]) -> Self {
-        let hosts = manifests
+    pub(crate) fn new(adapters: &[AdapterId]) -> Self {
+        let hosts = adapters
             .iter()
-            .map(|manifest| {
+            .map(|adapter_id| {
                 let status = HostStatus {
-                    adapter_id: manifest.adapter_id.to_string(),
+                    adapter_id: adapter_id.to_string(),
                     state: HostState::Starting,
                     generation: 0,
                     pid: None,
@@ -62,7 +61,7 @@ impl HostTable {
                     detail: None,
                 };
                 (
-                    manifest.adapter_id.clone(),
+                    adapter_id.clone(),
                     HostEntry {
                         status,
                         reported: false,
@@ -126,7 +125,7 @@ pub(crate) const fn is_dispatchable(state: HostState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::manifest;
+    use dgxtop_core::testing::adapter_id;
 
     fn status(adapter: &str, state: HostState, generation: u32, pid: Option<i32>) -> HostStatus {
         HostStatus {
@@ -143,7 +142,7 @@ mod tests {
 
     #[test]
     fn placeholders_until_reported_then_updates() {
-        let mut table = HostTable::new(&[manifest("procfs", 100), manifest("nvml", 1000)]);
+        let mut table = HostTable::new(&[adapter_id("procfs"), adapter_id("nvml")]);
         assert_eq!(table.statuses().len(), 2);
         let update = table
             .apply(status("nvml", HostState::Healthy, 1, Some(4242)))
@@ -159,7 +158,7 @@ mod tests {
 
     #[test]
     fn unknown_adapters_and_old_generations_are_ignored() {
-        let mut table = HostTable::new(&[manifest("procfs", 100)]);
+        let mut table = HostTable::new(&[adapter_id("procfs")]);
         assert_eq!(
             table.apply(status("ghost", HostState::Healthy, 1, None)),
             Err(HostStatusRejection::UnknownAdapter)

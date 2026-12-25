@@ -1,21 +1,18 @@
 //! Replay fixture format `dgxtop-replay-fixture/1` and its validation.
+//! Keys this version does not read (`seed`, `sampling_ms`, a source's
+//! `profile_id`, `driver`, `label`) are ignored.
 //!
 //! ```json
 //! {
 //!   "format": "dgxtop-replay-fixture/1",
-//!   "seed": "20261004",                       // u64 as decimal string
-//!   "namespace_label": "demo",
-//!   "host_id": "demo-host",                    // optional, informative
-//!   "sampling_ms": 1000,                       // optional (default 1000)
 //!   "simulated_latency_us": 0,                 // optional fixed API delay per read
 //!   "entities": [ { "entity_id", "kind", "parent_id"?, "display_name", "attributes"? } ],
 //!   "sources": [ {
 //!     "source_id", "entity_id", "metric_id", "scope", "native_unit", "raw_kind",
 //!     "sample_kind": "replay" | "simulated",   // live kinds are rejected
 //!     "read_group": "<live adapter>.<group>",  // e.g. "hwmon.fast", "procfs.process"
-//!     "origin"?: { "origin_id", "relation" }, "quality", "profile_id",
-//!     "profile_revision"?, "profile_rank"?, "driver"?, "device_path"?, "channel"?,
-//!     "label"?, "counter_modulus"? (decimal string), "update_interval_ms"?,
+//!     "origin"?: { "origin_id", "relation" }, "quality", "profile_rank"?, "channel"?,
+//!     "counter_modulus"? (decimal string), "update_interval_ms"?,
 //!     "rows"?: true                             // per-record entities (process groups only)
 //!   } ],
 //!   "cycles": [ [ { "source_id", "entity_id"?, "channel"?,
@@ -30,19 +27,17 @@
 //!
 //! Everything is bounded (file size, sources, cycles, entries, faults) and
 //! every source must use a replay/simulated sample kind, so a fixture can
-//! never inject live data. Ordering is `Vec` only, so serialization is stable.
+//! never inject live data.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
 use serde::de::{self, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
-use dgxtop_core::identity::{
-    EntityId, HostId, MetricId, OriginIdentity, Pid, ProfileId, Scope, SourceId,
-};
+use dgxtop_core::identity::{EntityId, MetricId, OriginIdentity, Pid, Scope, SourceId};
 use dgxtop_core::metric::{self, NativeUnit, native};
 use dgxtop_core::naming;
 use dgxtop_core::observation::{Attribute, EntityKind, MAX_ATTRIBUTES};
@@ -75,8 +70,7 @@ pub const MAX_SIMULATED_LATENCY_US: u32 = 1_000_000;
 const MAX_REASONS_PER_SAMPLE: usize = 8;
 const MAX_REASON_BYTES: usize = 80;
 const MAX_TEXT_BYTES: usize = 256;
-const MAX_DEVICE_PATH_BYTES: usize = 1024;
-const MAX_LABEL_BYTES: usize = 64;
+const MAX_ROW_CHANNEL_BYTES: usize = 64;
 const MAX_UPDATE_INTERVAL_MS: u32 = 3_600_000;
 
 /// Native unit spellings a fixture may declare.
@@ -139,9 +133,6 @@ pub enum ReplayError {
     /// The replay serves at most the manifest source limit.
     #[error("the fixture holds {sources} sources; a replay serves at most {limit}")]
     TooManySources { sources: usize, limit: usize },
-    /// The fixture could not be encoded.
-    #[error("replay fixture could not be encoded: {0}")]
-    Encode(String),
 }
 
 /// A sample value: finite `f64` (JSON number) or exact `u64` (decimal string).
@@ -149,15 +140,6 @@ pub enum ReplayError {
 pub enum FixtureValue {
     F64(f64),
     U64(u64),
-}
-
-impl Serialize for FixtureValue {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::F64(value) => serializer.serialize_f64(*value),
-            Self::U64(value) => serializer.serialize_str(&value.to_string()),
-        }
-    }
 }
 
 impl<'de> Deserialize<'de> for FixtureValue {
@@ -201,45 +183,19 @@ impl Visitor<'_> for FixtureValueVisitor {
 }
 
 /// One entity of the fixture.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct FixtureEntity {
     pub entity_id: EntityId,
     pub kind: EntityKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub parent_id: Option<EntityId>,
     pub display_name: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub attributes: Vec<Attribute>,
 }
 
-const fn default_revision() -> u32 {
-    1
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "the signature serde's `skip_serializing_if` calls: it hands the field by reference"
-)]
-const fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "the signature serde's `skip_serializing_if` calls: it hands the field by reference"
-)]
-const fn is_zero(value: &u32) -> bool {
-    *value == 0
-}
-
-const fn default_sampling_ms() -> u32 {
-    1000
-}
-
 /// One source of the fixture (SourceDescriptor-like).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct FixtureSource {
     pub source_id: SourceId,
     pub entity_id: EntityId,
@@ -253,50 +209,36 @@ pub struct FixtureSource {
     #[serde(default = "OriginIdentity::unknown")]
     pub origin: OriginIdentity,
     pub quality: Quality,
-    pub profile_id: ProfileId,
-    #[serde(default = "default_revision")]
-    pub profile_revision: u32,
     #[serde(default)]
     pub profile_rank: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub driver: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub channel: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "dgxtop_core::wire::opt_u64_decimal"
-    )]
+    #[serde(default, with = "dgxtop_core::wire::opt_u64_decimal")]
     pub counter_modulus: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub update_interval_ms: Option<u32>,
     /// Records carry their own entity (process rows); process groups only.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default)]
     pub rows: bool,
 }
 
 /// One sample of one cycle.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct FixtureSample {
     pub source_id: SourceId,
     /// Record entity of a row source (process / GPU-process).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub entity_id: Option<EntityId>,
     /// Record channel of a procfs row (process basename).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub channel: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub value: Option<FixtureValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub status: Option<ReadStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub quality: Option<Quality>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub reasons: Vec<String>,
 }
 
@@ -331,10 +273,10 @@ impl FixtureSample {
 }
 
 /// Injected fault kinds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FaultKind {
-    /// Sleep inside `read` so the adapter host misses its deadline.
+    /// Sleep inside `read`, so the answer comes after the deadline.
     Hang { ms: u32 },
     /// Every record of the read fails with `status`.
     Fail { status: ReadStatus },
@@ -345,30 +287,20 @@ pub enum FaultKind {
 }
 
 /// One fault, fired whenever fixture cycle `cycle` is replayed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct FixtureFault {
     pub cycle: u32,
     /// Restricts the fault to one read group; `None` = every group.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub read_group: Option<String>,
     pub kind: FaultKind,
 }
 
 /// A complete replay fixture.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ReplayFixture {
     pub format: String,
-    #[serde(with = "dgxtop_core::wire::u64_decimal")]
-    pub seed: u64,
-    pub namespace_label: String,
-    /// Host the fixture describes; the composition root decides whether to use it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<HostId>,
-    #[serde(default = "default_sampling_ms")]
-    pub sampling_ms: u32,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub simulated_latency_us: u32,
     #[serde(default)]
     pub entities: Vec<FixtureEntity>,
@@ -383,8 +315,8 @@ impl ReplayFixture {
     ///
     /// # Errors
     ///
-    /// Returns a `ReplayError` when the fixture cannot be read or encoded, or
-    /// breaks a rule of replay.
+    /// Returns a `ReplayError` when the fixture cannot be read or breaks a
+    /// rule of replay.
     pub fn load(path: &Path) -> Result<Self, ReplayError> {
         let io_error = |source| ReplayError::Io {
             path: path.display().to_string(),
@@ -406,8 +338,7 @@ impl ReplayFixture {
     ///
     /// # Errors
     ///
-    /// Returns a `ReplayError` when the fixture cannot be read or encoded, or
-    /// breaks a rule of replay.
+    /// Returns a `ReplayError` when the fixture breaks a rule of replay.
     pub fn from_json_slice(bytes: &[u8]) -> Result<Self, ReplayError> {
         let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if length > MAX_FIXTURE_BYTES {
@@ -417,16 +348,6 @@ impl ReplayFixture {
             .map_err(|error| violation("DECODE", error.to_string()))?;
         fixture.validate()?;
         Ok(fixture)
-    }
-
-    /// Stable compact JSON (identical bytes for identical fixtures).
-    ///
-    /// # Errors
-    ///
-    /// Returns a `ReplayError` when the fixture cannot be read or encoded, or
-    /// breaks a rule of replay.
-    pub fn to_json_bytes(&self) -> Result<Vec<u8>, ReplayError> {
-        serde_json::to_vec(self).map_err(|error| ReplayError::Encode(error.to_string()))
     }
 
     /// Checks every format rule and bound.
@@ -448,13 +369,6 @@ impl ReplayFixture {
             return Err(violation(
                 "FORMAT",
                 format!("format must be {FIXTURE_FORMAT:?}"),
-            ));
-        }
-        check_text("namespace_label", &self.namespace_label, MAX_LABEL_BYTES)?;
-        if !(100..=60_000).contains(&self.sampling_ms) {
-            return Err(violation(
-                "SAMPLING_RANGE",
-                "sampling_ms must be 100..=60000",
             ));
         }
         if self.simulated_latency_us > MAX_SIMULATED_LATENCY_US {
@@ -526,14 +440,6 @@ fn check_text(field: &str, value: &str, max: usize) -> Result<(), FixtureViolati
         ));
     }
     Ok(())
-}
-
-fn check_optional_text(
-    field: &str,
-    value: Option<&str>,
-    max: usize,
-) -> Result<(), FixtureViolation> {
-    value.map_or(Ok(()), |text| check_text(field, text, max))
 }
 
 /// Live adapter and group named by a replay read group (`hwmon.fast`).
@@ -636,20 +542,9 @@ fn check_source(source: &FixtureSource) -> Result<(), FixtureViolation> {
         .origin
         .validate()
         .map_err(|error| violation("ORIGIN", format!("{id}: {error}")))?;
-    if source.profile_revision == 0 || i32::try_from(source.profile_revision).is_err() {
-        return Err(violation(
-            "PROFILE_REVISION",
-            format!("{id}: profile_revision 1..=i32::MAX"),
-        ));
+    if let Some(channel) = &source.channel {
+        check_text("channel", channel, MAX_TEXT_BYTES)?;
     }
-    check_optional_text("driver", source.driver.as_deref(), MAX_TEXT_BYTES)?;
-    check_optional_text(
-        "device_path",
-        source.device_path.as_deref(),
-        MAX_DEVICE_PATH_BYTES,
-    )?;
-    check_optional_text("channel", source.channel.as_deref(), MAX_TEXT_BYTES)?;
-    check_optional_text("label", source.label.as_deref(), MAX_TEXT_BYTES)?;
     if source.counter_modulus == Some(0) {
         return Err(violation(
             "MODULUS_ZERO",
@@ -856,7 +751,7 @@ fn check_row_identity(
             "SAMPLE_CHANNEL",
             format!("cycle {cycle} {id}: channel only for row sources"),
         )),
-        (Some(channel), Some(_)) => check_text("channel", channel, MAX_LABEL_BYTES),
+        (Some(channel), Some(_)) => check_text("channel", channel, MAX_ROW_CHANNEL_BYTES),
         _ => Ok(()),
     }
 }

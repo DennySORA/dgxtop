@@ -15,19 +15,11 @@ use std::sync::Arc;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::HostId;
 use dgxtop_core::naming;
-use dgxtop_core::observation::AdapterManifest;
 
 use self::scan::PowercapScanner;
 use crate::common::SystemFiles;
 use crate::hwmon::engine::{SysfsAdapter, sysfs_telemetry_port};
-use crate::hwmon::sysfs::live_manifest;
-use crate::registry::AdapterOptions;
-
-/// Static manifest of the powercap adapter.
-#[must_use]
-pub fn manifest() -> AdapterManifest {
-    live_manifest(naming::adapters::POWERCAP, "PowercapAdapter")
-}
+use crate::registry::{AdapterOptions, compile_time_adapter_id};
 
 /// Powercap (RAPL) telemetry adapter.
 pub struct PowercapAdapter {
@@ -52,7 +44,7 @@ impl PowercapAdapter {
     ) -> Self {
         Self {
             inner: SysfsAdapter::new(
-                manifest(),
+                compile_time_adapter_id(naming::adapters::POWERCAP),
                 clock,
                 host_id,
                 files,

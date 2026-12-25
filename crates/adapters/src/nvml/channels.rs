@@ -206,7 +206,6 @@ impl Channel {
             Self::ProcessMemory,
             Self::ProcessUtilization,
             Self::ProcessMemoryTotal,
-            // Last, so the channels before them keep their slots.
             Self::ProcessEncoder,
             Self::ProcessDecoder,
         ]);

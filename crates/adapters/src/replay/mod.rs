@@ -14,10 +14,6 @@
 mod adapter;
 mod fixture;
 
-use dgxtop_core::identity::AdapterId;
-use dgxtop_core::observation::{AdapterManifest, AdapterOperation, Isolation};
-use dgxtop_core::quality::Namespace;
-
 pub use self::adapter::{MAX_SOURCES_PER_HOST, ReplayAdapter};
 pub use self::fixture::{
     FIXTURE_FORMAT, FaultKind, FixtureEntity, FixtureFault, FixtureSample, FixtureSource,
@@ -25,28 +21,3 @@ pub use self::fixture::{
     MAX_HANG_MS, MAX_SAMPLES_PER_CYCLE, MAX_SIMULATED_LATENCY_US, MAX_SOURCES, MAX_TOTAL_SAMPLES,
     ReplayError, ReplayFixture,
 };
-
-/// Shortest sampling period a replay host accepts.
-const REPLAY_MINIMUM_SAMPLE_MS: u32 = 100;
-
-/// Manifest of a replay adapter, which runs in the monitor's own process
-/// (`--replay`).
-#[must_use]
-pub fn manifest(adapter_id: &AdapterId) -> AdapterManifest {
-    AdapterManifest {
-        api_version: 1,
-        adapter_id: adapter_id.clone(),
-        implementation: "ReplayAdapter".to_owned(),
-        isolation: Isolation::InProcessReplay,
-        operations: vec![
-            AdapterOperation::Discover,
-            AdapterOperation::Read,
-            AdapterOperation::Shutdown,
-        ],
-        max_inflight: 1,
-        runtime_library: None,
-        minimum_sample_ms: REPLAY_MINIMUM_SAMPLE_MS,
-        source_limit: 2048,
-        sample_namespace: Namespace::Replay,
-    }
-}

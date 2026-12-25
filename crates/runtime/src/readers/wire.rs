@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use dgxtop_core::observation::{CatalogDelta, ObservationBatch};
-use dgxtop_core::ports::{AdapterFailure, AdapterJob, IngressBatch};
+use dgxtop_core::ports::{AdapterFailure, AdapterJob};
 use serde::{Deserialize, Serialize};
 
 /// A question or an answer with its number: an answer the reader no longer
@@ -37,9 +37,9 @@ impl Answer {
         )
     }
 
-    pub(super) fn into_batch(self) -> Result<Arc<IngressBatch>, AdapterFailure> {
+    pub(super) fn into_batch(self) -> Result<Arc<ObservationBatch>, AdapterFailure> {
         match self {
-            Self::Batch(batch) => Ok(Arc::new(IngressBatch::new(batch, None))),
+            Self::Batch(batch) => Ok(Arc::new(batch)),
             _ => Err(AdapterFailure::Protocol),
         }
     }

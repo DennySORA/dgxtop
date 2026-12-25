@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use dgxtop_core::identity::{EntityId, ProfileId};
+use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::{NativeUnit, native};
 use dgxtop_core::naming::{self, entity};
 use dgxtop_core::observation::EntityKind;
@@ -185,16 +185,11 @@ fn zone_drafts(
         entity_id: resolved.entity_id,
         record_key: resolved.record_key,
         origin: resolved.origin,
-        driver: control_type(&zone.directory).to_owned(),
-        device_path: zone.instance.clone(),
         channel: CHANNEL.to_owned(),
         native_unit: NativeUnit::new(native::MICRO_JOULE).ok()?,
         raw_kind: RawKind::Counter,
-        profile_id: ProfileId::new(mapping.profile.id).ok()?,
-        profile_revision: mapping.profile.revision,
         profile_rank: mapping.rank,
         quality: mapping.quality,
-        label: Some(metadata.name.clone()),
         counter_modulus: metadata.max_energy_range_uj,
         update_interval_ms: None,
         read: ReadSpec::value(

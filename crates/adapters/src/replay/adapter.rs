@@ -11,8 +11,7 @@
 //!   produces no record (a missing sample); a sample with a status produces a
 //!   failed record (value `None`, never 0).
 //! * Process rows follow the procfs convention: entity
-//!   `ProcessKey::entity_id()`, provenance channel = process basename,
-//!   device path `/proc/<pid>`.
+//!   `ProcessKey::entity_id()`, provenance channel = process basename.
 //! * Faults fire whenever their fixture cycle is replayed: `hang` sleeps in
 //!   `read` (so the host misses its deadline), `fail` fails every record,
 //!   `generation_change` bumps source generations once per cycle id,
@@ -28,23 +27,22 @@ use dgxtop_core::identity::{AdapterId, EntityId, HostId, MetricKey, ReadGroup, S
 use dgxtop_core::metric::Scalar;
 use dgxtop_core::naming;
 use dgxtop_core::observation::{
-    AdapterManifest, Capability, CatalogDelta, DiscoverRequest, EntityRecord, Isolation,
-    MAX_RECORDS_PER_BATCH, Observation, ObservationBatch, ReadPlan, SourceDescriptor, split_page,
+    Capability, CatalogDelta, DiscoverRequest, EntityRecord, MAX_RECORDS_PER_BATCH, Observation,
+    ObservationBatch, ReadPlan, SourceDescriptor, split_page,
 };
 use dgxtop_core::ports::TelemetryPort;
 use dgxtop_core::quality::{Availability, Quality, RawKind, ReadStatus, SampleKind, Support};
 use dgxtop_core::shared_text::SharedText;
 
 use super::fixture::{
-    FIXTURE_FORMAT, FaultKind, FixtureEntity, FixtureSample, FixtureSource, FixtureValue,
-    ReplayError, ReplayFixture, RowKind, live_group_of, process_pid, row_kind_of,
+    FaultKind, FixtureEntity, FixtureSample, FixtureSource, FixtureValue, ReplayError,
+    ReplayFixture, live_group_of,
 };
-use super::manifest;
-use crate::common::{Pager, RecordFactory, SlotInterner};
+use crate::common::{Pager, RecordFactory};
 use crate::hwmon::catalog::{CatalogContent, CatalogPublisher};
 use crate::hwmon::engine::codes;
 
-/// Sources one replay host may serve (manifest `source_limit`).
+/// Most sources a replay serves.
 pub const MAX_SOURCES_PER_HOST: usize = 2048;
 /// Highest generation representable in provenance.
 const MAX_GENERATION: u32 = 0x7fff_ffff;
@@ -65,7 +63,6 @@ struct ReplaySource {
     record_key: MetricKey,
     quality: Quality,
     base_group: String,
-    rows: Option<RowKind>,
     removed: bool,
     origin_reason: &'static str,
 }
@@ -87,7 +84,6 @@ struct ReplaySample {
     reasons: Vec<String>,
     entity: Option<EntityId>,
     channel: Option<SharedText>,
-    device_path: Option<SharedText>,
 }
 
 /// One fault resolved against this host's sources.
@@ -117,9 +113,7 @@ struct FaultEffects {
 
 /// Replay telemetry adapter (simulated/replay namespace only).
 pub struct ReplayAdapter {
-    manifest: AdapterManifest,
     clock: Arc<dyn TimeProvider>,
-    sampling_ms: u32,
     latency: Duration,
     sources: Vec<ReplaySource>,
     entities: Vec<FixtureEntity>,
@@ -129,8 +123,6 @@ pub struct ReplayAdapter {
     faults: Vec<ReplayFault>,
     publisher: CatalogPublisher,
     pager: Pager,
-    discovered_boot_ns: Option<u64>,
-    shut_down: bool,
 }
 
 impl std::fmt::Debug for ReplayAdapter {
@@ -146,11 +138,11 @@ impl ReplayAdapter {
     ///
     /// # Errors
     ///
-    /// Returns a `ReplayError` when the fixture cannot be read or encoded, or
-    /// breaks a rule of replay.
+    /// Returns a `ReplayError` when the fixture cannot be read or breaks a
+    /// rule of replay.
     pub fn from_path(
         path: &Path,
-        adapter_id: AdapterId,
+        adapter_id: &AdapterId,
         clock: Arc<dyn TimeProvider>,
         host_id: &HostId,
     ) -> Result<Self, ReplayError> {
@@ -162,11 +154,10 @@ impl ReplayAdapter {
     ///
     /// # Errors
     ///
-    /// Returns a `ReplayError` when the fixture cannot be read or encoded, or
-    /// breaks a rule of replay.
+    /// Returns a `ReplayError` when the fixture breaks a rule of replay.
     pub fn from_fixture(
         fixture: &ReplayFixture,
-        adapter_id: AdapterId,
+        adapter_id: &AdapterId,
         clock: Arc<dyn TimeProvider>,
         host_id: &HostId,
     ) -> Result<Self, ReplayError> {
@@ -176,7 +167,7 @@ impl ReplayAdapter {
         fixture.validate()?;
         let builder = Builder {
             fixture,
-            adapter_id: &adapter_id,
+            adapter_id,
             host_id,
             clock: &clock,
         };
@@ -191,10 +182,8 @@ impl ReplayAdapter {
         let faults = builder.faults(&positions);
         let entities = fixture.entities.clone();
         Ok(Self {
-            manifest: manifest(&adapter_id),
-            publisher: CatalogPublisher::new(adapter_id, MAX_RECORDS_PER_BATCH),
+            publisher: CatalogPublisher::new(MAX_RECORDS_PER_BATCH),
             clock,
-            sampling_ms: fixture.sampling_ms,
             latency: Duration::from_micros(u64::from(fixture.simulated_latency_us)),
             sources,
             entities,
@@ -202,19 +191,10 @@ impl ReplayAdapter {
             advances,
             faults,
             pager: Pager::new(),
-            discovered_boot_ns: None,
-            shut_down: false,
         })
     }
 
-    /// The adapter as an adapter host process serves it.
-    #[must_use]
-    pub const fn in_host_process(mut self) -> Self {
-        self.manifest.isolation = Isolation::PersistentProcess;
-        self
-    }
-
-    fn catalog_content(&self, discovered_boot_ns: u64) -> CatalogContent {
+    fn catalog_content(&self) -> CatalogContent {
         let entities: Vec<EntityRecord> = self
             .entities
             .iter()
@@ -223,7 +203,6 @@ impl ReplayAdapter {
                 kind: entity.kind,
                 parent_id: entity.parent_id.clone(),
                 generation: 1,
-                discovered_boot_ns,
                 removed_boot_ns: None,
                 display_name: entity.display_name.clone(),
                 attributes: entity.attributes.clone(),
@@ -268,7 +247,6 @@ impl ReplayAdapter {
                 entity_id: Some(entity_id),
                 support: Support::Supported,
                 reason: None,
-                min_interval_ms: Some(self.sampling_ms),
             })
             .collect()
     }
@@ -320,20 +298,6 @@ impl ReplayAdapter {
         effects
     }
 
-    /// Sources of `group` requested by the plan (empty slots = all).
-    fn requested(&self, plan: &ReadPlan, group: &str) -> BTreeSet<usize> {
-        let requested_slots: BTreeSet<u32> = plan.source_slots.iter().copied().collect();
-        self.sources
-            .iter()
-            .enumerate()
-            .filter(|(_, source)| source.base_group == group)
-            .filter(|(_, source)| {
-                requested_slots.is_empty() || requested_slots.contains(&source.descriptor.slot)
-            })
-            .map(|(index, _)| index)
-            .collect()
-    }
-
     fn build_records(
         &self,
         plan: &ReadPlan,
@@ -342,11 +306,10 @@ impl ReplayAdapter {
         loop_number: u64,
         effects: &FaultEffects,
     ) -> Vec<Observation> {
-        let requested = self.requested(plan, group);
         let mut records = Vec::new();
-        for &index in &requested {
-            let source = &self.sources[index];
-            if source.removed && self.publisher.holds(&source.descriptor.source_id) {
+        for source in &self.sources {
+            let departed = source.removed && self.publisher.holds(&source.descriptor.source_id);
+            if departed && source.base_group == group {
                 let now = self.clock.now_boot_ns();
                 records.push(RecordFactory::failed(
                     plan,
@@ -363,14 +326,10 @@ impl ReplayAdapter {
             return records;
         };
         for sample in samples {
-            if !requested.contains(&sample.source) {
-                continue;
-            }
             let source = &self.sources[sample.source];
-            if source.removed {
-                continue;
+            if source.base_group == group && !source.removed {
+                records.push(self.sample_record(plan, source, sample, loop_number, effects));
             }
-            records.push(self.sample_record(plan, source, sample, loop_number, effects));
         }
         records
     }
@@ -423,9 +382,6 @@ impl ReplayAdapter {
         if let Some(channel) = &sample.channel {
             record.provenance.channel = channel.clone();
         }
-        if let Some(device_path) = &sample.device_path {
-            record.provenance.device_path = device_path.clone();
-        }
         record
     }
 
@@ -469,51 +425,20 @@ impl ReplayAdapter {
 }
 
 impl TelemetryPort for ReplayAdapter {
-    fn manifest(&self) -> &AdapterManifest {
-        &self.manifest
-    }
-
     fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
-        if self.shut_down {
-            return self.publisher.failure(
-                request,
-                codes::ADAPTER_SHUT_DOWN,
-                Some(Availability::Unavailable),
-            );
-        }
-        if request.adapter_id != self.manifest.adapter_id {
-            return self
-                .publisher
-                .failure(request, codes::ADAPTER_ID_MISMATCH, None);
-        }
         if request.page > 0 {
             return self.publisher.next(request);
         }
-        let now = self.clock.now_boot_ns();
-        if now > request.deadline_boot_ns {
-            return self
-                .publisher
-                .failure(request, codes::DEADLINE_EXPIRED, None);
+        if self.clock.now_boot_ns() > request.deadline_boot_ns {
+            return self.publisher.failure(codes::DEADLINE_EXPIRED, None);
         }
-        let discovered_boot_ns = *self.discovered_boot_ns.get_or_insert(now);
-        let content = self.catalog_content(discovered_boot_ns);
+        let content = self.catalog_content();
         self.publisher.begin(request, content)
     }
 
     fn read(&mut self, plan: &ReadPlan) -> ObservationBatch {
         let now = self.clock.now_boot_ns();
-        if self.shut_down {
-            return RecordFactory::failed_batch(plan, now, codes::ADAPTER_SHUT_DOWN);
-        }
-        if plan.adapter_id != self.manifest.adapter_id {
-            return RecordFactory::failed_batch(plan, now, codes::ADAPTER_ID_MISMATCH);
-        }
-        let (group, encoded_page) = split_page(plan.read_group.as_str());
-        let page = if plan.page > 0 {
-            plan.page
-        } else {
-            encoded_page
-        };
+        let (group, page) = split_page(plan.read_group.as_str());
         if live_group_of(group).is_none() {
             return RecordFactory::failed_batch(plan, now, codes::UNKNOWN_READ_GROUP);
         }
@@ -539,11 +464,6 @@ impl TelemetryPort for ReplayAdapter {
         self.pager
             .store(plan.cycle_id, group, records, started, finished);
         self.serve_page(plan, group, 0)
-    }
-
-    fn shutdown(&mut self) {
-        self.shut_down = true;
-        self.pager = Pager::new();
     }
 }
 
@@ -603,13 +523,9 @@ impl Builder<'_> {
     /// The fixture's sources plus the source-id -> index map.
     fn sources(&self) -> (Vec<ReplaySource>, BTreeMap<SourceId, usize>) {
         let boot_id = self.clock.boot_id();
-        let mut interner = SlotInterner::new();
         let mut sources = Vec::new();
         let mut positions = BTreeMap::new();
         for source in &self.fixture.sources {
-            let Some(slot) = interner.slot_for(&source.source_id) else {
-                continue;
-            };
             let Ok(read_group) = ReadGroup::new(source.read_group.as_str()) else {
                 continue;
             };
@@ -622,11 +538,10 @@ impl Builder<'_> {
             );
             positions.insert(source.source_id.clone(), sources.len());
             sources.push(ReplaySource {
-                descriptor: self.descriptor(source, slot, read_group, &record_key),
+                descriptor: self.descriptor(source, read_group, &record_key),
                 record_key,
                 quality: source.quality,
                 base_group: source.read_group.clone(),
-                rows: row_kind_of(&source.read_group).filter(|_| source.rows),
                 removed: false,
                 origin_reason: match source.sample_kind {
                     SampleKind::Replay => reasons::REPLAY_FIXTURE,
@@ -640,7 +555,6 @@ impl Builder<'_> {
     fn descriptor(
         &self,
         source: &FixtureSource,
-        slot: u32,
         read_group: ReadGroup,
         record_key: &MetricKey,
     ) -> SourceDescriptor {
@@ -649,32 +563,20 @@ impl Builder<'_> {
         SourceDescriptor {
             source_id: source.source_id.clone(),
             adapter_id: self.adapter_id.clone(),
-            slot,
             generation: 1,
             entity_id: source.entity_id.clone(),
-            device_id: source.entity_id.to_string(),
             channel: source
                 .channel
                 .clone()
                 .unwrap_or_else(|| source.metric_id.to_string()),
             metric,
             origin: source.origin.clone(),
-            driver: source.driver.clone().unwrap_or_else(|| "replay".to_owned()),
-            api_version: Some(FIXTURE_FORMAT.to_owned()),
-            device_path: source
-                .device_path
-                .clone()
-                .or_else(|| process_device_path(source))
-                .unwrap_or_else(|| format!("replay://{}", self.fixture.namespace_label)),
             native_unit: source.native_unit.clone(),
             raw_kind: source.raw_kind,
             sample_kind: source.sample_kind,
             read_group,
             update_interval_ms: source.update_interval_ms,
-            profile_id: source.profile_id.clone(),
-            profile_revision: source.profile_revision,
             profile_rank: source.profile_rank,
-            label: source.label.clone(),
             counter_modulus: source.counter_modulus,
         }
     }
@@ -722,11 +624,6 @@ impl Builder<'_> {
                     outcome,
                     quality: sample.quality,
                     reasons: sample.reasons.clone(),
-                    device_path: match (source.rows, &entity) {
-                        (Some(RowKind::Process), Some(entity)) => process_pid(entity.as_str())
-                            .map(|pid| SharedText::from(interner.text(&format!("/proc/{pid}")))),
-                        _ => None,
-                    },
                     channel: sample
                         .channel
                         .as_deref()
@@ -766,14 +663,6 @@ impl Builder<'_> {
             })
             .collect()
     }
-}
-
-/// `/proc/<pid>` of a per-process (non-row) `procfs.process` source.
-fn process_device_path(source: &FixtureSource) -> Option<String> {
-    if source.rows || row_kind_of(&source.read_group) != Some(RowKind::Process) {
-        return None;
-    }
-    process_pid(source.entity_id.as_str()).map(|pid| format!("/proc/{pid}"))
 }
 
 fn outcome_of(sample: &FixtureSample) -> SampleOutcome {

@@ -1,9 +1,9 @@
-//! JSON wire helpers shared by every contract type.
+//! `u64` as decimal text.
 //!
-//! The contracts in `contracts/*.schema.json` carry every `u64`
-//! as a decimal string (`^(0|[1-9][0-9]{0,19})$`) so that counters and boot
-//! clock nanoseconds never pass through an `f64`. SQLite stores the same values
-//! as fixed 20-digit zero padded TEXT so that lexical order equals numeric order.
+//! The JSON documents dgxtop reads and writes carry a `u64` as a string
+//! (`^(0|[1-9][0-9]{0,19})$`), so that a counter never passes through a
+//! reader's `f64`. SQLite stores the same values as 20 digits with leading
+//! zeros, so that the order of the text is the order of the numbers.
 
 use thiserror::Error;
 
@@ -66,9 +66,7 @@ pub fn parse_fixed_width(text: &str) -> Result<u64, DecimalError> {
     text.parse::<u64>().map_err(|_cause| DecimalError::Overflow)
 }
 
-/// Serde adapter: `u64` <-> canonical decimal string.
-/// Canonical decimal text of `value` in `buffer` (no allocation: several
-/// timestamps of every record are written this way).
+/// Canonical decimal text of `value` in `buffer`.
 pub fn format_decimal_u64(value: u64, buffer: &mut [u8; 20]) -> &str {
     let mut start = buffer.len();
     let mut rest = value;
@@ -85,6 +83,7 @@ pub fn format_decimal_u64(value: u64, buffer: &mut [u8; 20]) -> &str {
     std::str::from_utf8(&buffer[start..]).unwrap_or("0")
 }
 
+/// Serde adapter: `u64` <-> canonical decimal string.
 pub mod u64_decimal {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
@@ -142,37 +141,10 @@ pub mod opt_u64_decimal {
     }
 }
 
-/// Serde adapter: `Vec<u64>` <-> array of canonical decimal strings.
-pub mod vec_u64_decimal {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error, ser::SerializeSeq};
-
-    /// # Errors
-    ///
-    /// Returns the serializer's error when the value cannot be written.
-    pub fn serialize<S: Serializer>(values: &[u64], serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(values.len()))?;
-        for value in values {
-            sequence.serialize_element(&value.to_string())?;
-        }
-        sequence.end()
-    }
-
-    /// # Errors
-    ///
-    /// Returns the deserializer's error when the input is not of the expected
-    /// form.
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u64>, D::Error> {
-        let texts = Vec::<std::borrow::Cow<'_, str>>::deserialize(deserializer)?;
-        texts
-            .iter()
-            .map(|text| super::parse_decimal_u64(text).map_err(D::Error::custom))
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn decimal_formatting_matches_to_string_at_the_edges() {
@@ -181,7 +153,6 @@ mod tests {
             assert_eq!(format_decimal_u64(value, &mut buffer), value.to_string());
         }
     }
-    use proptest::prelude::*;
 
     #[test]
     fn max_u64_round_trips_exactly() {
@@ -228,6 +199,5 @@ mod tests {
             prop_assert_eq!(parse_decimal_u64(&value.to_string()), Ok(value));
             prop_assert_eq!(parse_fixed_width(&format_fixed_width(value)), Ok(value));
         }
-
     }
 }

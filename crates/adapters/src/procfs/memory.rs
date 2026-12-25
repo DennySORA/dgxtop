@@ -17,11 +17,10 @@ use dgxtop_core::process_stat::PAGE_SIZE_UNKNOWN;
 use dgxtop_core::quality::{RawKind, ReadStatus, Support};
 
 use super::catalog::{
-    EntityParts, KeyContext, LiveSource, Selected, SnapshotBuilder, SourceDraft, SourceSpec,
-    source_draft,
+    EntityParts, KeyContext, LiveSource, SnapshotBuilder, SourceDraft, SourceSpec, source_draft,
 };
 use super::host::host_entity_id;
-use super::locator::{DRIVER, FAMILY_MEMORY, ProcfsLocator, RANK_HOST_WIDE};
+use super::locator::{FAMILY_MEMORY, ProcfsLocator, RANK_HOST_WIDE};
 use super::mechanics::{ReadSnapshot, TimedRead, invariant, io_failure, timed};
 use super::parse::{
     Field, MEM_FIELDS, MemField, MemInfo, VMSTAT_FIELDS, VmStat, VmStatField, parse_meminfo,
@@ -29,8 +28,8 @@ use super::parse::{
 };
 use super::pressure::{self, PressurePlace, PressureRead};
 use super::records::{
-    DerivationFailure, FIELD_ABSENT, PARSE_ERROR, ReadWindow, io_failed_record, removed_record,
-    u64_field_record, u64_outcome_record,
+    DerivationFailure, FIELD_ABSENT, PARSE_ERROR, ReadWindow, io_failed_record, u64_field_record,
+    u64_outcome_record,
 };
 use crate::common::SystemFiles;
 
@@ -63,7 +62,7 @@ pub(crate) fn discover(
     };
     let info = parse_meminfo(&text);
     let entity_id = memory_entity_id();
-    let Some(incarnation) = builder.incarnation(&entity_id, entity::MEMORY) else {
+    let Some(generation) = builder.generation_of(&entity_id, entity::MEMORY) else {
         return;
     };
     let scope = memory_scope();
@@ -86,7 +85,7 @@ pub(crate) fn discover(
         display_name: "System memory".to_owned(),
         attributes: Vec::new(),
     };
-    builder.add(FAMILY_MEMORY, parts, incarnation, sources);
+    builder.add(FAMILY_MEMORY, parts, generation, sources);
 }
 
 fn meminfo_sources(
@@ -108,11 +107,8 @@ fn meminfo_sources(
                 group: groups::MEMORY,
                 native_unit: native::KIB,
                 raw_kind: RawKind::Gauge,
-                driver: DRIVER,
-                device_path: MEMINFO_PATH,
                 origin: &origin,
                 update_interval_ms: None,
-                label: None,
                 rank: RANK_HOST_WIDE,
             };
             source_draft(builder.config(), keys, &spec, ProcfsLocator::Memory(field))
@@ -141,7 +137,6 @@ fn unsupported(metric_id: &str, entity_id: &EntityId, reason: &str) -> Capabilit
         entity_id: Some(entity_id.clone()),
         support: Support::Unsupported,
         reason: Some(reason.to_owned()),
-        min_interval_ms: None,
     }
 }
 
@@ -195,11 +190,8 @@ fn vmstat_source(
         group: groups::MEMORY,
         native_unit: field.native_unit(),
         raw_kind: RawKind::Counter,
-        driver: DRIVER,
-        device_path: VMSTAT_PATH,
         origin: &origin,
         update_interval_ms: None,
-        label: None,
         rank: RANK_HOST_WIDE,
     };
     source_draft(builder.config(), keys, &spec, ProcfsLocator::VmStat(field))
@@ -214,23 +206,17 @@ pub(crate) struct MemoryRead<'a> {
     pub page_size: Option<u64>,
 }
 
-/// Reads each file once for the selected sources that need it.
+/// Reads each file once for the sources that need it.
 pub(crate) fn read(
     context: &MemoryRead<'_>,
-    selection: &[Selected<'_, ProcfsLocator>],
+    sources: &[&LiveSource<ProcfsLocator>],
 ) -> ReadSnapshot {
     let started_boot_ns = context.clock.now_boot_ns();
-    let files = MemoryFiles::read(context, selection);
-    let mut records = Vec::with_capacity(selection.len());
-    for selected in selection {
-        let record = match selected {
-            Selected::Removed(descriptor) => {
-                removed_record(context.plan, descriptor, context.clock.now_boot_ns())
-            }
-            Selected::Live(source) => files.record(context, source),
-        };
-        records.extend(record);
-    }
+    let files = MemoryFiles::read(context, sources);
+    let records = sources
+        .iter()
+        .filter_map(|source| files.record(context, source))
+        .collect();
     ReadSnapshot {
         records,
         started_boot_ns,
@@ -248,11 +234,9 @@ struct MemoryFiles {
 }
 
 impl MemoryFiles {
-    fn read(context: &MemoryRead<'_>, selection: &[Selected<'_, ProcfsLocator>]) -> Self {
+    fn read(context: &MemoryRead<'_>, sources: &[&LiveSource<ProcfsLocator>]) -> Self {
         let needs = |predicate: fn(&ProcfsLocator) -> bool| {
-            selection.iter().any(
-                |selected| matches!(selected, Selected::Live(source) if predicate(&source.locator)),
-            )
+            sources.iter().any(|source| predicate(&source.locator))
         };
         let (files, clock) = (context.files, context.clock);
         let meminfo = needs(|locator| matches!(locator, ProcfsLocator::Memory(_))).then(|| {
@@ -272,7 +256,7 @@ impl MemoryFiles {
         Self {
             meminfo,
             vmstat,
-            pressure: PressureRead::of(PressureResource::Memory, selection, files, clock),
+            pressure: PressureRead::of(PressureResource::Memory, sources, files, clock),
         }
     }
 

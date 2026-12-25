@@ -11,16 +11,14 @@ mod support;
 use std::sync::Arc;
 
 use dgxtop_adapters::common::SystemFiles;
-use dgxtop_adapters::procfs::{HostConstants, ProcfsAdapter, manifest_with};
+use dgxtop_adapters::procfs::{HostConstants, ProcfsAdapter};
 use dgxtop_adapters::registry::AdapterOptions;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::OriginRelation;
 use dgxtop_core::metric::ids;
-use dgxtop_core::observation::{BatchStatus, Isolation, ObservationBatch};
+use dgxtop_core::observation::{BatchStatus, ObservationBatch};
 use dgxtop_core::ports::TelemetryPort;
-use dgxtop_core::quality::{
-    Availability, Namespace, Quality, RawKind, ReadStatus, SampleKind, Support,
-};
+use dgxtop_core::quality::{Availability, Quality, RawKind, ReadStatus, SampleKind, Support};
 use dgxtop_core::testing::{FakeClock, host_id};
 use support::*;
 
@@ -78,8 +76,6 @@ fn stat_sources_follow_the_naming_contract() {
         source.origin.origin_id.as_ref().unwrap().as_str(),
         "procfs:/proc/stat:cpu3.user"
     );
-    assert_eq!(source.profile_id.as_str(), "linux-procfs");
-    assert_eq!(source.profile_revision, 1);
     assert_eq!(source.profile_rank, 0);
     let aggregate = parent.source("procfs:cpu:steal");
     assert_eq!(aggregate.metric.as_ref().unwrap().scope.as_str(), "host");
@@ -235,13 +231,12 @@ fn cpu_read_emits_counters_load_and_frequencies() {
     let maximum = find(&records, ids::CPU_FREQUENCY_MAXIMUM, "cpu.core.1");
     assert_eq!(u64_value(maximum), 3_500_000);
     for record in &records {
-        record.validate().unwrap();
         assert_eq!(record.device_sample_boot_ns, None);
         assert_eq!(record.sample_kind, SampleKind::Measured);
         assert_eq!(record.read_status, ReadStatus::Ok);
         if record.key.metric_id.as_str().starts_with("cpu.time") {
             assert_eq!(record.quality, Quality::Verified);
-            assert!(record.read_started_boot_ns >= read_started);
+            assert!(record.read_finished_boot_ns >= read_started);
         }
     }
 }
@@ -268,11 +263,10 @@ fn the_cached_maximum_is_served_with_each_reads_time_and_never_reread() {
         "served from the generation cache, not re-read"
     );
     assert!(
-        maximum.read_started_boot_ns >= read_started,
+        maximum.read_finished_boot_ns >= read_started,
         "read {} before this read started at {read_started}",
-        maximum.read_started_boot_ns
+        maximum.read_finished_boot_ns
     );
-    assert!(maximum.read_finished_boot_ns >= maximum.read_started_boot_ns);
     assert_eq!(maximum.quality, Quality::Verified);
 }
 
@@ -319,7 +313,7 @@ fn the_frequency_limit_follows_each_discovery() {
     let limit_of = |adapter: &mut ProcfsAdapter, cycle: u64| {
         let records = read_group(adapter, "cpu", cycle);
         let limit = find(&records, ids::CPU_FREQUENCY_LIMIT, "cpu.core.0").clone();
-        (u64_value(&limit), limit.read_started_boot_ns)
+        (u64_value(&limit), limit.read_finished_boot_ns)
     };
     clock.advance_ms(1_000);
     assert_eq!(limit_of(&mut adapter, 1).0, 3_500_000);
@@ -1073,64 +1067,16 @@ fn guards_reject_unservable_plans() {
         );
         batch.error_code.clone().unwrap()
     };
-    let before = adapter.read(&read_plan(ADAPTER, "cpu", 1, 0, Vec::new()));
+    let before = adapter.read(&read_plan(ADAPTER, "cpu", 1, 0));
     assert_eq!(failed_code(&before), "CATALOG_NOT_DISCOVERED");
     ParentCatalog::default().sync(&mut adapter, ADAPTER);
-    let wrong = adapter.read(&read_plan("network", "cpu", 1, 0, Vec::new()));
-    assert_eq!(failed_code(&wrong), "ADAPTER_ID_MISMATCH");
-    let unknown = adapter.read(&read_plan(ADAPTER, "fast", 1, 0, Vec::new()));
+    let unknown = adapter.read(&read_plan(ADAPTER, "fast", 1, 0));
     assert_eq!(failed_code(&unknown), "UNKNOWN_READ_GROUP");
-    let mut late = read_plan(ADAPTER, "cpu", 1, 0, Vec::new());
+    let mut late = read_plan(ADAPTER, "cpu", 1, 0);
     late.deadline_boot_ns = DISCOVERY_NS - 1;
     assert_eq!(failed_code(&adapter.read(&late)), "DEADLINE_EXPIRED");
-    let missing = adapter.read(&read_plan(ADAPTER, "cpu", 9, 1, Vec::new()));
+    let missing = adapter.read(&read_plan(ADAPTER, "cpu", 9, 1));
     assert_eq!(failed_code(&missing), "PAGE_SNAPSHOT_MISSING");
-    adapter.shutdown();
-    let after = adapter.read(&read_plan(ADAPTER, "cpu", 2, 0, Vec::new()));
-    assert_eq!(failed_code(&after), "ADAPTER_SHUT_DOWN");
-    let delta = adapter.discover(&discover_request(ADAPTER, 1, 0));
-    assert_eq!(delta.error_code.as_deref(), Some("ADAPTER_SHUT_DOWN"));
-    assert!(!delta.complete);
-    assert_eq!(
-        delta.removed_sources,
-        [] as [dgxtop_core::identity::SourceId; 0]
-    );
-}
-
-#[test]
-fn explicit_slots_read_only_those_sources_and_flag_unknown_ones() {
-    let (_tree, _clock, mut adapter, parent) = standard();
-    let slot = parent.source("procfs:cpu1:idle").slot;
-    let plan = read_plan(ADAPTER, "cpu", 1, 0, vec![slot, 999_999]);
-    let batch = adapter.read(&plan);
-    batch.validate_against(&plan, 256).unwrap();
-    assert_eq!(batch.records.len(), 1);
-    assert_eq!(
-        batch.records[0].provenance.source_id.as_str(),
-        "procfs:cpu1:idle"
-    );
-    assert_eq!(u64_value(&batch.records[0]), 30_000);
-    assert_eq!(batch.error_code.as_deref(), Some("UNKNOWN_SOURCE_SLOT"));
-    assert_eq!(batch.status, BatchStatus::Partial);
-}
-
-#[test]
-fn manifest_matches_the_contract() {
-    let options = AdapterOptions {
-        unsupported_probe_ms: 60_000,
-        max_sources: 500,
-        page_size: 256,
-    };
-    let manifest = manifest_with(&options);
-    manifest.validate().unwrap();
-    assert_eq!(manifest.adapter_id.as_str(), "procfs");
-    assert_eq!(manifest.isolation, Isolation::PersistentProcess);
-    assert_eq!(manifest.operations.len(), 3);
-    assert_eq!(manifest.max_inflight, 1);
-    assert_eq!(manifest.runtime_library, None);
-    assert_eq!(manifest.minimum_sample_ms, 100);
-    assert_eq!(manifest.source_limit, 500);
-    assert_eq!(manifest.sample_namespace, Namespace::Live);
 }
 
 #[test]

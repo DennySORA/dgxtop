@@ -7,12 +7,7 @@
 use dgxtop_core::metric::ids;
 use dgxtop_core::quality::Quality;
 
-use crate::hwmon::mapping::{Mapping, ProfileSpec, Target};
-
-pub(crate) const RAPL: ProfileSpec = ProfileSpec {
-    id: "powercap-rapl",
-    revision: 1,
-};
+use crate::hwmon::mapping::{Mapping, Target};
 
 /// RAPL control type whose top-level zones are mapped.
 const RAPL_CONTROL: &str = "intel-rapl";
@@ -56,7 +51,6 @@ pub(crate) fn classify(zone: &str, name: &str) -> Option<Mapping> {
             },
             origin: Some(format!("rapl:package:{package}")),
             quality: Quality::Verified,
-            profile: RAPL,
             rank: 0,
         });
     }
@@ -69,7 +63,6 @@ pub(crate) fn classify(zone: &str, name: &str) -> Option<Mapping> {
         origin: Some("rapl:psys".to_owned()),
         // Platform coverage differs between products.
         quality: Quality::Usable,
-        profile: RAPL,
         rank: 0,
     })
 }

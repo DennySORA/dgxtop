@@ -16,12 +16,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{EntityId, HostId, ProfileId, Scope};
+use dgxtop_core::identity::{EntityId, HostId, Scope};
 use dgxtop_core::metric::{ids, native};
 use dgxtop_core::naming::{adapters, attributes, entity, groups};
 use dgxtop_core::observation::{
-    AdapterManifest, Attribute, Capability, CatalogDelta, DiscoverRequest, EntityKind, Observation,
-    ObservationBatch, ReadPlan, SourceDescriptor,
+    Attribute, Capability, CatalogDelta, DiscoverRequest, EntityKind, Observation,
+    ObservationBatch, ReadPlan,
 };
 use dgxtop_core::ports::TelemetryPort;
 use dgxtop_core::quality::{Availability, RawKind, ReadStatus, Support};
@@ -30,50 +30,25 @@ use self::mountinfo::{MountClass, MountEntry, MountTable, classify, parse_mounti
 use crate::common::{RecordFactory, SystemFiles};
 use crate::procfs::availability_of;
 use crate::procfs::catalog::{
-    CatalogBook, CatalogConfig, EntityParts, KeyContext, LiveSource, Selected, SnapshotBuilder,
-    SourceDraft, SourceSpec, source_draft,
+    CatalogBook, CatalogConfig, EntityParts, KeyContext, LiveSource, SnapshotBuilder, SourceDraft,
+    SourceSpec, source_draft,
 };
 use crate::procfs::mechanics::{
     GroupPagers, PlanTarget, ReadSnapshot, ReprobeGate, invariant, io_failure, namespace_link,
     plan_target, rejected_discovery, rejected_plan, timed,
 };
-use crate::procfs::records::{
-    ReadWindow, deferred_record, failed_record, removed_record, u64_outcome_record,
-};
-use crate::registry::{AdapterOptions, compile_time_adapter_id, kernel_file_manifest};
+use crate::procfs::records::{ReadWindow, deferred_record, failed_record, u64_outcome_record};
+use crate::registry::{AdapterOptions, compile_time_adapter_id};
 
 pub use self::capacity::{CapacityFigures, CapacityProbe, StatvfsProbe};
 
-/// Profile of mountinfo + statvfs capacities.
-pub const PROFILE_ID: &str = "linux-mountinfo-statvfs";
-pub const PROFILE_REVISION: u32 = 1;
 /// Reason code of a network filesystem that is deliberately not probed.
 pub const NETWORK_FS_SKIPPED: &str = "NETWORK_FS_SKIPPED";
 /// Entity attribute holding the mount root (differs for bind mounts).
 pub const MOUNT_ROOT_ATTRIBUTE: &str = "mount_root";
-const IMPLEMENTATION: &str = "FilesystemAdapter";
-const MINIMUM_SAMPLE_MS: u32 = 1000;
 const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 const MOUNT_NAMESPACE_PATH: &str = "/proc/self/ns/mnt";
-const DRIVER: &str = "statvfs";
 const FAMILY_MOUNT: &str = "mount";
-
-/// Static manifest with default options.
-#[must_use]
-pub fn manifest() -> AdapterManifest {
-    manifest_with(&AdapterOptions::default())
-}
-
-/// Manifest for `options` (source limit = `min(max_sources`, 2048)).
-#[must_use]
-pub fn manifest_with(options: &AdapterOptions) -> AdapterManifest {
-    kernel_file_manifest(
-        adapters::FILESYSTEM,
-        IMPLEMENTATION,
-        MINIMUM_SAMPLE_MS,
-        options,
-    )
-}
 
 /// One statvfs-derived figure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,12 +108,10 @@ pub struct FilesystemAdapter {
     files: Arc<dyn SystemFiles>,
     probe: Box<dyn CapacityProbe>,
     options: AdapterOptions,
-    manifest: AdapterManifest,
     book: CatalogBook<MountLocator>,
     mount_namespace: Option<String>,
     read_gate: ReprobeGate,
     pagers: GroupPagers,
-    shut_down: bool,
 }
 
 impl std::fmt::Debug for FilesystemAdapter {
@@ -176,8 +149,6 @@ impl FilesystemAdapter {
     ) -> Self {
         let config = CatalogConfig {
             adapter_id: compile_time_adapter_id(adapters::FILESYSTEM),
-            profile_id: invariant(ProfileId::new(PROFILE_ID), PROFILE_ID),
-            profile_revision: PROFILE_REVISION,
             source_limit: usize::try_from(options.source_limit()).unwrap_or(usize::MAX),
             page_size: options.effective_page_size(),
         };
@@ -186,17 +157,15 @@ impl FilesystemAdapter {
             host_id,
             files,
             probe,
-            manifest: manifest_with(&options),
             book: CatalogBook::new(config),
             mount_namespace: None,
             read_gate: ReprobeGate::new(options.unsupported_probe_ms),
             pagers: GroupPagers::default(),
-            shut_down: false,
             options,
         }
     }
 
-    fn discover_snapshot(&mut self, request: &DiscoverRequest, now_boot_ns: u64) -> CatalogDelta {
+    fn discover_snapshot(&mut self, request: &DiscoverRequest) -> CatalogDelta {
         let keys = KeyContext {
             host_id: self.host_id.clone(),
             boot_id: self.clock.boot_id(),
@@ -210,7 +179,7 @@ impl FilesystemAdapter {
             mount_namespace,
             ..
         } = self;
-        let mut builder = book.begin_snapshot(now_boot_ns);
+        let mut builder = book.begin_snapshot();
         let availability = if let Some(namespace) = mount_namespace.as_deref() {
             enumerate(&mut builder, &keys, &**files, namespace)
         } else {
@@ -241,18 +210,14 @@ impl FilesystemAdapter {
             ..
         } = self;
         pagers.serve(plan, target, page_size, now_boot_ns, || {
-            let selection = book.select(groups::CAPACITY, &plan.source_slots);
+            let sources = book.sources_of(groups::CAPACITY);
             let context = CapacityRead {
                 plan,
                 files: &**files,
                 clock: &**clock,
                 probe: &**probe,
             };
-            let mut snapshot = read_selection(&context, &selection.sources, read_gate);
-            if selection.unknown_slots > 0 {
-                snapshot.final_error = Some("UNKNOWN_SOURCE_SLOT".to_owned());
-            }
-            snapshot
+            read_sources(&context, &sources, read_gate)
         })
     }
 }
@@ -289,7 +254,6 @@ fn enumerate(
         entity_id: None,
         support: Support::Supported,
         reason: (skipped_network > 0).then(|| format!("{NETWORK_FS_SKIPPED}:{skipped_network}")),
-        min_interval_ms: None,
     });
     Availability::Available
 }
@@ -331,11 +295,11 @@ fn add_mount(
         return;
     };
     let fingerprint = entry.fingerprint();
-    let Some(incarnation) = builder.incarnation(&parts.entity_id, &fingerprint) else {
+    let Some(generation) = builder.generation_of(&parts.entity_id, &fingerprint) else {
         return;
     };
     let sources = mount_sources(builder, keys, &parts.entity_id, entry, &fingerprint);
-    builder.add(FAMILY_MOUNT, parts, incarnation, sources);
+    builder.add(FAMILY_MOUNT, parts, generation, sources);
 }
 
 /// Network mounts are listed (without sources) so the unsupported
@@ -349,7 +313,7 @@ fn add_network_mount(
         builder.error("MOUNT_IDENTITY_INVALID");
         return;
     };
-    let Some(incarnation) = builder.incarnation(&parts.entity_id, &entry.fingerprint()) else {
+    let Some(generation) = builder.generation_of(&parts.entity_id, &entry.fingerprint()) else {
         return;
     };
     builder.capability(Capability {
@@ -357,9 +321,8 @@ fn add_network_mount(
         entity_id: Some(parts.entity_id.clone()),
         support: Support::Unsupported,
         reason: Some(NETWORK_FS_SKIPPED.to_owned()),
-        min_interval_ms: None,
     });
-    builder.add(FAMILY_MOUNT, parts, incarnation, Vec::new());
+    builder.add(FAMILY_MOUNT, parts, generation, Vec::new());
 }
 
 fn mount_sources(
@@ -387,11 +350,8 @@ fn mount_sources(
                 group: groups::CAPACITY,
                 native_unit: native::BYTES,
                 raw_kind: RawKind::Gauge,
-                driver: DRIVER,
-                device_path: &entry.mount_point,
                 origin: &origin,
                 update_interval_ms: None,
-                label: Some(&entry.mount_point),
                 rank: 0,
             };
             let locator = MountLocator {
@@ -413,24 +373,17 @@ struct CapacityRead<'a> {
     probe: &'a dyn CapacityProbe,
 }
 
-fn read_selection(
+fn read_sources(
     context: &CapacityRead<'_>,
-    selection: &[Selected<'_, MountLocator>],
+    sources: &[&LiveSource<MountLocator>],
     gate: &mut ReprobeGate,
 ) -> ReadSnapshot {
     let started_boot_ns = context.clock.now_boot_ns();
     let mounts_now = VerifiedMounts::read(context);
-    let (mounts, removed) = group_by_mount(selection);
-    let mut records = Vec::with_capacity(selection.len());
-    for sources in &mounts {
-        records.extend(read_mount(context, &mounts_now, sources, gate));
+    let mut records = Vec::with_capacity(sources.len());
+    for figures in &group_by_mount(sources) {
+        records.extend(read_mount(context, &mounts_now, figures, gate));
     }
-    let now = context.clock.now_boot_ns();
-    records.extend(
-        removed
-            .iter()
-            .filter_map(|descriptor| removed_record(context.plan, descriptor, now)),
-    );
     ReadSnapshot {
         records,
         started_boot_ns,
@@ -471,29 +424,20 @@ impl VerifiedMounts {
     }
 }
 
-type MountGroups<'a> = (
-    Vec<Vec<&'a LiveSource<MountLocator>>>,
-    Vec<&'a SourceDescriptor>,
-);
-
-/// Live figures grouped per mount (first-seen order) plus removed sources.
-fn group_by_mount<'a>(selection: &[Selected<'a, MountLocator>]) -> MountGroups<'a> {
+/// The figures of each mount, in the order the mounts come up.
+fn group_by_mount<'a>(
+    sources: &[&'a LiveSource<MountLocator>],
+) -> Vec<Vec<&'a LiveSource<MountLocator>>> {
     let mut index: BTreeMap<u64, usize> = BTreeMap::new();
     let mut mounts: Vec<Vec<&'a LiveSource<MountLocator>>> = Vec::new();
-    let mut removed = Vec::new();
-    for selected in selection {
-        match selected {
-            Selected::Live(source) => {
-                let position = *index.entry(source.locator.mount_id).or_insert_with(|| {
-                    mounts.push(Vec::new());
-                    mounts.len() - 1
-                });
-                mounts[position].push(*source);
-            }
-            Selected::Removed(descriptor) => removed.push(*descriptor),
-        }
+    for source in sources {
+        let position = *index.entry(source.locator.mount_id).or_insert_with(|| {
+            mounts.push(Vec::new());
+            mounts.len() - 1
+        });
+        mounts[position].push(*source);
     }
-    (mounts, removed)
+    mounts
 }
 
 /// Why a catalogued mount must not be probed now.
@@ -595,27 +539,20 @@ fn figure_record(
 }
 
 impl TelemetryPort for FilesystemAdapter {
-    fn manifest(&self) -> &AdapterManifest {
-        &self.manifest
-    }
-
     fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
         let now_boot_ns = self.clock.now_boot_ns();
-        let adapter_id = &self.manifest.adapter_id;
-        if let Some(code) = rejected_discovery(request, adapter_id, self.shut_down, now_boot_ns) {
-            return self.book.unavailable_page(request, code);
+        if let Some(code) = rejected_discovery(request, now_boot_ns) {
+            return self.book.unavailable_page(code);
         }
         if request.page > 0 {
             return self.book.serve_page(request);
         }
-        self.discover_snapshot(request, now_boot_ns)
+        self.discover_snapshot(request)
     }
 
     fn read(&mut self, plan: &ReadPlan) -> ObservationBatch {
         let now_boot_ns = self.clock.now_boot_ns();
-        if let Some(rejected) =
-            rejected_plan(plan, &self.manifest.adapter_id, self.shut_down, now_boot_ns)
-        {
+        if let Some(rejected) = rejected_plan(plan, now_boot_ns) {
             return rejected;
         }
         let target = plan_target(plan);
@@ -623,12 +560,6 @@ impl TelemetryPort for FilesystemAdapter {
             return RecordFactory::failed_batch(plan, now_boot_ns, "UNKNOWN_READ_GROUP");
         }
         self.read_capacity(plan, &target, now_boot_ns)
-    }
-
-    fn shutdown(&mut self) {
-        self.shut_down = true;
-        self.pagers.clear();
-        self.book.clear_pending();
     }
 }
 

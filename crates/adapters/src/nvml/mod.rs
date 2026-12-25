@@ -36,23 +36,24 @@ pub use backend::{
     ThrottleCause, UtilizationRates,
 };
 pub use capabilities::DEFAULT_UNSUPPORTED_PROBE_MS;
-pub use catalog::{PROFILE_ID, SOURCE_LIMIT};
+pub use catalog::SOURCE_LIMIT;
 pub use library::{NvmlLibraryBackend, NvmlLibraryConnector};
 pub use processes::{MAX_PROCESSES_PER_GPU, UsageKind};
 pub use stack::{NoFiles, StackFiles, SystemFiles};
 pub use telemetry::PCIE_UNVERIFIED_REASON;
 
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{EntityId, HostId, IdentityError, ProfileId, SourceId};
+use dgxtop_core::identity::{EntityId, HostId, SourceId};
 use dgxtop_core::naming;
 use dgxtop_core::observation::{
-    AdapterManifest, CatalogDelta, DiscoverRequest, MAX_RECORDS_PER_BATCH, Observation,
-    ObservationBatch, ReadPlan, split_page,
+    CatalogDelta, DiscoverRequest, MAX_RECORDS_PER_BATCH, Observation, ObservationBatch, ReadPlan,
+    split_page,
 };
 use dgxtop_core::ports::TelemetryPort;
 use dgxtop_core::quality::Availability;
 
-use crate::common::{Pager, ProbeThrottle, RecordFactory, SlotInterner};
+use crate::common::{Pager, ProbeThrottle, RecordFactory};
+use crate::registry::compile_time_adapter_id;
 
 use capabilities::CapabilityTracker;
 use catalog::{CatalogIdentity, PublishedSources, publish_sources};
@@ -66,24 +67,6 @@ use telemetry::TelemetryRead;
 /// Minimum spacing of library re-open attempts after a failure.
 pub const MIN_REINIT_INTERVAL_MS: u64 = 60_000;
 const INIT_PROBE_KEY: &str = "nvml.init";
-
-/// Static manifest of the NVML adapter (`examples/adapter-manifest.nvml.json`).
-///
-/// # Panics
-///
-/// Panics when the embedded manifest is invalid, which only a broken build
-/// has; its tests catch that.
-#[must_use]
-#[expect(
-    clippy::panic,
-    reason = "a built-in constant: invalid only in a broken build, which the tests catch"
-)]
-pub fn manifest() -> AdapterManifest {
-    serde_json::from_str(include_str!(
-        "../../../../contracts/examples/adapter-manifest.nvml.json"
-    ))
-    .unwrap_or_else(|error| panic!("embedded NVML manifest is invalid: {error}"))
-}
 
 /// Tunable intervals (both clamped to their safe minimums).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,21 +95,18 @@ enum Connection {
         availability: Availability,
         reason: String,
     },
-    ShutDown,
 }
 
 /// NVML telemetry adapter.
 pub struct NvmlAdapter {
     clock: Arc<dyn TimeProvider>,
     host_id: HostId,
-    manifest: AdapterManifest,
     connector: Box<dyn BackendConnector>,
     backend: Option<Box<dyn GpuBackend>>,
     connection: Connection,
     init_throttle: ProbeThrottle,
     inventory: Inventory,
     published: PublishedSources,
-    interner: SlotInterner,
     tracker: CapabilityTracker,
     lost_devices: BTreeSet<String>,
     processes: ProcessSampler,
@@ -180,7 +160,6 @@ impl NvmlAdapter {
         Self {
             clock,
             host_id,
-            manifest: manifest(),
             connector,
             backend: None,
             connection: Connection::NotAttempted,
@@ -189,7 +168,6 @@ impl NvmlAdapter {
             ),
             inventory: Inventory::new(),
             published: PublishedSources::default(),
-            interner: SlotInterner::new(),
             tracker: CapabilityTracker::new(settings.unsupported_probe_ms.max(10_000)),
             lost_devices: BTreeSet::new(),
             processes: ProcessSampler::new(),
@@ -199,18 +177,17 @@ impl NvmlAdapter {
         }
     }
 
-    fn identity(&self) -> Result<CatalogIdentity, IdentityError> {
-        Ok(CatalogIdentity {
+    fn identity(&self) -> CatalogIdentity {
+        CatalogIdentity {
             host_id: self.host_id.clone(),
             boot_id: self.clock.boot_id(),
-            adapter_id: self.manifest.adapter_id.clone(),
-            profile_id: ProfileId::new(PROFILE_ID)?,
-        })
+            adapter_id: compile_time_adapter_id(naming::adapters::NVML),
+        }
     }
 
     /// Opens the library when needed and allowed by the re-open throttle.
     fn ensure_connected(&mut self, now_boot_ns: u64) {
-        if self.backend.is_some() || self.connection == Connection::ShutDown {
+        if self.backend.is_some() {
             return;
         }
         if !self.init_throttle.should_probe(INIT_PROBE_KEY, now_boot_ns) {
@@ -268,7 +245,6 @@ impl NvmlAdapter {
                 availability,
                 reason,
             } => (*availability, reason.clone()),
-            Connection::ShutDown => (Availability::Unavailable, "NVML_SHUT_DOWN".to_owned()),
             Connection::NotAttempted => {
                 (Availability::Unavailable, "NVML_NOT_INITIALIZED".to_owned())
             }
@@ -294,7 +270,7 @@ impl NvmlAdapter {
                     _ => Availability::Unavailable,
                 };
                 let reason = format!("NVML_ENUMERATION_FAILED:{}", error.reason_code());
-                return failed_page(request, self.inventory.generation(), availability, &reason);
+                return failed_page(self.inventory.generation(), availability, &reason);
             }
         };
         let previous = self.published.clone();
@@ -314,12 +290,7 @@ impl NvmlAdapter {
         if change.generation_changed
             && let Err(error) = self.republish(&previous, &change.removed_uuids)
         {
-            return failed_page(
-                request,
-                self.inventory.generation(),
-                Availability::Available,
-                &error,
-            );
+            return failed_page(self.inventory.generation(), Availability::Available, &error);
         }
         if self.inventory.is_empty() {
             self.connection = Connection::Failed {
@@ -333,10 +304,8 @@ impl NvmlAdapter {
     }
 
     fn republish(&mut self, previous: &PublishedSources, removed: &[String]) -> Result<(), String> {
-        let identity = self
-            .identity()
-            .map_err(|error| format!("NVML_IDENTITY:{error}"))?;
-        self.published = publish_sources(&self.inventory, &identity, &mut self.interner)
+        let identity = self.identity();
+        self.published = publish_sources(&self.inventory, &identity)
             .map_err(|error| format!("NVML_CATALOG:{error}"))?;
         let mut stale: Vec<SourceId> = removed
             .iter()
@@ -378,7 +347,6 @@ impl NvmlAdapter {
         };
         available_page(&view, request, warning).unwrap_or_else(|error| {
             failed_page(
-                request,
                 self.inventory.generation(),
                 Availability::Available,
                 &format!("NVML_CATALOG:{error}"),
@@ -389,7 +357,6 @@ impl NvmlAdapter {
     fn unavailable_delta(&self, request: &DiscoverRequest) -> CatalogDelta {
         let (availability, reason) = self.unavailable_reason();
         unavailable_page(
-            request,
             self.inventory.generation().max(request.previous_generation),
             availability,
             &reason,
@@ -405,7 +372,6 @@ impl NvmlAdapter {
         let Some(backend) = self.backend.as_deref() else {
             return (Vec::new(), Some(self.unavailable_reason().1));
         };
-        let requested: BTreeSet<u32> = plan.source_slots.iter().copied().collect();
         let (records, session_lost, partial) = match group {
             ChannelGroup::Fast
             | ChannelGroup::SlowHealth
@@ -417,7 +383,6 @@ impl NvmlAdapter {
                     published: &self.published,
                     tracker: &mut self.tracker,
                     lost_devices: &mut self.lost_devices,
-                    requested_slots: &requested,
                 };
                 let outcome = read.read_group(backend, &mut self.inventory, group);
                 (outcome.records, outcome.session_lost, false)
@@ -432,7 +397,6 @@ impl NvmlAdapter {
                     published: &self.published,
                     tracker: &mut self.tracker,
                     lost_devices: &mut self.lost_devices,
-                    requested_slots: &requested,
                 };
                 let outcome = self.processes.read(backend, &self.inventory, &mut read);
                 (outcome.records, outcome.session_lost, outcome.partial)
@@ -465,10 +429,6 @@ fn discovery_warning(enumeration: &Enumeration, published: &PublishedSources) ->
 }
 
 impl TelemetryPort for NvmlAdapter {
-    fn manifest(&self) -> &AdapterManifest {
-        &self.manifest
-    }
-
     fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
         let now = self.clock.now_boot_ns();
         if request.page > 0 {
@@ -490,14 +450,9 @@ impl TelemetryPort for NvmlAdapter {
         if now >= plan.deadline_boot_ns {
             return RecordFactory::failed_batch(plan, now, "NVML_DEADLINE_EXPIRED");
         }
-        let (base_group, suffix_page) = split_page(plan.read_group.as_str());
+        let (base_group, page) = split_page(plan.read_group.as_str());
         let Some(group) = ChannelGroup::from_name(base_group) else {
             return RecordFactory::failed_batch(plan, now, "NVML_UNKNOWN_READ_GROUP");
-        };
-        let page = if plan.page > 0 {
-            plan.page
-        } else {
-            suffix_page
         };
         if page == 0 {
             if self.backend.is_none() {
@@ -516,11 +471,6 @@ impl TelemetryPort for NvmlAdapter {
             return self.page_batch(plan, group, 0, error_code);
         }
         self.page_batch(plan, group, page, None)
-    }
-
-    fn shutdown(&mut self) {
-        self.backend = None;
-        self.connection = Connection::ShutDown;
     }
 }
 
@@ -557,27 +507,6 @@ impl NvmlAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn manifest_matches_spec_example() {
-        let manifest = manifest();
-        manifest.validate().unwrap();
-        assert_eq!(manifest.adapter_id.as_str(), "nvml");
-        assert_eq!(
-            manifest.runtime_library.as_deref(),
-            Some("libnvidia-ml.so.1")
-        );
-        assert_eq!(manifest.minimum_sample_ms, 1000);
-        assert_eq!(manifest.source_limit, 2048);
-        assert_eq!(
-            manifest.sample_namespace,
-            dgxtop_core::quality::Namespace::Live
-        );
-        assert_eq!(
-            usize::try_from(manifest.source_limit).unwrap(),
-            SOURCE_LIMIT
-        );
-    }
 
     #[test]
     fn settings_are_clamped_to_safe_minimums() {

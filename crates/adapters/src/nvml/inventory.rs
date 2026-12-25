@@ -68,7 +68,6 @@ pub struct DeviceMetadata {
     pub persistence_mode: Option<bool>,
     /// The nearest CPUs and NUMA nodes, the paths to the other GPUs (D-54).
     pub topology: DeviceTopology,
-    pub discovered_boot_ns: u64,
 }
 
 impl DeviceMetadata {
@@ -144,7 +143,6 @@ impl DeviceMetadata {
             compute_mode: abort_on_session_loss(backend.compute_mode(uuid))?,
             persistence_mode: abort_on_session_loss(backend.persistence_mode(uuid))?,
             topology: DeviceTopology::read(backend, uuid, devices)?,
-            discovered_boot_ns: now_boot_ns,
         })
     }
 
@@ -377,10 +375,6 @@ impl Inventory {
 
     pub const fn generation(&self) -> u32 {
         self.generation
-    }
-
-    pub fn driver_version(&self) -> Option<&str> {
-        self.software.driver_version.as_deref()
     }
 
     pub const fn software(&self) -> &HostSoftware {

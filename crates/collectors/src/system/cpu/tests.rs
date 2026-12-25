@@ -1073,7 +1073,6 @@ fn gpu_record(id: &str, removed: bool) -> dgxtop_core::observation::EntityRecord
         kind: dgxtop_core::observation::EntityKind::Gpu,
         parent_id: None,
         generation: 1,
-        discovered_boot_ns: 0,
         removed_boot_ns: removed.then_some(SECOND / 2),
         display_name: "NVIDIA H100".to_owned(),
         attributes: Vec::new(),

@@ -1,18 +1,15 @@
 //! Shared sysfs mechanics of the hwmon, thermal and powercap adapters:
-//! bounded directory listing, optional attribute reads, stable device keys
-//! and the static manifest of a live sysfs adapter.
+//! bounded directory listing, optional attribute reads and stable device
+//! keys.
 //!
 //! Lives under `hwmon` only because of module ownership; it is a candidate
 //! for `common.rs`.
 
 use std::io;
 
-use dgxtop_core::identity::{AdapterId, EntityId, ReadGroup};
+use dgxtop_core::identity::{EntityId, ReadGroup};
 use dgxtop_core::naming::{attributes, entity};
-use dgxtop_core::observation::{
-    AdapterManifest, AdapterOperation, Attribute, EntityKind, Isolation,
-};
-use dgxtop_core::quality::Namespace;
+use dgxtop_core::observation::{Attribute, EntityKind};
 use dgxtop_core::text::{sanitize_display, truncate_utf8};
 
 use super::table::EntityDraft;
@@ -27,38 +24,6 @@ pub(crate) const MAX_DEVICE_KEY_BYTES: usize = 160;
 pub(crate) const MAX_LABEL_BYTES: usize = 64;
 /// Root of physical devices; device keys are expressed below it.
 const SYS_DEVICES: &str = "/sys/devices/";
-
-/// Static manifest of a live sysfs adapter (persistent host process).
-pub(crate) fn live_manifest(adapter: &'static str, implementation: &str) -> AdapterManifest {
-    AdapterManifest {
-        api_version: 1,
-        adapter_id: static_adapter_id(adapter),
-        implementation: implementation.to_owned(),
-        isolation: Isolation::PersistentProcess,
-        operations: vec![
-            AdapterOperation::Discover,
-            AdapterOperation::Read,
-            AdapterOperation::Shutdown,
-        ],
-        max_inflight: 1,
-        runtime_library: None,
-        minimum_sample_ms: 1000,
-        source_limit: 2048,
-        sample_namespace: Namespace::Live,
-    }
-}
-
-/// Typed id of a compile-time adapter name (the literals are covered by tests).
-#[expect(
-    clippy::panic,
-    reason = "a built-in constant: invalid only in a broken build, which the tests catch"
-)]
-fn static_adapter_id(adapter: &'static str) -> AdapterId {
-    match AdapterId::new(adapter) {
-        Ok(id) => id,
-        Err(error) => panic!("built-in adapter id {adapter:?} is invalid: {error}"),
-    }
-}
 
 /// Typed read group of a compile-time group name (`naming::groups`).
 #[expect(

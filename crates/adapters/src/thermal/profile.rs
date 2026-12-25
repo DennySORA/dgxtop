@@ -11,26 +11,7 @@
 use dgxtop_core::metric::ids;
 use dgxtop_core::quality::Quality;
 
-use crate::hwmon::mapping::{Mapping, ProfileSpec, Target};
-
-pub(crate) const X86_PKG_TEMP: ProfileSpec = ProfileSpec {
-    id: "thermal-x86-pkg-temp",
-    revision: 1,
-};
-pub(crate) const SOC: ProfileSpec = ProfileSpec {
-    id: "thermal-soc",
-    revision: 1,
-};
-pub(crate) const ARM_CPU: ProfileSpec = ProfileSpec {
-    id: "thermal-arm-cpu",
-    revision: 1,
-};
-/// GB10 (DGX Spark) ACPI zones, usable: the firmware names them, no
-/// datasheet does.
-pub(crate) const GB10: ProfileSpec = ProfileSpec {
-    id: "thermal-gb10",
-    revision: 1,
-};
+use crate::hwmon::mapping::{Mapping, Target};
 
 /// The zone type of ACPI thermal zones.
 pub(crate) const ACPI_ZONE_TYPE: &str = "acpitz";
@@ -110,7 +91,6 @@ pub(crate) fn classify(
             // Same MSR as coretemp `Package id 0`: the collector treats them as aliases.
             Some("x86_pkg_therm:0".to_owned()),
             Quality::Verified,
-            X86_PKG_TEMP,
             1,
         ));
     }
@@ -123,12 +103,11 @@ pub(crate) fn classify(
             },
             origin: None,
             quality: Quality::Usable,
-            profile: SOC,
             rank,
         });
     }
     (is_arm_cpu_zone(zone_type) && host.single_package() && host.arm_cpu_zones == 1)
-        .then(|| package(None, Quality::Usable, ARM_CPU, 2))
+        .then(|| package(None, Quality::Usable, 2))
 }
 
 /// A GB10 zone with a meaning: a CPU cluster or the `SoC`.
@@ -145,13 +124,13 @@ fn gb10_zone(acpi_path: &str) -> Option<Mapping> {
             scope: scope.to_owned(),
         },
         origin: None,
+        // The firmware names these zones, no datasheet does.
         quality: Quality::Usable,
-        profile: GB10,
         rank: 0,
     })
 }
 
-fn package(origin: Option<String>, quality: Quality, profile: ProfileSpec, rank: u16) -> Mapping {
+fn package(origin: Option<String>, quality: Quality, rank: u16) -> Mapping {
     Mapping {
         target: Target {
             entity: "cpu.package.0".to_owned(),
@@ -160,7 +139,6 @@ fn package(origin: Option<String>, quality: Quality, profile: ProfileSpec, rank:
         },
         origin,
         quality,
-        profile,
         rank,
     }
 }

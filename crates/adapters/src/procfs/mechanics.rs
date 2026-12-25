@@ -8,7 +8,6 @@ use std::fmt::Display;
 use std::io;
 
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::AdapterId;
 use dgxtop_core::observation::{
     DiscoverRequest, Observation, ObservationBatch, ReadPlan, split_page,
 };
@@ -19,6 +18,8 @@ use crate::common::{Pager, ProbeThrottle, RecordFactory, SystemFiles, read_statu
 
 /// Maximum bytes of a batch or catalog `error_code`.
 const MAX_ERROR_CODE_BYTES: usize = 128;
+/// Error code of a request whose time was over before it was served.
+const DEADLINE_EXPIRED: &str = "DEADLINE_EXPIRED";
 /// Maximum bytes of a namespace link target such as `net:[4026531840]`.
 const MAX_NAMESPACE_BYTES: usize = 64;
 
@@ -35,8 +36,7 @@ pub(crate) fn invariant<T, E: Display>(result: Result<T, E>, what: &str) -> T {
     }
 }
 
-/// Base read group and page index addressed by a plan. The page comes from
-/// `plan.page`, or from a `group:page` suffix when `plan.page` is 0.
+/// Base read group and page index addressed by a plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlanTarget {
     pub group: String,
@@ -44,12 +44,7 @@ pub(crate) struct PlanTarget {
 }
 
 pub(crate) fn plan_target(plan: &ReadPlan) -> PlanTarget {
-    let (group, encoded_page) = split_page(plan.read_group.as_str());
-    let page = if plan.page > 0 {
-        plan.page
-    } else {
-        encoded_page
-    };
+    let (group, page) = split_page(plan.read_group.as_str());
     PlanTarget {
         group: group.to_owned(),
         page,
@@ -57,40 +52,17 @@ pub(crate) fn plan_target(plan: &ReadPlan) -> PlanTarget {
 }
 
 /// Failed batch for a plan this adapter must not serve, `None` otherwise.
-pub(crate) fn rejected_plan(
-    plan: &ReadPlan,
-    adapter_id: &AdapterId,
-    shut_down: bool,
-    now_boot_ns: u64,
-) -> Option<ObservationBatch> {
-    let code = if shut_down {
-        "ADAPTER_SHUT_DOWN"
-    } else if &plan.adapter_id != adapter_id {
-        "ADAPTER_ID_MISMATCH"
-    } else if now_boot_ns > plan.deadline_boot_ns {
-        "DEADLINE_EXPIRED"
-    } else {
-        return None;
-    };
-    Some(RecordFactory::failed_batch(plan, now_boot_ns, code))
+pub(crate) fn rejected_plan(plan: &ReadPlan, now_boot_ns: u64) -> Option<ObservationBatch> {
+    (now_boot_ns > plan.deadline_boot_ns)
+        .then(|| RecordFactory::failed_batch(plan, now_boot_ns, DEADLINE_EXPIRED))
 }
 
 /// Error code for a discovery request this adapter must not serve.
 pub(crate) fn rejected_discovery(
     request: &DiscoverRequest,
-    adapter_id: &AdapterId,
-    shut_down: bool,
     now_boot_ns: u64,
 ) -> Option<&'static str> {
-    if shut_down {
-        Some("ADAPTER_SHUT_DOWN")
-    } else if &request.adapter_id != adapter_id {
-        Some("ADAPTER_ID_MISMATCH")
-    } else if now_boot_ns > request.deadline_boot_ns {
-        Some("DEADLINE_EXPIRED")
-    } else {
-        None
-    }
+    (now_boot_ns > request.deadline_boot_ns).then_some(DEADLINE_EXPIRED)
 }
 
 /// Records of one fresh read-group snapshot (page 0).
@@ -158,10 +130,6 @@ impl GroupPagers {
             page.continues,
             error,
         )
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.groups.clear();
     }
 }
 

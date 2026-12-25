@@ -1,19 +1,16 @@
 //! Catalog identity and capability state of a sysfs adapter.
 //!
-//! * Slots come from a [`SlotInterner`]: a source id keeps its slot forever.
 //! * Generations: every new device incarnation (first sight, re-appearance,
 //!   changed enumeration instance, or a read that saw the files vanish) gets
-//!   a generation from one monotonic counter, so a `(slot, generation)` pair
-//!   is never reused even after device state eviction.
+//!   a generation from one monotonic counter, so a `(source id, generation)`
+//!   pair is never reused even after device state eviction.
 //! * Support: unsupported/denied sources are re-probed at most once per
 //!   `unsupported_probe_ms` through a per-device [`ProbeThrottle`]; a device
 //!   re-creation (driver restart) resets its throttle.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dgxtop_core::identity::{
-    AdapterId, EntityId, MetricKey, OriginIdentity, ProfileId, ReadGroup, SourceId,
-};
+use dgxtop_core::identity::{AdapterId, EntityId, MetricKey, OriginIdentity, ReadGroup, SourceId};
 use dgxtop_core::metric::NativeUnit;
 use dgxtop_core::observation::{
     Attribute, Capability, EntityKind, EntityRecord, MAX_ATTRIBUTES, SourceDescriptor,
@@ -22,13 +19,11 @@ use dgxtop_core::quality::{Availability, Quality, RawKind, ReadStatus, SampleKin
 
 use super::catalog::CatalogContent;
 use super::reader::{ReadFailure, ReadSpec, Reading, read_source};
-use crate::common::{ProbeThrottle, SlotInterner, SystemFiles};
+use crate::common::{ProbeThrottle, SystemFiles};
 use crate::registry::AdapterOptions;
 
 /// Device states kept for incarnation tracking (absent ones are evicted first).
 const MAX_DEVICE_STATES: usize = 1024;
-/// Shortest capability interval advertised (the adapters' minimum sample period).
-const MIN_CAPABILITY_INTERVAL_MS: u32 = 1000;
 /// Highest generation representable in provenance (`i32::MAX`).
 const MAX_GENERATION: u32 = i32::MAX as u32;
 /// Discovery error code: more sources than `max_sources`; lowest priority dropped.
@@ -48,7 +43,7 @@ pub(crate) struct ScannedDevice {
     pub instance: String,
 }
 
-/// One source found by a scan, before slot and generation assignment.
+/// One source found by a scan, before its generation is known.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SourceDraft {
     pub source_id: SourceId,
@@ -57,16 +52,11 @@ pub(crate) struct SourceDraft {
     /// Key of emitted records, proven by a profile.
     pub record_key: MetricKey,
     pub origin: OriginIdentity,
-    pub driver: String,
-    pub device_path: String,
     pub channel: String,
     pub native_unit: NativeUnit,
     pub raw_kind: RawKind,
-    pub profile_id: ProfileId,
-    pub profile_revision: u32,
     pub profile_rank: u16,
     pub quality: Quality,
-    pub label: Option<String>,
     pub counter_modulus: Option<u64>,
     pub update_interval_ms: Option<u32>,
     pub read: ReadSpec,
@@ -151,6 +141,7 @@ pub(crate) enum SourceSupport {
 /// One catalogued source with its read spec and capability state.
 #[derive(Debug, Clone)]
 pub(crate) struct SourceEntry {
+    device_key: String,
     pub descriptor: SourceDescriptor,
     pub record_key: MetricKey,
     pub quality: Quality,
@@ -173,13 +164,12 @@ struct EntityState {
     owned: bool,
 }
 
-/// Sources requested by a read plan.
-#[derive(Debug, Default)]
+/// Sources a read is about.
+#[derive(Debug)]
 pub(crate) struct ReadTargets {
     pub current: Vec<SourceId>,
     /// Sources gone from the scan but still held by the parent catalog.
     pub departed: Vec<SourceId>,
-    pub unknown_slots: Vec<u32>,
 }
 
 /// Catalog identity, entries and capability state of one sysfs adapter.
@@ -188,12 +178,10 @@ pub(crate) struct SourceTable {
     adapter_id: AdapterId,
     max_sources: usize,
     probe_interval_ms: u64,
-    interner: SlotInterner,
     next_generation: u32,
     scan_counter: u64,
     devices: BTreeMap<String, DeviceState>,
     sources: BTreeMap<SourceId, SourceEntry>,
-    by_slot: BTreeMap<u32, SourceId>,
     departed: BTreeMap<SourceId, SourceEntry>,
     entities: BTreeMap<EntityId, EntityState>,
     suspects: BTreeSet<String>,
@@ -206,12 +194,10 @@ impl SourceTable {
             adapter_id,
             max_sources,
             probe_interval_ms: options.unsupported_probe_ms,
-            interner: SlotInterner::new(),
             next_generation: 1,
             scan_counter: 0,
             devices: BTreeMap::new(),
             sources: BTreeMap::new(),
-            by_slot: BTreeMap::new(),
             departed: BTreeMap::new(),
             entities: BTreeMap::new(),
             suspects: BTreeSet::new(),
@@ -235,18 +221,14 @@ impl SourceTable {
 
     /// Applies a scan. `Err(code)` leaves the previous catalog untouched;
     /// `Ok(error_code)` reports partial problems of an accepted scan.
-    pub(crate) fn apply(
-        &mut self,
-        scan: ScanOutput,
-        now_boot_ns: u64,
-    ) -> Result<Option<String>, String> {
+    pub(crate) fn apply(&mut self, scan: ScanOutput) -> Result<Option<String>, String> {
         if let ScanOutcome::Failed(code) = scan.outcome {
             return Err(code);
         }
         self.scan_counter = self.scan_counter.wrapping_add(1);
         self.update_devices(&scan.devices);
         let truncated = self.rebuild_sources(scan.sources);
-        self.rebuild_entities(scan.entities, now_boot_ns);
+        self.rebuild_entities(scan.entities);
         self.suspects.clear();
         let error_code = if truncated {
             Some(SOURCE_LIMIT_EXCEEDED.to_owned())
@@ -337,19 +319,13 @@ impl SourceTable {
         let truncated = ordered.len() > self.max_sources;
         ordered.truncate(self.max_sources);
         let mut previous = std::mem::take(&mut self.sources);
-        self.by_slot.clear();
         for draft in ordered {
-            let Some(slot) = self.interner.slot_for(&draft.source_id) else {
-                continue;
-            };
             let generation = self.generation_of(&draft.device_key);
             let support = previous
                 .remove(&draft.source_id)
                 .filter(|entry| entry.descriptor.generation == generation)
                 .map_or(SourceSupport::Unknown, |entry| entry.support);
-            let entry = self.entry_from_draft(draft, slot, generation, support);
-            self.by_slot
-                .insert(slot, entry.descriptor.source_id.clone());
+            let entry = self.entry_from_draft(draft, generation, support);
             self.sources
                 .insert(entry.descriptor.source_id.clone(), entry);
         }
@@ -365,34 +341,26 @@ impl SourceTable {
     fn entry_from_draft(
         &self,
         draft: SourceDraft,
-        slot: u32,
         generation: u32,
         support: SourceSupport,
     ) -> SourceEntry {
         let metric = Some(draft.record_key.clone());
         SourceEntry {
+            device_key: draft.device_key,
             descriptor: SourceDescriptor {
                 source_id: draft.source_id,
                 adapter_id: self.adapter_id.clone(),
-                slot,
                 generation,
                 entity_id: draft.entity_id,
-                device_id: draft.device_key,
                 channel: draft.channel,
                 metric,
                 origin: draft.origin,
-                driver: draft.driver,
-                api_version: None,
-                device_path: draft.device_path,
                 native_unit: draft.native_unit,
                 raw_kind: draft.raw_kind,
                 sample_kind: SampleKind::Measured,
                 read_group: draft.read_group,
                 update_interval_ms: draft.update_interval_ms,
-                profile_id: draft.profile_id,
-                profile_revision: draft.profile_revision,
                 profile_rank: draft.profile_rank,
-                label: draft.label,
                 counter_modulus: draft.counter_modulus,
             },
             record_key: draft.record_key,
@@ -402,7 +370,7 @@ impl SourceTable {
         }
     }
 
-    fn rebuild_entities(&mut self, drafts: Vec<EntityDraft>, now_boot_ns: u64) {
+    fn rebuild_entities(&mut self, drafts: Vec<EntityDraft>) {
         let mut rebuilt: BTreeMap<EntityId, EntityState> = BTreeMap::new();
         for draft in drafts {
             if rebuilt.contains_key(&draft.entity_id) {
@@ -412,11 +380,6 @@ impl SourceTable {
                 .device_key
                 .as_deref()
                 .map_or(1, |key| self.generation_of(key));
-            let discovered_boot_ns = self
-                .entities
-                .get(&draft.entity_id)
-                .filter(|state| state.record.generation == generation)
-                .map_or(now_boot_ns, |state| state.record.discovered_boot_ns);
             let mut attributes = draft.attributes;
             attributes.truncate(MAX_ATTRIBUTES);
             let record = EntityRecord {
@@ -424,7 +387,6 @@ impl SourceTable {
                 kind: draft.kind,
                 parent_id: draft.parent_id,
                 generation,
-                discovered_boot_ns,
                 removed_boot_ns: None,
                 display_name: draft.display_name,
                 attributes,
@@ -445,49 +407,28 @@ impl SourceTable {
         self.departed.retain(|source_id, _| still_held(source_id));
     }
 
-    /// Resolves plan slots of `read_group` (empty = every current source of
-    /// that group); a slot of another group is unknown to this plan.
+    /// The sources of `read_group`: the current ones, and the departed ones
+    /// the parent still holds.
     pub(crate) fn targets(
         &self,
         read_group: &str,
-        slots: &[u32],
         held: impl Fn(&SourceId) -> bool,
     ) -> ReadTargets {
         let in_group = |entry: &SourceEntry| entry.descriptor.read_group.as_str() == read_group;
-        if slots.is_empty() {
-            return ReadTargets {
-                current: self
-                    .sources
-                    .iter()
-                    .filter(|(_, entry)| in_group(entry))
-                    .map(|(source_id, _)| source_id.clone())
-                    .collect(),
-                departed: self
-                    .departed
-                    .iter()
-                    .filter(|(source_id, entry)| in_group(entry) && held(source_id))
-                    .map(|(source_id, _)| source_id.clone())
-                    .collect(),
-                unknown_slots: Vec::new(),
-            };
+        ReadTargets {
+            current: self
+                .sources
+                .iter()
+                .filter(|(_, entry)| in_group(entry))
+                .map(|(source_id, _)| source_id.clone())
+                .collect(),
+            departed: self
+                .departed
+                .iter()
+                .filter(|(source_id, entry)| in_group(entry) && held(source_id))
+                .map(|(source_id, _)| source_id.clone())
+                .collect(),
         }
-        let mut targets = ReadTargets::default();
-        for slot in slots {
-            let current = self
-                .by_slot
-                .get(slot)
-                .filter(|source_id| self.sources.get(*source_id).is_some_and(in_group));
-            if let Some(source_id) = current {
-                targets.current.push(source_id.clone());
-            } else if let Some((source_id, _)) = self.departed.iter().find(|(source_id, entry)| {
-                entry.descriptor.slot == *slot && in_group(entry) && held(source_id)
-            }) {
-                targets.departed.push(source_id.clone());
-            } else {
-                targets.unknown_slots.push(*slot);
-            }
-        }
-        targets
     }
 
     /// Reads one current source, honouring unsupported re-probe throttling.
@@ -500,7 +441,7 @@ impl SourceTable {
         let Some(entry) = self.sources.get_mut(source_id) else {
             return Err(ReadFailure::new(ReadStatus::Removed, SOURCE_REMOVED));
         };
-        let device_key = &entry.descriptor.device_id;
+        let device_key = &entry.device_key;
         if let SourceSupport::Unsupported { status, reason } = &entry.support {
             let may_probe = self.devices.get_mut(device_key).is_none_or(|device| {
                 device
@@ -571,10 +512,7 @@ impl SourceTable {
                 format!("{}|{}", entry.record_key.metric_id, entry.record_key.scope),
                 entry.record_key.entity_id.clone(),
             );
-            merged
-                .entry(key)
-                .or_default()
-                .merge(&entry.support, entry.descriptor.update_interval_ms);
+            merged.entry(key).or_default().merge(&entry.support);
         }
         merged
             .into_iter()
@@ -643,15 +581,10 @@ struct CapabilityAccumulator {
     unknown: bool,
     denied: bool,
     unsupported_reason: Option<String>,
-    interval_ms: u32,
 }
 
 impl CapabilityAccumulator {
-    fn merge(&mut self, support: &SourceSupport, update_interval_ms: Option<u32>) {
-        self.interval_ms = self
-            .interval_ms
-            .max(update_interval_ms.unwrap_or(0))
-            .max(MIN_CAPABILITY_INTERVAL_MS);
+    fn merge(&mut self, support: &SourceSupport) {
         match support {
             SourceSupport::Supported => self.supported = true,
             SourceSupport::Unknown => self.unknown = true,
@@ -681,7 +614,6 @@ impl CapabilityAccumulator {
             entity_id: Some(entity_id),
             support,
             reason,
-            min_interval_ms: Some(self.interval_ms),
         }
     }
 }

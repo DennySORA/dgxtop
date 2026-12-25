@@ -55,12 +55,17 @@ fn process_tree(label: &str) -> FakeTree {
     tree
 }
 
+/// The PID in a process record's entity.
+fn pid_of(record: &Observation) -> u32 {
+    let entity = record.key.entity_id.as_str();
+    let pid = entity.rsplit(':').nth(1).map(str::parse);
+    pid.unwrap_or_else(|| panic!("no process entity: {entity}"))
+        .unwrap()
+}
+
 /// The one record of process `pid`.
 fn by_pid(records: &[Observation], pid: u32) -> &Observation {
-    let path = format!("/proc/{pid}");
-    let mut found = records
-        .iter()
-        .filter(|record| record.provenance.device_path == path);
+    let mut found = records.iter().filter(|record| pid_of(record) == pid);
     let record = found
         .next()
         .unwrap_or_else(|| panic!("no record for pid {pid}"));
@@ -85,15 +90,8 @@ fn process_records_carry_identity_basename_and_values() {
     let batches = read_processes(&mut adapter(&tree), &[42, 1, 7], 1);
     assert_eq!(batches[0].status, BatchStatus::Ok);
     let records = records(&batches);
-    let pids: Vec<&str> = records
-        .iter()
-        .map(|record| record.provenance.device_path.as_str())
-        .collect();
-    assert_eq!(
-        pids,
-        ["/proc/42", "/proc/1", "/proc/7"],
-        "as the plan names them"
-    );
+    let pids: Vec<u32> = records.iter().map(pid_of).collect();
+    assert_eq!(pids, [42, 1, 7], "as the plan names them");
 
     let ticks = by_pid(&records, 42);
     assert_eq!(ticks.key.metric_id.as_str(), ids::PROCESS_CPU_TICKS);
@@ -145,9 +143,6 @@ fn process_records_carry_identity_basename_and_values() {
     // Convention: the sanitized command name travels in the channel. `comm`
     // is not a path, so a kernel thread name keeps its `/`.
     assert_eq!(kernel_thread.provenance.channel, "kworker/0:1H");
-    for record in &records {
-        record.validate().unwrap();
-    }
 }
 
 /// Nobody asked for a process: nothing is read, not even the list of them.
@@ -388,7 +383,7 @@ fn paging_is_consistent_within_a_cycle_and_reads_again_the_next_cycle() {
     let mut page = |cycle, page| {
         adapter.read(&ReadPlan {
             processes: pids.clone(),
-            ..read_plan("procfs", "process", cycle, page, Vec::new())
+            ..read_plan("procfs", "process", cycle, page)
         })
     };
     let first = page(1, 0);
@@ -452,7 +447,6 @@ fn overflowing_values_become_error_records() {
     let stat = stat_of(ticks);
     assert_eq!(stat.rss_bytes, None, "an overflow is no value");
     assert_eq!(stat.state, Some('S'), "the rest of the stat stays");
-    ticks.validate().unwrap();
 }
 
 #[test]
@@ -533,7 +527,7 @@ fn the_look_around_stops_at_the_deadline() {
     let plan = |cycle, deadline_boot_ns| ReadPlan {
         processes: vec![42],
         deadline_boot_ns,
-        ..read_plan("procfs", "process", cycle, 0, Vec::new())
+        ..read_plan("procfs", "process", cycle, 0)
     };
     let late = adapter.read(&plan(1, 1_000_000_000 + 4 * 1_000_000));
     assert_eq!(late.error_code.as_deref(), Some("PROCESS_SCAN_DEADLINE"));

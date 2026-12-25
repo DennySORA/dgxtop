@@ -10,13 +10,6 @@ use super::engine::ScanContext;
 use super::sysfs::shared_entity_draft;
 use super::table::EntityDraft;
 
-/// Identity of a versioned profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ProfileSpec {
-    pub id: &'static str,
-    pub revision: u32,
-}
-
 /// The metric key parts a profile proves for a channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -32,7 +25,6 @@ pub(crate) struct Mapping {
     /// Confirmed physical origin id; `None` = unknown independence.
     pub origin: Option<String>,
     pub quality: Quality,
-    pub profile: ProfileSpec,
     pub rank: u16,
 }
 

@@ -11,12 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
-use dgxtop_adapters::registry::{AdapterOptions, build_live_adapter, live_manifest};
-use dgxtop_adapters::replay::{ReplayAdapter, manifest as replay_manifest};
+use dgxtop_adapters::registry::{AdapterOptions, build_live_adapter};
+use dgxtop_adapters::replay::ReplayAdapter;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::{AdapterId, HostId};
 use dgxtop_core::naming::adapters;
-use dgxtop_core::observation::AdapterManifest;
 use dgxtop_core::ports::TelemetryPort;
 use dgxtop_runtime::clock::{BootClock, host_identity};
 use dgxtop_runtime::readers::{Source, become_child, serve, start_child};
@@ -73,7 +72,7 @@ pub fn replay(
     let build = {
         let adapter_id = adapter_id.clone();
         move || {
-            ReplayAdapter::from_path(&fixture, adapter_id.clone(), Arc::clone(&clock), &host_id)
+            ReplayAdapter::from_path(&fixture, &adapter_id, Arc::clone(&clock), &host_id)
                 .map(|adapter| Box::new(adapter) as Box<dyn TelemetryPort>)
                 .map_err(|error| error.to_string())
         }
@@ -83,24 +82,14 @@ pub fn replay(
     Ok((adapter_id, Source::Thread(Box::new(build))))
 }
 
-/// What the Manager needs to know of an adapter.
-#[must_use]
-pub fn manifest(adapter_id: &AdapterId) -> AdapterManifest {
-    live_manifest(adapter_id.as_str()).unwrap_or_else(|| replay_manifest(adapter_id))
-}
-
 fn build(
     name: &str,
     clock: &Arc<dyn TimeProvider>,
     host_id: &HostId,
 ) -> Result<Box<dyn TelemetryPort>, String> {
-    build_live_adapter(
-        name,
-        Arc::clone(clock),
-        host_id.clone(),
-        AdapterOptions::default(),
-    )
-    .map_err(|error| error.to_string())
+    let options = AdapterOptions::default();
+    build_live_adapter(name, Arc::clone(clock), host_id.clone(), options)
+        .ok_or_else(|| format!("no adapter is called {name}"))
 }
 
 /// `--adapter-host NAME`: the child process of one adapter.

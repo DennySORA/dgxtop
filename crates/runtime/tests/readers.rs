@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, unbounded};
 use dgxtop_core::clock::{TimeProvider, ms_to_ns};
-use dgxtop_core::observation::{
-    AdapterManifest, CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan,
-};
+use dgxtop_core::observation::{CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan};
 use dgxtop_core::ports::{
     AdapterFailure, AdapterJob, Dispatch, DispatchError, IngestionCompletion, Logger, TelemetryPort,
 };
@@ -39,13 +37,9 @@ const BIG: u64 = u64::MAX - 1;
 struct Scripted<F>(F);
 
 impl<F: FnMut(&ReadPlan) + Send> TelemetryPort for Scripted<F> {
-    fn manifest(&self) -> &AdapterManifest {
-        unreachable!("no reader asks for it")
-    }
-
     fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
         CatalogDelta {
-            request_id: Some(request.request_id),
+            generation: request.previous_generation + 1,
             complete: true,
             ..CatalogDelta::default()
         }
@@ -55,8 +49,6 @@ impl<F: FnMut(&ReadPlan) + Send> TelemetryPort for Scripted<F> {
         (self.0)(plan);
         reading(plan.cycle_id)
     }
-
-    fn shutdown(&mut self) {}
 }
 
 fn scripted(read: impl FnMut(&ReadPlan) + Send + 'static) -> Box<dyn TelemetryPort> {
@@ -161,31 +153,33 @@ impl Bench {
             request_id: Uuid::new_v4(),
             adapter_id: adapter_id(adapter),
             host_generation: 1,
-            catalog_revision: 1,
-            config_revision: 1,
             cycle_id: cycle,
             read_group: read_group("ticks"),
-            source_slots: Vec::new(),
             processes: Vec::new(),
             deadline_boot_ns: self.clock.now_boot_ns() + ms_to_ns(patience_ms),
-            epoch: 1,
-            page: 0,
         }))
+    }
+
+    /// The next completion that is no status.
+    fn next_answer(&self) -> IngestionCompletion {
+        loop {
+            match self.completions.recv_timeout(WAIT).unwrap() {
+                IngestionCompletion::HostStatus(_) => {}
+                answer => return answer,
+            }
+        }
     }
 
     /// The next answer: the cycle that was read, or why there is none.
     fn answer(&self) -> Result<u64, AdapterFailure> {
-        loop {
-            if let IngestionCompletion::Batch { result, .. } =
-                self.completions.recv_timeout(WAIT).unwrap()
-            {
-                return result.map(|batch| {
-                    let record = &batch.batch().records[0];
-                    assert_eq!(record.value.as_ref().unwrap().as_u64(), Some(BIG));
-                    batch.batch().cycle_id
-                });
-            }
-        }
+        let IngestionCompletion::Batch { result, .. } = self.next_answer() else {
+            panic!("no batch");
+        };
+        result.map(|batch| {
+            let record = &batch.records[0];
+            assert_eq!(record.value.as_ref().unwrap().as_u64(), Some(BIG));
+            batch.cycle_id
+        })
     }
 
     fn asked(&self, adapter: &str, cycle: u64, patience_ms: u64) -> Result<u64, AdapterFailure> {
@@ -230,28 +224,25 @@ fn an_adapter_answers_from_its_thread_and_from_behind_the_wire() {
         assert_eq!(bench.asked(adapter, BIG, PATIENT_MS), Ok(BIG));
         assert_eq!(bench.status(adapter).state, HostState::Healthy);
 
-        let request_id = Uuid::new_v4();
         bench
             .readers
             .try_dispatch(AdapterJob::Discover(DiscoverRequest {
-                request_id,
+                request_id: Uuid::new_v4(),
                 adapter_id: adapter_id(adapter),
                 host_generation: 1,
-                catalog_revision: 1,
-                config_revision: 1,
                 deadline_boot_ns: bench.clock.now_boot_ns() + ms_to_ns(PATIENT_MS),
-                previous_generation: 0,
+                previous_generation: 6,
                 page: 0,
             }))
             .unwrap();
         let IngestionCompletion::Catalog {
             result: Ok(catalog),
             ..
-        } = bench.completions.recv_timeout(WAIT).unwrap()
+        } = bench.next_answer()
         else {
             panic!("no catalog");
         };
-        assert_eq!(catalog.request_id, Some(request_id));
+        assert_eq!(catalog.generation, 7);
     }
     assert_eq!(bench.ask("nobody", 1, 1), Err(DispatchError::Closed));
 }

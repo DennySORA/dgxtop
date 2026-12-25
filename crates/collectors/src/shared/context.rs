@@ -203,15 +203,13 @@ impl<'a> Session<'a> {
         let final_pages: BTreeSet<(&str, &str, u64)> = plan
             .inputs
             .iter()
-            .map(|ingress| ingress.batch())
             .filter(|batch| !batch.continues())
             .map(|batch| {
                 let (group, _) = split_page(batch.read_group.as_str());
                 (batch.adapter_id.as_str(), group, batch.cycle_id)
             })
             .collect();
-        for ingress in &plan.inputs {
-            let batch: &'a ObservationBatch = ingress.batch();
+        for batch in &plan.inputs {
             let Some(mut route) = Route::of(batch) else {
                 continue;
             };

@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::metric::Scalar;
-use dgxtop_core::observation::{Observation, ReadPlan, SourceDescriptor};
+use dgxtop_core::observation::{Observation, ReadPlan};
 use dgxtop_core::quality::{Quality, ReadStatus};
 
 use crate::common::RecordFactory;
@@ -45,8 +45,6 @@ pub struct TelemetryRead<'a> {
     pub published: &'a PublishedSources,
     pub tracker: &'a mut CapabilityTracker,
     pub lost_devices: &'a mut BTreeSet<String>,
-    /// Requested slots; empty means every source of the group.
-    pub requested_slots: &'a BTreeSet<u32>,
 }
 
 /// Per-device memo so one driver call serves channels that share it.
@@ -91,16 +89,8 @@ impl TelemetryRead<'_> {
         Channel::device_channels(device.catalogued_fans())
             .into_iter()
             .filter(|channel| channel.group() == group)
-            .filter(|channel| {
-                self.published
-                    .get(&device.uuid, *channel)
-                    .is_some_and(|descriptor| self.is_requested(descriptor))
-            })
+            .filter(|channel| self.published.get(&device.uuid, *channel).is_some())
             .collect()
-    }
-
-    fn is_requested(&self, descriptor: &SourceDescriptor) -> bool {
-        self.requested_slots.is_empty() || self.requested_slots.contains(&descriptor.slot)
     }
 
     fn read_device(

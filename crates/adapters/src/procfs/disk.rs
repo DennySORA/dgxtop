@@ -21,17 +21,15 @@ use dgxtop_core::pressure::PressureResource;
 use dgxtop_core::quality::{RawKind, ReadStatus};
 
 use super::catalog::{
-    EntityParts, KeyContext, LiveSource, Selected, SnapshotBuilder, SourceDraft, SourceSpec,
-    source_draft,
+    EntityParts, KeyContext, LiveSource, SnapshotBuilder, SourceDraft, SourceSpec, source_draft,
 };
 use super::host::host_entity_id;
-use super::locator::{DRIVER, FAMILY_DISK, ProcfsLocator, RANK_DEVICE};
+use super::locator::{FAMILY_DISK, ProcfsLocator, RANK_DEVICE};
 use super::mechanics::{ReadSnapshot, TimedRead, invariant, io_failure, timed};
 use super::parse::{DISK_FIELDS, DiskLine, parse_diskstats};
 use super::pressure::PressureRead;
 use super::records::{
-    DEVICE_NOT_PRESENT, ReadWindow, failed_record, io_failed_record, removed_record,
-    u64_field_record,
+    DEVICE_NOT_PRESENT, ReadWindow, failed_record, io_failed_record, u64_field_record,
 };
 use crate::common::SystemFiles;
 
@@ -219,8 +217,8 @@ fn add_device(
         builder.error("BLOCK_DEVICE_IDENTITY_INVALID");
         return None;
     };
-    let incarnation = builder.incarnation(&entity_id, &line.name)?;
-    let placement = cache.placement(files, &entity_id, incarnation.generation, &sysfs_name);
+    let generation = builder.generation_of(&entity_id, &line.name)?;
+    let placement = cache.placement(files, &entity_id, generation, &sysfs_name);
     let scope_name = if placement.is_partition() {
         entity::SCOPE_PARTITION
     } else {
@@ -235,7 +233,7 @@ fn add_device(
         display_name: line.name.clone(),
         attributes: device_attributes(line, placement.layer),
     };
-    builder.add(FAMILY_DISK, parts, incarnation, sources);
+    builder.add(FAMILY_DISK, parts, generation, sources);
     Some(entity_id)
 }
 
@@ -283,11 +281,8 @@ fn device_sources(
                 group: groups::DISK,
                 native_unit: field.native_unit(),
                 raw_kind: RawKind::Counter,
-                driver: DRIVER,
-                device_path: DISKSTATS_PATH,
                 origin: &origin,
                 update_interval_ms: None,
-                label: Some(&line.name),
                 rank: RANK_DEVICE,
             };
             let locator = ProcfsLocator::Disk {
@@ -301,27 +296,25 @@ fn device_sources(
         .collect()
 }
 
-/// Reads `/proc/diskstats` once for every selected device field, and the
+/// Reads `/proc/diskstats` once for every device field, and the
 /// I/O pressure file for its averages.
 pub(crate) fn read(
     plan: &ReadPlan,
-    selection: &[Selected<'_, ProcfsLocator>],
+    sources: &[&LiveSource<ProcfsLocator>],
     files: &dyn SystemFiles,
     clock: &dyn TimeProvider,
 ) -> ReadSnapshot {
     let started_boot_ns = clock.now_boot_ns();
     let diskstats = DiskstatsRead::read(files, clock);
-    let pressure = PressureRead::of(PressureResource::Io, selection, files, clock);
-    let mut records = Vec::with_capacity(selection.len());
-    for selected in selection {
-        let record = match selected {
-            Selected::Removed(descriptor) => removed_record(plan, descriptor, clock.now_boot_ns()),
-            Selected::Live(source) => diskstats
+    let pressure = PressureRead::of(PressureResource::Io, sources, files, clock);
+    let records = sources
+        .iter()
+        .filter_map(|source| {
+            diskstats
                 .record(plan, source)
-                .or_else(|| pressure.record(plan, source)),
-        };
-        records.extend(record);
-    }
+                .or_else(|| pressure.record(plan, source))
+        })
+        .collect();
     ReadSnapshot {
         records,
         started_boot_ns,

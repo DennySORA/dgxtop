@@ -314,11 +314,6 @@ impl AllocationSum<'_> {
         observation.read_status = ReadStatus::Ok;
         observation.sample_kind = values::derived_kind(&evidence);
         observation.quality = values::weakest_quality(&evidence);
-        observation.read_started_boot_ns = self
-            .contributors
-            .iter()
-            .map(|(record, _)| record.observation.read_started_boot_ns)
-            .min()?;
         observation.read_finished_boot_ns = self
             .contributors
             .iter()

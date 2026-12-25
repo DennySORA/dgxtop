@@ -1,15 +1,10 @@
-//! Catalog bookkeeping shared by the procfs, network and filesystem adapters
-//! (a candidate for `common.rs`; it needs slot release, which
-//! `common::SlotInterner` does not offer).
+//! Catalog bookkeeping shared by the procfs, network and filesystem adapters.
 //!
 //! * Incarnations: an entity keeps its generation while its fingerprint (the
 //!   identity-defining static facts) is unchanged. A changed fingerprint, or
 //!   a reappearance after a committed removal, takes a new generation from
-//!   one adapter-wide counter, so `(source_id, generation)` and
-//!   `(slot, generation)` pairs are never reused.
-//! * Slots: stable per source id while the source exists and never handed to
-//!   another source; released once the removal is committed, so hotplug churn
-//!   keeps every map bounded by the live catalog.
+//!   one adapter-wide counter, so a `(source_id, generation)` pair is never
+//!   reused.
 //! * Source limit: sources beyond the limit are dropped by admission rank
 //!   (committed sources first within a rank) and reported as a capability
 //!   limitation instead of growing memory.
@@ -21,8 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dgxtop_core::identity::{
-    AdapterId, BootId, EntityId, HostId, MetricId, MetricKey, OriginId, OriginIdentity, ProfileId,
-    ReadGroup, Scope, SourceId,
+    AdapterId, BootId, EntityId, HostId, MetricId, MetricKey, OriginId, OriginIdentity, ReadGroup,
+    Scope, SourceId,
 };
 use dgxtop_core::metric::NativeUnit;
 use dgxtop_core::observation::{
@@ -34,29 +29,19 @@ use dgxtop_core::text::sanitize_display;
 
 use super::mechanics::joined_error_code;
 
-/// Generations must fit the schema's `i32` range.
+/// The last generation there is.
 const MAX_GENERATION: u32 = i32::MAX.unsigned_abs();
 const MAX_DISPLAY_BYTES: usize = 256;
 const MAX_ATTRIBUTE_KEY_BYTES: usize = 64;
 const MAX_ATTRIBUTE_VALUE_BYTES: usize = 256;
-const MAX_LABEL_BYTES: usize = 256;
-const MAX_DEVICE_PATH_BYTES: usize = 1024;
+const MAX_CHANNEL_BYTES: usize = 256;
 
 /// Static configuration of one adapter's catalog.
 #[derive(Debug, Clone)]
 pub(crate) struct CatalogConfig {
     pub adapter_id: AdapterId,
-    pub profile_id: ProfileId,
-    pub profile_revision: u32,
     pub source_limit: usize,
     pub page_size: usize,
-}
-
-/// Generation and first-seen time of one device incarnation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Incarnation {
-    pub generation: u32,
-    pub discovered_boot_ns: u64,
 }
 
 /// Host and boot identity shared by every metric key of a snapshot.
@@ -88,17 +73,14 @@ pub(crate) struct SourceSpec<'a> {
     pub group: &'a str,
     pub native_unit: &'a str,
     pub raw_kind: RawKind,
-    pub driver: &'a str,
-    pub device_path: &'a str,
     /// Confirmed physical origin (`procfs:<file>:<channel>` style).
     pub origin: &'a str,
     pub update_interval_ms: Option<u32>,
-    pub label: Option<&'a str>,
     /// Admission priority under the source limit (lower is kept first).
     pub rank: u8,
 }
 
-/// One source of a snapshot before slot assignment.
+/// One source of a snapshot before its generation is known.
 #[derive(Debug, Clone)]
 pub(crate) struct SourceDraft<L> {
     descriptor: SourceDescriptor,
@@ -121,8 +103,8 @@ pub(crate) fn source_draft<L>(
     })
 }
 
-/// Descriptor for `spec` (slot 0, generation 0 until the catalog assigns
-/// them); also used for uncatalogued process records.
+/// Descriptor for `spec` (generation 0 until the catalog assigns one); also
+/// used for uncatalogued process records.
 pub(crate) fn descriptor_for(
     config: &CatalogConfig,
     keys: &KeyContext,
@@ -141,27 +123,17 @@ pub(crate) fn descriptor_for(
     Some(SourceDescriptor {
         source_id,
         adapter_id: config.adapter_id.clone(),
-        slot: 0,
         generation: 0,
         entity_id: spec.entity.clone(),
-        device_id: sanitize_display(spec.device_id, MAX_LABEL_BYTES),
-        channel: sanitize_display(spec.channel, MAX_LABEL_BYTES),
+        channel: sanitize_display(spec.channel, MAX_CHANNEL_BYTES),
         metric: Some(metric),
         origin: OriginIdentity::confirmed(OriginId::new(spec.origin).ok()?),
-        driver: spec.driver.to_owned(),
-        api_version: None,
-        device_path: sanitize_display(spec.device_path, MAX_DEVICE_PATH_BYTES),
         native_unit: NativeUnit::new(spec.native_unit).ok()?,
         raw_kind: spec.raw_kind,
         sample_kind: SampleKind::Measured,
         read_group: ReadGroup::new(spec.group).ok()?,
         update_interval_ms: spec.update_interval_ms,
-        profile_id: config.profile_id.clone(),
-        profile_revision: config.profile_revision,
         profile_rank: 0,
-        label: spec
-            .label
-            .map(|label| sanitize_display(label, MAX_LABEL_BYTES)),
         counter_modulus: None,
     })
 }
@@ -181,22 +153,6 @@ struct LiveEntity<L> {
     sources: Vec<LiveSource<L>>,
 }
 
-/// A source chosen by a read plan.
-#[derive(Debug)]
-pub(crate) enum Selected<'a, L> {
-    /// Present in the latest snapshot.
-    Live(&'a LiveSource<L>),
-    /// Known to the parent but gone from the latest snapshot.
-    Removed(&'a SourceDescriptor),
-}
-
-/// Sources chosen by a read plan plus slots this catalog does not know.
-#[derive(Debug)]
-pub(crate) struct Selection<'a, L> {
-    pub sources: Vec<Selected<'a, L>>,
-    pub unknown_slots: usize,
-}
-
 /// Size of the bookkeeping, for boundedness tests.
 #[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -205,36 +161,14 @@ pub struct CatalogStats {
     pub generation: u32,
     pub entities: usize,
     pub sources: usize,
-    /// Slot assignments currently held (bounded by live + committed sources).
-    pub slot_table: usize,
     /// Incarnation records currently held.
     pub incarnations: usize,
-    /// Next slot number; slot numbers below it are never handed out again.
-    pub next_slot: u32,
 }
 
 #[derive(Debug, Clone)]
 struct IncarnationRecord {
     fingerprint: String,
-    incarnation: Incarnation,
-}
-
-#[derive(Debug, Default)]
-struct SlotTable {
-    slots: BTreeMap<SourceId, u32>,
-    next: u32,
-}
-
-impl SlotTable {
-    fn slot_for(&mut self, source: &SourceId) -> Option<u32> {
-        if let Some(slot) = self.slots.get(source) {
-            return Some(*slot);
-        }
-        let slot = self.next;
-        self.next = self.next.checked_add(1)?;
-        self.slots.insert(source.clone(), slot);
-        Some(slot)
-    }
+    generation: u32,
 }
 
 #[derive(Debug, Default)]
@@ -242,7 +176,6 @@ struct Committed {
     generation: u32,
     entities: BTreeMap<EntityId, EntityRecord>,
     sources: BTreeMap<SourceId, SourceDescriptor>,
-    slots: BTreeMap<u32, SourceId>,
 }
 
 #[derive(Debug)]
@@ -264,11 +197,9 @@ struct PendingDiscovery {
 #[derive(Debug)]
 pub(crate) struct CatalogBook<L> {
     config: CatalogConfig,
-    slots: SlotTable,
     incarnations: BTreeMap<EntityId, IncarnationRecord>,
     next_generation: u32,
     live: Vec<LiveEntity<L>>,
-    live_slots: BTreeMap<u32, (usize, usize)>,
     committed: Committed,
     announced_entities: BTreeSet<EntityId>,
     announced_sources: BTreeSet<SourceId>,
@@ -284,11 +215,9 @@ impl<L: Clone> CatalogBook<L> {
     pub(crate) fn new(config: CatalogConfig) -> Self {
         Self {
             config,
-            slots: SlotTable::default(),
             incarnations: BTreeMap::new(),
             next_generation: 1,
             live: Vec::new(),
-            live_slots: BTreeMap::new(),
             committed: Committed::default(),
             announced_entities: BTreeSet::new(),
             announced_sources: BTreeSet::new(),
@@ -308,10 +237,9 @@ impl<L: Clone> CatalogBook<L> {
     }
 
     /// Starts a page-0 discovery snapshot.
-    pub(crate) const fn begin_snapshot(&mut self, now_boot_ns: u64) -> SnapshotBuilder<'_, L> {
+    pub(crate) const fn begin_snapshot(&mut self) -> SnapshotBuilder<'_, L> {
         SnapshotBuilder {
             book: self,
-            now_boot_ns,
             entities: Vec::new(),
             seen: BTreeSet::new(),
             capabilities: Vec::new(),
@@ -327,9 +255,9 @@ impl<L: Clone> CatalogBook<L> {
                 if pending.previous_generation == request.previous_generation
                     && pending.has_page(request.page) =>
             {
-                pending.page(request, &self.config.adapter_id, page_size)
+                pending.page(request, page_size)
             }
-            _ => return self.unavailable_page(request, "DISCOVERY_PAGE_UNAVAILABLE"),
+            _ => return self.unavailable_page("DISCOVERY_PAGE_UNAVAILABLE"),
         };
         if delta.complete {
             self.commit_pending();
@@ -340,10 +268,8 @@ impl<L: Clone> CatalogBook<L> {
     }
 
     /// Delta carrying only an error (nothing upserted, nothing removed).
-    pub(crate) fn unavailable_page(&self, request: &DiscoverRequest, code: &str) -> CatalogDelta {
+    pub(crate) fn unavailable_page(&self, code: &str) -> CatalogDelta {
         CatalogDelta {
-            request_id: Some(request.request_id),
-            adapter_id: Some(self.config.adapter_id.clone()),
             generation: self.committed.generation,
             complete: false,
             next_page: None,
@@ -352,35 +278,13 @@ impl<L: Clone> CatalogBook<L> {
         }
     }
 
-    /// Sources of `group` addressed by `slots` (empty means all live ones).
-    pub(crate) fn select(&self, group: &str, slots: &[u32]) -> Selection<'_, L> {
-        if slots.is_empty() {
-            let sources = self
-                .live
-                .iter()
-                .flat_map(|entity| entity.sources.iter())
-                .filter(|source| source.descriptor.read_group.as_str() == group)
-                .map(Selected::Live)
-                .collect();
-            return Selection {
-                sources,
-                unknown_slots: 0,
-            };
-        }
-        let mut selection = Selection {
-            sources: Vec::new(),
-            unknown_slots: 0,
-        };
-        for slot in slots {
-            match self.lookup_slot(*slot) {
-                Some(selected) if selected_group(&selected) == group => {
-                    selection.sources.push(selected);
-                }
-                Some(_) => {}
-                None => selection.unknown_slots += 1,
-            }
-        }
-        selection
+    /// The live sources of `group`.
+    pub(crate) fn sources_of(&self, group: &str) -> Vec<&LiveSource<L>> {
+        self.live
+            .iter()
+            .flat_map(|entity| entity.sources.iter())
+            .filter(|source| source.descriptor.read_group.as_str() == group)
+            .collect()
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -389,24 +293,8 @@ impl<L: Clone> CatalogBook<L> {
             generation: self.committed.generation,
             entities: self.live.len(),
             sources: self.live.iter().map(|entity| entity.sources.len()).sum(),
-            slot_table: self.slots.slots.len(),
             incarnations: self.incarnations.len(),
-            next_slot: self.slots.next,
         }
-    }
-
-    /// Drops pending pages (shutdown).
-    pub(crate) fn clear_pending(&mut self) {
-        self.pending = None;
-    }
-
-    fn lookup_slot(&self, slot: u32) -> Option<Selected<'_, L>> {
-        if let Some((entity, source)) = self.live_slots.get(&slot) {
-            let live = self.live.get(*entity)?.sources.get(*source)?;
-            return Some(Selected::Live(live));
-        }
-        let source_id = self.committed.slots.get(&slot)?;
-        self.committed.sources.get(source_id).map(Selected::Removed)
     }
 
     fn allocate_generation(&mut self) -> Option<u32> {
@@ -427,24 +315,8 @@ impl<L: Clone> CatalogBook<L> {
         }
     }
 
-    fn install_live(&mut self, live: Vec<LiveEntity<L>>) {
-        self.live_slots.clear();
-        for (entity_index, entity) in live.iter().enumerate() {
-            for (source_index, source) in entity.sources.iter().enumerate() {
-                self.live_slots
-                    .insert(source.descriptor.slot, (entity_index, source_index));
-            }
-        }
-        self.live = live;
-        self.discovered = true;
-    }
-
-    /// Forgets slots and incarnations nobody can reference any more.
+    /// Forgets incarnations nobody can reference any more.
     fn prune_unreferenced(&mut self) {
-        let mut sources: BTreeSet<SourceId> = self.announced_sources.clone();
-        sources.extend(self.committed.sources.keys().cloned());
-        sources.extend(self.live_source_ids());
-        self.slots.slots.retain(|id, _| sources.contains(id));
         let mut entities: BTreeSet<EntityId> = self.announced_entities.clone();
         entities.extend(self.last_seen.iter().cloned());
         entities.extend(self.committed.entities.keys().cloned());
@@ -454,13 +326,6 @@ impl<L: Clone> CatalogBook<L> {
                 .map(|entity| entity.record.entity_id.clone()),
         );
         self.incarnations.retain(|id, _| entities.contains(id));
-    }
-
-    fn live_source_ids(&self) -> impl Iterator<Item = SourceId> + '_ {
-        self.live
-            .iter()
-            .flat_map(|entity| entity.sources.iter())
-            .map(|source| source.descriptor.source_id.clone())
     }
 
     fn commit_pending(&mut self) {
@@ -478,13 +343,6 @@ impl<L: Clone> CatalogBook<L> {
     }
 }
 
-fn selected_group<'a, L>(selected: &Selected<'a, L>) -> &'a str {
-    match selected {
-        Selected::Live(source) => source.descriptor.read_group.as_str(),
-        Selected::Removed(descriptor) => descriptor.read_group.as_str(),
-    }
-}
-
 impl Committed {
     fn from_live<L>(live: &[LiveEntity<L>], generation: u32) -> Self {
         let mut committed = Self {
@@ -497,9 +355,6 @@ impl Committed {
                 .insert(entity.record.entity_id.clone(), entity.record.clone());
             for source in &entity.sources {
                 let descriptor = &source.descriptor;
-                committed
-                    .slots
-                    .insert(descriptor.slot, descriptor.source_id.clone());
                 committed
                     .sources
                     .insert(descriptor.source_id.clone(), descriptor.clone());
@@ -514,12 +369,7 @@ impl PendingDiscovery {
         page < self.page_count
     }
 
-    fn page(
-        &self,
-        request: &DiscoverRequest,
-        adapter_id: &AdapterId,
-        page_size: usize,
-    ) -> CatalogDelta {
+    fn page(&self, request: &DiscoverRequest, page_size: usize) -> CatalogDelta {
         let size = page_size.max(1);
         let start = usize::try_from(request.page)
             .unwrap_or(usize::MAX)
@@ -528,8 +378,6 @@ impl PendingDiscovery {
         let entity_count = self.entities.len();
         let complete = request.page.saturating_add(1) >= self.page_count;
         CatalogDelta {
-            request_id: Some(request.request_id),
-            adapter_id: Some(adapter_id.clone()),
             generation: self.target_generation,
             availability: Some(self.availability),
             entities: slice(&self.entities, start, end),
@@ -575,7 +423,6 @@ fn page_count(upserts: usize, capabilities: usize, page_size: usize) -> u32 {
 /// and the first page of the delta.
 pub(crate) struct SnapshotBuilder<'book, L> {
     book: &'book mut CatalogBook<L>,
-    now_boot_ns: u64,
     entities: Vec<LiveEntity<L>>,
     seen: BTreeSet<EntityId>,
     capabilities: Vec<Capability>,
@@ -587,35 +434,26 @@ impl<L: Clone> SnapshotBuilder<'_, L> {
         &self.book.config
     }
 
-    /// Incarnation of `entity_id`: unchanged fingerprint keeps the
-    /// generation, anything else takes a new one. `None` when the generation
-    /// space is exhausted.
-    pub(crate) fn incarnation(
-        &mut self,
-        entity_id: &EntityId,
-        fingerprint: &str,
-    ) -> Option<Incarnation> {
+    /// Generation of `entity_id`: an unchanged fingerprint keeps it,
+    /// anything else takes a new one. `None` when there is none left.
+    pub(crate) fn generation_of(&mut self, entity_id: &EntityId, fingerprint: &str) -> Option<u32> {
         if let Some(known) = self.book.incarnations.get(entity_id)
             && known.fingerprint == fingerprint
         {
-            return Some(known.incarnation);
+            return Some(known.generation);
         }
         let Some(generation) = self.book.allocate_generation() else {
             self.errors.push("GENERATION_SPACE_EXHAUSTED".to_owned());
             return None;
         };
-        let incarnation = Incarnation {
-            generation,
-            discovered_boot_ns: self.now_boot_ns,
-        };
         self.book.incarnations.insert(
             entity_id.clone(),
             IncarnationRecord {
                 fingerprint: fingerprint.to_owned(),
-                incarnation,
+                generation,
             },
         );
-        Some(incarnation)
+        Some(generation)
     }
 
     /// Adds one entity of `family` with its sources.
@@ -623,7 +461,7 @@ impl<L: Clone> SnapshotBuilder<'_, L> {
         &mut self,
         family: &'static str,
         parts: EntityParts,
-        incarnation: Incarnation,
+        generation: u32,
         sources: Vec<SourceDraft<L>>,
     ) {
         if !self.seen.insert(parts.entity_id.clone()) {
@@ -634,8 +472,7 @@ impl<L: Clone> SnapshotBuilder<'_, L> {
             entity_id: parts.entity_id,
             kind: parts.kind,
             parent_id: parts.parent_id,
-            generation: incarnation.generation,
-            discovered_boot_ns: incarnation.discovered_boot_ns,
+            generation,
             removed_boot_ns: None,
             display_name: sanitize_display(&parts.display_name, MAX_DISPLAY_BYTES),
             attributes: bounded_attributes(parts.attributes),
@@ -644,7 +481,7 @@ impl<L: Clone> SnapshotBuilder<'_, L> {
             .into_iter()
             .map(|draft| {
                 let mut descriptor = draft.descriptor;
-                descriptor.generation = incarnation.generation;
+                descriptor.generation = generation;
                 LiveSource {
                     descriptor,
                     locator: draft.locator,
@@ -714,7 +551,8 @@ impl<L: Clone> SnapshotBuilder<'_, L> {
         } = self;
         let live = admit(book, entities, &mut capabilities);
         book.last_seen = seen;
-        book.install_live(live);
+        book.live = live;
+        book.discovered = true;
         book.prune_unreferenced();
         book.pending = Some(plan_delta(
             book,
@@ -745,16 +583,9 @@ fn bounded_attributes(attributes: Vec<Attribute>) -> Vec<Attribute> {
         .collect()
 }
 
-/// Counts of what admission had to leave out.
-#[derive(Debug, Default)]
-struct AdmissionTally {
-    dropped_entities: usize,
-    exhausted_slots: usize,
-}
-
-/// Applies the source limit and assigns slots in snapshot order.
+/// Applies the source limit.
 fn admit<L: Clone>(
-    book: &mut CatalogBook<L>,
+    book: &CatalogBook<L>,
     entities: Vec<LiveEntity<L>>,
     capabilities: &mut Vec<Capability>,
 ) -> Vec<LiveEntity<L>> {
@@ -767,11 +598,16 @@ fn admit<L: Clone>(
         .config
         .source_limit
         .saturating_sub(sourced_entities.len());
-    let mut tally = AdmissionTally::default();
+    let mut dropped_entities = 0;
     let mut live = Vec::new();
-    for (entity_index, entity) in entities.into_iter().enumerate() {
+    for (entity_index, mut entity) in entities.into_iter().enumerate() {
         let had_sources = !entity.sources.is_empty();
-        let entity = keep_admitted_sources(book, entity, entity_index, &admitted, &mut tally);
+        let mut source_index = 0..;
+        entity.sources.retain(|_| {
+            source_index
+                .next()
+                .is_some_and(|index| admitted.contains(&(entity_index, index)))
+        });
         let keep = if had_sources {
             !entity.sources.is_empty()
         } else {
@@ -780,66 +616,27 @@ fn admit<L: Clone>(
         if keep {
             live.push(entity);
         } else {
-            tally.dropped_entities += 1;
+            dropped_entities += 1;
         }
     }
-    report_limits(
-        capabilities,
-        total_sources.saturating_sub(admitted.len()),
-        &tally,
-    );
+    let dropped_sources = total_sources.saturating_sub(admitted.len());
+    if dropped_sources > 0 || dropped_entities > 0 {
+        capabilities.push(Capability {
+            capability_id: "catalog.source_limit".to_owned(),
+            entity_id: None,
+            support: Support::Unsupported,
+            reason: Some(format!(
+                "SOURCE_LIMIT_EXCEEDED:sources={dropped_sources},entities={dropped_entities}"
+            )),
+        });
+    }
     live
-}
-
-/// Keeps the admitted sources of one entity and gives each its slot.
-fn keep_admitted_sources<L>(
-    book: &mut CatalogBook<L>,
-    mut entity: LiveEntity<L>,
-    entity_index: usize,
-    admitted: &BTreeSet<(usize, usize)>,
-    tally: &mut AdmissionTally,
-) -> LiveEntity<L> {
-    let sources = std::mem::take(&mut entity.sources);
-    for (source_index, mut source) in sources.into_iter().enumerate() {
-        if !admitted.contains(&(entity_index, source_index)) {
-            continue;
-        }
-        let Some(slot) = book.slots.slot_for(&source.descriptor.source_id) else {
-            tally.exhausted_slots += 1;
-            continue;
-        };
-        source.descriptor.slot = slot;
-        entity.sources.push(source);
-    }
-    entity
 }
 
 const fn take_one(budget: &mut usize) -> bool {
     let available = *budget > 0;
     *budget = budget.saturating_sub(1);
     available
-}
-
-fn report_limits(
-    capabilities: &mut Vec<Capability>,
-    dropped_sources: usize,
-    tally: &AdmissionTally,
-) {
-    if dropped_sources > 0 || tally.dropped_entities > 0 {
-        capabilities.push(limitation(
-            "catalog.source_limit",
-            format!(
-                "SOURCE_LIMIT_EXCEEDED:sources={dropped_sources},entities={}",
-                tally.dropped_entities
-            ),
-        ));
-    }
-    if tally.exhausted_slots > 0 {
-        capabilities.push(limitation(
-            "catalog.slots",
-            format!("SLOT_SPACE_EXHAUSTED:{}", tally.exhausted_slots),
-        ));
-    }
 }
 
 /// `(entity, source)` positions kept under the limit: lower rank first, then
@@ -876,16 +673,6 @@ fn admitted_positions<L>(
         }
     }
     admitted
-}
-
-fn limitation(capability_id: &str, reason: String) -> Capability {
-    Capability {
-        capability_id: capability_id.to_owned(),
-        entity_id: None,
-        support: Support::Unsupported,
-        reason: Some(reason),
-        min_interval_ms: None,
-    }
 }
 
 /// Upserts against the committed catalog, removals against everything the

@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dgxtop::sources;
 use dgxtop_adapters::replay::{FaultKind, FixtureFault, ReplayAdapter, ReplayFixture};
 use dgxtop_collectors::registry::default_collectors;
 use dgxtop_core::budget::ByteLedger;
@@ -91,17 +90,14 @@ impl TelemetryRig {
                     (id.clone(), Arc::clone(&clock), host_id.clone());
                 let build = move || {
                     let (id, clock) = (adapter_id.clone(), Arc::clone(&clock));
-                    ReplayAdapter::from_fixture(&fixture, id, clock, &host_id)
+                    ReplayAdapter::from_fixture(&fixture, &id, clock, &host_id)
                         .map(|adapter| Box::new(adapter) as Box<dyn TelemetryPort>)
                         .map_err(|error| error.to_string())
                 };
                 (id, Source::Thread(Box::new(build)))
             })
             .collect();
-        let manifests = sources
-            .iter()
-            .map(|(id, _)| sources::manifest(id))
-            .collect();
+        let adapters = sources.iter().map(|(id, _)| id.clone()).collect();
         let readers =
             Readers::start(sources, inboxes.ingestion, &clock, &logger).expect("start the readers");
 
@@ -121,7 +117,7 @@ impl TelemetryRig {
         workers.track(&collectors);
 
         let identity = Identity::new(host_id, clock.as_ref());
-        let setup = manager_setup(&config, &identity, manifests, Namespace::Replay);
+        let setup = manager_setup(&config, &identity, adapters, Namespace::Replay);
         let ports = ManagerPorts {
             adapters: Box::new(readers.clone()),
             collectors: Box::new(collectors),

@@ -1,5 +1,5 @@
 //! Catalog behavior shared by the adapters-A family: paged discovery
-//! (AT15), hotplug boundedness and slot stability (AT15), source limits
+//! (AT15), hotplug boundedness (AT15), source limits
 //! (AT15), metadata caching and unsupported re-probe throttling (AT34).
 
 // A test-only crate: its helpers may unwrap and panic, so a broken fixture
@@ -120,7 +120,7 @@ fn discovery_pages_without_a_snapshot_are_rejected() {
 }
 
 #[test]
-fn reconnected_device_is_a_new_incarnation_with_a_fresh_slot() {
+fn reconnected_device_is_a_new_incarnation() {
     let tree = FakeTree::new("catalog-reconnect");
     standard_procfs(&tree);
     let clock = FakeClock::new(1_000_000_000);
@@ -140,11 +140,10 @@ fn reconnected_device_is_a_new_incarnation_with_a_fresh_slot() {
     parent.sync(&mut adapter, PROCFS);
     let after = parent.source("procfs:blockdev.8.0:reads_completed");
     assert!(after.generation > before.generation);
-    assert!(after.slot > before.slot, "slots are never handed out twice");
 }
 
 #[test]
-fn thousand_hotplug_cycles_keep_the_catalog_bounded_and_never_reuse_slots() {
+fn thousand_hotplug_cycles_keep_the_catalog_bounded() {
     let tree = FakeTree::new("catalog-hotplug");
     write_namespaces(&tree);
     write_interface(&tree, "eth0", 2);
@@ -157,7 +156,6 @@ fn thousand_hotplug_cycles_keep_the_catalog_bounded_and_never_reuse_slots() {
     );
     let mut parent = ParentCatalog::default();
     parent.sync(&mut adapter, NETWORK);
-    let eth0_slot = parent.source("network:netif.2:rx_bytes").slot;
     let mut generations = BTreeSet::new();
     for cycle in 0..1000u32 {
         let (name, ifindex) = if cycle % 2 == 0 {
@@ -187,12 +185,8 @@ fn thousand_hotplug_cycles_keep_the_catalog_bounded_and_never_reuse_slots() {
     let stats = adapter.catalog_stats();
     assert_eq!(stats.entities, 1);
     assert_eq!(stats.sources, 8);
-    assert!(stats.slot_table <= 8, "{stats:?}");
     assert!(stats.incarnations <= 1, "{stats:?}");
-    assert_eq!(stats.next_slot, 8 + 1000 * 8);
     assert_eq!(parent.sources.len(), 8);
-    assert_eq!(parent.source("network:netif.2:rx_bytes").slot, eth0_slot);
-    assert_eq!(parent.slot_owner.len(), 8 + 1000 * 8);
 }
 
 fn write_interface(tree: &FakeTree, name: &str, ifindex: u32) {
@@ -224,7 +218,6 @@ fn source_limit_keeps_host_wide_sources_and_reports_the_rest() {
         ..AdapterOptions::default()
     };
     let mut adapter = procfs(&clock, tree.files(), options);
-    assert_eq!(adapter.manifest().source_limit, 19);
     let mut parent = ParentCatalog::default();
     let pages = parent.sync(&mut adapter, PROCFS);
     assert_eq!(parent.sources.len(), 19);
@@ -362,39 +355,11 @@ fn transient_read_errors_are_retried_every_cycle() {
 }
 
 #[test]
-fn slots_whose_removal_is_pending_read_as_removed() {
-    let tree = FakeTree::new("catalog-pending");
-    standard_procfs(&tree);
-    let clock = FakeClock::new(1_000_000_000);
-    let mut adapter = procfs(&clock, tree.files(), small_pages(4));
-    let mut parent = ParentCatalog::default();
-    parent.sync(&mut adapter, PROCFS);
-    let slot = parent.source("procfs:blockdev.8.0:reads_completed").slot;
-    let sda = "   8       0 sda 59889 0 483728 2907 0 0 0 0 0 2816 2907 0 0 0 0 0 0\n";
-    tree.write("/proc/diskstats", &DISKSTATS.replace(sda, ""));
-    // A resync spans many pages; after page 0 the removal is still pending.
-    let first = adapter.discover(&discover_request(PROCFS, 0, 0));
-    assert!(!first.complete);
-    let plan = read_plan(PROCFS, "disk", 1, 0, vec![slot]);
-    let batch = adapter.read(&plan);
-    batch.validate_against(&plan, 256).unwrap();
-    assert_eq!(batch.records.len(), 1);
-    assert_eq!(batch.records[0].read_status, ReadStatus::Removed);
-    assert_eq!(batch.records[0].value, None);
-    assert_eq!(
-        batch.records[0].reason_codes,
-        vec!["DEVICE_NOT_PRESENT".to_owned()]
-    );
-}
-
-#[test]
-fn discovery_guards_reject_wrong_adapter_and_expired_deadline() {
+fn an_expired_discovery_changes_nothing() {
     let tree = FakeTree::new("catalog-guards");
     standard_procfs(&tree);
     let clock = FakeClock::new(1_000_000_000);
     let mut adapter = procfs(&clock, tree.files(), small_pages(256));
-    let wrong = adapter.discover(&discover_request(NETWORK, 0, 0));
-    assert_eq!(wrong.error_code.as_deref(), Some("ADAPTER_ID_MISMATCH"));
     let mut late = discover_request(PROCFS, 0, 0);
     late.deadline_boot_ns = 1;
     let expired = adapter.discover(&late);

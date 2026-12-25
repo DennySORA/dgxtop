@@ -16,12 +16,10 @@ nix.workspace = true
 signal-hook.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 dgxtop-core = { workspace = true, features = ["testing"] }
-proptest.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

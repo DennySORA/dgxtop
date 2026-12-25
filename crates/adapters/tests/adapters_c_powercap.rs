@@ -11,12 +11,12 @@ use std::io;
 use std::sync::Arc;
 
 use dgxtop_adapters::common::{CountingFiles, SystemFiles};
-use dgxtop_adapters::powercap::{self, PowercapAdapter};
+use dgxtop_adapters::powercap::PowercapAdapter;
 use dgxtop_adapters::registry::AdapterOptions;
 use dgxtop_core::identity::OriginRelation;
 use dgxtop_core::metric::ids;
 use dgxtop_core::observation::EntityKind;
-use dgxtop_core::quality::{Availability, Namespace, Quality, RawKind, ReadStatus, Support};
+use dgxtop_core::quality::{Availability, Quality, RawKind, ReadStatus, Support};
 use support::*;
 
 const ADAPTER: &str = "powercap";
@@ -64,8 +64,6 @@ fn package_and_psys_are_distinct_metrics_and_subdomains_are_not_catalogued() {
     assert_eq!(package.origin.relation, OriginRelation::Confirmed);
     assert_eq!(package.raw_kind, RawKind::Counter);
     assert_eq!(package.native_unit.as_str(), "uJ");
-    assert_eq!(package.label.as_deref(), Some("package-0"));
-    assert_eq!(package.driver, "intel-rapl");
 
     let psys = source(&catalog, "powercap:intel-rapl:1:energy_uj");
     let psys_key = psys.metric.as_ref().unwrap();
@@ -91,7 +89,6 @@ fn package_and_psys_are_distinct_metrics_and_subdomains_are_not_catalogued() {
         "fast",
         1,
         deadline(&clock),
-        &Vec::new(),
     ));
     let package_reading = record(&readings, "powercap:intel-rapl:0:energy_uj");
     assert_eq!(package_reading.value.unwrap().as_u64(), Some(123_456_789));
@@ -141,7 +138,6 @@ fn counters_stay_exact_u64() {
         "fast",
         1,
         deadline(&clock),
-        &Vec::new(),
     ));
     assert_eq!(readings[0].value.unwrap().as_u64(), Some(u64::MAX));
 }
@@ -179,7 +175,6 @@ fn permission_denied_energy_is_reported_never_zero() {
         "fast",
         1,
         deadline(&clock),
-        &Vec::new(),
     ));
     for reading in &readings {
         assert_eq!(reading.read_status, ReadStatus::PermissionDenied);
@@ -202,14 +197,7 @@ fn denied_energy_is_reprobed_at_most_once_per_interval() {
     let mut generation = discover(&mut adapter, ADAPTER, 0, deadline(&clock)).0;
     for cycle in 1..=10 {
         clock.advance_ms(1_000);
-        read_all(
-            &mut adapter,
-            ADAPTER,
-            "fast",
-            cycle,
-            deadline(&clock),
-            &Vec::new(),
-        );
+        read_all(&mut adapter, ADAPTER, "fast", cycle, deadline(&clock));
         if cycle % 5 == 0 {
             generation = discover(&mut adapter, ADAPTER, generation, deadline(&clock)).0;
         }
@@ -220,14 +208,7 @@ fn denied_energy_is_reprobed_at_most_once_per_interval() {
         "denied capability is not re-read every cycle"
     );
     clock.advance_ms(60_000);
-    read_all(
-        &mut adapter,
-        ADAPTER,
-        "fast",
-        11,
-        deadline(&clock),
-        &Vec::new(),
-    );
+    read_all(&mut adapter, ADAPTER, "fast", 11, deadline(&clock));
     assert_eq!(counting.reads_of(&energy), 2);
 }
 
@@ -261,13 +242,4 @@ fn zones_without_energy_counters_are_skipped() {
         [] as [dgxtop_core::observation::SourceDescriptor; 0]
     );
     assert_eq!(pages[0].availability, Some(Availability::Unavailable));
-}
-
-#[test]
-fn manifest_is_a_valid_live_host_process() {
-    let manifest = powercap::manifest();
-    manifest.validate().unwrap();
-    assert_eq!(manifest.adapter_id.as_str(), "powercap");
-    assert_eq!(manifest.sample_namespace, Namespace::Live);
-    assert_eq!(manifest.max_inflight, 1);
 }

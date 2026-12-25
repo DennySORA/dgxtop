@@ -21,6 +21,7 @@ use dgxtop_core::gpu_state::{GpuLink, PeerAccess};
 use dgxtop_core::metric::{CanonicalUnit, ids, native, normalize};
 use dgxtop_core::observation::{
     BatchStatus, CatalogDelta, DiscoverRequest, Observation, ObservationBatch, ReadPlan,
+    paged_group,
 };
 use dgxtop_core::ports::TelemetryPort;
 use dgxtop_core::quality::{Availability, Quality, ReadStatus, Support};
@@ -560,8 +561,6 @@ impl Harness {
             request_id: Uuid::new_v4(),
             adapter_id: adapter_id("nvml"),
             host_generation: 1,
-            catalog_revision: 1,
-            config_revision: 1,
             deadline_boot_ns: self.clock.now_boot_ns() + 5_000_000_000,
             previous_generation: self.generation,
             page,
@@ -572,11 +571,9 @@ impl Harness {
     /// Full discovery (all pages); the parent then holds the new generation.
     fn discover(&mut self) -> CatalogDelta {
         let mut merged = self.discover_page(0);
-        merged.validate(256).unwrap();
         let mut next = merged.next_page;
         while let Some(page) = next {
             let delta = self.discover_page(page);
-            delta.validate(256).unwrap();
             merged.entities.extend(delta.entities);
             merged.sources.extend(delta.sources);
             merged.removed_sources = delta.removed_sources;
@@ -589,29 +586,21 @@ impl Harness {
         merged
     }
 
-    fn plan(&self, group: &str, page: u32, slots: Vec<u32>) -> ReadPlan {
+    fn plan(&self, group: &str, page: u32) -> ReadPlan {
         ReadPlan {
             request_id: Uuid::new_v4(),
             adapter_id: adapter_id("nvml"),
             host_generation: 1,
-            catalog_revision: 1,
-            config_revision: 1,
             cycle_id: self.cycle,
-            read_group: read_group(group),
-            source_slots: slots,
+            read_group: read_group(&paged_group(group, page)),
             processes: Vec::new(),
             deadline_boot_ns: self.clock.now_boot_ns() + 1_000_000_000,
-            epoch: 1,
-            page,
         }
     }
 
     fn read(&mut self, group: &str) -> ObservationBatch {
         self.cycle += 1;
-        let plan = self.plan(group, 0, Vec::new());
-        let batch = self.adapter.read(&plan);
-        batch.validate_against(&plan, 256).unwrap();
-        batch
+        self.adapter.read(&self.plan(group, 0))
     }
 }
 
@@ -670,7 +659,6 @@ fn assert_never_zero_substitute(records: &[Observation]) {
             record.value.is_some(),
             "value must exist exactly for ok reads: {record:?}"
         );
-        record.validate().unwrap();
     }
 }
 
@@ -1532,15 +1520,13 @@ fn paging_serves_one_consistent_snapshot() {
     let delta = harness.discover();
     assert_eq!(delta.entities.len(), 16);
     harness.cycle += 1;
-    let first_plan = harness.plan("fast", 0, Vec::new());
+    let first_plan = harness.plan("fast", 0);
     let first = harness.adapter.read(&first_plan);
-    first.validate_against(&first_plan, 256).unwrap();
     assert_eq!(first.records.len(), 256);
     assert!(first.continues());
     let calls = harness.gpu.calls("temperature");
-    let second_plan = harness.plan("fast", 1, Vec::new());
+    let second_plan = harness.plan("fast", 1);
     let second = harness.adapter.read(&second_plan);
-    second.validate_against(&second_plan, 256).unwrap();
     assert!(!second.continues());
     // Per GPU: 4 load, instant power, P-state, throttle reasons, 4 clocks,
     // 4 fans, 2 framebuffer and the encoder and decoder.
@@ -1552,7 +1538,7 @@ fn paging_serves_one_consistent_snapshot() {
     );
     // A page of another cycle without its page 0 is refused, not invented.
     harness.cycle += 1;
-    let orphan_plan = harness.plan("fast", 1, Vec::new());
+    let orphan_plan = harness.plan("fast", 1);
     assert_eq!(
         harness.adapter.read(&orphan_plan).status,
         BatchStatus::Failed
@@ -1670,20 +1656,12 @@ fn nvlink_counts_active_links_without_throughput() {
 }
 
 #[test]
-fn hot_unplug_removes_only_that_gpu_and_keeps_slots_stable() {
+fn hot_unplug_removes_only_that_gpu() {
     let mut harness = Harness::new(vec![
         FakeDevice::healthy("GPU-a"),
         FakeDevice::healthy("GPU-b"),
     ]);
     let first = harness.discover();
-    let slot_of = |delta: &CatalogDelta, id: &str| {
-        delta
-            .sources
-            .iter()
-            .find(|source| source.source_id.as_str() == id)
-            .map(|source| source.slot)
-    };
-    let b_temperature = slot_of(&first, "nvml:GPU-b:temperature");
     harness
         .gpu
         .lock()
@@ -1709,8 +1687,7 @@ fn hot_unplug_removes_only_that_gpu_and_keeps_slots_stable() {
             .iter()
             .all(|source| !source.source_id.as_str().contains("GPU-a"))
     );
-    assert_eq!(slot_of(&second, "nvml:GPU-b:temperature"), b_temperature);
-    // Re-attaching GPU-a revives it with its old slots and no tombstone.
+    // Re-attaching GPU-a revives it without a tombstone.
     harness
         .gpu
         .lock()
@@ -1723,9 +1700,11 @@ fn hot_unplug_removes_only_that_gpu_and_keeps_slots_stable() {
             .iter()
             .any(|source| source.as_str() == "nvml:GPU-a:temperature")
     );
-    assert_eq!(
-        slot_of(&third, "nvml:GPU-a:temperature"),
-        slot_of(&first, "nvml:GPU-a:temperature")
+    assert!(
+        third
+            .sources
+            .iter()
+            .any(|source| source.source_id.as_str() == "nvml:GPU-a:temperature")
     );
 }
 
@@ -1753,7 +1732,7 @@ fn expired_deadline_fails_without_driver_calls() {
     harness.discover();
     let calls = harness.gpu.calls("temperature");
     harness.cycle += 1;
-    let mut plan = harness.plan("fast", 0, Vec::new());
+    let mut plan = harness.plan("fast", 0);
     plan.deadline_boot_ns = harness.clock.now_boot_ns();
     let batch = harness.adapter.read(&plan);
     assert_eq!(batch.status, BatchStatus::Failed);
@@ -1762,40 +1741,11 @@ fn expired_deadline_fails_without_driver_calls() {
 }
 
 #[test]
-fn source_slot_filter_reads_only_requested_sources() {
-    let mut harness = Harness::new(vec![FakeDevice::healthy("GPU-a")]);
-    let delta = harness.discover();
-    let slot = delta
-        .sources
-        .iter()
-        .find(|source| source.source_id.as_str() == "nvml:GPU-a:temperature")
-        .unwrap()
-        .slot;
-    harness.cycle += 1;
-    let plan = harness.plan("fast", 0, vec![slot]);
-    let batch = harness.adapter.read(&plan);
-    assert_eq!(batch.records.len(), 1);
-    assert_eq!(
-        batch.records[0].key.metric_id.as_str(),
-        ids::GPU_TEMPERATURE
-    );
-    assert_eq!(harness.gpu.calls("power_draw"), 0);
-}
-
-#[test]
 fn unknown_read_group_is_rejected() {
     let mut harness = Harness::new(vec![FakeDevice::healthy("GPU-a")]);
     harness.discover();
     let batch = harness.read("capacity");
     assert_eq!(batch.status, BatchStatus::Failed);
-}
-
-#[test]
-fn shutdown_releases_the_backend() {
-    let mut harness = Harness::new(vec![FakeDevice::healthy("GPU-a")]);
-    harness.discover();
-    harness.adapter.shutdown();
-    assert_eq!(harness.read("fast").status, BatchStatus::Failed);
 }
 
 #[test]
@@ -1808,8 +1758,6 @@ fn hardware_nvml_smoke() {
         request_id: Uuid::new_v4(),
         adapter_id: adapter_id("nvml"),
         host_generation: 1,
-        catalog_revision: 1,
-        config_revision: 1,
         deadline_boot_ns: clock.now_boot_ns() + 10_000_000_000,
         previous_generation: 0,
         page: 0,
@@ -1832,18 +1780,12 @@ fn hardware_nvml_smoke() {
             request_id: Uuid::new_v4(),
             adapter_id: adapter_id("nvml"),
             host_generation: 1,
-            catalog_revision: 1,
-            config_revision: 1,
             cycle_id: 1,
             read_group: read_group(group),
-            source_slots: Vec::new(),
             processes: Vec::new(),
             deadline_boot_ns: clock.now_boot_ns() + 10_000_000_000,
-            epoch: 1,
-            page: 0,
         };
         let batch = adapter.read(&plan);
-        batch.validate_against(&plan, 256).unwrap();
         for record in &batch.records {
             eprintln!(
                 "{group} {} {} {} {:?} {:?} {:?}",
@@ -1866,5 +1808,4 @@ fn hardware_nvml_smoke() {
             }
         }
     }
-    adapter.shutdown();
 }

@@ -7,8 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dgxtop_core::naming::entity;
-use dgxtop_core::observation::{BatchStatus, MAX_NAMED_PROCESSES};
-use dgxtop_core::ports::IngressBatch;
+use dgxtop_core::observation::{BatchStatus, MAX_NAMED_PROCESSES, ObservationBatch};
 use dgxtop_core::process_model::ProcessHistoryModel;
 
 #[derive(Debug, Default)]
@@ -21,10 +20,10 @@ impl FollowedProcesses {
     /// Takes the GPUs' process lists of one complete read; whether they
     /// name a process nobody followed yet. A list that could not be read
     /// takes no process away.
-    pub(crate) fn take_gpu_lists(&mut self, batches: &[Arc<IngressBatch>]) -> bool {
+    pub(crate) fn take_gpu_lists(&mut self, batches: &[Arc<ObservationBatch>]) -> bool {
         let listed: BTreeSet<i32> = batches
             .iter()
-            .flat_map(|batch| &batch.batch().records)
+            .flat_map(|batch| &batch.records)
             .filter_map(|record| entity::parse_gpu_pid(record.key.entity_id.as_str()))
             .map(|(_, pid)| pid)
             .filter(|pid| *pid > 0)
@@ -34,7 +33,7 @@ impl FollowedProcesses {
             .any(|pid| !self.on_gpus.contains(pid) && !self.live_runs.contains(pid));
         let complete = batches
             .iter()
-            .all(|batch| batch.batch().status != BatchStatus::Failed);
+            .all(|batch| batch.status != BatchStatus::Failed);
         if complete {
             self.on_gpus = listed;
         } else {
@@ -67,7 +66,6 @@ impl FollowedProcesses {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dgxtop_core::observation::ObservationBatch;
     use dgxtop_core::testing::{ObservationBuilder, batch_of, metric_key};
 
     fn lists(pids: &[i32]) -> ObservationBatch {
@@ -88,7 +86,7 @@ mod tests {
     }
 
     fn take(followed: &mut FollowedProcesses, batch: ObservationBatch) -> bool {
-        followed.take_gpu_lists(&[Arc::new(IngressBatch::new(batch, None))])
+        followed.take_gpu_lists(&[Arc::new(batch)])
     }
 
     #[test]

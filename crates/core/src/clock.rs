@@ -72,60 +72,6 @@ pub fn stable_phase(label: &str, period_ns: u64) -> u64 {
     hash % period_ns
 }
 
-/// Truncated exponential backoff (1, 2, 4 ... capped) with deterministic jitter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Backoff {
-    base_ms: u64,
-    max_ms: u64,
-    jitter_permille: u64,
-    attempt: u32,
-    seed: u64,
-}
-
-impl Backoff {
-    /// `jitter_permille` of 100 means +/-10 %.
-    #[must_use]
-    pub fn new(base_ms: u64, max_ms: u64, jitter_permille: u64, seed: u64) -> Self {
-        Self {
-            base_ms: base_ms.max(1),
-            max_ms: max_ms.max(base_ms.max(1)),
-            jitter_permille: jitter_permille.min(1000),
-            attempt: 0,
-            seed,
-        }
-    }
-
-    /// Next delay in milliseconds; advances the attempt counter.
-    pub fn next_delay_ms(&mut self) -> u64 {
-        let exponent = self.attempt.min(32);
-        let nominal = self
-            .base_ms
-            .saturating_mul(1u64.checked_shl(exponent).unwrap_or(u64::MAX))
-            .min(self.max_ms);
-        self.attempt = self.attempt.saturating_add(1);
-        self.seed = splitmix64(self.seed);
-        let span = nominal.saturating_mul(self.jitter_permille) / 1000;
-        if span == 0 {
-            return nominal;
-        }
-        let offset = self.seed % (span.saturating_mul(2).saturating_add(1));
-        nominal
-            .saturating_sub(span)
-            .saturating_add(offset)
-            .min(self.max_ms.saturating_add(span))
-    }
-
-    /// Resets to the first delay after a successful probe.
-    pub const fn reset(&mut self) {
-        self.attempt = 0;
-    }
-
-    #[must_use]
-    pub const fn attempt(&self) -> u32 {
-        self.attempt
-    }
-}
-
 /// `YYYY-MM-DDTHH:MM:SSZ` for a wall-clock instant.
 ///
 /// The instant is in nanoseconds since the Unix epoch, clamped to years
@@ -199,15 +145,6 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// `SplitMix64` step; small deterministic PRNG for jitter and fixtures.
-#[must_use]
-pub const fn splitmix64(state: u64) -> u64 {
-    let mut z = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,28 +165,6 @@ mod tests {
         assert_eq!(first, stable_phase("nvml/fast", 1_000_000_000));
         assert!(first < 1_000_000_000);
         assert_eq!(stable_phase("x", 0), 0);
-    }
-
-    #[test]
-    fn backoff_doubles_to_cap_with_bounded_jitter() {
-        let mut backoff = Backoff::new(1000, 60_000, 100, 7);
-        let nominal = [1000u64, 2000, 4000, 8000, 16000, 32000, 60000, 60000];
-        for expected in nominal {
-            let delay = backoff.next_delay_ms();
-            let span = expected / 10;
-            assert!(
-                delay >= expected - span && delay <= expected + span,
-                "delay {delay} outside {expected}+/-{span}"
-            );
-        }
-        backoff.reset();
-        assert_eq!(backoff.attempt(), 0);
-        let mut deterministic_a = Backoff::new(1000, 60_000, 100, 42);
-        let mut deterministic_b = Backoff::new(1000, 60_000, 100, 42);
-        assert_eq!(
-            deterministic_a.next_delay_ms(),
-            deterministic_b.next_delay_ms()
-        );
     }
 
     #[test]

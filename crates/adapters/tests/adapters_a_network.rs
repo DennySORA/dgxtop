@@ -11,7 +11,7 @@ mod support;
 use std::sync::Arc;
 
 use dgxtop_adapters::common::SystemFiles;
-use dgxtop_adapters::network::{NetworkAdapter, manifest};
+use dgxtop_adapters::network::NetworkAdapter;
 use dgxtop_adapters::registry::AdapterOptions;
 use dgxtop_core::metric::ids;
 use dgxtop_core::observation::BatchStatus;
@@ -97,7 +97,6 @@ fn counters_are_exact_u64_values() {
         107
     );
     for record in &records {
-        record.validate().unwrap();
         assert_eq!(record.device_sample_boot_ns, None);
     }
 }
@@ -282,22 +281,14 @@ fn missing_namespace_or_class_directory_is_unavailable() {
 }
 
 #[test]
-fn manifest_and_guards() {
-    let manifest = manifest();
-    manifest.validate().unwrap();
-    assert_eq!(manifest.adapter_id.as_str(), "network");
-    assert_eq!(manifest.minimum_sample_ms, 100);
-    assert_eq!(manifest.source_limit, 2048);
+fn guards_reject_unservable_plans() {
     let tree = network_tree("net-guards");
     let mut adapter = adapter_with(tree.files(), 256);
-    let before = adapter.read(&read_plan(ADAPTER, "fast", 1, 0, Vec::new()));
+    let before = adapter.read(&read_plan(ADAPTER, "fast", 1, 0));
     assert_eq!(before.error_code.as_deref(), Some("CATALOG_NOT_DISCOVERED"));
     ParentCatalog::default().sync(&mut adapter, ADAPTER);
-    let wrong = adapter.read(&read_plan(ADAPTER, "capacity", 1, 0, Vec::new()));
+    let wrong = adapter.read(&read_plan(ADAPTER, "capacity", 1, 0));
     assert_eq!(wrong.error_code.as_deref(), Some("UNKNOWN_READ_GROUP"));
-    adapter.shutdown();
-    let after = adapter.read(&read_plan(ADAPTER, "fast", 2, 0, Vec::new()));
-    assert_eq!(after.status, BatchStatus::Failed);
 }
 
 #[test]

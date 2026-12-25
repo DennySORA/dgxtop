@@ -65,7 +65,7 @@ fn live(adapter: &str) -> Box<dyn TelemetryPort> {
         host_id("hardware-smoke"),
         AdapterOptions::default(),
     )
-    .unwrap_or_else(|error| panic!("{error}"))
+    .unwrap_or_else(|| panic!("no adapter is called {adapter}"))
 }
 
 fn ok_count(records: &[Observation]) -> usize {
@@ -98,7 +98,13 @@ fn hardware_procfs_smoke() {
     let own = i32::try_from(std::process::id()).unwrap();
     let processes = records(&read_processes(adapter.as_mut(), &[own], 1));
     assert_eq!(processes.len(), 1);
-    assert_eq!(processes[0].provenance.device_path, format!("/proc/{own}"));
+    assert!(
+        processes[0]
+            .key
+            .entity_id
+            .as_str()
+            .contains(&format!(":{own}:"))
+    );
     eprintln!(
         "procfs: {} entities, {} sources, {cores} cores; cpu {}/{} ok, memory total {total} KiB, disk {}/{} ok, process records {} ({} ok)",
         parent.entities.len(),

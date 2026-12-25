@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use dgxtop_core::identity::{AdapterId, EntityId, SourceId};
+use dgxtop_core::identity::{EntityId, SourceId};
 use dgxtop_core::observation::{
     Capability, CatalogDelta, DiscoverRequest, EntityRecord, MAX_CATALOG_PAGE, SourceDescriptor,
 };
@@ -57,7 +57,6 @@ struct PendingDiscovery {
 /// Delta/paging state of one adapter's catalog.
 #[derive(Debug)]
 pub(crate) struct CatalogPublisher {
-    adapter_id: AdapterId,
     page_size: usize,
     committed: Committed,
     retired_sources: VecDeque<SourceId>,
@@ -83,9 +82,8 @@ impl Changes {
 }
 
 impl CatalogPublisher {
-    pub(crate) fn new(adapter_id: AdapterId, page_size: usize) -> Self {
+    pub(crate) fn new(page_size: usize) -> Self {
         Self {
-            adapter_id,
             page_size: page_size.clamp(1, MAX_CATALOG_PAGE),
             committed: Committed::default(),
             retired_sources: VecDeque::new(),
@@ -135,7 +133,6 @@ impl CatalogPublisher {
             removable: content.removable_entities,
         };
         let pages = self.paginate(
-            request,
             generation,
             changes,
             content.capabilities,
@@ -158,13 +155,13 @@ impl CatalogPublisher {
             is_the_page_due && pending.previous_generation == request.previous_generation
         });
         if !matches {
-            return self.failure(request, DISCOVERY_RESTART_REQUIRED, None);
+            return self.failure(DISCOVERY_RESTART_REQUIRED, None);
         }
         let Some(mut pending) = self.pending.take() else {
-            return self.failure(request, DISCOVERY_RESTART_REQUIRED, None);
+            return self.failure(DISCOVERY_RESTART_REQUIRED, None);
         };
         let Some(page) = pending.pages.pop_front() else {
-            return self.failure(request, DISCOVERY_RESTART_REQUIRED, None);
+            return self.failure(DISCOVERY_RESTART_REQUIRED, None);
         };
         if page.complete {
             self.commit(pending.commit);
@@ -178,13 +175,10 @@ impl CatalogPublisher {
     /// A page reporting that discovery could not run; nothing changes.
     pub(crate) fn failure(
         &self,
-        request: &DiscoverRequest,
         error_code: &str,
         availability: Option<Availability>,
     ) -> CatalogDelta {
         CatalogDelta {
-            request_id: Some(request.request_id),
-            adapter_id: Some(self.adapter_id.clone()),
             generation: self.committed.generation,
             availability,
             complete: false,
@@ -258,7 +252,6 @@ impl CatalogPublisher {
 
     fn paginate(
         &self,
-        request: &DiscoverRequest,
         generation: u32,
         changes: Changes,
         capabilities: Vec<Capability>,
@@ -283,8 +276,6 @@ impl CatalogPublisher {
             let page_sources: Vec<SourceDescriptor> = sources.by_ref().take(room).collect();
             let complete = index + 1 == page_count;
             pages.push_back(CatalogDelta {
-                request_id: Some(request.request_id),
-                adapter_id: Some(self.adapter_id.clone()),
                 generation,
                 availability: Some(availability),
                 entities: page_entities,

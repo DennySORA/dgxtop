@@ -12,7 +12,7 @@ use dgxtop_core::quality::Quality;
 
 use super::drives::BlockDisk;
 
-use super::mapping::{Mapping, ProfileSpec, Target};
+use super::mapping::{Mapping, Target};
 
 /// Kind of an hwmon value channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,25 +54,6 @@ impl ChannelKind {
         }
     }
 }
-
-pub(crate) const CORETEMP: ProfileSpec = ProfileSpec {
-    id: "hwmon-coretemp",
-    revision: 1,
-};
-pub(crate) const AMD_K10TEMP: ProfileSpec = ProfileSpec {
-    id: "hwmon-amd-k10temp",
-    revision: 1,
-};
-pub(crate) const NVIDIA_GB10: ProfileSpec = ProfileSpec {
-    id: "nvidia-gb10-hwmon",
-    revision: 1,
-};
-/// A drive's own temperature on its block devices (D-92): `NVMe`
-/// `Composite` and `drivetemp`, both defined by the drive's interface.
-pub(crate) const DRIVE: ProfileSpec = ProfileSpec {
-    id: "hwmon-drive",
-    revision: 1,
-};
 
 /// Facts about one channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +141,6 @@ fn coretemp(device: &DeviceFacts<'_>, channel: &ChannelFacts<'_>) -> Option<Mapp
             // Same MSR as the x86_pkg_temp thermal zone: one physical sensor.
             origin: Some(format!("x86_pkg_therm:{package}")),
             quality: Quality::Verified,
-            profile: CORETEMP,
             rank: 0,
         });
     }
@@ -173,7 +153,6 @@ fn coretemp(device: &DeviceFacts<'_>, channel: &ChannelFacts<'_>) -> Option<Mapp
         },
         origin: Some(format!("coretemp:{package}:core:{core}")),
         quality: Quality::Verified,
-        profile: CORETEMP,
         rank: 0,
     })
 }
@@ -197,7 +176,6 @@ fn amd(device: &DeviceFacts<'_>, channel: &ChannelFacts<'_>) -> Option<Mapping> 
         },
         origin: Some(origin.to_owned()),
         quality,
-        profile: AMD_K10TEMP,
         rank,
     })
 }
@@ -224,7 +202,6 @@ fn gb10(device: &DeviceFacts<'_>, channel: &ChannelFacts<'_>) -> Option<Mapping>
         origin: Some(power_origin(device, channel)),
         // Unverified hardware mapping: usable, never verified.
         quality: Quality::Usable,
-        profile: NVIDIA_GB10,
         rank: channel.kind.power_rank(),
     })
 }
@@ -242,7 +219,6 @@ pub(crate) fn drive_temperature(device_key: &str, index: u32, disk: BlockDisk) -
         },
         origin: Some(format!("hwmon:{device_key}:temp{index}")),
         quality: Quality::Verified,
-        profile: DRIVE,
         rank: 0,
     })
 }
@@ -327,7 +303,6 @@ mod tests {
             Some("hwmon:nvme@pci/nvme/nvme0:temp1")
         );
         assert_eq!(mapping.quality, Quality::Verified);
-        assert_eq!(mapping.profile, DRIVE);
     }
 
     #[test]

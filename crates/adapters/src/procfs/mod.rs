@@ -31,10 +31,10 @@ use std::io;
 use std::sync::Arc;
 
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{HostId, PidNamespace, ProfileId};
+use dgxtop_core::identity::{HostId, PidNamespace};
 use dgxtop_core::naming::{adapters, groups};
 use dgxtop_core::observation::{
-    AdapterManifest, Capability, CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan,
+    Capability, CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan,
 };
 use dgxtop_core::ports::TelemetryPort;
 use dgxtop_core::quality::{Availability, Support};
@@ -45,36 +45,18 @@ use self::disk::DiskScopeCache;
 use self::host::{HostMetadata, PID_NAMESPACE_PATH, load_host_metadata};
 use self::locator::ProcfsLocator;
 use self::mechanics::{
-    GroupPagers, PlanTarget, ReprobeGate, invariant, namespace_link, plan_target,
-    rejected_discovery, rejected_plan,
+    GroupPagers, PlanTarget, ReprobeGate, namespace_link, plan_target, rejected_discovery,
+    rejected_plan,
 };
 use self::memory::MemoryRead;
 use self::process::{ProcessMemo, ProcessScan};
 use crate::common::{RecordFactory, SystemFiles, read_status_of};
-use crate::registry::{AdapterOptions, compile_time_adapter_id, kernel_file_manifest};
+use crate::registry::{AdapterOptions, compile_time_adapter_id};
 
 #[cfg(any(test, feature = "testing"))]
 pub use self::catalog::CatalogStats;
 pub use self::host::HostConstants;
 pub use self::probe::ProcfsProcessProbe;
-
-/// Profile of the kernel-defined procfs fields.
-pub const PROFILE_ID: &str = "linux-procfs";
-pub const PROFILE_REVISION: u32 = 1;
-const IMPLEMENTATION: &str = "ProcfsAdapter";
-const MINIMUM_SAMPLE_MS: u32 = 100;
-
-/// Static manifest with default options.
-#[must_use]
-pub fn manifest() -> AdapterManifest {
-    manifest_with(&AdapterOptions::default())
-}
-
-/// Manifest for `options` (source limit = `min(max_sources`, 2048)).
-#[must_use]
-pub fn manifest_with(options: &AdapterOptions) -> AdapterManifest {
-    kernel_file_manifest(adapters::PROCFS, IMPLEMENTATION, MINIMUM_SAMPLE_MS, options)
-}
 
 /// Read-only procfs telemetry adapter.
 pub struct ProcfsAdapter {
@@ -82,7 +64,6 @@ pub struct ProcfsAdapter {
     host_id: HostId,
     files: Arc<dyn SystemFiles>,
     options: AdapterOptions,
-    manifest: AdapterManifest,
     constants: HostConstants,
     book: CatalogBook<ProcfsLocator>,
     metadata: Option<HostMetadata>,
@@ -92,7 +73,6 @@ pub struct ProcfsAdapter {
     read_gate: ReprobeGate,
     pagers: GroupPagers,
     process_memo: ProcessMemo,
-    shut_down: bool,
 }
 
 impl std::fmt::Debug for ProcfsAdapter {
@@ -130,8 +110,6 @@ impl ProcfsAdapter {
     ) -> Self {
         let config = CatalogConfig {
             adapter_id: compile_time_adapter_id(adapters::PROCFS),
-            profile_id: invariant(ProfileId::new(PROFILE_ID), PROFILE_ID),
-            profile_revision: PROFILE_REVISION,
             source_limit: usize::try_from(options.source_limit()).unwrap_or(usize::MAX),
             page_size: options.effective_page_size(),
         };
@@ -139,7 +117,6 @@ impl ProcfsAdapter {
             clock,
             host_id,
             files,
-            manifest: manifest_with(&options),
             constants,
             book: CatalogBook::new(config),
             metadata: None,
@@ -149,7 +126,6 @@ impl ProcfsAdapter {
             read_gate: ReprobeGate::new(options.unsupported_probe_ms),
             pagers: GroupPagers::default(),
             process_memo: ProcessMemo::default(),
-            shut_down: false,
             options,
         }
     }
@@ -161,7 +137,7 @@ impl ProcfsAdapter {
         self.book.stats()
     }
 
-    fn discover_snapshot(&mut self, request: &DiscoverRequest, now_boot_ns: u64) -> CatalogDelta {
+    fn discover_snapshot(&mut self, request: &DiscoverRequest) -> CatalogDelta {
         let keys = KeyContext {
             host_id: self.host_id.clone(),
             boot_id: self.clock.boot_id(),
@@ -184,7 +160,7 @@ impl ProcfsAdapter {
             constants,
             ..
         } = self;
-        let mut builder = book.begin_snapshot(now_boot_ns);
+        let mut builder = book.begin_snapshot();
         host::add_host(&mut builder, &keys, &metadata, constants, &**files);
         let discovery = CpuDiscovery {
             keys: &keys,
@@ -221,15 +197,15 @@ impl ProcfsAdapter {
             ..
         } = self;
         pagers.serve(plan, target, page_size, now_boot_ns, || {
-            let selection = book.select(&target.group, &plan.source_slots);
-            let mut snapshot = match target.group.as_str() {
+            let sources = book.sources_of(&target.group);
+            match target.group.as_str() {
                 groups::CPU => {
                     let context = CpuRead {
                         plan,
                         files: &**files,
                         clock: &**clock,
                     };
-                    cpu::read(&context, &selection.sources, read_gate)
+                    cpu::read(&context, &sources, read_gate)
                 }
                 groups::MEMORY => {
                     let context = MemoryRead {
@@ -238,14 +214,10 @@ impl ProcfsAdapter {
                         clock: &**clock,
                         page_size: constants.page_size,
                     };
-                    memory::read(&context, &selection.sources)
+                    memory::read(&context, &sources)
                 }
-                _ => disk::read(plan, &selection.sources, &**files, &**clock),
-            };
-            if selection.unknown_slots > 0 {
-                snapshot.final_error = Some("UNKNOWN_SOURCE_SLOT".to_owned());
+                _ => disk::read(plan, &sources, &**files, &**clock),
             }
-            snapshot
         })
     }
 
@@ -313,32 +285,24 @@ fn process_capability(namespace_known: bool) -> Capability {
         entity_id: None,
         support,
         reason,
-        min_interval_ms: None,
     }
 }
 
 impl TelemetryPort for ProcfsAdapter {
-    fn manifest(&self) -> &AdapterManifest {
-        &self.manifest
-    }
-
     fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
         let now_boot_ns = self.clock.now_boot_ns();
-        let adapter_id = &self.manifest.adapter_id;
-        if let Some(code) = rejected_discovery(request, adapter_id, self.shut_down, now_boot_ns) {
-            return self.book.unavailable_page(request, code);
+        if let Some(code) = rejected_discovery(request, now_boot_ns) {
+            return self.book.unavailable_page(code);
         }
         if request.page > 0 {
             return self.book.serve_page(request);
         }
-        self.discover_snapshot(request, now_boot_ns)
+        self.discover_snapshot(request)
     }
 
     fn read(&mut self, plan: &ReadPlan) -> ObservationBatch {
         let now_boot_ns = self.clock.now_boot_ns();
-        if let Some(rejected) =
-            rejected_plan(plan, &self.manifest.adapter_id, self.shut_down, now_boot_ns)
-        {
+        if let Some(rejected) = rejected_plan(plan, now_boot_ns) {
             return rejected;
         }
         let target = plan_target(plan);
@@ -349,11 +313,5 @@ impl TelemetryPort for ProcfsAdapter {
             groups::PROCESS => self.read_processes(plan, &target, now_boot_ns),
             _ => RecordFactory::failed_batch(plan, now_boot_ns, "UNKNOWN_READ_GROUP"),
         }
-    }
-
-    fn shutdown(&mut self) {
-        self.shut_down = true;
-        self.pagers.clear();
-        self.book.clear_pending();
     }
 }

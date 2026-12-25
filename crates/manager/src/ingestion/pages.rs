@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dgxtop_core::identity::AdapterId;
-use dgxtop_core::ports::IngressBatch;
+use dgxtop_core::observation::ObservationBatch;
 
 use crate::scheduler::ReadReply;
 
@@ -18,7 +18,7 @@ use crate::scheduler::ReadReply;
 struct OpenCycle {
     group: String,
     cycle_id: u64,
-    batches: Vec<Arc<IngressBatch>>,
+    batches: Vec<Arc<ObservationBatch>>,
 }
 
 /// Result of adding one page.
@@ -27,7 +27,7 @@ pub(crate) enum PagePush {
     /// More pages follow.
     Continue,
     /// The final page arrived; every page of the cycle in order.
-    Complete(Vec<Arc<IngressBatch>>),
+    Complete(Vec<Arc<ObservationBatch>>),
     /// Out-of-order page (earlier pages were lost); the cycle was dropped.
     Discarded { records: u32 },
 }
@@ -51,7 +51,7 @@ impl PageAccumulator {
         &mut self,
         adapter_id: &AdapterId,
         reply: &ReadReply,
-        batch: Arc<IngressBatch>,
+        batch: Arc<ObservationBatch>,
         final_page: bool,
     ) -> PagePush {
         if reply.page == 0 {
@@ -115,7 +115,7 @@ impl PageAccumulator {
 }
 
 /// Records carried by a set of pages.
-pub(crate) fn record_count(batches: &[Arc<IngressBatch>]) -> u32 {
+pub(crate) fn record_count(batches: &[Arc<ObservationBatch>]) -> u32 {
     let total: usize = batches.iter().map(|batch| batch.records.len()).sum();
     u32::try_from(total).unwrap_or(u32::MAX)
 }
@@ -134,15 +134,12 @@ mod tests {
         }
     }
 
-    fn page(records: usize) -> Arc<IngressBatch> {
+    fn page(records: usize) -> Arc<ObservationBatch> {
         let key = metric_key("host", "cpu.load.1m", "host");
         let observations = (0..records)
             .map(|_| ObservationBuilder::new(key.clone(), "procfs", "procfs:load:1m").build())
             .collect();
-        Arc::new(IngressBatch::new(
-            batch_of("procfs", "process", 1, observations),
-            None,
-        ))
+        Arc::new(batch_of("procfs", "process", 1, observations))
     }
 
     #[test]

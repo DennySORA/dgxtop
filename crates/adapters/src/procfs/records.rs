@@ -90,25 +90,6 @@ pub(crate) fn io_failed_record(
     failed_record(plan, descriptor, status, &reason, window)
 }
 
-/// The parent still holds this source but the device is gone.
-pub(crate) fn removed_record(
-    plan: &ReadPlan,
-    descriptor: &SourceDescriptor,
-    now_boot_ns: u64,
-) -> Option<Observation> {
-    let window = ReadWindow {
-        started_boot_ns: now_boot_ns,
-        finished_boot_ns: now_boot_ns,
-    };
-    failed_record(
-        plan,
-        descriptor,
-        ReadStatus::Removed,
-        DEVICE_NOT_PRESENT,
-        window,
-    )
-}
-
 /// Cached sticky failure reported without touching the file again.
 pub(crate) fn deferred_record(
     plan: &ReadPlan,

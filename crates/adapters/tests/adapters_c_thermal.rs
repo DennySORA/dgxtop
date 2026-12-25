@@ -12,12 +12,12 @@ use std::sync::Arc;
 use dgxtop_adapters::common::{CountingFiles, SystemFiles};
 use dgxtop_adapters::hwmon::HwmonAdapter;
 use dgxtop_adapters::registry::AdapterOptions;
-use dgxtop_adapters::thermal::{self, ThermalAdapter};
+use dgxtop_adapters::thermal::ThermalAdapter;
 use dgxtop_core::identity::OriginRelation;
 use dgxtop_core::metric::ids;
 use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::observation::MAX_ATTRIBUTES;
-use dgxtop_core::quality::{Availability, Namespace, Quality, ReadStatus, Support};
+use dgxtop_core::quality::{Availability, Quality, ReadStatus, Support};
 use support::*;
 
 const ADAPTER: &str = "thermal";
@@ -64,7 +64,6 @@ fn x86_pkg_temp_maps_to_package_with_the_coretemp_origin() {
     assert_eq!(key.entity_id.as_str(), "cpu.package.0");
     assert_eq!(key.metric_id.as_str(), ids::CPU_TEMPERATURE_PACKAGE);
     assert_eq!(key.scope.as_str(), "package:0");
-    assert_eq!(package.profile_id.as_str(), "thermal-x86-pkg-temp");
     assert_eq!(package.profile_rank, 1);
 
     let mut hwmon = HwmonAdapter::new(
@@ -85,14 +84,7 @@ fn x86_pkg_temp_maps_to_package_with_the_coretemp_origin() {
     );
     assert!(hwmon_package.profile_rank < package.profile_rank);
 
-    let readings = records(&read_all(
-        &mut zones,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut zones, ADAPTER, "fast", 1, deadline(&clock)));
     let reading = record(&readings, "thermal:x86_pkg_temp:temp");
     assert_eq!(value_of(reading), 68000.0);
     assert_eq!(reading.quality, Quality::Verified);
@@ -118,14 +110,7 @@ fn other_zones_are_neither_catalogued_nor_read() {
         .map(|descriptor| descriptor.source_id.as_str())
         .collect();
     assert_eq!(ids, vec!["thermal:x86_pkg_temp:temp"]);
-    let readings = records(&read_all(
-        &mut zones,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut zones, ADAPTER, "fast", 1, deadline(&clock)));
     assert_eq!(readings.len(), 1);
     for zone in [
         "thermal_zone0",
@@ -187,25 +172,11 @@ fn soc_zone_is_soc_temperature_not_cpu_package() {
         "68 °C package and 42 °C SoC never compete"
     );
 
-    let readings = records(&read_all(
-        &mut zones,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut zones, ADAPTER, "fast", 1, deadline(&clock)));
     let soc_reading = record(&readings, "thermal:soc_thermal:temp");
     assert_eq!(value_of(soc_reading), 42000.0);
     assert_eq!(soc_reading.quality, Quality::Usable);
-    let hwmon_readings = records(&read_all(
-        &mut hwmon,
-        "hwmon",
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let hwmon_readings = records(&read_all(&mut hwmon, "hwmon", "fast", 1, deadline(&clock)));
     assert_eq!(value_of(&hwmon_readings[0]), 68000.0);
 }
 
@@ -257,7 +228,6 @@ fn gb10_zones_map_by_their_acpi_paths() {
                 key.entity_id.as_str().to_owned(),
                 key.metric_id.as_str().to_owned(),
                 key.scope.as_str().to_owned(),
-                descriptor.profile_id.as_str().to_owned(),
             )
         })
     };
@@ -266,7 +236,6 @@ fn gb10_zones_map_by_their_acpi_paths() {
             "cpu.package.0".to_owned(),
             ids::CPU_TEMPERATURE_CLUSTER.to_owned(),
             scope.to_owned(),
-            "thermal-gb10".to_owned(),
         ))
     };
     assert_eq!(
@@ -275,7 +244,6 @@ fn gb10_zones_map_by_their_acpi_paths() {
             "soc".to_owned(),
             ids::SOC_TEMPERATURE.to_owned(),
             "soc".to_owned(),
-            "thermal-gb10".to_owned(),
         ))
     );
     assert_eq!(mapped(1), cluster("cluster:0e"));
@@ -284,14 +252,7 @@ fn gb10_zones_map_by_their_acpi_paths() {
     assert_eq!(mapped(4), cluster("cluster:1p"));
     assert_eq!(mapped(5), None, "TGPU: NVML reports the GPU");
     assert_eq!(mapped(6), None, "TUNC");
-    let readings = records(&read_all(
-        &mut zones,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut zones, ADAPTER, "fast", 1, deadline(&clock)));
     let hottest_p = record(&readings, &zone_id(4));
     assert_eq!(
         hottest_p.key.metric_id.as_str(),
@@ -354,14 +315,7 @@ fn gb10_zones_are_read_once_by_the_thermal_adapter() {
     let (_, pages) = discover(&mut zones, ADAPTER, 0, deadline(&clock));
     let catalog = sources(&pages);
     assert_eq!(catalog.len(), 5, "TGPU and TUNC are not catalogued");
-    let readings = records(&read_all(
-        &mut zones,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut zones, ADAPTER, "fast", 1, deadline(&clock)));
     let expected = [
         (ids::SOC_TEMPERATURE, "soc"),
         (ids::CPU_TEMPERATURE_CLUSTER, "cluster:0e"),
@@ -419,28 +373,14 @@ fn disabled_zone_is_unsupported_and_reprobed_with_throttling() {
     assert_eq!(capability.reason.as_deref(), Some("ZONE_DISABLED"));
     assert_eq!(pages[0].availability, Some(Availability::Unavailable));
 
-    let readings = records(&read_all(
-        &mut zones,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut zones, ADAPTER, "fast", 1, deadline(&clock)));
     assert_eq!(readings[0].read_status, ReadStatus::Unsupported);
     assert!(readings[0].value.is_none());
     assert_eq!(readings[0].reason_codes, vec!["ZONE_DISABLED".to_owned()]);
     let mode_reads = counting.reads_of(&format!("{zone}/mode"));
     for cycle in 2..6 {
         clock.advance_ms(1_000);
-        read_all(
-            &mut zones,
-            ADAPTER,
-            "fast",
-            cycle,
-            deadline(&clock),
-            &Vec::new(),
-        );
+        read_all(&mut zones, ADAPTER, "fast", cycle, deadline(&clock));
     }
     assert_eq!(counting.reads_of(&format!("{zone}/mode")), mode_reads);
     assert_eq!(
@@ -451,14 +391,7 @@ fn disabled_zone_is_unsupported_and_reprobed_with_throttling() {
 
     sysfs.write(&format!("{zone}/mode"), "enabled\n");
     clock.advance_ms(60_000);
-    let readings = records(&read_all(
-        &mut zones,
-        ADAPTER,
-        "fast",
-        7,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut zones, ADAPTER, "fast", 7, deadline(&clock)));
     assert_eq!(readings[0].read_status, ReadStatus::Ok);
     assert_eq!(value_of(&readings[0]), 30000.0);
 }
@@ -480,7 +413,6 @@ fn zone_identity_survives_renumbering_when_a_device_link_exists() {
     assert!(next > generation);
     let after = sources(&pages);
     assert_eq!(before[0].source_id, after[0].source_id);
-    assert_eq!(before[0].slot, after[0].slot);
     assert!(after[0].generation > before[0].generation);
     assert!(pages.iter().all(|page| page.removed_sources.is_empty()));
 }
@@ -507,7 +439,6 @@ fn trip_points_are_bounded_entity_attributes_not_series() {
         .flat_map(|page| page.entities.iter())
         .find(|entity| entity.entity_id.as_str() == "sensor:thermal:soc_thermal:temp")
         .unwrap();
-    entity.validate().unwrap();
     assert!(entity.attributes.len() <= MAX_ATTRIBUTES);
     assert_eq!(entity.attribute("trip_0"), Some("passive 90000 mdegC"));
     assert_eq!(entity.attribute("policy"), Some("step_wise"));
@@ -530,22 +461,7 @@ fn zero_and_negative_zone_temperatures_are_kept() {
     let clock = clock();
     let mut zones = adapter(&sysfs, &clock);
     discover(&mut zones, ADAPTER, 0, deadline(&clock));
-    let readings = records(&read_all(
-        &mut zones,
-        ADAPTER,
-        "fast",
-        1,
-        deadline(&clock),
-        &Vec::new(),
-    ));
+    let readings = records(&read_all(&mut zones, ADAPTER, "fast", 1, deadline(&clock)));
     assert_eq!(value_of(record(&readings, "thermal:soc_thermal:temp")), 0.0);
     assert_eq!(value_of(record(&readings, "thermal:soc_max:temp")), -5000.0);
-}
-
-#[test]
-fn manifest_is_a_valid_live_host_process() {
-    let manifest = thermal::manifest();
-    manifest.validate().unwrap();
-    assert_eq!(manifest.adapter_id.as_str(), "thermal");
-    assert_eq!(manifest.sample_namespace, Namespace::Live);
 }

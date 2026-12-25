@@ -10,13 +10,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{BootId, EntityId, HostId, MetricId, MetricKey, Scope};
+use dgxtop_core::identity::{AdapterId, BootId, EntityId, HostId, MetricId, MetricKey, Scope};
 use dgxtop_core::naming;
 use dgxtop_core::observation::{
-    AdapterManifest, CatalogDelta, DiscoverRequest, MAX_RECORDS_PER_BATCH, Observation,
-    ObservationBatch, ReadPlan, split_page,
+    CatalogDelta, DiscoverRequest, MAX_RECORDS_PER_BATCH, Observation, ObservationBatch, ReadPlan,
+    split_page,
 };
-use dgxtop_core::quality::{Availability, Quality, ReadStatus};
+use dgxtop_core::quality::{Quality, ReadStatus};
 
 use super::catalog::CatalogPublisher;
 use super::reader::{ReadFailure, Reading, reasons};
@@ -26,12 +26,9 @@ use crate::registry::AdapterOptions;
 
 /// Batch/discovery error codes of the sysfs adapters.
 pub(crate) mod codes {
-    pub const ADAPTER_SHUT_DOWN: &str = "ADAPTER_SHUT_DOWN";
-    pub const ADAPTER_ID_MISMATCH: &str = "ADAPTER_ID_MISMATCH";
     pub const UNKNOWN_READ_GROUP: &str = "UNKNOWN_READ_GROUP";
     pub const PAGE_SNAPSHOT_MISSING: &str = "PAGE_SNAPSHOT_MISSING";
     pub const DEADLINE_EXPIRED: &str = "DEADLINE_EXPIRED";
-    pub const UNKNOWN_SOURCE_SLOT: &str = "UNKNOWN_SOURCE_SLOT";
 }
 
 /// Inputs of one scan.
@@ -75,7 +72,6 @@ pub(crate) trait Scanner: Send {
 
 /// Telemetry adapter over one sysfs driver class.
 pub(crate) struct SysfsAdapter<S> {
-    manifest: AdapterManifest,
     files: Arc<dyn SystemFiles>,
     clock: Arc<dyn TimeProvider>,
     host_id: HostId,
@@ -87,12 +83,11 @@ pub(crate) struct SysfsAdapter<S> {
     publisher: CatalogPublisher,
     pager: Pager,
     discovered: bool,
-    shut_down: bool,
 }
 
 impl<S: Scanner> SysfsAdapter<S> {
     pub(crate) fn new(
-        manifest: AdapterManifest,
+        adapter_id: AdapterId,
         clock: Arc<dyn TimeProvider>,
         host_id: HostId,
         files: Arc<dyn SystemFiles>,
@@ -100,14 +95,13 @@ impl<S: Scanner> SysfsAdapter<S> {
         scanner: S,
     ) -> Self {
         let page_size = options.page_size.clamp(1, MAX_RECORDS_PER_BATCH);
-        let read_groups = naming::read_groups_of(manifest.adapter_id.as_str())
+        let read_groups = naming::read_groups_of(adapter_id.as_str())
             .map(|spec| spec.group)
             .collect();
         Self {
-            table: SourceTable::new(manifest.adapter_id.clone(), options),
+            table: SourceTable::new(adapter_id, options),
             read_groups,
-            publisher: CatalogPublisher::new(manifest.adapter_id.clone(), page_size),
-            manifest,
+            publisher: CatalogPublisher::new(page_size),
             files,
             clock,
             host_id,
@@ -115,12 +109,7 @@ impl<S: Scanner> SysfsAdapter<S> {
             scanner,
             pager: Pager::new(),
             discovered: false,
-            shut_down: false,
         }
-    }
-
-    pub(crate) const fn manifest(&self) -> &AdapterManifest {
-        &self.manifest
     }
 
     pub(crate) fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
@@ -132,26 +121,12 @@ impl<S: Scanner> SysfsAdapter<S> {
     }
 
     fn discover_page(&mut self, request: &DiscoverRequest) -> CatalogDelta {
-        if self.shut_down {
-            return self.publisher.failure(
-                request,
-                codes::ADAPTER_SHUT_DOWN,
-                Some(Availability::Unavailable),
-            );
-        }
-        if request.adapter_id != self.manifest.adapter_id {
-            return self
-                .publisher
-                .failure(request, codes::ADAPTER_ID_MISMATCH, None);
-        }
         if request.page > 0 {
             return self.publisher.next(request);
         }
         let now_boot_ns = self.clock.now_boot_ns();
         if now_boot_ns > request.deadline_boot_ns {
-            return self
-                .publisher
-                .failure(request, codes::DEADLINE_EXPIRED, None);
+            return self.publisher.failure(codes::DEADLINE_EXPIRED, None);
         }
         let boot_id = self.clock.boot_id();
         let scan = {
@@ -165,10 +140,10 @@ impl<S: Scanner> SysfsAdapter<S> {
             };
             self.scanner.scan(&context)
         };
-        match self.table.apply(scan, now_boot_ns) {
+        match self.table.apply(scan) {
             Err(code) => {
                 let availability = self.discovered.then(|| self.table.availability());
-                self.publisher.failure(request, &code, availability)
+                self.publisher.failure(&code, availability)
             }
             Ok(error_code) => {
                 let clock = &self.clock;
@@ -186,23 +161,12 @@ impl<S: Scanner> SysfsAdapter<S> {
 
     pub(crate) fn read(&mut self, plan: &ReadPlan) -> ObservationBatch {
         let now_boot_ns = self.clock.now_boot_ns();
-        if self.shut_down {
-            return RecordFactory::failed_batch(plan, now_boot_ns, codes::ADAPTER_SHUT_DOWN);
-        }
-        if plan.adapter_id != self.manifest.adapter_id {
-            return RecordFactory::failed_batch(plan, now_boot_ns, codes::ADAPTER_ID_MISMATCH);
-        }
-        let (base_group, encoded_page) = split_page(plan.read_group.as_str());
-        let page = if plan.page > 0 {
-            plan.page
-        } else {
-            encoded_page
-        };
+        let (base_group, page) = split_page(plan.read_group.as_str());
         if !self.read_groups.contains(&base_group) {
             return RecordFactory::failed_batch(plan, now_boot_ns, codes::UNKNOWN_READ_GROUP);
         }
         if page > 0 {
-            return self.serve_page(plan, base_group, page, None);
+            return self.serve_page(plan, base_group, page);
         }
         if now_boot_ns > plan.deadline_boot_ns {
             return RecordFactory::failed_batch(plan, now_boot_ns, codes::DEADLINE_EXPIRED);
@@ -210,9 +174,7 @@ impl<S: Scanner> SysfsAdapter<S> {
         let publisher = &self.publisher;
         let targets = self
             .table
-            .targets(base_group, &plan.source_slots, |source_id| {
-                publisher.holds(source_id)
-            });
+            .targets(base_group, |source_id| publisher.holds(source_id));
         let mut records = Vec::with_capacity(targets.current.len() + targets.departed.len());
         for source_id in &targets.current {
             let started = self.clock.now_boot_ns();
@@ -236,27 +198,15 @@ impl<S: Scanner> SysfsAdapter<S> {
                 records.push(record(plan, entry, removed, now, now));
             }
         }
-        let started = records
-            .first()
-            .map_or(now_boot_ns, |first| first.read_started_boot_ns);
         let finished = records
             .last()
-            .map_or(now_boot_ns, |last| last.read_finished_boot_ns)
-            .max(started);
+            .map_or(now_boot_ns, |last| last.read_finished_boot_ns);
         self.pager
-            .store(plan.cycle_id, base_group, records, started, finished);
-        let error_code =
-            (!targets.unknown_slots.is_empty()).then(|| codes::UNKNOWN_SOURCE_SLOT.to_owned());
-        self.serve_page(plan, base_group, 0, error_code)
+            .store(plan.cycle_id, base_group, records, now_boot_ns, finished);
+        self.serve_page(plan, base_group, 0)
     }
 
-    fn serve_page(
-        &self,
-        plan: &ReadPlan,
-        base_group: &str,
-        page: u32,
-        error_code: Option<String>,
-    ) -> ObservationBatch {
+    fn serve_page(&self, plan: &ReadPlan, base_group: &str, page: u32) -> ObservationBatch {
         match self
             .pager
             .page(plan.cycle_id, base_group, page, self.page_size)
@@ -267,7 +217,7 @@ impl<S: Scanner> SysfsAdapter<S> {
                 served.started_boot_ns,
                 served.finished_boot_ns,
                 served.continues,
-                error_code,
+                None,
             ),
             None => RecordFactory::failed_batch(
                 plan,
@@ -275,11 +225,6 @@ impl<S: Scanner> SysfsAdapter<S> {
                 codes::PAGE_SNAPSHOT_MISSING,
             ),
         }
-    }
-
-    pub(crate) fn shutdown(&mut self) {
-        self.shut_down = true;
-        self.pager = Pager::new();
     }
 
     /// Number of catalogued sources (diagnostics/tests).
@@ -330,10 +275,6 @@ fn record(
 macro_rules! sysfs_telemetry_port {
     ($adapter:ty) => {
         impl dgxtop_core::ports::TelemetryPort for $adapter {
-            fn manifest(&self) -> &dgxtop_core::observation::AdapterManifest {
-                self.inner.manifest()
-            }
-
             fn discover(
                 &mut self,
                 request: &dgxtop_core::observation::DiscoverRequest,
@@ -346,10 +287,6 @@ macro_rules! sysfs_telemetry_port {
                 plan: &dgxtop_core::observation::ReadPlan,
             ) -> dgxtop_core::observation::ObservationBatch {
                 self.inner.read(plan)
-            }
-
-            fn shutdown(&mut self) {
-                self.inner.shutdown()
             }
         }
     };

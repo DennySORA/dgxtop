@@ -15,7 +15,7 @@ use dgxtop_adapters::filesystem::{CapacityFigures, CapacityProbe};
 use dgxtop_core::identity::{AdapterId, ReadGroup};
 use dgxtop_core::observation::{
     CatalogDelta, DiscoverRequest, EntityRecord, Observation, ObservationBatch, ReadPlan,
-    SourceDescriptor,
+    SourceDescriptor, paged_group,
 };
 use dgxtop_core::ports::TelemetryPort;
 use uuid::Uuid;
@@ -198,28 +198,21 @@ pub fn discover_request(adapter: &str, previous_generation: u32, page: u32) -> D
         request_id: Uuid::new_v4(),
         adapter_id: AdapterId::new(adapter).unwrap(),
         host_generation: 1,
-        catalog_revision: 1,
-        config_revision: 1,
         deadline_boot_ns: u64::MAX,
         previous_generation,
         page,
     }
 }
 
-pub fn read_plan(adapter: &str, group: &str, cycle: u64, page: u32, slots: Vec<u32>) -> ReadPlan {
+pub fn read_plan(adapter: &str, group: &str, cycle: u64, page: u32) -> ReadPlan {
     ReadPlan {
         request_id: Uuid::new_v4(),
         adapter_id: AdapterId::new(adapter).unwrap(),
         host_generation: 1,
-        catalog_revision: 1,
-        config_revision: 1,
         cycle_id: cycle,
-        read_group: ReadGroup::new(group).unwrap(),
-        source_slots: slots,
+        read_group: ReadGroup::new(paged_group(group, page)).unwrap(),
         processes: Vec::new(),
         deadline_boot_ns: u64::MAX,
-        epoch: 1,
-        page,
     }
 }
 
@@ -233,10 +226,6 @@ pub fn discover_all(
     let mut page = 0;
     loop {
         let delta = port.discover(&discover_request(adapter, previous_generation, page));
-        delta.validate(256).unwrap();
-        for entity in &delta.entities {
-            entity.validate().unwrap();
-        }
         let (complete, next) = (delta.complete, delta.next_page);
         pages.push(delta);
         assert!(pages.len() < 10_000, "discovery never completes");
@@ -247,17 +236,14 @@ pub fn discover_all(
     }
 }
 
-/// Requests read pages of one cycle until the final one; validates every
-/// batch against its plan and every record.
+/// Requests read pages of one cycle until the final one.
 pub fn read_all(
     port: &mut dyn TelemetryPort,
     adapter: &str,
     group: &str,
     cycle: u64,
 ) -> Vec<ObservationBatch> {
-    read_pages(port, |page| {
-        read_plan(adapter, group, cycle, page, Vec::new())
-    })
+    read_pages(port, |page| read_plan(adapter, group, cycle, page))
 }
 
 /// [`read_all`] of the procfs process group about the processes `pids`.
@@ -268,7 +254,7 @@ pub fn read_processes(
 ) -> Vec<ObservationBatch> {
     read_pages(port, |page| ReadPlan {
         processes: pids.to_vec(),
-        ..read_plan("procfs", "process", cycle, page, Vec::new())
+        ..read_plan("procfs", "process", cycle, page)
     })
 }
 
@@ -279,9 +265,7 @@ fn read_pages(
     let mut batches = Vec::new();
     let mut page = 0;
     loop {
-        let plan = plan_of(page);
-        let batch = port.read(&plan);
-        batch.validate_against(&plan, 256).unwrap();
+        let batch = port.read(&plan_of(page));
         let continues = batch.continues();
         batches.push(batch);
         assert!(batches.len() < 10_000, "read never completes");
@@ -323,8 +307,6 @@ pub struct ParentCatalog {
     pub generation: u32,
     pub entities: BTreeMap<String, EntityRecord>,
     pub sources: BTreeMap<String, SourceDescriptor>,
-    /// Every slot ever announced and the source id it belongs to.
-    pub slot_owner: BTreeMap<u32, String>,
 }
 
 impl ParentCatalog {
@@ -334,13 +316,8 @@ impl ParentCatalog {
                 .insert(entity.entity_id.to_string(), entity.clone());
         }
         for source in &delta.sources {
-            let id = source.source_id.to_string();
-            let owner = self
-                .slot_owner
-                .entry(source.slot)
-                .or_insert_with(|| id.clone());
-            assert_eq!(owner, &id, "slot {} reused for another source", source.slot);
-            self.sources.insert(id, source.clone());
+            self.sources
+                .insert(source.source_id.to_string(), source.clone());
         }
         if delta.complete {
             for id in &delta.removed_sources {

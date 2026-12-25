@@ -53,14 +53,6 @@ pub const MAX_PROCESSES_PER_GPU: usize = 1024;
 /// report (D-119).
 pub(super) const COMPUTE_LIST_KEY: &str = "process.compute";
 const GRAPHICS_LIST_KEY: &str = "process.graphics";
-/// The channels the process group serves.
-const PROCESS_CHANNELS: [Channel; 5] = [
-    Channel::ProcessMemory,
-    Channel::ProcessUtilization,
-    Channel::ProcessEncoder,
-    Channel::ProcessDecoder,
-    Channel::ProcessMemoryTotal,
-];
 /// One of a sample's shares, in percent.
 type SampleShare = fn(&ProcessUtilizationSample) -> u32;
 /// The channels one utilization sample answers and the share each reads
@@ -224,7 +216,6 @@ pub struct ProcessRead<'a> {
     pub published: &'a PublishedSources,
     pub tracker: &'a mut CapabilityTracker,
     pub lost_devices: &'a mut BTreeSet<String>,
-    pub requested_slots: &'a BTreeSet<u32>,
 }
 
 impl ProcessSampler {
@@ -249,7 +240,7 @@ impl ProcessSampler {
                 outcome.partial = true;
                 continue;
             }
-            if read.lost_devices.contains(&device.uuid) || !wants_device(read, &device.uuid) {
+            if read.lost_devices.contains(&device.uuid) {
                 outcome.partial |= read.lost_devices.contains(&device.uuid);
                 continue;
             }
@@ -349,16 +340,6 @@ impl ProcessSampler {
         }
         Ok(latest)
     }
-}
-
-fn wants_device(read: &ProcessRead<'_>, uuid: &str) -> bool {
-    if read.requested_slots.is_empty() {
-        return true;
-    }
-    PROCESS_CHANNELS
-        .into_iter()
-        .filter_map(|channel| read.published.get(uuid, channel))
-        .any(|descriptor| read.requested_slots.contains(&descriptor.slot))
 }
 
 fn list(

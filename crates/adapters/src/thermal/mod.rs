@@ -17,19 +17,11 @@ use std::sync::Arc;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::HostId;
 use dgxtop_core::naming;
-use dgxtop_core::observation::AdapterManifest;
 
 use self::scan::ThermalScanner;
 use crate::common::SystemFiles;
 use crate::hwmon::engine::{SysfsAdapter, sysfs_telemetry_port};
-use crate::hwmon::sysfs::live_manifest;
-use crate::registry::AdapterOptions;
-
-/// Static manifest of the thermal adapter.
-#[must_use]
-pub fn manifest() -> AdapterManifest {
-    live_manifest(naming::adapters::THERMAL, "ThermalAdapter")
-}
+use crate::registry::{AdapterOptions, compile_time_adapter_id};
 
 /// Thermal-zone telemetry adapter.
 pub struct ThermalAdapter {
@@ -54,7 +46,7 @@ impl ThermalAdapter {
     ) -> Self {
         Self {
             inner: SysfsAdapter::new(
-                manifest(),
+                compile_time_adapter_id(naming::adapters::THERMAL),
                 clock,
                 host_id,
                 files,

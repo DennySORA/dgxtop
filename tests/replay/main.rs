@@ -19,8 +19,10 @@ use dgxtop_core::canonical::{
 };
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::{AdapterId, CollectorId, HostId, MetricKey};
-use dgxtop_core::observation::{DiscoverRequest, ReadPlan, paged_group, split_page};
-use dgxtop_core::ports::{Collector, IngressBatch, TelemetryPort};
+use dgxtop_core::observation::{
+    DiscoverRequest, ObservationBatch, ReadPlan, paged_group, split_page,
+};
+use dgxtop_core::ports::{Collector, TelemetryPort};
 use dgxtop_core::quality::{Namespace, SampleKind, SelectionState};
 use dgxtop_core::testing::FakeClock;
 use uuid::Uuid;
@@ -51,7 +53,7 @@ impl Pipeline {
         let adapter_id = AdapterId::new("replay").unwrap();
         let time: Arc<dyn TimeProvider> = clock.clone();
         let mut adapter =
-            ReplayAdapter::from_path(&fixture(), adapter_id.clone(), time, &host_id).unwrap();
+            ReplayAdapter::from_path(&fixture(), &adapter_id, time, &host_id).unwrap();
         let catalog = discover_all(&mut adapter, &adapter_id, clock.now_boot_ns());
         let policy = PolicySnapshot {
             revision: 1,
@@ -90,7 +92,7 @@ impl Pipeline {
             .collect()
     }
 
-    fn read_cycle(&mut self) -> Vec<Arc<IngressBatch>> {
+    fn read_cycle(&mut self) -> Vec<Arc<ObservationBatch>> {
         let mut batches = Vec::new();
         for group in self.read_groups() {
             let mut page = 0;
@@ -99,21 +101,15 @@ impl Pipeline {
                     request_id: Uuid::new_v4(),
                     adapter_id: AdapterId::new("replay").unwrap(),
                     host_generation: 1,
-                    catalog_revision: self.catalog.revision.max(1),
-                    config_revision: 1,
                     cycle_id: self.cycle,
                     read_group: dgxtop_core::identity::ReadGroup::new(paged_group(&group, page))
                         .unwrap(),
-                    source_slots: Vec::new(),
                     processes: Vec::new(),
                     deadline_boot_ns: self.clock.now_boot_ns() + 1_000_000_000,
-                    epoch: 1,
-                    page,
                 };
                 let batch = self.adapter.read(&plan);
-                batch.validate_against(&plan, 256).unwrap();
                 let continues = batch.continues();
-                batches.push(Arc::new(IngressBatch::new(batch, None)));
+                batches.push(Arc::new(batch));
                 if !continues {
                     break;
                 }
@@ -130,7 +126,7 @@ impl Pipeline {
         self.cycle += 1;
         let batches = self.read_cycle();
         for collector in self.collectors.clone() {
-            let inputs: Vec<Arc<IngressBatch>> = batches
+            let inputs: Vec<Arc<ObservationBatch>> = batches
                 .iter()
                 .filter(|batch| {
                     collector.consumes(&batch.adapter_id, split_page(batch.read_group.as_str()).0)
@@ -210,13 +206,10 @@ fn discover_all(adapter: &mut ReplayAdapter, adapter_id: &AdapterId, now: u64) -
             request_id: Uuid::new_v4(),
             adapter_id: adapter_id.clone(),
             host_generation: 1,
-            catalog_revision: 1,
-            config_revision: 1,
             deadline_boot_ns: now + 1_000_000_000,
             previous_generation: 0,
             page,
         });
-        delta.validate(256).unwrap();
         for entity in delta.entities {
             catalog
                 .entities

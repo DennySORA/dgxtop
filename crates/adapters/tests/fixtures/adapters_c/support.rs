@@ -12,6 +12,7 @@ use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::HostId;
 use dgxtop_core::observation::{
     CatalogDelta, DiscoverRequest, Observation, ObservationBatch, ReadPlan, SourceDescriptor,
+    paged_group,
 };
 use dgxtop_core::ports::TelemetryPort;
 use dgxtop_core::testing::{FakeClock, adapter_id, host_id, read_group};
@@ -278,35 +279,21 @@ pub fn discover_request(
         request_id: Uuid::new_v4(),
         adapter_id: adapter_id(adapter),
         host_generation: 1,
-        catalog_revision: 1,
-        config_revision: 1,
         deadline_boot_ns: deadline,
         previous_generation,
         page,
     }
 }
 
-pub fn read_plan(
-    adapter: &str,
-    group: &str,
-    cycle: u64,
-    page: u32,
-    deadline: u64,
-    slots: Vec<u32>,
-) -> ReadPlan {
+pub fn read_plan(adapter: &str, group: &str, cycle: u64, page: u32, deadline: u64) -> ReadPlan {
     ReadPlan {
         request_id: Uuid::new_v4(),
         adapter_id: adapter_id(adapter),
         host_generation: 1,
-        catalog_revision: 1,
-        config_revision: 1,
         cycle_id: cycle,
-        read_group: read_group(group),
-        source_slots: slots,
+        read_group: read_group(&paged_group(group, page)),
         processes: Vec::new(),
         deadline_boot_ns: deadline,
-        epoch: 1,
-        page,
     }
 }
 
@@ -321,7 +308,6 @@ pub fn discover_all(
     let mut page = 0;
     loop {
         let delta = port.discover(&discover_request(adapter, previous, page, deadline));
-        delta.validate(256).unwrap();
         let next = delta.next_page;
         let done = delta.complete || next.is_none();
         pages.push(delta);
@@ -346,21 +332,18 @@ pub fn discover(
     (last.generation, pages)
 }
 
-/// Reads every page of `group` for `cycle`; every batch must match its plan.
+/// Reads every page of `group` for `cycle`.
 pub fn read_all(
     port: &mut dyn TelemetryPort,
     adapter: &str,
     group: &str,
     cycle: u64,
     deadline: u64,
-    slots: &[u32],
 ) -> Vec<ObservationBatch> {
     let mut batches = Vec::new();
     let mut page = 0;
     loop {
-        let plan = read_plan(adapter, group, cycle, page, deadline, slots.to_vec());
-        let batch = port.read(&plan);
-        batch.validate_against(&plan, 256).unwrap();
+        let batch = port.read(&read_plan(adapter, group, cycle, page, deadline));
         let continues = batch.continues();
         batches.push(batch);
         if !continues {

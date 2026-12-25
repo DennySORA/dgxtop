@@ -975,7 +975,6 @@ mod tests {
             Arc::new(source_descriptor(
                 "hwmon",
                 "hwmon:coretemp:temp1",
-                1,
                 "fast",
                 Some(key),
             )),

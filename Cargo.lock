@@ -684,11 +684,9 @@ dependencies = [
  "dgxtop-core",
  "libc",
  "nix 0.32.0",
- "proptest",
  "serde",
  "serde_json",
  "signal-hook",
- "thiserror 2.0.21",
  "uuid",
 ]
 

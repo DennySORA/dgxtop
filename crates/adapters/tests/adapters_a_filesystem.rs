@@ -10,9 +10,7 @@ mod support;
 
 use std::sync::Arc;
 
-use dgxtop_adapters::filesystem::{
-    CapacityFigures, FilesystemAdapter, NETWORK_FS_SKIPPED, manifest,
-};
+use dgxtop_adapters::filesystem::{CapacityFigures, FilesystemAdapter, NETWORK_FS_SKIPPED};
 use dgxtop_adapters::registry::AdapterOptions;
 use dgxtop_core::metric::ids;
 use dgxtop_core::observation::{BatchStatus, EntityKind};
@@ -177,9 +175,6 @@ fn capacities_are_fragments_times_fragment_size() {
         "network filesystems are never probed"
     );
     assert_eq!(probe.calls().len(), 4);
-    for record in &records {
-        record.validate().unwrap();
-    }
 }
 
 #[test]
@@ -329,13 +324,4 @@ fn missing_mount_namespace_is_unavailable() {
         pages[0].error_code.as_deref(),
         Some("MOUNT_NAMESPACE_UNKNOWN")
     );
-}
-
-#[test]
-fn manifest_uses_the_capacity_cadence() {
-    let manifest = manifest();
-    manifest.validate().unwrap();
-    assert_eq!(manifest.adapter_id.as_str(), "filesystem");
-    assert_eq!(manifest.minimum_sample_ms, 1000);
-    assert_eq!(manifest.runtime_library, None);
 }

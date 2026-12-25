@@ -16,14 +16,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use dgxtop_core::canonical::CatalogSnapshot;
 use dgxtop_core::identity::{AdapterId, BootId, EntityId, HostId, SourceId};
-use dgxtop_core::observation::{
-    Capability, CatalogDelta, EntityRecord, MAX_CATALOG_PAGE, SourceDescriptor, split_page,
-};
+use dgxtop_core::observation::{CatalogDelta, EntityRecord, SourceDescriptor, split_page};
 use dgxtop_core::ports::CatalogReader;
 use dgxtop_core::quality::Availability;
-
-/// Capabilities kept per adapter.
-const MAX_CAPABILITIES_PER_ADAPTER: usize = 512;
 
 /// The catalog's latest snapshot for readers outside the control thread
 /// (D-140). The lock is held for one pointer copy, so neither side waits
@@ -73,8 +68,6 @@ pub(crate) struct MergeOutcome {
     pub(crate) availability: Option<Availability>,
     /// New sources/entities refused because `store.max_sources` was reached.
     pub(crate) dropped_over_capacity: u32,
-    /// The page violated the catalog contract and was ignored.
-    pub(crate) rejected: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -83,7 +76,6 @@ struct AdapterCatalog {
     availability: Option<Availability>,
     sources: BTreeMap<SourceId, Arc<SourceDescriptor>>,
     entities: BTreeMap<EntityId, Arc<EntityRecord>>,
-    capabilities: BTreeMap<(String, Option<EntityId>), Capability>,
     pending_removed_sources: BTreeSet<SourceId>,
     pending_removed_entities: BTreeSet<EntityId>,
 }
@@ -142,10 +134,6 @@ impl DeviceCatalog {
         Arc::clone(&self.published) as Arc<dyn CatalogReader>
     }
 
-    pub(crate) const fn revision(&self) -> u32 {
-        self.revision
-    }
-
     /// Catalog generation of the last complete round of an adapter.
     pub(crate) fn generation(&self, adapter_id: &AdapterId) -> u32 {
         self.adapters
@@ -190,13 +178,6 @@ impl DeviceCatalog {
     }
 
     pub(crate) fn merge(&mut self, adapter_id: &AdapterId, delta: CatalogDelta) -> MergeOutcome {
-        if let Some(reason) = Self::contract_violation(adapter_id, &delta) {
-            self.abandon_round(adapter_id);
-            return MergeOutcome {
-                rejected: Some(reason),
-                ..MergeOutcome::default()
-            };
-        }
         let mut outcome = MergeOutcome {
             complete: delta.complete,
             next_page: delta.next_page,
@@ -228,23 +209,6 @@ impl DeviceCatalog {
             });
         }
         outcome
-    }
-
-    fn contract_violation(adapter_id: &AdapterId, delta: &CatalogDelta) -> Option<String> {
-        if let Err(error) = delta.validate(MAX_CATALOG_PAGE) {
-            return Some(error.to_string());
-        }
-        if delta.adapter_id.as_ref().is_some_and(|id| id != adapter_id) {
-            return Some("catalog page names another adapter".to_owned());
-        }
-        if delta
-            .sources
-            .iter()
-            .any(|source| &source.adapter_id != adapter_id)
-        {
-            return Some("catalog page carries sources of another adapter".to_owned());
-        }
-        None
     }
 
     fn total_sources(&self) -> usize {
@@ -281,7 +245,7 @@ impl DeviceCatalog {
             boot_id: Some(self.boot_id.clone()),
             ..CatalogSnapshot::default()
         };
-        for (adapter_id, catalog) in &self.adapters {
+        for catalog in self.adapters.values() {
             snapshot.sources.extend(
                 catalog
                     .sources
@@ -294,12 +258,6 @@ impl DeviceCatalog {
                     .iter()
                     .map(|(id, entity)| (id.clone(), Arc::clone(entity))),
             );
-            if !catalog.capabilities.is_empty() {
-                snapshot.capabilities.insert(
-                    adapter_id.clone(),
-                    catalog.capabilities.values().cloned().collect(),
-                );
-            }
         }
         snapshot.regroup();
         self.snapshot = Arc::new(snapshot);
@@ -345,18 +303,6 @@ fn apply_page(
                 free_sources -= 1;
                 changes.added_sources.push(source_id);
             }
-        }
-    }
-    for capability in delta.capabilities {
-        let key = (
-            capability.capability_id.clone(),
-            capability.entity_id.clone(),
-        );
-        let fits = catalog.capabilities.contains_key(&key)
-            || catalog.capabilities.len() < MAX_CAPABILITIES_PER_ADAPTER;
-        if fits && catalog.capabilities.get(&key) != Some(&capability) {
-            catalog.capabilities.insert(key, capability);
-            changes.changed = changes.changed.saturating_add(1);
         }
     }
     catalog
@@ -408,7 +354,6 @@ mod tests {
 
     fn page(sources: Vec<SourceDescriptor>) -> CatalogDelta {
         CatalogDelta {
-            adapter_id: Some(adapter_id("hwmon")),
             generation: 1,
             availability: Some(Availability::Available),
             sources,
@@ -417,11 +362,10 @@ mod tests {
         }
     }
 
-    fn temp(name: &str, slot: u32) -> SourceDescriptor {
+    fn temp(name: &str) -> SourceDescriptor {
         source_descriptor(
             "hwmon",
             name,
-            slot,
             "fast",
             Some(metric_key(
                 "cpu.package.0",
@@ -442,7 +386,7 @@ mod tests {
         assert!(reader.latest().sources.is_empty());
         let first_revision = reader.latest().revision;
 
-        catalog.merge(&adapter_id("hwmon"), page(vec![temp("hwmon:a", 0)]));
+        catalog.merge(&adapter_id("hwmon"), page(vec![temp("hwmon:a")]));
         let merged = reader.latest();
         assert!(Arc::ptr_eq(&merged, &catalog.snapshot()));
         assert!(merged.revision > first_revision);
@@ -456,10 +400,7 @@ mod tests {
     fn pages_merge_and_removals_wait_for_the_complete_page() {
         let mut catalog = catalog(64);
         let hwmon = adapter_id("hwmon");
-        let first = catalog.merge(
-            &hwmon,
-            page(vec![temp("hwmon:a:t1", 1), temp("hwmon:a:t2", 2)]),
-        );
+        let first = catalog.merge(&hwmon, page(vec![temp("hwmon:a:t1"), temp("hwmon:a:t2")]));
         let change = first.change.unwrap();
         assert_eq!(change.revision, 2);
         assert_eq!(change.changed, 2);
@@ -469,7 +410,7 @@ mod tests {
         );
 
         // Round 2, page 0: reports t1 only and removes t2, but is not complete.
-        let mut partial = page(vec![temp("hwmon:a:t1", 1)]);
+        let mut partial = page(vec![temp("hwmon:a:t1")]);
         partial.complete = false;
         partial.next_page = Some(1);
         partial.generation = 2;
@@ -504,7 +445,7 @@ mod tests {
     fn abandoned_rounds_forget_buffered_removals() {
         let mut catalog = catalog(64);
         let hwmon = adapter_id("hwmon");
-        catalog.merge(&hwmon, page(vec![temp("hwmon:a:t1", 1)]));
+        catalog.merge(&hwmon, page(vec![temp("hwmon:a:t1")]));
         let mut partial = page(vec![]);
         partial.complete = false;
         partial.next_page = Some(1);
@@ -523,7 +464,7 @@ mod tests {
         let mut catalog = catalog(3);
         let hwmon = adapter_id("hwmon");
         let sources: Vec<_> = (0..5u32)
-            .map(|index| temp(&format!("hwmon:a:t{index}"), index))
+            .map(|index| temp(&format!("hwmon:a:t{index}")))
             .collect();
         let outcome = catalog.merge(&hwmon, page(sources));
         assert_eq!(outcome.dropped_over_capacity, 2);
@@ -536,7 +477,7 @@ mod tests {
                 .collect();
             catalog.merge(&hwmon, removal);
             let fresh: Vec<_> = (0..3u32)
-                .map(|index| temp(&format!("hwmon:r{round}:t{index}"), 100 + index))
+                .map(|index| temp(&format!("hwmon:r{round}:t{index}")))
                 .collect();
             catalog.merge(&hwmon, page(fresh));
             let mut cleanup = page(vec![]);
@@ -547,18 +488,5 @@ mod tests {
             assert!(catalog.tombstones.len() <= 3);
             assert_eq!(catalog.tombstones.len(), catalog.tombstone_set.len());
         }
-    }
-
-    #[test]
-    fn invalid_or_foreign_pages_are_rejected() {
-        let mut catalog = catalog(64);
-        let hwmon = adapter_id("hwmon");
-        let mut foreign = page(vec![temp("hwmon:a:t1", 1)]);
-        foreign.adapter_id = Some(adapter_id("nvml"));
-        assert!(catalog.merge(&hwmon, foreign).rejected.is_some());
-        let mut contradictory = page(vec![]);
-        contradictory.next_page = Some(3);
-        assert!(catalog.merge(&hwmon, contradictory).rejected.is_some());
-        assert_eq!(catalog.revision(), 1);
     }
 }

@@ -16,7 +16,7 @@ use dgxtop_core::config::Config;
 use dgxtop_core::identity::{CollectorId, MetricKey};
 use dgxtop_core::metric::{CanonicalUnit, Scalar, descriptor, ids};
 use dgxtop_core::num::ToF64Lossy;
-use dgxtop_core::ports::{IngressBatch, SnapshotReader, StoreWriter};
+use dgxtop_core::ports::{SnapshotReader, StoreWriter};
 use dgxtop_core::quality::{Freshness, Namespace, Quality, SampleKind, SelectionState};
 use dgxtop_core::testing::{ObservationBuilder, batch_of, boot_id, metric_key, source_id};
 use dgxtop_state::{LiveState, SharedSnapshot, StateWriter};
@@ -368,7 +368,7 @@ fn the_budget_shows_the_state_and_not_the_readings_it_came_from() {
         .f64(50.0)
         .read_at(SECOND)
         .build();
-    let raw = IngressBatch::new(batch_of("nvml", "fast", 1, vec![observation]), None);
+    let raw = batch_of("nvml", "fast", 1, vec![observation]);
     let mut batch = harness.batch(vec![gauge(&key, 50.0, SECOND)]);
     batch.inputs = vec![Arc::new(raw)];
     harness.commit_batch(batch, SECOND);

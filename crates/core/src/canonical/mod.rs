@@ -20,8 +20,7 @@ use crate::identity::{
 };
 use crate::metric::{CanonicalUnit, NativeUnit, Scalar};
 use crate::naming::{attributes, entity};
-use crate::observation::{Capability, EntityRecord, Observation, SourceDescriptor};
-use crate::ports::IngressBatch;
+use crate::observation::{EntityRecord, Observation, ObservationBatch, SourceDescriptor};
 use crate::quality::{Freshness, Namespace, Quality, ReadStatus, SampleKind, SelectionState};
 
 pub mod index;
@@ -469,7 +468,6 @@ pub struct CatalogSnapshot {
     pub entities: BTreeMap<EntityId, Arc<EntityRecord>>,
     /// Sources grouped by `MetricKey`, built once per catalog revision.
     pub by_metric: BTreeMap<MetricKey, Vec<SourceId>>,
-    pub capabilities: BTreeMap<AdapterId, Vec<Capability>>,
 }
 
 impl CatalogSnapshot {
@@ -625,8 +623,8 @@ pub struct CollectionPlan {
     /// Committed state (delta base); never mutated in place.
     pub state: Arc<CollectorState>,
     pub state_revision: u64,
-    /// Admitted adapter batches (shared, accounted in the ingress partition).
-    pub inputs: Vec<Arc<IngressBatch>>,
+    /// The adapters' batches of this plan, shared.
+    pub inputs: Vec<Arc<ObservationBatch>>,
     pub now_boot_ns: u64,
     pub limits: CollectionLimits,
     /// What the latest snapshot holds of the metrics the collector reads
@@ -691,7 +689,7 @@ pub struct CollectionBatch {
     pub explanations: Vec<Explanation>,
     /// Raw batches consumed (shared, not copied): the state reads their
     /// source periods and drops them at commit (D-84).
-    pub inputs: Vec<Arc<IngressBatch>>,
+    pub inputs: Vec<Arc<ObservationBatch>>,
     pub process_table: Option<ProcessTable>,
     /// Replacement state; becomes the base only after a successful Ack.
     pub next_state: CollectorState,

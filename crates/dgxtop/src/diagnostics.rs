@@ -154,8 +154,6 @@ fn discover_pages(
             request_id: Uuid::new_v4(),
             adapter_id: adapter_id.clone(),
             host_generation: 1,
-            catalog_revision: 1,
-            config_revision: 1,
             deadline_boot_ns: clock.now_boot_ns() + 2 * NANOS_PER_SECOND,
             previous_generation: 0,
             page,

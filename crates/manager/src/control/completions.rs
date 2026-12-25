@@ -8,10 +8,9 @@ use dgxtop_core::canonical::{CollectionBatch, GapRecord, ImmutableSnapshot, Stor
 use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::identity::{AdapterId, CollectorId};
 use dgxtop_core::naming::{adapters, groups};
-use dgxtop_core::observation::{CatalogDelta, split_page};
+use dgxtop_core::observation::{CatalogDelta, ObservationBatch};
 use dgxtop_core::ports::{
-    AdapterFailure, ControlCompletion, IngestionCompletion, IngressBatch, LogLevel, PersistError,
-    PersistReceipt,
+    AdapterFailure, ControlCompletion, IngestionCompletion, LogLevel, PersistError, PersistReceipt,
 };
 use dgxtop_core::process_model::ProcessTableSample;
 use dgxtop_core::quality::Availability;
@@ -110,8 +109,6 @@ impl ControlCore {
             self.ingestion
                 .apply_sampling(effective.sampling.clone())
                 .unwrap_or_default();
-        } else {
-            self.scheduler.set_config_revision(effective.revision);
         }
         self.refresh_policy();
     }
@@ -123,7 +120,7 @@ impl ControlCore {
         adapter_id: &AdapterId,
         request_id: Uuid,
         host_generation: u32,
-        result: Result<Arc<IngressBatch>, AdapterFailure>,
+        result: Result<Arc<ObservationBatch>, AdapterFailure>,
         now: u64,
     ) {
         match self
@@ -140,14 +137,7 @@ impl ControlCore {
                 );
             }
             ReplyMatch::Read(reply) => match result {
-                Ok(batch) => {
-                    let identity = ReplyIdentity {
-                        adapter_id,
-                        request_id,
-                        host_generation,
-                    };
-                    self.read_succeeded(identity, &reply, batch, now);
-                }
+                Ok(batch) => self.read_succeeded(adapter_id, &reply, batch, now),
                 Err(failure) => self.read_failed(adapter_id, failure, now),
             },
         }
@@ -166,21 +156,11 @@ impl ControlCore {
 
     fn read_succeeded(
         &mut self,
-        identity: ReplyIdentity<'_>,
+        adapter_id: &AdapterId,
         reply: &ReadReply,
-        batch: Arc<IngressBatch>,
+        batch: Arc<ObservationBatch>,
         now: u64,
     ) {
-        let adapter_id = identity.adapter_id;
-        if !identity.matches(&batch, reply) {
-            self.abandon_with_gap(adapter_id, "protocol_mismatch", now);
-            self.logger.log(
-                LogLevel::Warn,
-                "manager.ingestion",
-                &format!("{adapter_id}: batch does not match its read plan"),
-            );
-            return;
-        }
         self.discover_unknown_sources(adapter_id, &batch, now);
         let final_page = !batch.continues();
         match self
@@ -189,11 +169,7 @@ impl ControlCore {
             .push(adapter_id, reply, batch, final_page)
         {
             PagePush::Continue => {
-                let catalog_revision = self.catalog.revision();
-                if let Err(error) =
-                    self.scheduler
-                        .continue_read(adapter_id, reply, now, catalog_revision)
-                {
+                if let Err(error) = self.scheduler.continue_read(adapter_id, reply, now) {
                     self.abandon_with_gap(adapter_id, error.label(), now);
                 }
             }
@@ -238,7 +214,7 @@ impl ControlCore {
         &mut self,
         adapter_id: &AdapterId,
         reply: &ReadReply,
-        batches: Vec<Arc<IngressBatch>>,
+        batches: Vec<Arc<ObservationBatch>>,
         now: u64,
     ) {
         let period_ms = self
@@ -276,7 +252,7 @@ impl ControlCore {
 
     /// Asks about a process new on a GPU at once: its row and its run wait
     /// for no slot.
-    fn follow_gpu_processes(&mut self, batches: &[Arc<IngressBatch>], now: u64) {
+    fn follow_gpu_processes(&mut self, batches: &[Arc<ObservationBatch>], now: u64) {
         let news = self.followed.take_gpu_lists(batches);
         self.scheduler.ask_about(self.followed.pids());
         if news && let Ok(procfs) = AdapterId::new(adapters::PROCFS) {
@@ -287,7 +263,12 @@ impl ControlCore {
 
     /// Records from a source the catalog has never seen request an early
     /// (rate limited) discovery of that adapter.
-    fn discover_unknown_sources(&mut self, adapter_id: &AdapterId, batch: &IngressBatch, now: u64) {
+    fn discover_unknown_sources(
+        &mut self,
+        adapter_id: &AdapterId,
+        batch: &ObservationBatch,
+        now: u64,
+    ) {
         let unknown = batch.records.iter().any(|record| {
             let entity = record.key.entity_id.as_str();
             !DYNAMIC_ENTITY_PREFIXES
@@ -341,14 +322,6 @@ impl ControlCore {
 
     fn merge_catalog(&mut self, adapter_id: &AdapterId, delta: CatalogDelta, now: u64) {
         let outcome = self.catalog.merge(adapter_id, delta);
-        if let Some(reason) = &outcome.rejected {
-            self.logger.log(
-                LogLevel::Warn,
-                "manager.catalog",
-                &format!("{adapter_id}: catalog page rejected: {reason}"),
-            );
-            return;
-        }
         if outcome.dropped_over_capacity > 0 {
             self.logger.log(
                 LogLevel::Warn,
@@ -364,10 +337,9 @@ impl ControlCore {
         }
         match outcome.next_page.filter(|_| !outcome.complete) {
             Some(page) => {
-                let revision = self.catalog.revision();
                 if self
                     .scheduler
-                    .continue_discovery(adapter_id, page, now, revision)
+                    .continue_discovery(adapter_id, page, now)
                     .is_err()
                 {
                     self.catalog.abandon_round(adapter_id);
@@ -510,26 +482,6 @@ impl ControlCore {
         if update.state_changed {
             self.screen.mark_dirty();
         }
-    }
-}
-
-/// The identity a batch must echo from its read plan.
-#[derive(Debug, Clone, Copy)]
-struct ReplyIdentity<'a> {
-    adapter_id: &'a AdapterId,
-    request_id: Uuid,
-    host_generation: u32,
-}
-
-impl ReplyIdentity<'_> {
-    fn matches(&self, batch: &IngressBatch, reply: &ReadReply) -> bool {
-        let (group, page) = split_page(batch.read_group.as_str());
-        &batch.adapter_id == self.adapter_id
-            && batch.request_id == self.request_id
-            && batch.host_generation == self.host_generation
-            && batch.cycle_id == reply.cycle_id
-            && group == reply.group
-            && page == reply.page
     }
 }
 

@@ -15,13 +15,12 @@ use dgxtop_adapters::replay::{
 };
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::{
-    EntityId, MetricId, OriginId, OriginIdentity, OriginRelation, ProfileId, Scope, SourceId,
+    EntityId, MetricId, OriginId, OriginIdentity, OriginRelation, Scope, SourceId,
 };
 use dgxtop_core::metric::{NativeUnit, ids};
-use dgxtop_core::observation::Isolation;
 use dgxtop_core::ports::TelemetryPort;
 use dgxtop_core::process_stat::ProcessStat;
-use dgxtop_core::quality::{Namespace, Quality, RawKind, ReadStatus, SampleKind};
+use dgxtop_core::quality::{Quality, RawKind, ReadStatus, SampleKind};
 use dgxtop_core::testing::adapter_id;
 use support::*;
 
@@ -57,13 +56,8 @@ fn fixture_source(
         read_group: group.to_owned(),
         origin: OriginIdentity::unknown(),
         quality: Quality::Verified,
-        profile_id: ProfileId::new("test-profile").unwrap(),
-        profile_revision: 1,
         profile_rank: 0,
-        driver: None,
-        device_path: None,
         channel: None,
-        label: None,
         counter_modulus: None,
         update_interval_ms: None,
         rows: false,
@@ -128,10 +122,6 @@ fn base_fixture() -> ReplayFixture {
     soc_timeout.reasons.push("SYNTHETIC_TIMEOUT".to_owned());
     ReplayFixture {
         format: replay::FIXTURE_FORMAT.to_owned(),
-        seed: 7,
-        namespace_label: "unit".to_owned(),
-        host_id: None,
-        sampling_ms: 1000,
         simulated_latency_us: 0,
         entities: Vec::new(),
         sources: vec![temperature, counter, soc, ticks],
@@ -162,7 +152,7 @@ fn replay_adapter(
     fixture: &ReplayFixture,
     clock: &std::sync::Arc<dgxtop_core::testing::FakeClock>,
 ) -> ReplayAdapter {
-    ReplayAdapter::from_fixture(fixture, adapter_id(ADAPTER), time(clock), &host()).unwrap()
+    ReplayAdapter::from_fixture(fixture, &adapter_id(ADAPTER), time(clock), &host()).unwrap()
 }
 
 fn read_group_records(
@@ -171,14 +161,7 @@ fn read_group_records(
     cycle: u64,
     clock: &std::sync::Arc<dgxtop_core::testing::FakeClock>,
 ) -> Vec<dgxtop_core::observation::Observation> {
-    records(&read_all(
-        adapter,
-        ADAPTER,
-        group,
-        cycle,
-        deadline(clock),
-        &Vec::new(),
-    ))
+    records(&read_all(adapter, ADAPTER, group, cycle, deadline(clock)))
 }
 
 fn violation_of(fixture: &ReplayFixture) -> &'static str {
@@ -200,7 +183,7 @@ fn validation_rejects_live_sample_kinds() {
         assert_eq!(violation_of(&fixture), "LIVE_SAMPLE_KIND");
         let clock = clock();
         let error =
-            ReplayAdapter::from_fixture(&fixture, adapter_id(ADAPTER), time(&clock), &host())
+            ReplayAdapter::from_fixture(&fixture, &adapter_id(ADAPTER), time(&clock), &host())
                 .err()
                 .unwrap();
         assert_eq!(code_of(&error), Some("LIVE_SAMPLE_KIND"));
@@ -230,18 +213,15 @@ fn validation_rejects_unknown_metric_ids() {
     let mut fixture = base_fixture();
     fixture.sources[0].metric_id = MetricId::new("cpu.bogus.metric").unwrap();
     assert_eq!(violation_of(&fixture), "UNKNOWN_METRIC");
-    let text = String::from_utf8(base_fixture().to_json_bytes().unwrap())
-        .unwrap()
-        .replace("cpu.temperature.package", "cpu.temperature.bogus");
-    let error = ReplayFixture::from_json_slice(text.as_bytes()).unwrap_err();
-    assert_eq!(code_of(&error), Some("UNKNOWN_METRIC"));
-    let malformed = String::from_utf8(base_fixture().to_json_bytes().unwrap())
-        .unwrap()
-        .replace("cpu.temperature.package", "Not-A-Metric");
-    assert_eq!(
-        code_of(&ReplayFixture::from_json_slice(malformed.as_bytes()).unwrap_err()),
-        Some("DECODE")
-    );
+    let demo = std::fs::read_to_string(DEMO).unwrap();
+    for (metric, code) in [
+        ("cpu.temperature.bogus", "UNKNOWN_METRIC"),
+        ("Not-A-Metric", "DECODE"),
+    ] {
+        let text = demo.replace(ids::CPU_TEMPERATURE_PACKAGE, metric);
+        let error = ReplayFixture::from_json_slice(text.as_bytes()).unwrap_err();
+        assert_eq!(code_of(&error), Some(code));
+    }
 }
 
 #[test]
@@ -280,21 +260,18 @@ fn validation_rejects_oversize_inputs() {
 }
 
 #[test]
-fn adapter_ids_and_manifests_stay_in_the_replay_namespace() {
+fn adapter_ids_stay_in_the_replay_namespace() {
     let clock = clock();
     let wrong =
-        ReplayAdapter::from_fixture(&base_fixture(), adapter_id("hwmon"), time(&clock), &host());
+        ReplayAdapter::from_fixture(&base_fixture(), &adapter_id("hwmon"), time(&clock), &host());
     assert!(matches!(wrong, Err(ReplayError::NotReplayAdapter(_))));
-    let adapter = ReplayAdapter::from_fixture(
+    ReplayAdapter::from_fixture(
         &base_fixture(),
-        adapter_id("replay-3"),
+        &adapter_id("replay-3"),
         time(&clock),
         &host(),
     )
     .unwrap();
-    assert_eq!(adapter.manifest().sample_namespace, Namespace::Replay);
-    assert_eq!(adapter.manifest().isolation, Isolation::InProcessReplay);
-    adapter.manifest().validate().unwrap();
 }
 
 #[test]
@@ -323,7 +300,6 @@ fn records_are_labelled_replay_and_stamped_with_the_current_clock() {
     assert_eq!(value_of(reading), 68000.0);
     assert_eq!(reading.sample_kind, SampleKind::Replay);
     assert_eq!(reading.reason_codes[0], "REPLAY_FIXTURE");
-    assert_eq!(reading.read_started_boot_ns, now);
     assert_eq!(reading.read_finished_boot_ns, now);
     assert_eq!(
         reading.provenance.origin_relation,
@@ -493,14 +469,7 @@ fn large_groups_are_paged_consistently() {
             .iter()
             .all(|page| page.entities.len() + page.sources.len() <= 256)
     );
-    let batches = read_all(
-        &mut adapter,
-        ADAPTER,
-        "hwmon.fast",
-        0,
-        deadline(&clock),
-        &Vec::new(),
-    );
+    let batches = read_all(&mut adapter, ADAPTER, "hwmon.fast", 0, deadline(&clock));
     assert_eq!(batches.len(), 2);
     assert_eq!(batches[0].records.len(), 256);
     assert_eq!(batches[0].error_code.as_deref(), Some("PAGE_CONTINUES"));
@@ -509,37 +478,11 @@ fn large_groups_are_paged_consistently() {
 }
 
 #[test]
-fn slot_selection_and_invalid_plans() {
+fn invalid_plans_have_an_error_and_a_group_without_sources_has_no_records() {
     let clock = clock();
     let mut adapter = replay_adapter(&base_fixture(), &clock);
-    let (_, pages) = discover(&mut adapter, ADAPTER, 0, deadline(&clock));
-    let slot = source(&sources(&pages), "procfs:t:user").slot;
-    let selected = records(&read_all(
-        &mut adapter,
-        ADAPTER,
-        "procfs.cpu",
-        0,
-        deadline(&clock),
-        &[slot],
-    ));
-    assert_eq!(selected.len(), 1);
-    let none = records(&read_all(
-        &mut adapter,
-        ADAPTER,
-        "procfs.cpu",
-        0,
-        deadline(&clock),
-        &[slot + 100],
-    ));
-    assert_eq!(none, [] as [dgxtop_core::observation::Observation; 0]);
-    let unknown = adapter.read(&read_plan(
-        ADAPTER,
-        "fast",
-        0,
-        0,
-        deadline(&clock),
-        Vec::new(),
-    ));
+    discover(&mut adapter, ADAPTER, 0, deadline(&clock));
+    let unknown = adapter.read(&read_plan(ADAPTER, "fast", 0, 0, deadline(&clock)));
     assert_eq!(unknown.error_code.as_deref(), Some("UNKNOWN_READ_GROUP"));
     let expired = adapter.read(&read_plan(
         ADAPTER,
@@ -547,7 +490,6 @@ fn slot_selection_and_invalid_plans() {
         0,
         0,
         clock.now_boot_ns() - 1,
-        Vec::new(),
     ));
     assert_eq!(expired.error_code.as_deref(), Some("DEADLINE_EXPIRED"));
     let other_group = records(&read_all(
@@ -556,22 +498,11 @@ fn slot_selection_and_invalid_plans() {
         "nvml.fast",
         0,
         deadline(&clock),
-        &Vec::new(),
     ));
     assert!(
         other_group.is_empty(),
         "known group without sources in this fixture"
     );
-    adapter.shutdown();
-    let after = adapter.read(&read_plan(
-        ADAPTER,
-        "hwmon.fast",
-        1,
-        0,
-        deadline(&clock),
-        Vec::new(),
-    ));
-    assert_eq!(after.error_code.as_deref(), Some("ADAPTER_SHUT_DOWN"));
 }
 
 #[test]
@@ -579,19 +510,8 @@ fn shipped_demo_fixture_loads_and_shows_package_soc_and_conflict() {
     let clock = clock();
     let fixture = ReplayFixture::load(Path::new(DEMO)).unwrap();
     assert_eq!(fixture.cycles.len(), 60);
-    assert_eq!(
-        fixture
-            .host_id
-            .as_ref()
-            .map(dgxtop_core::identity::HostId::as_str),
-        Some("demo-host")
-    );
-    assert_eq!(
-        ReplayFixture::from_json_slice(&fixture.to_json_bytes().unwrap()).unwrap(),
-        fixture
-    );
     let mut adapter =
-        ReplayAdapter::from_path(Path::new(DEMO), adapter_id(ADAPTER), time(&clock), &host())
+        ReplayAdapter::from_path(Path::new(DEMO), &adapter_id(ADAPTER), time(&clock), &host())
             .unwrap();
     let (_, pages) = discover(&mut adapter, ADAPTER, 0, deadline(&clock));
     let catalog = sources(&pages);
@@ -655,7 +575,7 @@ fn shipped_demo_fixture_loads_and_shows_package_soc_and_conflict() {
 }
 
 #[test]
-fn fixture_values_round_trip_numbers_and_decimal_strings() {
+fn fixture_values_are_numbers_or_decimal_strings() {
     let json = br#"[68000.0, 42, "18446744073709551615"]"#;
     let values: Vec<FixtureValue> = serde_json::from_slice(json).unwrap();
     assert_eq!(
@@ -665,10 +585,6 @@ fn fixture_values_round_trip_numbers_and_decimal_strings() {
             FixtureValue::F64(42.0),
             FixtureValue::U64(u64::MAX)
         ]
-    );
-    assert_eq!(
-        serde_json::to_string(&values).unwrap(),
-        r#"[68000.0,42.0,"18446744073709551615"]"#
     );
     assert!(serde_json::from_slice::<FixtureValue>(b"9007199254740993").is_err());
     assert!(serde_json::from_slice::<FixtureValue>(br#""01""#).is_err());

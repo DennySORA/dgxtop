@@ -25,7 +25,6 @@ use dgxtop_core::text::sanitize_command_name;
 
 use super::catalog::{CatalogConfig, KeyContext, SourceSpec, descriptor_for};
 use super::command::{Named, command_text, name_process, needs_command_line, read_argv};
-use super::locator::DRIVER;
 use super::mechanics::{ReadSnapshot, invariant, io_failure, joined_error_code};
 use super::parse::{Field, PidStat, parse_pid_stat};
 use super::records::{
@@ -393,11 +392,8 @@ impl ProcessIdentity {
             group: groups::PROCESS,
             native_unit: native::TICKS,
             raw_kind: RawKind::Counter,
-            driver: DRIVER,
-            device_path: &self.device_path,
             origin: &origin,
             update_interval_ms: None,
-            label: None,
             rank: 0,
         };
         let mut descriptor = descriptor_for(scan.config, scan.keys, &spec)?;

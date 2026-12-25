@@ -1,15 +1,13 @@
 //! Builds catalog records (entities, source descriptors, capabilities) from
 //! the inventory. Entities are `gpu:<UUID>`; the enumeration index is only the
-//! `nvml_index` display attribute. Source ids are
-//! `nvml:<UUID>:<channel>` and keep their interned slot for the catalog's
-//! lifetime.
+//! `nvml_index` display attribute. Source ids are `nvml:<UUID>:<channel>`.
 
 use std::collections::BTreeMap;
 
 use dgxtop_core::gpu_state::format_peers;
 use dgxtop_core::identity::{
     AdapterId, BootId, EntityId, HostId, IdentityError, MetricId, MetricKey, OriginId,
-    OriginIdentity, ProfileId, ReadGroup, SourceId,
+    OriginIdentity, ReadGroup, SourceId,
 };
 use dgxtop_core::metric::NativeUnit;
 use dgxtop_core::naming::{self, attributes};
@@ -19,21 +17,13 @@ use dgxtop_core::observation::{
 use dgxtop_core::quality::{SampleKind, Support};
 use dgxtop_core::text::sanitize_display;
 
-use crate::common::SlotInterner;
-
 use super::capabilities::CapabilityTracker;
 use super::channels::{Channel, all_metric_ids};
 use super::inventory::{DeviceMetadata, HostSoftware, Inventory, MemoryModel};
 use super::stack::NvidiaStack;
 
-/// Manifest `source_limit`: sources beyond it are not catalogued.
+/// Sources beyond this many are not catalogued.
 pub const SOURCE_LIMIT: usize = 2048;
-/// Profile used for NVML provenance (driver-reported native values).
-pub const PROFILE_ID: &str = "nvml.native";
-pub const PROFILE_REVISION: u32 = 1;
-/// Fastest cadence the adapter accepts (manifest `minimum_sample_ms`).
-pub const MIN_INTERVAL_MS: u32 = 1000;
-const DRIVER_NAME: &str = "nvidia";
 /// NVML reports C2C bandwidth in MB/s of 10^6 bytes.
 const BYTES_PER_MB: u64 = 1_000_000;
 
@@ -42,8 +32,6 @@ const BYTES_PER_MB: u64 = 1_000_000;
 pub enum CatalogError {
     #[error("invalid identity: {0}")]
     Identity(#[from] IdentityError),
-    #[error("source slot space exhausted")]
-    SlotsExhausted,
     #[error("invalid native unit {0}")]
     NativeUnit(&'static str),
 }
@@ -58,7 +46,6 @@ pub struct CatalogIdentity {
     pub host_id: HostId,
     pub boot_id: BootId,
     pub adapter_id: AdapterId,
-    pub profile_id: ProfileId,
 }
 
 /// Published sources of the current generation, addressable by channel.
@@ -91,7 +78,6 @@ impl PublishedSources {
 pub fn publish_sources(
     inventory: &Inventory,
     identity: &CatalogIdentity,
-    interner: &mut SlotInterner,
 ) -> Result<PublishedSources, CatalogError> {
     let mut published = PublishedSources::default();
     for device in inventory.devices() {
@@ -100,14 +86,7 @@ pub fn publish_sources(
                 published.truncated = true;
                 return Ok(published);
             }
-            let descriptor = source_descriptor(
-                device,
-                channel,
-                inventory.generation(),
-                inventory.driver_version(),
-                identity,
-                interner,
-            )?;
+            let descriptor = source_descriptor(device, channel, inventory.generation(), identity)?;
             published
                 .by_channel
                 .insert((device.uuid.clone(), channel), descriptor);
@@ -120,40 +99,27 @@ fn source_descriptor(
     device: &DeviceMetadata,
     channel: Channel,
     generation: u32,
-    driver_version: Option<&str>,
     identity: &CatalogIdentity,
-    interner: &mut SlotInterner,
 ) -> Result<SourceDescriptor, CatalogError> {
     let channel_name = channel.name();
     let source_id = naming::source_id(naming::adapters::NVML, &device.uuid, &channel_name)?;
-    let slot = interner
-        .slot_for(&source_id)
-        .ok_or(CatalogError::SlotsExhausted)?;
     let entity_id = naming::entity::gpu(&device.uuid)?;
     Ok(SourceDescriptor {
         source_id: source_id.clone(),
         adapter_id: identity.adapter_id.clone(),
-        slot,
         generation,
         entity_id: entity_id.clone(),
-        device_id: device.uuid.clone(),
-        channel: channel_name.clone(),
+        channel: channel_name,
         metric: metric_key_of(device, channel, &entity_id, identity)?,
         // The UUID pins the physical device and NVML is its only reader.
         origin: OriginIdentity::confirmed(OriginId::new(source_id.as_str())?),
-        driver: DRIVER_NAME.to_owned(),
-        api_version: driver_version.map(|version| sanitize_display(version, 64)),
-        device_path: device_path(device),
         native_unit: NativeUnit::new(channel.native_unit())
             .map_err(|_cause| CatalogError::NativeUnit(channel.native_unit()))?,
         raw_kind: channel.raw_kind(),
         sample_kind: SampleKind::Measured,
         read_group: ReadGroup::new(channel.group().name())?,
         update_interval_ms: None,
-        profile_id: identity.profile_id.clone(),
-        profile_revision: PROFILE_REVISION,
         profile_rank: 0,
-        label: Some(channel_name),
         counter_modulus: None,
     })
 }
@@ -178,15 +144,6 @@ fn metric_key_of(
     )))
 }
 
-pub fn device_path(device: &DeviceMetadata) -> String {
-    let location = device
-        .details
-        .pci_bus_id
-        .as_deref()
-        .unwrap_or(device.uuid.as_str());
-    format!("nvml://{}", sanitize_display(location, 200))
-}
-
 /// Entity record of one GPU (bounded, sanitized metadata).
 pub fn entity_record(
     device: &DeviceMetadata,
@@ -205,7 +162,6 @@ pub fn entity_record(
         kind: EntityKind::Gpu,
         parent_id: None,
         generation,
-        discovered_boot_ns: device.discovered_boot_ns,
         removed_boot_ns: None,
         display_name,
         attributes: entity_attributes(device, software),
@@ -339,7 +295,6 @@ pub fn device_capabilities(
                 entity_id: Some(entity_id.clone()),
                 support,
                 reason,
-                min_interval_ms: Some(MIN_INTERVAL_MS),
             });
         }
     }
@@ -399,7 +354,6 @@ pub fn unavailable_capabilities(reason: &str) -> Vec<Capability> {
             entity_id: None,
             support: Support::Unsupported,
             reason: Some(reason.to_owned()),
-            min_interval_ms: None,
         })
         .collect()
 }
@@ -452,7 +406,6 @@ mod tests {
                 }],
                 c2c: None,
             },
-            discovered_boot_ns: 5,
         }
     }
 
@@ -478,7 +431,6 @@ mod tests {
         assert_eq!(record.attribute(attributes::CPU_AFFINITY), Some("0-31"));
         assert_eq!(record.attribute(attributes::NUMA_NODES), Some("0"));
         assert_eq!(record.attribute(attributes::GPU_PEERS), Some("0:PHB:none"));
-        record.validate().unwrap();
         // A lone GPU has no peers, and unknown affinities no attribute.
         let mut alone = device(MemoryModel::Framebuffer, Ok(1));
         alone.topology = DeviceTopology::default();

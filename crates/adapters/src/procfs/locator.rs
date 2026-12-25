@@ -6,9 +6,6 @@ use dgxtop_core::pressure::{PressureKind, PressureResource, PressureWindow};
 
 use super::parse::{CpuLabel, DiskField, MemField, StatColumn, VmStatField};
 
-/// Driver name in provenance.
-pub(crate) const DRIVER: &str = "procfs";
-
 /// Catalog families: the unit that is carried over when an enumeration
 /// file cannot be read.
 pub(crate) const FAMILY_HOST: &str = "host";

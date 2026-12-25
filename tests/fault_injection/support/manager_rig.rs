@@ -12,8 +12,7 @@ use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::commands::{About, Command, CommandResult, ViewKind};
 use dgxtop_core::config::Config;
-use dgxtop_core::identity::{BootId, HostId, PidNamespace};
-use dgxtop_core::observation::AdapterManifest;
+use dgxtop_core::identity::{AdapterId, BootId, HostId, PidNamespace};
 use dgxtop_core::ports::{LoadOrigin, SessionPort};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::view::{SessionState, ViewModel};
@@ -56,7 +55,7 @@ impl Identity {
 pub fn manager_setup(
     config: &Config,
     identity: &Identity,
-    adapters: Vec<AdapterManifest>,
+    adapters: Vec<AdapterId>,
     namespace: Namespace,
 ) -> ManagerSetup {
     ManagerSetup {

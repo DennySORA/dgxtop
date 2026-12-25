@@ -7,7 +7,7 @@ use std::sync::Arc;
 use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::identity::SourceId;
 use dgxtop_core::naming::{PeriodClass, READ_GROUPS, is_replay_adapter};
-use dgxtop_core::ports::IngressBatch;
+use dgxtop_core::observation::{ObservationBatch, split_page};
 use dgxtop_core::sampling::SamplingTiming;
 
 /// Period of an adapter read group (replay groups mirror `<adapter>.<group>`;
@@ -15,7 +15,7 @@ use dgxtop_core::sampling::SamplingTiming;
 /// `dgxtop_core::observation::split_page`). Unknown groups use the fast
 /// period, which can only shorten (never stretch) a stale deadline.
 fn group_period_ns(timing: &SamplingTiming, adapter: &str, read_group: &str) -> u64 {
-    let (unpaged, _page) = dgxtop_core::observation::split_page(read_group);
+    let (unpaged, _page) = split_page(read_group);
     let (adapter, base) = if is_replay_adapter(adapter) {
         unpaged.split_once('.').unwrap_or((adapter, unpaged))
     } else {
@@ -35,12 +35,11 @@ fn group_period_ns(timing: &SamplingTiming, adapter: &str, read_group: &str) -> 
 /// Known period of every source read by the batch's inputs:
 /// `max(read group period, source update interval)`, as for freshness.
 pub(crate) fn source_periods(
-    inputs: &[Arc<IngressBatch>],
+    inputs: &[Arc<ObservationBatch>],
     timing: &SamplingTiming,
 ) -> BTreeMap<SourceId, u64> {
     let mut periods = BTreeMap::new();
-    for input in inputs {
-        let batch = input.batch();
+    for batch in inputs {
         let group = group_period_ns(timing, batch.adapter_id.as_str(), batch.read_group.as_str());
         for observation in &batch.records {
             let update = observation
@@ -98,11 +97,8 @@ mod tests {
         let fast = ObservationBuilder::new(key, "nvml", "nvml:0:power")
             .f64(1.0)
             .build();
-        let input = Arc::new(IngressBatch::new(
-            batch_of("nvml", "fast", 1, vec![slow, fast]),
-            None,
-        ));
-        let periods = source_periods(&[input], &timing);
+        let batch = Arc::new(batch_of("nvml", "fast", 1, vec![slow, fast]));
+        let periods = source_periods(&[batch], &timing);
         assert_eq!(
             periods[&source_id("nvml:0:temp")],
             10 * timing.fast_period_ns

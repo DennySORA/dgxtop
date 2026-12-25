@@ -26,7 +26,6 @@
 //!   the runtime).
 
 use std::collections::BTreeSet;
-use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,7 +34,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::action::{PersistenceStatus, Signal, StopReport};
-use crate::budget::{BytePermit, CapacityError};
+use crate::budget::CapacityError;
 use crate::canonical::{
     CatalogSnapshot, CollectionBatch, CollectionPlan, CommitGuard, GapRecord, ImmutableSnapshot,
     StoreAck,
@@ -44,9 +43,7 @@ use crate::commands::{Command, CommandResult};
 use crate::config::{Config, ConfigError, SamplingConfig, ValidationIssue};
 use crate::errors::InfraError;
 use crate::identity::{AdapterId, CollectorId, EntityId, MetricKey, ProcessKey};
-use crate::observation::{
-    AdapterManifest, CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan,
-};
+use crate::observation::{CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan};
 use crate::overview_history::{OverviewBucket, SeriesInEveryBoot, StoredSeries};
 use crate::process_history::{
     BucketRequest, ProcessHistoryJournal, ProcessHistoryLoad, ProcessHistoryLoadRequest,
@@ -60,10 +57,8 @@ use crate::view::{DiskHistory, HostStatus, Trend, ViewModel};
 /// Read-only telemetry adapter. Owns its driver handles; returns native values
 /// with provenance; never writes stores, never renders, never signals.
 pub trait TelemetryPort: Send {
-    fn manifest(&self) -> &AdapterManifest;
     fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta;
     fn read(&mut self, plan: &ReadPlan) -> ObservationBatch;
-    fn shutdown(&mut self);
 }
 
 /// Pure domain collector: normalization, validation, origin de-duplication,
@@ -454,37 +449,6 @@ pub enum ConfigJob {
     },
 }
 
-/// Ingress batch plus the byte permit that keeps it accounted while any
-/// pipeline stage still references it.
-#[derive(Debug)]
-pub struct IngressBatch {
-    batch: ObservationBatch,
-    permit: Option<BytePermit>,
-}
-
-impl IngressBatch {
-    #[must_use]
-    pub const fn new(batch: ObservationBatch, permit: Option<BytePermit>) -> Self {
-        Self { batch, permit }
-    }
-
-    #[must_use]
-    pub const fn batch(&self) -> &ObservationBatch {
-        &self.batch
-    }
-
-    pub fn accounted_bytes(&self) -> u64 {
-        self.permit.as_ref().map_or(0, BytePermit::bytes)
-    }
-}
-
-impl Deref for IngressBatch {
-    type Target = ObservationBatch;
-    fn deref(&self) -> &ObservationBatch {
-        &self.batch
-    }
-}
-
 /// Why an adapter gave no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AdapterFailure {
@@ -503,7 +467,7 @@ pub enum IngestionCompletion {
         adapter_id: AdapterId,
         request_id: Uuid,
         host_generation: u32,
-        result: Result<Arc<IngressBatch>, AdapterFailure>,
+        result: Result<Arc<ObservationBatch>, AdapterFailure>,
     },
     Catalog {
         adapter_id: AdapterId,

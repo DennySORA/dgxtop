@@ -14,8 +14,7 @@ use dgxtop_core::budget::{ByteLedger, QueueGate};
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::config::{Config, ValueOrigin};
-use dgxtop_core::identity::{BootId, HostId};
-use dgxtop_core::observation::AdapterManifest;
+use dgxtop_core::identity::{AdapterId, BootId, HostId};
 use dgxtop_core::ports::{
     AdapterJob, Collector, ConfigJob, ControlCompletion, Dispatch, IngestionCompletion, Logger,
     OverviewReader, SnapshotReader, StateJob, TrendReader,
@@ -87,7 +86,7 @@ pub struct ManagerSetup {
     pub boot_id: BootId,
     /// Who ends the processes the user asks to end.
     pub actor: Actor,
-    pub adapters: Vec<AdapterManifest>,
+    pub adapters: Vec<AdapterId>,
     pub facts: HostFacts,
     /// Namespace accepted into canonical state (`live`, or `replay` in `--replay`).
     pub namespace: Namespace,
@@ -138,15 +137,9 @@ fn validate_adapters(setup: &ManagerSetup) -> Result<(), ManagerError> {
         )));
     }
     let mut seen = BTreeSet::new();
-    for manifest in &setup.adapters {
-        manifest
-            .validate()
-            .map_err(|error| invalid(format!("adapter {}: {error}", manifest.adapter_id)))?;
-        if !seen.insert(manifest.adapter_id.clone()) {
-            return Err(invalid(format!(
-                "duplicate adapter {}",
-                manifest.adapter_id
-            )));
+    for adapter_id in &setup.adapters {
+        if !seen.insert(adapter_id) {
+            return Err(invalid(format!("duplicate adapter {adapter_id}")));
         }
     }
     Ok(())

@@ -29,9 +29,8 @@ use dgxtop_core::clock::{NANOS_PER_MILLI, NANOS_PER_SECOND};
 use dgxtop_core::config::{Config, SamplingConfig};
 use dgxtop_core::identity::{AdapterId, BootId, CollectorId, HostId};
 use dgxtop_core::num::ToF64Lossy;
-use dgxtop_core::ports::{
-    Collector, Dispatch, DispatchError, IngressBatch, SnapshotReader, StateJob,
-};
+use dgxtop_core::observation::ObservationBatch;
+use dgxtop_core::ports::{Collector, Dispatch, DispatchError, SnapshotReader, StateJob};
 use uuid::Uuid;
 
 /// Re-collections of the same inputs after stale rejections.
@@ -51,7 +50,7 @@ pub(crate) struct CycleInput {
     pub(crate) group: String,
     pub(crate) cycle_id: u64,
     pub(crate) epoch: u64,
-    pub(crate) batches: Vec<Arc<IngressBatch>>,
+    pub(crate) batches: Vec<Arc<ObservationBatch>>,
     pub(crate) expires_ns: u64,
     /// When the cycle reached the collector's backlog.
     pub(crate) arrived_ns: u64,
@@ -64,7 +63,7 @@ impl CycleInput {
         group: String,
         cycle_id: u64,
         epoch: u64,
-        batches: Vec<Arc<IngressBatch>>,
+        batches: Vec<Arc<ObservationBatch>>,
         expires_ns: u64,
     ) -> Self {
         Self {

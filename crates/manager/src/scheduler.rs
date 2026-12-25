@@ -3,8 +3,8 @@
 //!
 //! * Every read group follows its period class (`fast` → `sampling.interval_ms`,
 //!   `capacity` → `capacity_interval_ms`, `slow_health` →
-//!   `slow_health_interval_ms`). `effective = max(configured, manifest
-//!   minimum) × overload multiplier` where the multiplier only applies to
+//!   `slow_health_interval_ms`). `effective = max(configured, the
+//!   adapter's minimum) × overload multiplier` where the multiplier only applies to
 //!   throttleable fast groups and is capped at 60 s.
 //! * One beat (D-152): slots are absolute on the boot clock, `k × period`, for
 //!   every group of every adapter. All adapters read at the same moment, so
@@ -48,7 +48,7 @@ use dgxtop_core::clock::{
 use dgxtop_core::config::Config;
 use dgxtop_core::identity::{AdapterId, ReadGroup};
 use dgxtop_core::naming::{self, Demand, PeriodClass, adapters, groups};
-use dgxtop_core::observation::{AdapterManifest, DiscoverRequest, ReadPlan, paged_group};
+use dgxtop_core::observation::{DiscoverRequest, ReadPlan, paged_group};
 use dgxtop_core::ports::{AdapterJob, Dispatch, DispatchError};
 use dgxtop_core::quality::Availability;
 use dgxtop_core::view::IntervalView;
@@ -126,6 +126,16 @@ impl AdapterKind {
         } else {
             Self::Custom
         }
+    }
+}
+
+/// The shortest period an adapter is read with. /proc and the interfaces'
+/// counters are cheap to read and always current; a sensor, a driver or a
+/// mount is asked at most once a second.
+fn minimum_ms(adapter: &str) -> u32 {
+    match adapter {
+        adapters::PROCFS | adapters::NETWORK | adapters::REPLAY => 100,
+        _ => 1_000,
     }
 }
 
@@ -317,8 +327,6 @@ enum Work {
 #[derive(Debug, Clone, Copy)]
 struct RequestContext<'a> {
     epoch: u64,
-    config_revision: u32,
-    catalog_revision: u32,
     settings: &'a SchedulerSettings,
     processes: &'a [i32],
 }
@@ -389,12 +397,12 @@ impl HostSchedule {
         }
     }
 
-    fn new(manifest: &AdapterManifest, settings: &SchedulerSettings, now_ns: u64) -> Self {
-        let adapter = manifest.adapter_id.as_str();
+    fn new(adapter_id: &AdapterId, settings: &SchedulerSettings, now_ns: u64) -> Self {
+        let adapter = adapter_id.as_str();
         let mut host = Self {
-            adapter_id: manifest.adapter_id.clone(),
+            adapter_id: adapter_id.clone(),
             kind: AdapterKind::of(adapter),
-            minimum_ms: manifest.minimum_sample_ms,
+            minimum_ms: minimum_ms(adapter),
             enabled: true,
             groups: Vec::new(),
             discovery: DiscoverySchedule::new(adapter, settings, false, now_ns),
@@ -715,8 +723,6 @@ impl HostSchedule {
             request_id: Uuid::new_v4(),
             adapter_id: self.adapter_id.clone(),
             host_generation: generation,
-            catalog_revision: request.catalog_revision.max(1),
-            config_revision: request.config_revision.max(1),
             deadline_boot_ns: now_ns.saturating_add(ms_to_ns(u64::from(deadline_ms))),
             previous_generation: self.catalog_generation,
             page,
@@ -751,21 +757,14 @@ impl HostSchedule {
             request_id: Uuid::new_v4(),
             adapter_id: self.adapter_id.clone(),
             host_generation: generation,
-            catalog_revision: request.catalog_revision.max(1),
-            config_revision: request.config_revision.max(1),
             cycle_id,
             read_group,
-            // Empty means "the whole group": adapters page through
-            // PAGE_CONTINUES, so no request ever names more than 256 sources.
-            source_slots: Vec::new(),
             processes: if self.adapter_id.as_str() == adapters::PROCFS && group == groups::PROCESS {
                 request.processes.to_vec()
             } else {
                 Vec::new()
             },
             deadline_boot_ns: deadline_ns,
-            epoch: request.epoch,
-            page,
         })
     }
 
@@ -936,18 +935,10 @@ pub(crate) struct TickReport {
     pub(crate) deferred: u32,
 }
 
-/// Inputs of a tick that come from other services.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DispatchContext {
-    pub(crate) catalog_revision: u32,
-    pub(crate) defer_metadata: bool,
-}
-
 pub(crate) struct SamplingScheduler {
     port: Box<dyn Dispatch<AdapterJob>>,
     settings: SchedulerSettings,
     epoch: u64,
-    config_revision: u32,
     multiplier: u32,
     hosts: Vec<HostSchedule>,
     /// The PIDs the next read of the procfs `process` group is about.
@@ -974,20 +965,19 @@ impl SamplingScheduler {
 
     pub(crate) fn new(
         port: Box<dyn Dispatch<AdapterJob>>,
-        manifests: &[AdapterManifest],
+        adapters: &[AdapterId],
         config: &Config,
         now_ns: u64,
     ) -> Self {
         let settings = SchedulerSettings::from_config(config);
-        let hosts = manifests
+        let hosts = adapters
             .iter()
-            .map(|manifest| HostSchedule::new(manifest, &settings, now_ns))
+            .map(|adapter_id| HostSchedule::new(adapter_id, &settings, now_ns))
             .collect();
         Self {
             port,
             settings,
             epoch: 1,
-            config_revision: config.revision,
             multiplier: 1,
             hosts,
             processes: Vec::new(),
@@ -1004,16 +994,10 @@ impl SamplingScheduler {
         self.epoch
     }
 
-    /// Records a configuration change that does not affect scheduling.
-    pub(crate) const fn set_config_revision(&mut self, revision: u32) {
-        self.config_revision = revision;
-    }
-
     /// Applies new sampling settings under a new epoch; replies to requests of
     /// the previous epoch become stale. Returns the new epoch.
     pub(crate) fn reconfigure(&mut self, config: &Config, now_ns: u64) -> u64 {
         self.settings = SchedulerSettings::from_config(config);
-        self.config_revision = config.revision;
         self.epoch = self.epoch.saturating_add(1);
         for host in &mut self.hosts {
             host.replan(&self.settings, self.multiplier, now_ns, true);
@@ -1117,7 +1101,6 @@ impl SamplingScheduler {
         adapter_id: &AdapterId,
         reply: &ReadReply,
         now_ns: u64,
-        catalog_revision: u32,
     ) -> Result<(), ContinueError> {
         let next_page = reply.page.saturating_add(1);
         if next_page >= MAX_PAGES_PER_CYCLE {
@@ -1128,8 +1111,6 @@ impl SamplingScheduler {
         }
         let request = RequestContext {
             epoch: self.epoch,
-            config_revision: self.config_revision,
-            catalog_revision,
             settings: &self.settings,
             processes: &self.processes,
         };
@@ -1183,7 +1164,6 @@ impl SamplingScheduler {
         adapter_id: &AdapterId,
         page: u32,
         now_ns: u64,
-        catalog_revision: u32,
     ) -> Result<(), ContinueError> {
         if page >= MAX_PAGES_PER_CYCLE {
             return Err(ContinueError::PageLimit);
@@ -1193,8 +1173,6 @@ impl SamplingScheduler {
         }
         let request = RequestContext {
             epoch: self.epoch,
-            config_revision: self.config_revision,
-            catalog_revision,
             settings: &self.settings,
             processes: &self.processes,
         };
@@ -1280,15 +1258,15 @@ impl SamplingScheduler {
             .is_some_and(|host| host.request_early_discovery(now_ns))
     }
 
-    pub(crate) fn tick(&mut self, now_ns: u64, context: DispatchContext) -> TickReport {
+    /// Dispatches what is due. `defer_metadata`: no discovery while the
+    /// machine is overloaded.
+    pub(crate) fn tick(&mut self, now_ns: u64, defer_metadata: bool) -> TickReport {
         let mut report = TickReport::default();
         if self.stopped {
             return report;
         }
         let request = RequestContext {
             epoch: self.epoch,
-            config_revision: self.config_revision,
-            catalog_revision: context.catalog_revision,
             settings: &self.settings,
             processes: &self.processes,
         };
@@ -1298,7 +1276,7 @@ impl SamplingScheduler {
             host.dispatch(
                 now_ns,
                 request,
-                context.defer_metadata,
+                defer_metadata,
                 self.port.as_ref(),
                 &mut report,
             );
@@ -1428,7 +1406,6 @@ impl SamplingScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::manifest;
     use dgxtop_core::testing::{CapturingDispatch, adapter_id};
 
     const START_NS: u64 = 1_000 * NANOS_PER_SECOND;
@@ -1440,16 +1417,10 @@ mod tests {
         now: u64,
     }
 
-    fn context() -> DispatchContext {
-        DispatchContext {
-            catalog_revision: 1,
-            defer_metadata: false,
-        }
-    }
-
-    fn bench(manifests: &[AdapterManifest], config: &Config) -> Bench {
+    fn bench(names: &[&str], config: &Config) -> Bench {
         let port = CapturingDispatch::new();
-        let scheduler = SamplingScheduler::new(Box::new(port.clone()), manifests, config, START_NS);
+        let adapters: Vec<_> = names.iter().map(|name| adapter_id(name)).collect();
+        let scheduler = SamplingScheduler::new(Box::new(port.clone()), &adapters, config, START_NS);
         Bench {
             scheduler,
             port,
@@ -1476,7 +1447,7 @@ mod tests {
             let mut counts = Counts::default();
             let end = self.now + duration_ms * MS;
             while self.now < end {
-                self.scheduler.tick(self.now, context());
+                self.scheduler.tick(self.now, false);
                 for job in self.port.take() {
                     self.observe(job, reply, &mut counts);
                 }
@@ -1536,14 +1507,7 @@ mod tests {
     #[test]
     fn cadences_follow_period_classes_and_discovery_interval() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(
-            &[
-                manifest("procfs", 100),
-                manifest("filesystem", 1000),
-                manifest("nvml", 1000),
-            ],
-            &config,
-        );
+        let mut bench = bench(&["procfs", "filesystem", "nvml"], &config);
         for adapter in ["procfs", "filesystem", "nvml"] {
             bench.host_up(adapter);
         }
@@ -1572,14 +1536,14 @@ mod tests {
     #[test]
     fn unsupported_adapter_is_never_read_and_probed_every_60_s() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("nvml", 1000)], &config);
+        let mut bench = bench(&["nvml"], &config);
         bench.host_up("nvml");
         let nvml = adapter_id("nvml");
         let mut discoveries = 0;
         let mut reads = 0;
         let end = bench.now + 180_000 * MS;
         while bench.now < end {
-            bench.scheduler.tick(bench.now, context());
+            bench.scheduler.tick(bench.now, false);
             for job in bench.port.take() {
                 match job {
                     AdapterJob::Discover(request) => {
@@ -1610,7 +1574,7 @@ mod tests {
     #[test]
     fn clock_jump_schedules_only_the_next_future_slot() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("procfs", 100)], &config);
+        let mut bench = bench(&["procfs"], &config);
         bench.host_up("procfs");
         bench.drive(2_000, 10, true);
         // Jump one hour ahead: each group fires at most once, not 3600 times.
@@ -1628,7 +1592,7 @@ mod tests {
     #[test]
     fn busy_host_records_skipped_due_and_never_sends_a_second_request() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("network", 100)], &config);
+        let mut bench = bench(&["network"], &config);
         bench.host_up("network");
         bench.drive(1, 1, true); // discovery round
         // Never reply to reads: the first read stays in flight.
@@ -1645,14 +1609,14 @@ mod tests {
     #[test]
     fn paged_group_requests_the_next_page_of_the_same_cycle_immediately() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("network", 100)], &config);
+        let mut bench = bench(&["network"], &config);
         bench.host_up("network");
         bench.drive(1, 1, true);
         let network = adapter_id("network");
         // Wait for the first read without replying.
         let mut first = None;
         while first.is_none() {
-            bench.scheduler.tick(bench.now, context());
+            bench.scheduler.tick(bench.now, false);
             first = bench.port.take().into_iter().find_map(|job| match job {
                 AdapterJob::Read(plan) => Some(plan),
                 AdapterJob::Discover(_) => None,
@@ -1660,7 +1624,7 @@ mod tests {
             bench.now += 10 * MS;
         }
         let first = first.unwrap();
-        assert_eq!(first.page, 0);
+        assert_eq!(first.read_group.as_str(), "fast");
         let ReplyMatch::Read(reply) = bench.scheduler.match_reply(&network, first.request_id, 1)
         else {
             panic!("read reply expected");
@@ -1668,13 +1632,12 @@ mod tests {
         assert!(bench.scheduler.is_paged(&network, &reply.group));
         bench
             .scheduler
-            .continue_read(&network, &reply, bench.now, 1)
+            .continue_read(&network, &reply, bench.now)
             .unwrap();
         let jobs = bench.port.take();
         let AdapterJob::Read(second) = &jobs[0] else {
             panic!("page request expected");
         };
-        assert_eq!(second.page, 1);
         assert_eq!(second.cycle_id, first.cycle_id);
         assert_eq!(
             second.read_group.as_str(),
@@ -1687,9 +1650,7 @@ mod tests {
         };
         bench.scheduler.match_reply(&network, second.request_id, 1);
         assert_eq!(
-            bench
-                .scheduler
-                .continue_read(&network, &limit, bench.now, 1),
+            bench.scheduler.continue_read(&network, &limit, bench.now),
             Err(ContinueError::PageLimit)
         );
     }
@@ -1697,13 +1658,13 @@ mod tests {
     #[test]
     fn replies_of_old_epochs_and_generations_are_stale() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("procfs", 100)], &config);
+        let mut bench = bench(&["procfs"], &config);
         bench.host_up("procfs");
         bench.drive(1, 1, true);
         let procfs = adapter_id("procfs");
         let mut plan = None;
         while plan.is_none() {
-            bench.scheduler.tick(bench.now, context());
+            bench.scheduler.tick(bench.now, false);
             plan = bench.port.take().into_iter().find_map(|job| match job {
                 AdapterJob::Read(plan) => Some(plan),
                 AdapterJob::Discover(_) => None,
@@ -1726,7 +1687,7 @@ mod tests {
         // Generation: a restart drops the in-flight request.
         let mut next = None;
         while next.is_none() {
-            bench.scheduler.tick(bench.now, context());
+            bench.scheduler.tick(bench.now, false);
             next = bench.port.take().into_iter().find_map(|job| match job {
                 AdapterJob::Read(plan) => Some(plan),
                 AdapterJob::Discover(_) => None,
@@ -1796,7 +1757,7 @@ mod tests {
     fn gpu_disabled_skips_nvml_and_replay_mirrors_live_groups() {
         let mut config = Config::defaults().unwrap();
         config.sampling.gpu_enabled = false;
-        let mut bench = bench(&[manifest("nvml", 1000), manifest("replay", 100)], &config);
+        let mut bench = bench(&["nvml", "replay"], &config);
         bench.host_up("nvml");
         bench.host_up("replay");
         let replay = adapter_id("replay");
@@ -1847,7 +1808,7 @@ mod tests {
     #[test]
     fn a_slow_host_still_serves_every_group() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("procfs", 100)], &config);
+        let mut bench = bench(&["procfs"], &config);
         bench.host_up("procfs");
         bench.drive(1, 1, true);
         // Replies arrive slowly (host busy 300 ms per request): all four fast
@@ -1863,7 +1824,7 @@ mod tests {
                 bench.scheduler.match_reply(&procfs, request_id, 1);
                 outstanding = None;
             }
-            bench.scheduler.tick(bench.now, context());
+            bench.scheduler.tick(bench.now, false);
             for job in bench.port.take() {
                 if let AdapterJob::Read(plan) = job {
                     *served.entry(plan.read_group.to_string()).or_default() += 1;
@@ -1882,7 +1843,7 @@ mod tests {
         let mut counts = Counts::default();
         let end = bench.now + duration_ms * MS;
         while bench.now < end {
-            bench.scheduler.tick(bench.now, context());
+            bench.scheduler.tick(bench.now, false);
             for job in bench.port.take() {
                 if let AdapterJob::Read(plan) = &job {
                     asked.push((
@@ -1900,7 +1861,7 @@ mod tests {
     #[test]
     fn every_adapter_reads_on_one_beat() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("procfs", 100), manifest("nvml", 100)], &config);
+        let mut bench = bench(&["procfs", "nvml"], &config);
         for adapter in ["procfs", "nvml"] {
             bench.host_up(adapter);
         }
@@ -1933,7 +1894,7 @@ mod tests {
     fn an_adapter_is_read_as_soon_as_its_catalog_is_known() {
         let config = Config::defaults().unwrap();
         for (up_ms, next_ms) in [(300, 1_000), (900, 2_000)] {
-            let mut bench = bench(&[manifest("nvml", 100)], &config);
+            let mut bench = bench(&["nvml"], &config);
             bench.now += up_ms * MS;
             bench.host_up("nvml");
             let asked: Vec<_> = asked(&mut bench, 1_500)
@@ -1956,7 +1917,7 @@ mod tests {
     #[test]
     fn the_first_discovery_is_repeated_until_there_is_a_catalog() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("nvml", 100)], &config);
+        let mut bench = bench(&["nvml"], &config);
         let nvml = adapter_id("nvml");
         bench.host_up("nvml");
         let unanswered = bench.drive(1, 1, false);
@@ -1975,7 +1936,7 @@ mod tests {
     #[test]
     fn gpu_details_are_read_only_while_shown() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("nvml", 100)], &config);
+        let mut bench = bench(&["nvml"], &config);
         bench.host_up("nvml");
         let details = |asked: &[(u64, String)]| {
             asked
@@ -2007,7 +1968,7 @@ mod tests {
     #[test]
     fn early_discovery_is_rate_limited_and_recovery_triggers_it() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("hwmon", 100)], &config);
+        let mut bench = bench(&["hwmon"], &config);
         bench.host_up("hwmon");
         bench.drive(1, 1, true);
         let hwmon = adapter_id("hwmon");
@@ -2046,7 +2007,7 @@ mod tests {
     fn an_early_read_goes_out_at_once_and_is_rate_limited() {
         let process = groups::PROCESS;
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("procfs", 100)], &config);
+        let mut bench = bench(&["procfs"], &config);
         let procfs = adapter_id("procfs");
         assert!(
             !bench
@@ -2084,7 +2045,7 @@ mod tests {
         // A read in flight: the early read follows it.
         bench.now += EARLY_READ_GAP_NS;
         let plan = loop {
-            bench.scheduler.tick(bench.now, context());
+            bench.scheduler.tick(bench.now, false);
             if let Some(AdapterJob::Read(plan)) = bench.port.take().into_iter().next() {
                 break plan;
             }
@@ -2099,7 +2060,7 @@ mod tests {
                 .request_early_read(&procfs, &busy, bench.now)
         );
         assert_eq!(
-            bench.scheduler.tick(bench.now, context()).dispatched,
+            bench.scheduler.tick(bench.now, false).dispatched,
             0,
             "one request at a time"
         );
@@ -2118,21 +2079,19 @@ mod tests {
     #[test]
     fn a_busy_worker_defers_the_due_read_until_the_retry_instant() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("network", 100)], &config);
+        let mut bench = bench(&["network"], &config);
         bench.host_up("network");
         bench.drive(1, 1, true);
         bench.port.set_busy(true);
         let mut deferred = 0;
         while deferred == 0 {
             bench.now += 10 * MS;
-            deferred = bench.scheduler.tick(bench.now, context()).deferred;
+            deferred = bench.scheduler.tick(bench.now, false).deferred;
         }
         bench.port.set_busy(false);
-        let early = bench.scheduler.tick(bench.now + MS, context());
+        let early = bench.scheduler.tick(bench.now + MS, false);
         assert_eq!(early.dispatched, 0, "no retry before the retry instant");
-        let retry = bench
-            .scheduler
-            .tick(bench.now + DISPATCH_RETRY_NS, context());
+        let retry = bench.scheduler.tick(bench.now + DISPATCH_RETRY_NS, false);
         assert_eq!(retry.dispatched, 1, "the kept work goes out on retry");
         assert_eq!(retry.deferred, 0);
     }
@@ -2140,7 +2099,7 @@ mod tests {
     #[test]
     fn unavailable_host_reports_missed_slots_and_expired_requests() {
         let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("thermal", 100)], &config);
+        let mut bench = bench(&["thermal"], &config);
         bench.host_up("thermal");
         bench.drive(1, 1, true);
         let thermal = adapter_id("thermal");
@@ -2148,7 +2107,7 @@ mod tests {
         let mut expired = Vec::new();
         let end = bench.now + 2_000 * MS;
         while bench.now < end {
-            expired.extend(bench.scheduler.tick(bench.now, context()).expired);
+            expired.extend(bench.scheduler.tick(bench.now, false).expired);
             bench.port.take();
             bench.now += 10 * MS;
         }
@@ -2160,7 +2119,7 @@ mod tests {
         let mut missed = Vec::new();
         let end = bench.now + 3_000 * MS;
         while bench.now < end {
-            missed.extend(bench.scheduler.tick(bench.now, context()).missed);
+            missed.extend(bench.scheduler.tick(bench.now, false).missed);
             bench.now += 10 * MS;
         }
         assert!((2..=3).contains(&missed.len()), "{}", missed.len());

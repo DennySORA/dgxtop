@@ -12,8 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use uuid::Uuid;
-
 use crate::canonical::{
     CanonicalSample, CatalogSnapshot, DomainSnapshot, GpuUsageKind, ImmutableSnapshot,
     ProcessGpuLink, ProcessRow, ProcessTable, SnapshotEntry,
@@ -21,12 +19,11 @@ use crate::canonical::{
 use crate::clock::TimeProvider;
 use crate::identity::{
     AdapterId, BootId, CollectorId, EntityId, HostId, MetricId, MetricKey, OriginId,
-    OriginRelation, Pid, PidNamespace, ProcessKey, ProfileId, ReadGroup, Scope, SourceId,
+    OriginRelation, Pid, PidNamespace, ProcessKey, ReadGroup, Scope, SourceId,
 };
 use crate::metric::{CanonicalUnit, NativeUnit, Scalar};
 use crate::observation::{
-    Attribute, BatchStatus, EntityKind, EntityRecord, IPC_PROTOCOL_VERSION, Observation,
-    ObservationBatch, Provenance,
+    Attribute, BatchStatus, EntityKind, EntityRecord, Observation, ObservationBatch, Provenance,
 };
 use crate::overview_history::{OverviewBucket, SeriesInEveryBoot};
 use crate::ports::{
@@ -44,6 +41,15 @@ use crate::view::DiskHistory;
 /// whole UTC minutes (D-82), on whole minutes of the boot clock; tests
 /// and the synthetic history preload count with that.
 pub const UTC_ON_A_WHOLE_MINUTE_NS: i128 = 1_790_000_040_000_000_000;
+
+/// `SplitMix64` step: a small generator whose numbers a test can repeat.
+#[must_use]
+pub const fn splitmix64(state: u64) -> u64 {
+    let mut z = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 
 /// Manually advanced clock. UTC can be stepped independently of boot time.
 #[derive(Debug)]
@@ -443,29 +449,21 @@ impl ObservationBuilder {
     pub fn new(key: MetricKey, adapter: &str, source: &str) -> Self {
         Self {
             observation: Observation {
-                schema_version: 1,
                 cycle_id: 1,
-                config_revision: 1,
                 key,
                 provenance: Provenance {
                     adapter_id: adapter_id(adapter),
                     source_id: source_id(source),
                     origin_id: None,
                     origin_relation: OriginRelation::Unknown,
-                    driver: "test-driver".to_owned().into(),
-                    device_path: "test:///device".to_owned().into(),
                     channel: "test".to_owned().into(),
                     generation: 1,
-                    profile_id: ProfileId::new("test-profile")
-                        .unwrap_or_else(|error| panic!("{error}")),
-                    profile_revision: 1,
                 },
                 sample_kind: SampleKind::Measured,
                 read_status: ReadStatus::Ok,
                 quality: Quality::Verified,
                 native_unit: NativeUnit::new("degC").unwrap_or_else(|error| panic!("{error}")),
                 value: Some(Scalar::from_u64(0)),
-                read_started_boot_ns: 0,
                 read_finished_boot_ns: 0,
                 device_sample_boot_ns: None,
                 source_update_interval_ms: None,
@@ -537,7 +535,6 @@ impl ObservationBuilder {
 
     #[must_use]
     pub const fn read_at(mut self, finished_boot_ns: u64) -> Self {
-        self.observation.read_started_boot_ns = finished_boot_ns.saturating_sub(1_000_000);
         self.observation.read_finished_boot_ns = finished_boot_ns;
         self
     }
@@ -573,21 +570,11 @@ pub fn batch_of(
         .map(|record| record.read_finished_boot_ns)
         .max()
         .unwrap_or(0);
-    let started = records
-        .iter()
-        .map(|record| record.read_started_boot_ns)
-        .min()
-        .unwrap_or(0);
     ObservationBatch {
-        protocol_version: IPC_PROTOCOL_VERSION,
         adapter_id: adapter_id(adapter),
-        host_generation: 1,
-        catalog_revision: 1,
-        config_revision: 1,
-        request_id: Uuid::new_v4(),
         cycle_id: cycle,
         read_group: read_group(group),
-        started_boot_ns: started,
+        started_boot_ns: finished,
         finished_boot_ns: finished,
         records,
         status: BatchStatus::Ok,
@@ -653,7 +640,6 @@ pub fn entity_record(
         kind,
         parent_id: None,
         generation: 1,
-        discovered_boot_ns: 0,
         removed_boot_ns: None,
         display_name: display_name.to_owned(),
         attributes: attributes

@@ -5,7 +5,7 @@
 //! with `disk`. A kernel without PSI, or with it turned off at boot
 //! (`psi=0`), has no file to read: the resource is reported unsupported and
 //! gets no source. A group reads its file once a cycle, and only while one
-//! of its selected sources needs it.
+//! of its sources needs it.
 
 use std::io;
 
@@ -17,9 +17,9 @@ use dgxtop_core::pressure::{PRESSURE_WINDOWS, PressureKind, PressureResource};
 use dgxtop_core::quality::{RawKind, Support};
 
 use super::catalog::{
-    KeyContext, LiveSource, Selected, SnapshotBuilder, SourceDraft, SourceSpec, source_draft,
+    KeyContext, LiveSource, SnapshotBuilder, SourceDraft, SourceSpec, source_draft,
 };
-use super::locator::{DRIVER, ProcfsLocator, RANK_HOST_WIDE};
+use super::locator::{ProcfsLocator, RANK_HOST_WIDE};
 use super::mechanics::{TimedRead, io_failure, timed};
 use super::parse::{Pressure, parse_pressure};
 use super::records::{FIELD_ABSENT, ReadWindow, f64_field_record, io_failed_record};
@@ -104,11 +104,8 @@ fn kind_sources(
                 group: place.group,
                 native_unit: native::PERCENT,
                 raw_kind: RawKind::Gauge,
-                driver: DRIVER,
-                device_path: path,
                 origin: &origin,
                 update_interval_ms: Some(PRESSURE_UPDATE_MS),
-                label: None,
                 rank: RANK_HOST_WIDE,
             };
             let locator = ProcfsLocator::Pressure {
@@ -135,12 +132,11 @@ fn unsupported(place: &PressurePlace<'_>, kind: PressureKind, reason: &str) -> C
         entity_id: Some(place.entity.clone()),
         support: Support::Unsupported,
         reason: Some(reason.to_owned()),
-        min_interval_ms: None,
     }
 }
 
 /// One read of a resource's pressure file, shared by the sources of a
-/// cycle; not read at all when no selected source is one of its averages.
+/// cycle; not read at all when no source is one of its averages.
 pub(crate) struct PressureRead {
     resource: PressureResource,
     read: Option<TimedRead<Pressure>>,
@@ -149,16 +145,12 @@ pub(crate) struct PressureRead {
 impl PressureRead {
     pub(crate) fn of(
         resource: PressureResource,
-        selection: &[Selected<'_, ProcfsLocator>],
+        sources: &[&LiveSource<ProcfsLocator>],
         files: &dyn SystemFiles,
         clock: &dyn TimeProvider,
     ) -> Self {
-        let needed = selection.iter().any(|selected| {
-            matches!(
-                selected,
-                Selected::Live(source)
-                    if matches!(source.locator, ProcfsLocator::Pressure { resource: wanted, .. } if wanted == resource)
-            )
+        let needed = sources.iter().any(|source| {
+            matches!(source.locator, ProcfsLocator::Pressure { resource: wanted, .. } if wanted == resource)
         });
         let read = needed.then(|| {
             timed(clock, || {

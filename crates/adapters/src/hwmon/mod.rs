@@ -34,18 +34,11 @@ use std::sync::Arc;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::HostId;
 use dgxtop_core::naming;
-use dgxtop_core::observation::AdapterManifest;
 
 use self::engine::{SysfsAdapter, sysfs_telemetry_port};
 use self::scan::HwmonScanner;
 use crate::common::SystemFiles;
-use crate::registry::AdapterOptions;
-
-/// Static manifest of the hwmon adapter.
-#[must_use]
-pub fn manifest() -> AdapterManifest {
-    sysfs::live_manifest(naming::adapters::HWMON, "HwmonAdapter")
-}
+use crate::registry::{AdapterOptions, compile_time_adapter_id};
 
 /// hwmon telemetry adapter.
 pub struct HwmonAdapter {
@@ -70,7 +63,7 @@ impl HwmonAdapter {
     ) -> Self {
         Self {
             inner: SysfsAdapter::new(
-                manifest(),
+                compile_time_adapter_id(naming::adapters::HWMON),
                 clock,
                 host_id,
                 files,

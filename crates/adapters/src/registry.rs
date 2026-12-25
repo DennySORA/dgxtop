@@ -1,33 +1,26 @@
-//! Compile-time registry of the live telemetry adapters for the composition
-//! root: the construction options shared by every adapter, the static
-//! manifests and construction by id.
-//!
-//! There is no dynamic loading: an id that is not compiled in is rejected.
+//! Builds the live adapters by their names, with the options they share.
 
 use std::sync::Arc;
 
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::{AdapterId, HostId};
-use dgxtop_core::naming::{self, adapters};
-use dgxtop_core::observation::{AdapterManifest, AdapterOperation, Isolation, MAX_CATALOG_PAGE};
+use dgxtop_core::naming::adapters;
+use dgxtop_core::observation::MAX_CATALOG_PAGE;
 use dgxtop_core::ports::TelemetryPort;
-use dgxtop_core::quality::Namespace;
-use thiserror::Error;
 
 use crate::common::{RootedFiles, SystemFiles};
 
-pub use dgxtop_core::naming::adapters::LIVE as LIVE_ADAPTERS;
-
-/// Schema upper bound of `AdapterManifest::source_limit`.
+/// Most sources one adapter reports, whatever a broken or hostile tree
+/// holds.
 pub const MAX_SOURCE_LIMIT: u32 = 2048;
 
-/// Construction options shared by every live adapter.
+/// Options shared by the live adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterOptions {
     /// Minimum interval between re-probes of an unsupported or
     /// permission-denied capability.
     pub unsupported_probe_ms: u64,
-    /// Requested source limit; the manifest clamps it to 1..=2048.
+    /// Most sources (1..=[`MAX_SOURCE_LIMIT`]).
     pub max_sources: u32,
     /// Upserts per discovery page and records per read page (1..=256).
     pub page_size: usize,
@@ -44,57 +37,28 @@ impl Default for AdapterOptions {
 }
 
 impl AdapterOptions {
-    /// Source limit announced in the manifest and enforced by discovery.
     #[must_use]
     pub fn source_limit(&self) -> u32 {
         self.max_sources.clamp(1, MAX_SOURCE_LIMIT)
     }
 
-    /// Page size clamped to the protocol limit.
     #[must_use]
     pub fn effective_page_size(&self) -> usize {
         self.page_size.clamp(1, MAX_CATALOG_PAGE)
     }
 }
 
-/// Why the registry could not build an adapter.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum RegistryError {
-    #[error("unknown adapter id {adapter_id:?}: only compiled-in live adapters can be built")]
-    UnknownAdapter { adapter_id: String },
-    #[error("adapter {adapter_id:?} is not a live adapter; replay adapters are built separately")]
-    NotLive { adapter_id: String },
-}
-
-/// Static manifest of one of the seven live adapters (default options).
+/// The live adapter called `name`, reading this host; `None` for any other
+/// name.
 #[must_use]
-pub fn live_manifest(adapter_id: &str) -> Option<AdapterManifest> {
-    match adapter_id {
-        adapters::PROCFS => Some(crate::procfs::manifest()),
-        adapters::HWMON => Some(crate::hwmon::manifest()),
-        adapters::THERMAL => Some(crate::thermal::manifest()),
-        adapters::POWERCAP => Some(crate::powercap::manifest()),
-        adapters::NVML => Some(crate::nvml::manifest()),
-        adapters::NETWORK => Some(crate::network::manifest()),
-        adapters::FILESYSTEM => Some(crate::filesystem::manifest()),
-        _ => None,
-    }
-}
-
-/// Builds one live adapter reading the real host (`/`).
-///
-/// # Errors
-///
-/// Returns a `RegistryError` when the module is already registered, declares
-/// another API version or has an invalid manifest, or the registry is full.
 pub fn build_live_adapter(
-    adapter_id: &str,
+    name: &str,
     clock: Arc<dyn TimeProvider>,
     host_id: HostId,
     options: AdapterOptions,
-) -> Result<Box<dyn TelemetryPort>, RegistryError> {
+) -> Option<Box<dyn TelemetryPort>> {
     let files: Arc<dyn SystemFiles> = Arc::new(RootedFiles::host());
-    let adapter: Box<dyn TelemetryPort> = match adapter_id {
+    let adapter: Box<dyn TelemetryPort> = match name {
         adapters::PROCFS => Box::new(crate::procfs::ProcfsAdapter::new(
             clock, host_id, files, options,
         )),
@@ -114,44 +78,9 @@ pub fn build_live_adapter(
         adapters::FILESYSTEM => Box::new(crate::filesystem::FilesystemAdapter::new(
             clock, host_id, files, options,
         )),
-        other if naming::is_replay_adapter(other) => {
-            return Err(RegistryError::NotLive {
-                adapter_id: other.to_owned(),
-            });
-        }
-        other => {
-            return Err(RegistryError::UnknownAdapter {
-                adapter_id: other.to_owned(),
-            });
-        }
+        _ => return None,
     };
-    Ok(adapter)
-}
-
-/// Manifest of a persistent-process adapter reading kernel files
-/// (no runtime library, live namespace, one request in flight).
-pub(crate) fn kernel_file_manifest(
-    adapter_id: &'static str,
-    implementation: &'static str,
-    minimum_sample_ms: u32,
-    options: &AdapterOptions,
-) -> AdapterManifest {
-    AdapterManifest {
-        api_version: 1,
-        adapter_id: compile_time_adapter_id(adapter_id),
-        implementation: implementation.to_owned(),
-        isolation: Isolation::PersistentProcess,
-        operations: vec![
-            AdapterOperation::Discover,
-            AdapterOperation::Read,
-            AdapterOperation::Shutdown,
-        ],
-        max_inflight: 1,
-        runtime_library: None,
-        minimum_sample_ms,
-        source_limit: options.source_limit(),
-        sample_namespace: Namespace::Live,
-    }
+    Some(adapter)
 }
 
 /// Typed id of a compiled-in adapter; the names are literals covered by

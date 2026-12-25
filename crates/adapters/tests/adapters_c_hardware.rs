@@ -44,7 +44,7 @@ fn print_catalog(
             .iter()
             .find(|reading| reading.provenance.source_id == descriptor.source_id);
         println!(
-            "  {} metric={} origin={:?} profile={} rank={} label={:?} -> {:?} {:?} {:?}",
+            "  {} metric={} origin={:?} rank={} -> {:?} {:?} {:?}",
             descriptor.source_id,
             descriptor.metric.as_ref().map_or_else(
                 || "diagnostics".to_owned(),
@@ -55,9 +55,7 @@ fn print_catalog(
                 .origin_id
                 .as_ref()
                 .map(dgxtop_core::identity::OriginId::as_str),
-            descriptor.profile_id,
             descriptor.profile_rank,
-            descriptor.label,
             reading.map(|reading| reading.read_status),
             reading.and_then(|reading| reading.value),
             reading.map(|reading| &reading.reason_codes)
@@ -68,7 +66,6 @@ fn print_catalog(
 /// Contract invariants every real reading must satisfy.
 fn assert_contract(readings: &[Observation]) {
     for reading in readings {
-        reading.validate().unwrap();
         assert_eq!(reading.read_status.is_ok(), reading.value.is_some());
     }
 }
@@ -94,14 +91,13 @@ fn hardware_hwmon_smoke() {
             group,
             1,
             deadline(&clock),
-            &Vec::new(),
         )));
     }
     print_catalog("hwmon", &pages, &catalog, &readings);
     assert_contract(&readings);
     let coretemp: Vec<&SourceDescriptor> = catalog
         .iter()
-        .filter(|descriptor| descriptor.driver == "coretemp")
+        .filter(|descriptor| descriptor.source_id.as_str().starts_with("hwmon:coretemp@"))
         .collect();
     if !coretemp.is_empty() {
         let package = coretemp
@@ -152,7 +148,6 @@ fn hardware_thermal_smoke() {
         "fast",
         1,
         deadline(&clock),
-        &Vec::new(),
     ));
     print_catalog("thermal", &pages, &catalog, &readings);
     assert_contract(&readings);
@@ -161,7 +156,8 @@ fn hardware_thermal_smoke() {
             && key.metric_id.as_str() == ids::CPU_TEMPERATURE_PACKAGE
         {
             assert!(
-                descriptor.label.as_deref() == Some("x86_pkg_temp") || descriptor.profile_rank == 2
+                descriptor.source_id.as_str().contains("x86_pkg_temp")
+                    || descriptor.profile_rank == 2
             );
         }
     }
@@ -185,7 +181,6 @@ fn hardware_powercap_smoke() {
         "fast",
         1,
         deadline(&clock),
-        &Vec::new(),
     ));
     print_catalog("powercap", &pages, &catalog, &readings);
     assert_contract(&readings);

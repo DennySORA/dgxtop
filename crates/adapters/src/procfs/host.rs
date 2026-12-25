@@ -14,7 +14,7 @@ use dgxtop_core::quality::RawKind;
 use nix::unistd::{SysconfVar, sysconf};
 
 use super::catalog::{EntityParts, KeyContext, SnapshotBuilder, SourceSpec, source_draft};
-use super::locator::{DRIVER, FAMILY_HOST, LOAD_FIELDS, LoadField, ProcfsLocator, RANK_HOST_WIDE};
+use super::locator::{FAMILY_HOST, LOAD_FIELDS, LoadField, ProcfsLocator, RANK_HOST_WIDE};
 use super::mechanics::invariant;
 use super::parse::parse_cpu_model;
 use super::pressure::{self, PressurePlace};
@@ -117,7 +117,7 @@ pub(crate) fn add_host(
     files: &dyn SystemFiles,
 ) {
     let entity_id = host_entity_id();
-    let Some(incarnation) = builder.incarnation(&entity_id, entity::HOST) else {
+    let Some(generation) = builder.generation_of(&entity_id, entity::HOST) else {
         return;
     };
     let scope = host_scope();
@@ -134,11 +134,8 @@ pub(crate) fn add_host(
                 group: groups::CPU,
                 native_unit: LoadField::NATIVE_UNIT,
                 raw_kind: RawKind::Gauge,
-                driver: DRIVER,
-                device_path: LOADAVG_PATH,
                 origin: &origin,
                 update_interval_ms: field.update_interval_ms(),
-                label: None,
                 rank: RANK_HOST_WIDE,
             };
             source_draft(builder.config(), keys, &spec, ProcfsLocator::Load(field))
@@ -163,7 +160,7 @@ pub(crate) fn add_host(
             .unwrap_or_else(|| entity::HOST.to_owned()),
         attributes: host_attributes(metadata, constants),
     };
-    builder.add(FAMILY_HOST, parts, incarnation, sources);
+    builder.add(FAMILY_HOST, parts, generation, sources);
 }
 
 #[cfg(test)]

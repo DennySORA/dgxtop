@@ -119,10 +119,7 @@ impl Wiring {
                 .map_err(|error| StartError::invalid(format!("replay fixture: {error}")))?,
             None => sources::live(effective.sampling.gpu_enabled, &self.clock, &host_id),
         };
-        let manifests = sources
-            .iter()
-            .map(|(adapter_id, _)| sources::manifest(adapter_id))
-            .collect();
+        let adapter_ids = sources.iter().map(|(id, _)| id.clone()).collect();
         let adapters = Readers::start(sources, inboxes.ingestion, &self.clock, &self.logger)?;
         let mut workers = Workers::default();
 
@@ -183,7 +180,7 @@ impl Wiring {
                 uid: acting_uid(current_euid(), sudo_uid()),
                 any_user: cli.any_user,
             },
-            adapters: manifests,
+            adapters: adapter_ids,
             facts: facts.clone(),
             namespace: self.namespace,
         };

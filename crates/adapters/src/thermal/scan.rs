@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use dgxtop_core::identity::ProfileId;
 use dgxtop_core::metric::{NativeUnit, native};
 use dgxtop_core::naming;
 use dgxtop_core::observation::{Attribute, EntityKind};
@@ -267,16 +266,11 @@ fn zone_drafts(
         entity_id: resolved.entity_id,
         record_key: resolved.record_key,
         origin: resolved.origin,
-        driver: metadata.zone_type.clone(),
-        device_path: instance.clone(),
         channel: CHANNEL.to_owned(),
         native_unit: NativeUnit::new(native::MILLI_DEG_C).ok()?,
         raw_kind: RawKind::Gauge,
-        profile_id: ProfileId::new(mapping.profile.id).ok()?,
-        profile_revision: mapping.profile.revision,
         profile_rank: mapping.rank,
         quality: mapping.quality,
-        label: Some(metadata.zone_type.clone()),
         counter_modulus: None,
         update_interval_ms: None,
         read: ReadSpec {
