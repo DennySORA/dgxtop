@@ -19,7 +19,7 @@ mod ui_state;
 
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::identity::ModuleId;
-use dgxtop_core::view::ViewModel;
+use dgxtop_core::view::{CellState, MetricCell, ViewModel};
 use ratatui::layout::Rect;
 use ratatui::widgets::Clear;
 
@@ -384,6 +384,17 @@ const fn candidate(
 
 /// Rows a folded module keeps (D-114).
 const FOLDED_ROWS: u16 = 1;
+
+/// Whether what a view opens on has been read: shares and rates need a
+/// second look at their counters, a GPU's values the driver's first answer.
+pub(crate) fn is_read(model: &ViewModel) -> bool {
+    let come = |cell: &MetricCell| {
+        cell.value.is_some() || !matches!(cell.state, CellState::Warmup | CellState::Unavailable)
+    };
+    let (cpu, gpu) = (model.modules.cpu.as_deref(), model.modules.gpu.as_deref());
+    cpu.is_none_or(|cpu| come(&cpu.total))
+        && gpu.is_none_or(|gpu| gpu.cards.iter().all(|card| come(&card.utilization)))
+}
 
 fn is_folded(ui: &UiState, manifest: &DisplayModuleManifest) -> bool {
     ui.folded.contains(manifest.module_id.as_str())

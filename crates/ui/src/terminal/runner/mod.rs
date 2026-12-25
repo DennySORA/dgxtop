@@ -25,7 +25,7 @@ use super::setup;
 use crate::controller::{Controller, ControllerContext};
 use crate::motion::next_due;
 use crate::stage::{Need, Stage};
-use crate::viewer::{HitMap, RenderInput, Viewer};
+use crate::viewer::{self, HitMap, RenderInput, Viewer};
 use crate::widgets::key_name;
 
 /// The longest sleep: the Manager's wake ends it earlier.
@@ -40,6 +40,8 @@ const RESULTS_PER_STEP: usize = 64;
 /// Readings older than two intervals, and at least this, say how old they
 /// are.
 const FRESH: Duration = Duration::from_secs(2);
+/// The longest the first view waits for its readings.
+const OPENING: Duration = Duration::from_millis(1400);
 /// How long after the last key or click somebody is taken to watch.
 const ATTENTION: Duration = Duration::from_secs(150);
 
@@ -103,6 +105,8 @@ pub(super) struct TuiLoop {
     pace: Pace,
     model: Option<Arc<ViewModel>>,
     received_at: Duration,
+    /// Until the first view opens: when it does at the latest.
+    opens_at: Option<Duration>,
     hit_map: HitMap,
     viewport: (u16, u16),
     /// Whether the terminal has the focus, and when it last heard from the
@@ -139,6 +143,7 @@ impl TuiLoop {
             pace,
             model: None,
             received_at: Duration::ZERO,
+            opens_at: Some(Duration::MAX),
             hit_map: HitMap::default(),
             viewport,
             focused: true,
@@ -258,6 +263,7 @@ impl TuiLoop {
                 self.controller.on_projection(model, &context!(self, now));
             }
         }
+        self.open(now);
         if self.next_frame(now).is_none_or(|due| due > now) {
             return Ok(());
         }
@@ -282,10 +288,26 @@ impl TuiLoop {
         Ok(())
     }
 
+    /// Opens the first view once its readings are there, so nothing on it is
+    /// still to come, or when they are late.
+    fn open(&mut self, now: Duration) {
+        let (Some(latest), Some(model)) = (self.opens_at, self.model.as_deref()) else {
+            return;
+        };
+        let latest = latest.min(now + OPENING);
+        self.opens_at = (latest > now && !viewer::is_read(model)).then_some(latest);
+    }
+
+    /// The readings the screen shows.
+    fn shown(&self) -> Option<&ViewModel> {
+        self.model.as_deref().filter(|_| self.opens_at.is_none())
+    }
+
     fn draw(&mut self, now: Duration) {
         let ui = self.controller.ui_state(now);
+        let model = self.model.clone().filter(|_| self.opens_at.is_none());
         let input = RenderInput {
-            model: self.model.as_deref(),
+            model: model.as_deref(),
             ui: &ui,
             projection_age_ms: u64::try_from(self.age(now).as_millis()).unwrap_or(u64::MAX),
         };
@@ -321,7 +343,7 @@ impl TuiLoop {
 
     fn drawing(&self, now: Duration) -> Drawing {
         Drawing {
-            revision: self.model.as_ref().map(|model| model.frame_revision),
+            revision: self.shown().map(|model| model.frame_revision),
             viewport: self.viewport,
             ui_version: self.controller.version(),
             second: (self.controller.is_timed() || self.age(now) >= self.fresh_for())
@@ -360,6 +382,7 @@ impl TuiLoop {
         } else {
             now + LONGEST_SLEEP
         };
+        let tick = self.opens_at.map_or(tick, |latest| latest.min(tick));
         let wake_at = self.next_frame(now).map_or(tick, |due| due.min(tick));
         wake_at.saturating_sub(now).min(LONGEST_SLEEP)
     }

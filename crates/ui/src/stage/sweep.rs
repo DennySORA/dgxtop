@@ -14,7 +14,7 @@ use crate::motion::{ease_in_out, ease_out, glow, progress};
 
 /// Between two views, and when the program opens.
 const CROSSING: Duration = Duration::from_millis(230);
-const OPENING: Duration = Duration::from_millis(620);
+const OPENING: Duration = Duration::from_millis(560);
 /// Half the width of the band, in cells.
 const BAND: f32 = 4.0;
 const OPENING_BAND: f32 = 12.0;
@@ -30,7 +30,7 @@ pub(super) struct Sweep {
     place: Place,
     /// Whether it comes from the right.
     forward: bool,
-    /// Nothing was shown before.
+    /// Only the sky was shown before.
     opening: bool,
     began: Duration,
 }
@@ -81,7 +81,7 @@ impl Sweep {
                     continue;
                 };
                 if behind < 0.0 {
-                    match self.old.cell((x, y)).filter(|_| !self.opening) {
+                    match self.old.cell((x, y)) {
                         Some(old) => cell.clone_from(old),
                         None => {
                             cell.set_symbol(" ").set_bg(self.place.ground.into());

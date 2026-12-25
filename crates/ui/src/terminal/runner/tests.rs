@@ -12,8 +12,9 @@ use dgxtop_core::commands::{
     CommandBody, CommandEnvelope, CommandRejection, CommandResult, ViewKind,
 };
 use dgxtop_core::identity::SessionId;
+use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::ports::{SessionPort, TerminalTransport, Wake};
-use dgxtop_core::view::ViewModel;
+use dgxtop_core::view::{CellState, ViewModel};
 
 use super::*;
 use crate::controller::ModeKind;
@@ -323,6 +324,34 @@ fn frames(sent: &[u8]) -> Vec<String> {
         .skip(1)
         .map(str::to_owned)
         .collect()
+}
+
+/// The first view opens with its readings, not over blanks that are still
+/// to come; readings that stay out do not keep it closed for long.
+#[test]
+fn the_first_view_opens_on_its_readings() {
+    let unread = || {
+        let mut model = test_fixtures::view_model(ViewKind::Overview, 1);
+        let cpu = Arc::make_mut(model.modules.cpu.as_mut().unwrap());
+        cpu.total = test_fixtures::missing(CanonicalUnit::Percent, CellState::Warmup);
+        model
+    };
+    let opened = |rig: &Rig| rig.tui.drawn.is_some_and(|drawn| drawn.revision.is_some());
+
+    let mut rig = Rig::new(Mode::AcceptAll, (160, 50));
+    rig.publish(unread());
+    rig.run_for(Duration::from_millis(300));
+    assert!(!opened(&rig));
+    rig.publish_revision(ViewKind::Overview, 2);
+    rig.run_for(Duration::from_millis(300));
+    assert!(opened(&rig));
+
+    let mut late = Rig::new(Mode::AcceptAll, (160, 50));
+    late.publish(unread());
+    late.run_for(OPENING / 2);
+    assert!(!opened(&late));
+    late.run_for(OPENING);
+    assert!(opened(&late));
 }
 
 /// New readings are on their way to the terminal at once and glide to their
