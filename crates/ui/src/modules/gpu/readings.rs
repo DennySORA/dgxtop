@@ -60,15 +60,17 @@ impl GpuReading<'_> {
         }
     }
 
-    /// Whether the GPU reports the value or its history has a point.
+    /// Whether there is a bar to draw: a scale, and a value the GPU reports
+    /// or its history holds.
     fn is_known(&self) -> bool {
-        reported(self.current)
-            || self
-                .trend
-                .points
-                .iter()
-                .flatten()
-                .any(|value| value.is_finite())
+        self.max.is_some()
+            && (reported(self.current)
+                || self
+                    .trend
+                    .points
+                    .iter()
+                    .flatten()
+                    .any(|value| value.is_finite()))
     }
 }
 
@@ -139,8 +141,8 @@ fn temperature(card: &GpuCard) -> GpuReading<'_> {
 /// Power against the enforced limit; without one (GB10), against the
 /// highest draw the history recorded over the last days, or drawn since,
 /// which the value prints (D-118). The few minutes the card's trend holds
-/// would make any steady draw its own peak. Without a record the bar has
-/// no scale to guess.
+/// would make any steady draw its own peak. Without a record there is no
+/// scale, and so no bar.
 fn power(card: &GpuCard) -> GpuReading<'_> {
     if has_value(&card.power_limit) {
         return GpuReading {
@@ -412,9 +414,10 @@ mod tests {
         let (ratio, value) = power(&card);
         assert_eq!(ratio, Some(1.0));
         assert_eq!(value, "95.0 W · peak 95.0 W");
-        // Without a record: no scale, so no gauge, and the draw alone.
-        card.power_draw = crate::test_fixtures::ok(12.4, CanonicalUnit::Watts);
+        // Without a record there is no scale and so no bar; the power block
+        // tells the draw.
         card.recorded_power_peak = None;
-        assert_eq!(power(&card), (None, "12.4 W".to_owned()));
+        let bars = status_readings(&card);
+        assert!(bars.iter().all(|reading| reading.label != "pwr"));
     }
 }

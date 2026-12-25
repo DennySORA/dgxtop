@@ -575,9 +575,9 @@ fn run_panels<'a>(run: &'a RunRowView, detail: &'a RunDetailView) -> Vec<Panel<'
         charts.panel(
             "Tasks".to_owned(),
             &[
-                (RunMetric::Threads, "thread", Paint::Count),
-                (RunMetric::Children, "child", Paint::Count),
-                (RunMetric::OpenFiles, "files", Paint::Count),
+                (RunMetric::Threads, "thread", Paint::Plain),
+                (RunMetric::Children, "child", Paint::Plain),
+                (RunMetric::OpenFiles, "files", Paint::Plain),
             ],
         ),
         charts.panel(
@@ -649,11 +649,15 @@ impl<'a> RunCharts<'a> {
 
     fn strip(&self, (metric, label, paint): (RunMetric, String, Paint)) -> Option<Strip<'a>> {
         let chart = self.chart(metric)?;
+        let paint = match paint {
+            Paint::Levels => Paint::of_scale(chart.scale_max),
+            paint => paint,
+        };
         let scale = match paint {
-            Paint::Levels => chart.scale_max.or_else(|| positive(chart.peak)),
+            Paint::Levels => chart.scale_max,
             // A run has no stall pressure of its own; one would scale like
             // a count, to its peak.
-            Paint::Count | Paint::Pressure => positive(chart.peak),
+            Paint::Plain | Paint::Pressure => positive(chart.peak),
             Paint::Read | Paint::Write | Paint::Receive | Paint::Transmit => None,
         };
         // A GPU's figures are in its color (D-123).

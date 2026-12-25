@@ -12,6 +12,10 @@ use dgxtop_core::view::{MetricCell, Trend};
 
 use super::cell::{build_metric_cell, missing_cell};
 use super::index::{KeyResolver, SnapshotLookup};
+use super::ordering::{mean, sum_present};
+
+/// Points [`MetricReader::recent_rate`] looks back.
+const RECENT_POINTS: usize = 60;
 
 pub(crate) struct MetricReader<'a> {
     index: SnapshotLookup<'a>,
@@ -101,6 +105,24 @@ impl<'a> MetricReader<'a> {
     ) -> Trend {
         let key = self.series_key(metric, entity, preferred_scope);
         self.trend_of(key, width)
+    }
+
+    /// How busy a device was lately: the mean of what `rates` add up to over
+    /// its latest points, or now where none is kept. A place in a list that
+    /// follows it changes with the work, not with every reading.
+    pub(crate) fn recent_rate(
+        &self,
+        rates: [&str; 2],
+        entity: &str,
+        preferred_scope: &str,
+    ) -> Option<f64> {
+        sum_present(rates.map(|metric| {
+            let trend = self.trend_preferring(metric, entity, preferred_scope, RECENT_POINTS);
+            mean(&trend.points).or_else(|| {
+                self.cell_preferring(metric, entity, preferred_scope)
+                    .value_f64()
+            })
+        }))
     }
 
     /// What the processes of `gpus` held beside each of the latest

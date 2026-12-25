@@ -152,7 +152,11 @@ fn render_plot(
         Paint::Read | Paint::Receive => theme.success,
         Paint::Write => theme.warning,
         Paint::Transmit => theme.accent,
-        Paint::Count => theme.primary,
+        Paint::Plain => strip
+            .gpu
+            .as_deref()
+            .and_then(|gpu| theme.gpu_label_color(gpu))
+            .unwrap_or(theme.primary),
     };
     let part_columns: Vec<Vec<Option<f64>>> = strip
         .series

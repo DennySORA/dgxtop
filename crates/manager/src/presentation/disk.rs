@@ -1,6 +1,6 @@
 //! Disk module projection: the I/O of the block devices that hold a mounted
-//! filesystem (busiest first) with each drive's temperature, mounted
-//! filesystems (by mount point), the busiest whole disk, whose rate
+//! filesystem (largest first) with each drive's temperature, mounted
+//! filesystems (by mount point), the lately busiest whole disk, whose rate
 //! trends feed the panel chart, and the host's I/O stall pressure (D-135).
 //! A mount is never presented as a device.
 
@@ -15,7 +15,7 @@ use dgxtop_core::pressure::PressureResource;
 use dgxtop_core::view::{DiskDeviceView, DiskView, FilesystemView, Trend};
 
 use super::labels::label_text;
-use super::ordering::{descending_present, sum_present};
+use super::ordering::{busier, descending_present};
 use super::pressure::pressure_view;
 use super::reader::MetricReader;
 
@@ -76,15 +76,15 @@ pub(crate) fn charted_device(reader: &MetricReader<'_>) -> Option<DiskDeviceView
     charted_of(reader, &listed_devices(reader, &filesystem_views(reader)))
 }
 
-/// The busiest whole disk (D-124), the bottom of its stack, so its rates
-/// count every partition and volume on it; where no whole disk reports
-/// (sysfs unreadable), the busiest of the `listed` devices.
+/// The lately busiest whole disk (D-124), the bottom of its stack, so its
+/// rates count every partition and volume on it; where no whole disk
+/// reports (sysfs unreadable), the busiest of the `listed` devices.
 fn charted_of(reader: &MetricReader<'_>, listed: &[DiskDeviceView]) -> Option<DiskDeviceView> {
     let catalog = reader.catalog();
-    ranked_devices(reader, |entity_id| is_whole_disk(catalog, entity_id))
-        .into_iter()
-        .next()
-        .or_else(|| listed.first().cloned())
+    let busiest =
+        |include: &dyn Fn(&EntityId) -> bool| ranked_devices(reader, include).into_iter().next();
+    busiest(&|entity_id| is_whole_disk(catalog, entity_id))
+        .or_else(|| busiest(&|entity_id| listed.iter().any(|row| row.entity_id == *entity_id)))
 }
 
 fn is_whole_disk(catalog: &CatalogSnapshot, entity_id: &EntityId) -> bool {
@@ -94,19 +94,28 @@ fn is_whole_disk(catalog: &CatalogSnapshot, entity_id: &EntityId) -> bool {
         == Some(block_layer::DISK)
 }
 
-/// The devices the panel lists ([`ListedDevices`]), busiest first.
+/// The devices the panel lists ([`ListedDevices`]), the one holding the
+/// largest filesystem first, so a row keeps its place; the ones holding none
+/// last, the lately busiest of them first.
 fn listed_devices(
     reader: &MetricReader<'_>,
     filesystems: &[FilesystemView],
 ) -> Vec<DiskDeviceView> {
     let listed = ListedDevices::of(reader.catalog(), filesystems);
+    let capacity = |device: &DiskDeviceView| {
+        filesystems
+            .iter()
+            .find(|filesystem| filesystem.block_device.as_ref() == Some(&device.entity_id))
+            .and_then(|filesystem| filesystem.total.value_f64())
+    };
     let mut devices = ranked_devices(reader, |entity_id| listed.includes(entity_id));
+    devices.sort_by(|left, right| descending_present(capacity(left), capacity(right)));
     devices.truncate(MAX_DISK_ROWS);
     devices
 }
 
-/// The reporting devices `include` keeps, by total throughput (missing
-/// last), then name; the first is the busiest.
+/// The reporting devices `include` keeps, the lately busier first (missing
+/// last), then by name.
 fn ranked_devices(
     reader: &MetricReader<'_>,
     include: impl Fn(&EntityId) -> bool,
@@ -117,13 +126,13 @@ fn ranked_devices(
         .into_iter()
         .filter(|entity_id| include(entity_id))
         .map(|entity_id| {
-            let view = device_view(reader, entity_id);
-            let throughput = sum_present([view.read_bps.value_f64(), view.write_bps.value_f64()]);
-            (throughput, view)
+            let rates = [ids::DISK_READ_BPS, ids::DISK_WRITE_BPS];
+            let rate = reader.recent_rate(rates, entity_id.as_str(), entity::SCOPE_DEVICE);
+            (rate, device_view(reader, entity_id))
         })
         .collect();
     ranked.sort_by(|(left_rate, left), (right_rate, right)| {
-        descending_present(*left_rate, *right_rate)
+        busier(*left_rate, *right_rate)
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.entity_id.cmp(&right.entity_id))
     });
@@ -533,7 +542,7 @@ mod tests {
             .iter()
             .map(|device| device.name.as_str())
             .collect();
-        assert_eq!(names, vec!["nvme0n1p3", "dm-1"]);
+        assert_eq!(names, vec!["dm-1", "nvme0n1p3"]);
         assert_eq!(view.filesystems.len(), 3);
         let charted = view.charted.as_ref().unwrap();
         assert_eq!(charted.name, "nvme0n1");
@@ -544,6 +553,38 @@ mod tests {
             charted_device(&reader).map(|device| device.name).as_deref(),
             Some("nvme0n1")
         );
+    }
+
+    /// A row keeps its place, whatever the device does: the largest
+    /// filesystem first, a device without one last.
+    #[test]
+    fn rows_are_in_the_order_of_their_sizes() {
+        let names_at = |efi_rate: f64| -> Vec<String> {
+            let mut fixture = Fixture::new();
+            for (id, name, rate) in [
+                ("blockdev:259:1", "nvme0n1p1", efi_rate),
+                ("blockdev:259:2", "nvme0n1p2", 1.0),
+                ("blockdev:0:9", "zram0", 5e6),
+            ] {
+                let device = (id, name, "partition", "partition");
+                device_with_rates(&mut fixture, device, (rate, 0.0));
+            }
+            for (id, mount_point, device, bytes) in [
+                ("fs:mnt:1", "/boot/efi", "259:1", 500),
+                ("fs:mnt:2", "/", "259:2", 9_000),
+                ("fs:mnt:3", "/pool", "0:45", 100),
+            ] {
+                mounted(&mut fixture, id, mount_point, device);
+                fixture.add(
+                    "disk",
+                    sample("filesystem.total", id, "filesystem").u64(bytes),
+                );
+            }
+            let devices = build(&fixture).devices;
+            devices.into_iter().map(|device| device.name).collect()
+        };
+        assert_eq!(names_at(0.0), ["nvme0n1p2", "nvme0n1p1", "zram0"]);
+        assert_eq!(names_at(1e9), names_at(0.0));
     }
 
     /// Every device stays listed while a filesystem cannot be placed

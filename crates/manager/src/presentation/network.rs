@@ -1,6 +1,6 @@
-//! Network module projection: interfaces by activity, loopback hidden, at
-//! most `viewer.network_max_visible` rows (a layout limit, not a collection
-//! cap); the busiest interface's rate trends feed the panel chart.
+//! Network module projection: interfaces by what they did lately, loopback
+//! hidden, at most `viewer.network_max_visible` rows (a layout limit, not a
+//! collection cap); the first one's rate trends feed the panel chart.
 
 use dgxtop_core::canonical::CatalogSnapshot;
 use dgxtop_core::identity::EntityId;
@@ -9,7 +9,7 @@ use dgxtop_core::naming::{attributes, entity};
 use dgxtop_core::view::{InterfaceView, NetworkView, Trend};
 
 use super::labels::label_text;
-use super::ordering::{descending_present, sum_present};
+use super::ordering::busier;
 use super::reader::MetricReader;
 
 const INTERFACE_PREFIX: &str = "netif:";
@@ -55,8 +55,8 @@ pub(crate) fn build_network_view(
     }
 }
 
-/// Interfaces other than the loopback, by activity (missing last), then
-/// name; the first is the busiest.
+/// Interfaces other than the loopback, the lately busier first (missing
+/// last), then by name.
 pub(crate) fn ranked_interfaces(reader: &MetricReader<'_>) -> Vec<InterfaceView> {
     let mut ranked: Vec<(Option<f64>, InterfaceView)> = reader
         .index()
@@ -65,12 +65,13 @@ pub(crate) fn ranked_interfaces(reader: &MetricReader<'_>) -> Vec<InterfaceView>
         .map(|entity_id| interface_view(reader, entity_id))
         .filter(|view| view.name != LOOPBACK_NAME)
         .map(|view| {
-            let activity = sum_present([view.rx_bps.value_f64(), view.tx_bps.value_f64()]);
-            (activity, view)
+            let rates = [ids::NET_RX_BPS, ids::NET_TX_BPS];
+            let id = view.entity_id.as_str();
+            (reader.recent_rate(rates, id, entity::SCOPE_INTERFACE), view)
         })
         .collect();
     ranked.sort_by(|(left_rate, left), (right_rate, right)| {
-        descending_present(*left_rate, *right_rate)
+        busier(*left_rate, *right_rate)
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.entity_id.cmp(&right.entity_id))
     });
@@ -152,6 +153,25 @@ mod tests {
         assert_eq!(all.interfaces.len(), 4);
         assert_eq!(all.interfaces[3].name, "eth1");
         assert_eq!(all.interfaces[3].rx_bps.value, None);
+    }
+
+    /// The second before does not reorder the list: what an interface did
+    /// over its latest points does, and only when it is of another order.
+    #[test]
+    fn a_quiet_second_does_not_cost_an_interface_its_place() {
+        let mut fixture = Fixture::new();
+        interface(&mut fixture, "netif:ns:1", "eth0", Some(0.0));
+        interface(&mut fixture, "netif:ns:2", "tap0", Some(900.0));
+        let eth0 = metric_key("netif:ns:1", "network.rx.bytes_per_second", "interface");
+        let tap0 = metric_key("netif:ns:2", "network.rx.bytes_per_second", "interface");
+        for rate in [5e6, 5e6, 0.0] {
+            fixture.trends.push(&eth0, Some(rate));
+            fixture.trends.push(&tap0, Some(900.0));
+        }
+        let reader = MetricReader::new(&fixture.snapshot, &fixture.catalog, NOW)
+            .with_trends(&fixture.trends);
+        let view = build_network_view(&reader, 3, TREND_WIDTH);
+        assert_eq!(view.interfaces[0].name, "eth0");
     }
 
     #[test]

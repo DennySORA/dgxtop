@@ -45,8 +45,21 @@ pub(super) enum Paint {
     Write,
     Receive,
     Transmit,
-    /// A count without a bound (threads, processes): one color.
-    Count,
+    /// A series without a bound (threads, a draw without a limit): one
+    /// color, its GPU's where it is one's. Its height is a share of its own
+    /// peak, which says nothing about how much is too much.
+    Plain,
+}
+
+impl Paint {
+    /// The level colors need the `scale` a series is bounded by.
+    pub(super) const fn of_scale(scale: Option<f64>) -> Self {
+        if scale.is_some() {
+            Self::Levels
+        } else {
+            Self::Plain
+        }
+    }
 }
 
 /// Whether a strip's series has answered.
@@ -195,7 +208,7 @@ impl Panel<'_> {
     pub(super) fn is_rate(&self) -> bool {
         self.strips
             .iter()
-            .any(|strip| !matches!(strip.paint, Paint::Levels | Paint::Pressure | Paint::Count))
+            .any(|strip| !matches!(strip.paint, Paint::Levels | Paint::Pressure | Paint::Plain))
     }
 }
 
@@ -486,13 +499,14 @@ fn pressure_strip<'a>(label: &str, chart: &'a HistoryChartView) -> Strip<'a> {
     }
 }
 
-/// A strip of `chart` labeled `label`, in the level colors of its scale.
+/// A strip of `chart` labeled `label`, in the level colors of its scale if
+/// it has one.
 fn level_strip(label: String, chart: &HistoryChartView) -> Strip<'_> {
     Strip {
         label,
         series: Series::of_chart(chart),
         scale: scale_or_peak(chart),
-        paint: Paint::Levels,
+        paint: Paint::of_scale(chart.scale_max),
         gpu: None,
     }
 }
@@ -1025,7 +1039,8 @@ mod tests {
     }
 
     /// GB10 reports no power limit: its power strip is scaled to its peak,
-    /// which the gutter prints, instead of a scale left blank.
+    /// which the gutter prints, instead of a scale left blank, and in the
+    /// GPU's color: a steady 8 W is at its peak and far from red.
     #[test]
     fn a_gpu_strip_without_a_scale_takes_its_peak() {
         let mut history = history_view();
@@ -1044,6 +1059,7 @@ mod tests {
                 .and_then(|panel| panel.strips.first())
                 .unwrap();
             assert_eq!(strip.scale, Some(68.2), "{page:?}");
+            assert_eq!(strip.paint, Paint::Plain, "its peak is no limit");
         }
     }
 

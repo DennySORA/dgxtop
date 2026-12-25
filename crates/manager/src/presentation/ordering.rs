@@ -13,6 +13,13 @@ pub(crate) fn descending_present(left: Option<f64>, right: Option<f64>) -> Order
     }
 }
 
+/// The busier of two rates first, by orders of magnitude, so that two alike
+/// keep the order of their names; missing values last.
+pub(crate) fn busier(left: Option<f64>, right: Option<f64>) -> Ordering {
+    let magnitude = |rate: f64| rate.max(1.0).log10().floor();
+    descending_present(left.map(magnitude), right.map(magnitude))
+}
+
 /// Sum of the present values; `None` when every value is missing (a missing
 /// rate is never counted as 0).
 pub(crate) fn sum_present(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
@@ -20,6 +27,15 @@ pub(crate) fn sum_present(values: impl IntoIterator<Item = Option<f64>>) -> Opti
         .into_iter()
         .filter_map(finite)
         .fold(None, |total, value| Some(total.unwrap_or(0.0) + value))
+}
+
+/// Mean of the points that hold a value.
+pub(crate) fn mean(points: &[Option<f64>]) -> Option<f64> {
+    let (count, sum) = points
+        .iter()
+        .filter_map(|point| finite(*point))
+        .fold((0_u32, 0.0), |(count, sum), value| (count + 1, sum + value));
+    (count > 0).then(|| sum / f64::from(count))
 }
 
 fn finite(value: Option<f64>) -> Option<f64> {
@@ -38,11 +54,25 @@ mod tests {
     }
 
     #[test]
+    fn alike_rates_are_no_reason_to_change_places() {
+        assert_eq!(busier(Some(542.0), Some(456.0)), Ordering::Equal);
+        assert_eq!(busier(Some(0.0), Some(0.4)), Ordering::Equal);
+        assert_eq!(busier(Some(12_000.0), Some(456.0)), Ordering::Less);
+        assert_eq!(busier(None, Some(0.0)), Ordering::Greater);
+    }
+
+    #[test]
     fn non_finite_counts_as_missing() {
         assert_eq!(
             descending_present(Some(f64::NAN), Some(1.0)),
             Ordering::Greater
         );
+    }
+
+    #[test]
+    fn a_mean_leaves_gaps_out() {
+        assert_eq!(mean(&[Some(1.0), None, Some(3.0)]), Some(2.0));
+        assert_eq!(mean(&[None, Some(f64::NAN)]), None);
     }
 
     #[test]
