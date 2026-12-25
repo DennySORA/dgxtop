@@ -58,9 +58,9 @@ allow-build-scripts = [
     "ref-cast@1.0.27",                # compiler version cfg; private.rs in OUT_DIR
     "rustix@1.1.6",                   # probes the compiler; target cfgs
     "rustversion@1.0.23",             # writes the compiler version into OUT_DIR
-    "serde@1.0.229",                  # compiler version cfgs; private.rs in OUT_DIR
-    "serde_core@1.0.229",             # compiler version cfgs; private.rs in OUT_DIR
-    "serde_json@1.0.154",             # target cfg
+    "serde@1.0.230",                  # compiler version cfgs; private.rs in OUT_DIR
+    "serde_core@1.0.230",             # compiler version cfgs; private.rs in OUT_DIR
+    "serde_json@1.0.157",             # target cfg; private.rs and private_test.rs in OUT_DIR
     "signal-hook@0.3.18",             # nothing without extended-siginfo-raw
     "thiserror@1.0.69",               # probes the compiler; private.rs in OUT_DIR
     "thiserror@2.0.21",               # probes the compiler; private.rs in OUT_DIR
