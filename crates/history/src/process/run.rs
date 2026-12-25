@@ -128,6 +128,10 @@ impl Run {
         &self.bars
     }
 
+    pub(super) const fn bars_mut(&mut self) -> &mut BarSeries<RunBucket> {
+        &mut self.bars
+    }
+
     pub(super) const fn is_live(&self) -> bool {
         self.live.is_some()
     }

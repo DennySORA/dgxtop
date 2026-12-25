@@ -18,6 +18,8 @@ pub struct BarSeries<B> {
     sizes: [VecDeque<B>; Tier::ALL.len()],
     /// Added to UTC before aligning a bucket: the local offset.
     shift_ns: i64,
+    /// What the stored buckets it was restored from lacked.
+    made: Vec<(Tier, B)>,
 }
 
 impl<B: Bucket> BarSeries<B> {
@@ -26,6 +28,7 @@ impl<B: Bucket> BarSeries<B> {
         Self {
             sizes: std::array::from_fn(|_| VecDeque::new()),
             shift_ns,
+            made: Vec::new(),
         }
     }
 
@@ -40,13 +43,27 @@ impl<B: Bucket> BarSeries<B> {
             series.sizes[tier.level()].push_back(bucket);
         }
         for tier in Tier::ALL {
-            let lacking = series.lacking(tier);
+            let made = series.lacking(tier);
             let size = &mut series.sizes[tier.level()];
-            size.extend(lacking);
+            size.extend(&made);
             size.make_contiguous().sort_by_key(Bucket::start_utc_ns);
             keep_latest(size);
+            series
+                .made
+                .extend(made.iter().map(|bucket| (tier, *bucket)));
         }
         series
+    }
+
+    /// The buckets [`Self::restored`] had to make, as they were then.
+    #[must_use]
+    pub fn made(&self) -> &[(Tier, B)] {
+        &self.made
+    }
+
+    /// The buckets that were made are stored too by now.
+    pub fn forget_made(&mut self) {
+        self.made = Vec::new();
     }
 
     /// The buckets of `tier` this series could make of the next finer size
@@ -300,10 +317,12 @@ mod tests {
             .filter(|(tier, _)| *tier != Tier::EightHours)
             .collect();
         stored.sort_by_key(|(tier, bucket)| (*tier, bucket.start_utc_ns));
+        let held = stored.len();
         let mut restored = BarSeries::restored(0, stored);
         for tier in Tier::ALL {
             assert_eq!(tallies(&restored, tier), tallies(&series, tier), "{tier:?}");
         }
+        assert_eq!(held + restored.made().len(), restored.bucket_count());
         count(&mut restored, stop + 10 * SECOND);
         assert_eq!(
             restored

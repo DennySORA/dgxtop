@@ -27,7 +27,7 @@ use dgxtop_core::view::DiskHistory;
 
 use crate::clock::{ClockWatch, Now};
 use crate::held::HeldSeries;
-use crate::keeper::{Keeper, Kept, Lacking, newest_minute};
+use crate::keeper::{Keeper, Kept, Lacking};
 
 /// The one Overview History: cheap to clone, shared by the thread that
 /// commits, the readers and the thread that keeps the file.
@@ -160,7 +160,7 @@ impl Book {
             .iter_mut()
             .filter_map(|(series, held)| {
                 held.record_until(lacking.until);
-                let buckets = lacking.of(held.bars());
+                let buckets = lacking.of(held.bars_mut());
                 (!buckets.is_empty()).then(|| StoredSeries {
                     series: series.clone(),
                     buckets,
@@ -227,13 +227,11 @@ struct OverviewFile {
 impl Kept for OverviewFile {
     const TARGET: &'static str = "history.overview";
 
-    fn open(&mut self, now: Now) -> Result<i64, InfraError> {
+    fn open(&mut self, now: Now) -> Result<(), InfraError> {
         let loaded = self.store.load();
         let stored = loaded.inspect_err(|_| self.history.open(Vec::new(), now))?;
-        let buckets = stored.iter().flat_map(|series| &series.buckets);
-        let newest = newest_minute(buckets, now);
         self.history.open(stored, now);
-        Ok(newest)
+        Ok(())
     }
 
     fn save(&mut self, lacking: Lacking) -> Result<(), InfraError> {

@@ -300,6 +300,35 @@ fn the_file_holds_every_bar_once() {
     assert_eq!(logger.records(), vec![]);
 }
 
+/// A file of an earlier version can lack bars that had ended, those of a
+/// disk that was gone before they did. They are made of its minutes and go
+/// with the first write that works, so they stay when the minutes make room.
+#[test]
+fn bars_the_file_lacked_are_written_once() {
+    let mut rig = Rig::new(true);
+    let file = Arc::new(File::default());
+    let disk = series(ids::DISK_READ_BPS, "blockdev:8:32");
+    for (series, minutes_ago) in [(&disk, 200), (&disk, 199), (&temperature(), 1)] {
+        let mut minute = OverviewBucket::new(START - minutes_ago * MINUTE);
+        minute.hold(30.0, 60 * 1_000_000_000);
+        let key = (series.clone(), Tier::OneMinute, minute.start_utc_ns);
+        file.kept.lock().unwrap().insert(key, minute);
+    }
+    let (mut keeper, _) = keeper(&rig, &file);
+    assert!(keeper.load());
+    let seconds_in_new_hours = [true, false, false].map(|fails| {
+        file.fails.store(fails, Ordering::SeqCst);
+        rig.run(60, 50.0);
+        keeper.save_ended_minutes();
+        let mut kept = file.kept.lock().unwrap();
+        let hours = kept.extract_if(.., |(_, tier, _), _| *tier == Tier::OneHour);
+        let covered_ns: u64 = hours.map(|(_, hour)| hour.covered_ns).sum();
+        drop(kept);
+        covered_ns / 1_000_000_000
+    });
+    assert_eq!(seconds_in_new_hours, [0, 120, 0]);
+}
+
 /// While the file cannot be written the charts say so and the log once;
 /// the next write that works holds everything missed.
 #[test]

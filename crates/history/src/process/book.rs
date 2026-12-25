@@ -259,11 +259,11 @@ impl Book {
 
     /// The runs the file lacks bars of or whose record changed after
     /// `revision`.
-    pub(super) fn lacking(&self, lacking: Lacking, revision: u64) -> Vec<StoredRun> {
+    pub(super) fn lacking(&mut self, lacking: Lacking, revision: u64) -> Vec<StoredRun> {
         self.runs
-            .values()
+            .values_mut()
             .filter_map(|run| {
-                let buckets = lacking.of(run.bars());
+                let buckets = lacking.of(run.bars_mut());
                 (run.revision > revision || !buckets.is_empty()).then(|| StoredRun {
                     info: run.info().clone(),
                     buckets,

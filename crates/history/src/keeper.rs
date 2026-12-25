@@ -1,10 +1,11 @@
 //! Keeps a history in its file, on a thread of its own.
 //!
-//! The file is read once at the start. Then, a little after each full
-//! minute, the bars that ended since the last time are written in one
-//! transaction; what a failed write left out goes with the next one, since
-//! the bars are all still in memory. At the end the unfinished minute goes
-//! too: the coarser bars are made of the minutes when the file is read.
+//! The file is read once at the start; the coarser bars it lacks are made of
+//! the finer ones. Then, a little after each full minute, the bars that
+//! ended since the last time are written in one transaction, the first time
+//! with the ones that had to be made; what a failed write left out goes with
+//! the next one, since the bars are all still in memory. At the end the
+//! unfinished minute goes too.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -28,8 +29,8 @@ pub(crate) trait Kept {
     const TARGET: &'static str;
 
     /// Reads the file and starts recording on top of it, or without it when
-    /// it cannot be read. The start of the newest minute it holds.
-    fn open(&mut self, now: Now) -> Result<i64, InfraError>;
+    /// it cannot be read.
+    fn open(&mut self, now: Now) -> Result<(), InfraError>;
     fn save(&mut self, lacking: Lacking) -> Result<(), InfraError>;
     fn prune(&mut self) -> Result<(), InfraError>;
     fn set_disk(&self, disk: DiskHistory);
@@ -38,7 +39,9 @@ pub(crate) trait Kept {
 /// The bars a file lacks.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Lacking {
-    /// It holds every bar that ended by then.
+    /// Nothing was written since it was read: the bars made then go too.
+    first: bool,
+    /// It holds every other bar that ended by then.
     after: i64,
     pub(crate) until: i64,
     /// The recording ends here: the minute being filled goes too.
@@ -46,15 +49,17 @@ pub(crate) struct Lacking {
 }
 
 impl Lacking {
-    pub(crate) fn of<B: Bucket>(self, bars: &BarSeries<B>) -> Vec<(Tier, B)> {
-        let ended = bars.ended((self.after, self.until));
-        let unfinished = bars.buckets(Tier::OneMinute).back().filter(|minute| {
-            let end = minute
-                .start_utc_ns()
-                .saturating_add(Tier::OneMinute.step_i64());
-            self.closing && end > self.until
-        });
-        ended
+    pub(crate) fn of<B: Bucket>(self, bars: &mut BarSeries<B>) -> Vec<(Tier, B)> {
+        if !self.first {
+            bars.forget_made();
+        }
+        let is_over = |(tier, bucket): &(Tier, B)| end_of(*tier, bucket) <= self.after;
+        let made = bars.made().iter().copied().filter(is_over);
+        let unfinished = bars
+            .buckets(Tier::OneMinute)
+            .back()
+            .filter(|minute| self.closing && end_of(Tier::OneMinute, *minute) > self.until);
+        made.chain(bars.ended((self.after, self.until)))
             .chain(unfinished.map(|minute| (Tier::OneMinute, *minute)))
             .collect()
     }
@@ -65,8 +70,11 @@ pub(crate) struct Keeper<H> {
     history: H,
     clock: Arc<dyn TimeProvider>,
     logger: Arc<dyn Logger>,
-    /// Every bar that ended by then is in the file.
+    /// Every bar that ended by then is in the file, but for the ones made
+    /// when it was read while `first` holds.
     saved_until: i64,
+    /// Nothing was written since the file was read.
+    first: bool,
     /// The file was read or written the last time.
     keeps_up: bool,
 }
@@ -82,6 +90,7 @@ impl<H: Kept> Keeper<H> {
             clock,
             logger,
             saved_until: i64::MIN,
+            first: true,
             keeps_up: true,
         }
     }
@@ -103,10 +112,9 @@ impl<H: Kept> Keeper<H> {
     }
 
     pub(crate) fn load(&mut self) -> bool {
-        let opened = self
-            .history
-            .open(Now::of(&*self.clock))
-            .map(|newest_minute| self.saved_until = newest_minute);
+        let now = Now::of(&*self.clock);
+        self.saved_until = now.utc_ns;
+        let opened = self.history.open(now);
         let is_open = opened.is_ok();
         self.show(opened);
         is_open
@@ -129,11 +137,13 @@ impl<H: Kept> Keeper<H> {
         // Set back, the clock runs over minutes that were written before.
         let before = until.saturating_sub(Tier::OneMinute.step_i64());
         let mut written = self.history.save(Lacking {
+            first: self.first,
             after: self.saved_until.min(before),
             until,
             closing: false,
         });
         if written.is_ok() {
+            self.first = false;
             self.saved_until = until;
             if until.rem_euclid(Tier::OneHour.step_i64()) == 0 {
                 written = self.history.prune();
@@ -144,6 +154,7 @@ impl<H: Kept> Keeper<H> {
 
     pub(crate) fn save_the_rest(&mut self) {
         let written = self.history.save(Lacking {
+            first: self.first,
             after: self.saved_until,
             until: self.now_utc_ns(),
             closing: true,
@@ -178,17 +189,6 @@ fn last_minute(now: i64) -> i64 {
     Tier::OneMinute.align(now.saturating_sub(GRACE_NS), 0)
 }
 
-/// The start of the newest minute among `stored`: it may have been written
-/// unfinished, and the coarser bars it belongs to are not in the file yet.
-/// What lies ahead of the clock (`now`) does not count.
-pub(crate) fn newest_minute<'a, B: Bucket + 'a>(
-    stored: impl Iterator<Item = &'a (Tier, B)>,
-    now: Now,
-) -> i64 {
-    stored
-        .filter(|(tier, _)| *tier == Tier::OneMinute)
-        .map(|(_, minute)| minute.start_utc_ns())
-        .filter(|start| *start <= now.utc_ns)
-        .max()
-        .unwrap_or(i64::MIN)
+fn end_of(tier: Tier, bucket: &impl Bucket) -> i64 {
+    bucket.start_utc_ns().saturating_add(tier.step_i64())
 }

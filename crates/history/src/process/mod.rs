@@ -34,7 +34,7 @@ use dgxtop_core::view::{DiskHistory, HistoryPart};
 
 use self::book::Book;
 use crate::clock::Now;
-use crate::keeper::{Keeper, Kept, Lacking, newest_minute};
+use crate::keeper::{Keeper, Kept, Lacking};
 
 /// The one Process History: cheap to clone, shared by the thread that
 /// commits and draws, the probe's and the one that keeps the file.
@@ -163,19 +163,17 @@ impl RunsFile {
 impl Kept for RunsFile {
     const TARGET: &'static str = "history.process";
 
-    fn open(&mut self, now: Now) -> Result<i64, InfraError> {
+    fn open(&mut self, now: Now) -> Result<(), InfraError> {
         let loaded = self.store.load();
         let stored = loaded.inspect_err(|_| self.history.book().open(Vec::new(), now))?;
         self.holds = stored.iter().map(|run| run.info.key.clone()).collect();
-        let buckets = stored.iter().flat_map(|run| &run.buckets);
-        let newest = newest_minute(buckets, now);
         self.history.book().open(stored, now);
-        Ok(newest)
+        Ok(())
     }
 
     /// The runs that left the book leave the file too.
     fn save(&mut self, lacking: Lacking) -> Result<(), InfraError> {
-        let book = self.history.book();
+        let mut book = self.history.book();
         let runs = book.lacking(lacking, self.revision);
         let (listed, revision) = (book.keys(), book.revision());
         drop(book);

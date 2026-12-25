@@ -61,8 +61,8 @@ impl HeldSeries {
     }
 
     /// The bars of every size.
-    pub(crate) const fn bars(&self) -> &BarSeries<OverviewBucket> {
-        &self.bars
+    pub(crate) const fn bars_mut(&mut self) -> &mut BarSeries<OverviewBucket> {
+        &mut self.bars
     }
 
     /// The time of its latest data; the earliest time without any.
