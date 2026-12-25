@@ -325,6 +325,7 @@ impl ControlCore {
                 Ok(delta) => self.merge_catalog(adapter_id, delta, now),
                 Err(failure) => {
                     self.catalog.abandon_round(adapter_id);
+                    self.scheduler.discovery_failed(adapter_id, now);
                     self.logger.log(
                         LogLevel::Info,
                         "manager.catalog",

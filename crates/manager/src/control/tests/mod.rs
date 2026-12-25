@@ -76,13 +76,29 @@ fn group_of(plan: &ReadPlan) -> String {
     split_page(plan.read_group.as_str()).0.to_owned()
 }
 
-/// Harness with procfs up and its first discovery answered.
+/// Harness with procfs up and its first discovery and readings answered.
 fn ready_harness(options: &HarnessOptions) -> Harness {
     let mut harness = Harness::new(options);
     harness.host_up("procfs", 1, Some(5000));
     let reads = harness.answer_discovery(&Vec::new());
     assert_eq!(reads.len(), 0);
-    harness
+    loop {
+        let jobs = harness.ports.adapters.take();
+        let plans = harness.ports.collectors.take();
+        if jobs.is_empty() && plans.is_empty() {
+            return harness;
+        }
+        for job in jobs {
+            if let AdapterJob::Read(plan) = job {
+                let now = harness.now_ns();
+                harness.ingest(batch_reply(&plan, Vec::new(), false, now));
+            }
+        }
+        harness.settle();
+        for plan in plans {
+            commit(&mut harness, &plan, 1);
+        }
+    }
 }
 
 /// Advances time until a read of `group` is dispatched; other reads get an

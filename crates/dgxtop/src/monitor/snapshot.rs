@@ -3,14 +3,13 @@
 //! the monitor started, then takes the document of that moment from the
 //! committed snapshot and the catalog.
 //!
-//! Three things have to have happened: a second reading of every counter (a
-//! rate is the difference of two readings), a first reading of every read
-//! group, and the start of every adapter host. The read groups keep
-//! absolute slots, so a group read every five seconds may be first read
-//! five seconds after its catalog; a snapshot therefore reads the slow
-//! groups as often as the configuration allows ([`read_slow_groups_soon`])
-//! and waits until the committed metrics have stopped growing for one such
-//! period.
+//! Three things have to have happened: the start of every adapter, a first
+//! reading of every read group and a second one of every counter (a rate is
+//! the difference of two readings). The second reading of a group read
+//! every five seconds comes five seconds after the first; a snapshot
+//! therefore reads the slow groups as often as the configuration allows
+//! ([`read_slow_groups_soon`]) and waits until the committed metrics have
+//! stopped growing for one such period.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,9 +44,9 @@ const SLOW_PERIOD_MS: u32 = 1000;
 const NANOS_PER_MILLI: i128 = 1_000_000;
 
 /// Reads the capacity and slow-health groups every [`SLOW_PERIOD_MS`] in
-/// this run, where the configuration reads them more rarely: their first
-/// reading then comes within that period of their catalog. Returns the
-/// longest period a read group is left with.
+/// this run, where the configuration reads them more rarely: a rate among
+/// them needs a second reading. Returns the longest period a read group is
+/// left with.
 pub(super) fn read_slow_groups_soon(sampling: &mut SamplingConfig) -> u32 {
     sampling.capacity_interval_ms = sampling.capacity_interval_ms.min(SLOW_PERIOD_MS);
     sampling.slow_health_interval_ms = sampling.slow_health_interval_ms.min(SLOW_PERIOD_MS);

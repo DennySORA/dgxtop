@@ -30,6 +30,8 @@
 //!   (rate limited) after host recovery or when unknown sources appear. An
 //!   adapter whose discovery reports `unavailable`/`permission_denied` is not
 //!   read and is re-probed every `unsupported_probe_ms`.
+//! * An adapter is read as soon as it has a first catalog, without waiting
+//!   for the beat. Until it has one, a discovery that failed is repeated.
 //! * Replay rule: a replay adapter (`naming::is_replay_adapter`) schedules each
 //!   group `<live adapter>.<group>` its catalog reports a source for, using the
 //!   period class and paging of the live group it mirrors. An adapter unknown
@@ -504,12 +506,32 @@ impl HostSchedule {
         self.generation.is_some() && self.support == Support::Supported
     }
 
+    /// Reads every group now. A beat that follows closely is left out: it
+    /// would show the same values, and a rate over so short a time is noise.
+    fn read_at_once(&mut self, now_ns: u64) {
+        for group in &mut self.groups {
+            if group.wanted(self.gpu_details) {
+                group.pending_since_ns = Some(now_ns);
+                group.next_due_ns = group.beat_after(now_ns.saturating_add(group.period_ns() / 4));
+            }
+        }
+    }
+
+    fn discovery_failed(&mut self, now_ns: u64) {
+        if self.support == Support::Unknown {
+            self.discovery.pending_since_ns = Some(now_ns);
+        }
+    }
+
     fn expire(&mut self, now_ns: u64, report: &mut TickReport) {
         let expired = self
             .inflight
             .as_ref()
             .is_some_and(|inflight| now_ns >= inflight.deadline_ns.saturating_add(REPLY_GRACE_NS));
         if expired && let Some(inflight) = self.inflight.take() {
+            if matches!(inflight.kind, RequestKind::Discover { .. }) {
+                self.discovery_failed(now_ns);
+            }
             report.expired.push(ExpiredRequest {
                 adapter_id: self.adapter_id.clone(),
                 request_id: inflight.request_id,
@@ -1208,6 +1230,7 @@ impl SamplingScheduler {
             Some(Availability::Unavailable | Availability::PermissionDenied)
         );
         let was_unsupported = host.support == Support::Unsupported;
+        let was_read = host.support == Support::Supported;
         host.support = if unsupported {
             Support::Unsupported
         } else {
@@ -1224,6 +1247,16 @@ impl SamplingScheduler {
         }
         if groups_changed && host.kind != AdapterKind::Live {
             host.rebuild_groups(&settings, multiplier, now_ns);
+        }
+        if !was_read && !unsupported {
+            host.read_at_once(now_ns);
+        }
+    }
+
+    /// A discovery round ended without a catalog.
+    pub(crate) fn discovery_failed(&mut self, adapter_id: &AdapterId, now_ns: u64) {
+        if let Some(host) = self.host_mut(adapter_id) {
+            host.discovery_failed(now_ns);
         }
     }
 
@@ -1871,6 +1904,8 @@ mod tests {
         for adapter in ["procfs", "nvml"] {
             bench.host_up(adapter);
         }
+        // Past the readings of the start.
+        asked(&mut bench, 1_000);
         let asked = asked(&mut bench, 10_000);
         // Each adapter's due groups go out back to back, one a tick of 1 ms
         // here, and those due together in the order they are listed in; the
@@ -1882,11 +1917,7 @@ mod tests {
         let beat_of_five = |group: &str| {
             let (at, _) = asked
                 .iter()
-                .find(|(at, name)| {
-                    name == group
-                        && (at / NANOS_PER_SECOND).is_multiple_of(5)
-                        && *at > START_NS + MS
-                })
+                .find(|(at, name)| name == group && (at / NANOS_PER_SECOND).is_multiple_of(5))
                 .unwrap();
             at % NANOS_PER_SECOND / MS
         };
@@ -1894,6 +1925,49 @@ mod tests {
             ["nvml/fast", "nvml/process", "nvml/slow_health"].map(beat_of_five),
             [0, 1, 2]
         );
+    }
+
+    /// What dgxtop shows first does not wait for the beat; a beat that
+    /// follows closely is left out.
+    #[test]
+    fn an_adapter_is_read_as_soon_as_its_catalog_is_known() {
+        let config = Config::defaults().unwrap();
+        for (up_ms, next_ms) in [(300, 1_000), (900, 2_000)] {
+            let mut bench = bench(&[manifest("nvml", 100)], &config);
+            bench.now += up_ms * MS;
+            bench.host_up("nvml");
+            let asked: Vec<_> = asked(&mut bench, 1_500)
+                .into_iter()
+                .map(|(at, group)| ((at - START_NS) / MS, group))
+                .collect();
+            // The discovery takes the first tick.
+            let first = [
+                (up_ms + 1, "nvml/fast".to_owned()),
+                (up_ms + 2, "nvml/process".to_owned()),
+                (up_ms + 3, "nvml/slow_health".to_owned()),
+                (next_ms, "nvml/fast".to_owned()),
+            ];
+            assert_eq!(asked[..4], first);
+        }
+    }
+
+    /// Without a first catalog nothing is read, so a discovery that failed
+    /// or was never answered is repeated at once.
+    #[test]
+    fn the_first_discovery_is_repeated_until_there_is_a_catalog() {
+        let config = Config::defaults().unwrap();
+        let mut bench = bench(&[manifest("nvml", 100)], &config);
+        let nvml = adapter_id("nvml");
+        bench.host_up("nvml");
+        let unanswered = bench.drive(1, 1, false);
+        assert_eq!(unanswered.discoveries["nvml"], 1);
+        // Its deadline of 1 s and the grace after it.
+        let repeated = bench.drive(1_251, 1, false);
+        assert_eq!(repeated.discoveries["nvml"], 1);
+
+        bench.scheduler.discovery_failed(&nvml, bench.now);
+        bench.scheduler.on_host_status(&nvml, 2, true, bench.now);
+        assert_eq!(bench.drive(1, 1, false).discoveries["nvml"], 1);
     }
 
     /// The slow GPU details have slots only while someone looks at them and
