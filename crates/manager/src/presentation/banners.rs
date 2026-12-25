@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(banners[1].level, BannerLevel::Warning);
         assert!(banners[1].text.starts_with("GPU"), "{}", banners[1].text);
         assert!(
-            banners[1].text.ends_with(" · Esc hides"),
+            banners[1].text.ends_with("expected under heavy load"),
             "{}",
             banners[1].text
         );

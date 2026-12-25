@@ -58,18 +58,30 @@ pub fn throttle_reasons(bits: u64) -> impl Iterator<Item = &'static ThrottleReas
         .filter(move |reason| bits & reason.bit != 0)
 }
 
-/// The most serious severity among `bits`; `None` when no reason is set.
+/// A GPU less busy than this, in percent, is at rest: a desktop drawing its
+/// windows is no work a lower clock could slow down.
+const AT_WORK_PERCENT: f64 = 10.0;
+
+/// The bits of `bits` whose reasons slow work down (D-146) on a GPU that is
+/// `utilization` percent busy.
 ///
-/// The bits of `bits` whose reasons slow work down (D-146): heat, a
-/// hardware signal, a power cap. Idle and set clocks hold a GPU's clocks
-/// down too, and nobody waits for them.
+/// Heat and a hardware signal always do, a limit of the power, the board or
+/// the voltage only while the GPU works. At rest the driver names the limit
+/// its lowest clock sits at, and nobody waits for it (D-160), as nobody
+/// waits for idle or set clocks.
 #[must_use]
-pub fn slowing_reasons(bits: u64) -> u64 {
+pub fn slowing_reasons(bits: u64, utilization: Option<f64>) -> u64 {
+    let least = if utilization.is_some_and(|busy| busy < AT_WORK_PERCENT) {
+        ThrottleSeverity::Alert
+    } else {
+        ThrottleSeverity::Notice
+    };
     throttle_reasons(bits)
-        .filter(|reason| reason.severity > ThrottleSeverity::Benign)
+        .filter(|reason| reason.severity >= least)
         .fold(0, |slowing, reason| slowing | reason.bit)
 }
 
+/// The most serious severity among `bits`; `None` when no reason is set.
 #[must_use]
 pub fn throttle_severity(bits: u64) -> Option<ThrottleSeverity> {
     throttle_reasons(bits).map(|reason| reason.severity).max()
@@ -304,13 +316,25 @@ mod tests {
         assert_eq!(labels, vec!["board limit", "voltage limit"]);
     }
 
+    /// An idle RTX 5080 (0 %, 180 MHz, P8) reports the voltage limit all
+    /// day: nothing waits for it. Heat counts on a GPU at rest too.
+    #[test]
+    fn a_limit_slows_nothing_down_on_a_gpu_at_rest() {
+        assert_eq!(slowing_reasons(0x400, Some(0.0)), 0);
+        assert_eq!(slowing_reasons(0x4 | 0x200, Some(9.0)), 0);
+        assert_eq!(slowing_reasons(0x400 | 0x20, Some(0.0)), 0x20);
+        assert_eq!(slowing_reasons(0x400, Some(10.0)), 0x400);
+    }
+
     #[test]
     fn the_worst_reason_sets_the_severity() {
-        assert_eq!(slowing_reasons(0x1 | 0x2 | 0x10 | 0x100), 0);
-        assert_eq!(slowing_reasons(0x1 | 0x4 | 0x20 | 0x1000), 0x4 | 0x20);
+        let busy = Some(97.0);
+        assert_eq!(slowing_reasons(0x1 | 0x2 | 0x10 | 0x100, busy), 0);
+        assert_eq!(slowing_reasons(0x1 | 0x4 | 0x20 | 0x1000, busy), 0x4 | 0x20);
         // The voltage limit holds the clocks below their maximum, as the
         // driver reported on an RTX 5080 under load (D-147).
-        assert_eq!(slowing_reasons(0x1 | 0x400), 0x400);
+        assert_eq!(slowing_reasons(0x1 | 0x400, busy), 0x400);
+        assert_eq!(slowing_reasons(0x400, None), 0x400, "may be at work");
         assert_eq!(throttle_severity(0x400), Some(ThrottleSeverity::Notice));
         assert_eq!(throttle_severity(0), None);
         assert_eq!(throttle_severity(0x1), Some(ThrottleSeverity::Benign));

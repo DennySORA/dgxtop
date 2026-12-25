@@ -40,7 +40,7 @@ use dgxtop_core::view::{GpuCard, GpuDetails, MetricCell};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::facts::{attribute, exact_count, has_value, reported, throttle_style, throttle_text};
+use super::facts::{attribute, exact_count, has_value, reported, throttle_color, throttle_text};
 use crate::format::{
     CellDetail, clean, fixed, format_duration_ms, format_energy, format_percent, format_si_rate,
     value_text,
@@ -258,7 +258,7 @@ impl CardInfo<'_> {
             "throttle",
             vec![Span::styled(
                 throttle_text(bits),
-                throttle_style(bits, self.context),
+                throttle_color(self.card, self.context),
             )],
         ))
     }

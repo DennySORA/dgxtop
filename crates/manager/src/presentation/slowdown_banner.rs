@@ -1,10 +1,10 @@
 //! The words of a slowed GPU's banner (D-146, D-147): what holds it back,
 //! in plain words, the clock it runs at, whether that is expected and what
-//! the owner can do, and that `Esc` hides it once it is known.
+//! the owner can do.
 //!
 //! `GPU 0 slowed down: at its power limit of 360 W · clock 2715 MHz (boost
 //! max 3090) · expected under heavy load; raising the power limit (up to
-//! 390 W) lifts it · Esc hides`
+//! 390 W) lifts it`
 
 use dgxtop_core::gpu_state::{ThrottleSeverity, throttle_reasons, throttle_severity};
 use dgxtop_core::view::{Banner, BannerLevel, BannerTopic};
@@ -35,7 +35,6 @@ pub(crate) fn slowdown_banner(label: &str, slowdown: &GpuSlowdown) -> Banner {
         parts.push(format!("clock {now:.0} MHz (boost max {maximum:.0})"));
     }
     parts.extend(advice(slowdown));
-    parts.push("Esc hides".to_owned());
     Banner {
         level,
         text: format!("{label} slowed down: {}", parts.join(" · ")),
@@ -142,7 +141,7 @@ mod tests {
         assert_eq!(
             banner.text,
             "GPU 0 slowed down: at its power limit of 360 W · clock 2715 MHz (boost max 3090) \
-             · expected under heavy load; raising the power limit (up to 390 W) lifts it · Esc hides"
+             · expected under heavy load; raising the power limit (up to 390 W) lifts it"
         );
         assert_eq!(
             banner.topic,
@@ -162,7 +161,7 @@ mod tests {
         assert_eq!(
             banner.text,
             "GPU 0 slowed down: at its voltage limit, the top of its boost \
-             · clock 2715 MHz (boost max 3090) · expected under heavy load · Esc hides"
+             · clock 2715 MHz (boost max 3090) · expected under heavy load"
         );
         assert!(
             slowdown_banner("GPU 0", &slowed(BOARD_LIMIT))
@@ -191,7 +190,7 @@ mod tests {
         };
         assert_eq!(
             slowdown_banner("GPU 0", &bare).text,
-            "GPU 0 slowed down: at its power limit · expected under heavy load · Esc hides"
+            "GPU 0 slowed down: at its power limit · expected under heavy load"
         );
     }
 
@@ -210,7 +209,7 @@ mod tests {
              too hot (88 °C), the hardware's protection lowers the clock; \
              the power brake is on (the system asks it to draw less) \
              · clock 2715 MHz (boost max 3090) · check the fans and airflow \
-             · check the cooling, power supply and power cables · Esc hides"
+             · check the cooling, power supply and power cables"
         );
         assert!(
             slowdown_banner("GPU 1", &slowed(HARDWARE_SLOWDOWN))

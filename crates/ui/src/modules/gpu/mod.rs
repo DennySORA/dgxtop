@@ -336,7 +336,7 @@ fn overview_headline(card: &GpuCard, context: &DisplayContext) -> Line<'static> 
         CellDetail::GLANCE,
         context,
     ));
-    spans.extend(slowdown_spans(&card.throttle_reasons, context));
+    spans.extend(slowdown_spans(card, context));
     spans.push(separator(context));
     spans.push(power_icon(context));
     spans.extend(power_spans(card, context));
@@ -463,7 +463,7 @@ fn card_headline(card: &GpuCard, context: &DisplayContext) -> Line<'static> {
         CellDetail::GLANCE,
         context,
     ));
-    spans.extend(slowdown_spans(&card.throttle_reasons, context));
+    spans.extend(slowdown_spans(card, context));
     spans.push(separator(context));
     spans.extend(power_spans(card, context));
     spans.extend(fan_spans(card, context));

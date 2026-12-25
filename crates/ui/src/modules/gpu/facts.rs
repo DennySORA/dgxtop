@@ -42,16 +42,18 @@ pub(super) fn throttle_text(bits: u64) -> String {
     }
 }
 
+/// The reasons that slow the work on `card` down right now (D-146); 0 when
+/// nothing does, or the GPU reports none.
+fn slowing(card: &GpuCard) -> u64 {
+    let busy = card.utilization.value_f64();
+    exact_count(&card.throttle_reasons).map_or(0, |bits| slowing_reasons(bits, busy))
+}
+
 /// `▼ thermal slowdown`: what holds the GPU below its clocks right now,
 /// bold in the color of the worst reason (D-146), for the lines read at a
-/// glance. Only what slows work down: heat, a hardware signal, a power
-/// cap; idle and set clocks say nothing, nor does a GPU that reports no
-/// reasons.
-pub(super) fn slowdown_spans(reasons: &MetricCell, context: &DisplayContext) -> Vec<Span<'static>> {
-    let Some(bits) = exact_count(reasons) else {
-        return Vec::new();
-    };
-    let slowing = slowing_reasons(bits);
+/// glance.
+pub(super) fn slowdown_spans(card: &GpuCard, context: &DisplayContext) -> Vec<Span<'static>> {
+    let slowing = slowing(card);
     if slowing == 0 {
         return Vec::new();
     }
@@ -64,10 +66,16 @@ pub(super) fn slowdown_spans(reasons: &MetricCell, context: &DisplayContext) -> 
 /// Leads a slowdown on a line read at a glance.
 const SLOWED: &str = "▼";
 
+/// The color of the card's throttle reasons: that of the worst one that
+/// slows work down, else the text's.
+pub(super) fn throttle_color(card: &GpuCard, context: &DisplayContext) -> Style {
+    throttle_style(slowing(card), context)
+}
+
 /// The color of the worst reason set in `bits`: a slowdown from heat or a
-/// hardware signal is critical, a power cap a warning, idle and set clocks
+/// hardware signal is critical, a limit a warning, idle and set clocks
 /// normal.
-pub(super) fn throttle_style(bits: u64, context: &DisplayContext) -> Style {
+fn throttle_style(bits: u64, context: &DisplayContext) -> Style {
     let theme = &context.theme;
     match throttle_severity(bits) {
         Some(ThrottleSeverity::Alert) => Style::new().fg(theme.danger),

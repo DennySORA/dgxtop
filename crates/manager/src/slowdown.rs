@@ -85,14 +85,22 @@ impl GpuSlowdowns {
             if key.metric_id.as_str() != ids::GPU_THROTTLE_REASONS {
                 continue;
             }
+            let gpu = &key.entity_id;
+            let read = |metric: &str, scope: &str| {
+                reading(snapshot, gpu, metric, scope).filter(|value| *value > 0.0)
+            };
+            let busy = reading(
+                snapshot,
+                gpu,
+                ids::GPU_UTILIZATION_COMPUTE,
+                entity::SCOPE_GPU,
+            );
             let slowing = current(entry)
                 .and_then(Scalar::as_u64)
-                .map_or(0, slowing_reasons);
+                .map_or(0, |bits| slowing_reasons(bits, busy));
             if slowing == 0 {
                 continue;
             }
-            let gpu = &key.entity_id;
-            let read = |metric: &str, scope: &str| reading(snapshot, gpu, metric, scope);
             let clock_mhz = read(ids::GPU_CLOCK_SM, entity::SCOPE_GPU)
                 .zip(read(ids::GPU_CLOCK_MAXIMUM, CLOCK_DOMAIN));
             let power_limit_w = read(ids::GPU_POWER_LIMIT, entity::SCOPE_GPU);
@@ -135,7 +143,7 @@ fn current(entry: &SnapshotEntry) -> Option<Scalar> {
         .filter(|_| entry.sample.selection_state.has_value())
 }
 
-/// The current, positive reading of `metric` in `scope` of `gpu`.
+/// The current reading of `metric` in `scope` of `gpu`.
 fn reading(snapshot: &ImmutableSnapshot, gpu: &EntityId, metric: &str, scope: &str) -> Option<f64> {
     snapshot
         .domains
@@ -147,12 +155,14 @@ fn reading(snapshot: &ImmutableSnapshot, gpu: &EntityId, metric: &str, scope: &s
         })
         .and_then(|entry| current(entry))
         .map(Scalar::to_f64_lossy)
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| value.is_finite())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use dgxtop_core::testing::{metric_key, snapshot_entry, snapshot_of};
 
     const GPU: &str = "gpu:GPU-aaaa1111";
@@ -215,6 +225,27 @@ mod tests {
         let mut bare = GpuSlowdowns::default();
         let listed = bare.observe(&snapshot(1, 0x4, None), SECOND);
         assert_eq!((listed[0].reasons, listed[0].clock_mhz), (0x4, None));
+    }
+
+    /// A limit the driver names on a GPU at rest (D-160) lists nothing; once
+    /// the GPU works the same reason counts.
+    #[test]
+    fn a_gpu_at_rest_is_not_listed_for_a_limit() {
+        let at = |revision: u64, busy: f64| {
+            let mut snapshot = snapshot(revision, 0x400, Some(180.0));
+            let utilization = snapshot_entry(
+                &metric_key(GPU, ids::GPU_UTILIZATION_COMPUTE, "gpu"),
+                Some(busy),
+                SECOND,
+            );
+            let domain = snapshot.domains.values_mut().next().unwrap();
+            let samples = &mut Arc::make_mut(domain).samples;
+            samples.insert(utilization.sample.key.clone(), Arc::new(utilization));
+            snapshot
+        };
+        let mut slowdowns = GpuSlowdowns::default();
+        assert_eq!(slowdowns.observe(&at(1, 0.0), SECOND).len(), 0);
+        assert_eq!(slowdowns.observe(&at(2, 96.0), 2 * SECOND).len(), 1);
     }
 
     /// A reason that comes and goes keeps the GPU listed for the hold, with

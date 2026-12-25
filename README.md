@@ -106,9 +106,10 @@ of the whole machine.
   signal, a power cap or the voltage limit, a banner on every view says it in plain words, with
   the clock against the boost maximum, whether it is expected and what to check (`GPU 0 slowed
   down: at its power limit of 360 W · clock 2715 MHz (boost max 3090) · expected under heavy
-  load; raising the power limit (up to 390 W) lifts it · Esc hides`), and the GPU's line shows
-  `▼` with the reason beside its temperature. The banner stays ten seconds past the last such
-  reading, so it does not flicker; `Esc` hides it once known, until a new reason appears.
+  load; raising the power limit (up to 390 W) lifts it`), and the GPU's line shows `▼` with the
+  reason beside its temperature. The banner stays ten seconds past the last such reading, so it
+  does not flicker; `Esc` hides it once known, until a new reason appears. A GPU at rest is never
+  called slowed down for a limit its driver names all day.
 - **Made for DGX Spark.** On the GB10's unified memory, the RAM bar splits into the system's share
   and each GPU job's share, and the GPU view shows what is still available and the memory
   pressure where other tools print a VRAM size the GPU does not have. dgxtop also reads the
