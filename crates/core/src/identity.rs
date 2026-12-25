@@ -16,6 +16,8 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+use crate::shared_text::SharedText;
+
 /// Validation failures for identity values.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum IdentityError {
@@ -51,11 +53,11 @@ pub(crate) fn intern<E>(
     cache: &'static LocalKey<InternCache>,
     value: &str,
     validate: impl FnOnce(&str) -> Result<(), E>,
-) -> Result<Arc<str>, E> {
+) -> Result<SharedText, E> {
     cache.with(|seen| {
         let mut seen = seen.borrow_mut();
         if let Some(shared) = seen.get(value) {
-            return Ok(Arc::clone(shared));
+            return Ok(SharedText::of(Arc::clone(shared)));
         }
         validate(value)?;
         if seen.len() >= INTERNED_PER_TYPE {
@@ -63,7 +65,7 @@ pub(crate) fn intern<E>(
         }
         let shared: Arc<str> = Arc::from(value);
         seen.insert(Arc::clone(&shared));
-        Ok(shared)
+        Ok(SharedText::of(shared))
     })
 }
 
@@ -90,7 +92,7 @@ macro_rules! bounded_identity {
     ($(#[$meta:meta])* $name:ident, $field:literal, $min:expr, $max:expr) => {
         $(#[$meta])*
         #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $name(Arc<str>);
+        pub struct $name(SharedText);
 
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -114,7 +116,7 @@ macro_rules! bounded_identity {
             pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
                 let value = value.into();
                 validate_bounded($field, &value, $min, $max)?;
-                Ok(Self(Arc::from(value)))
+                Ok(Self(value.into()))
             }
 
             pub fn as_str(&self) -> &str {
@@ -147,13 +149,13 @@ macro_rules! bounded_identity {
 
         impl From<$name> for String {
             fn from(value: $name) -> Self {
-                value.0.to_string()
+                value.0.into()
             }
         }
 
         impl fmt::Debug for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Debug::fmt(&*self.0, formatter)
+                fmt::Debug::fmt(&self.0, formatter)
             }
         }
 
@@ -286,7 +288,7 @@ bounded_identity!(
 
 /// Metric identity, e.g. `cpu.temperature.package`.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct MetricId(Arc<str>);
+pub struct MetricId(SharedText);
 
 impl Serialize for MetricId {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -325,7 +327,7 @@ impl MetricId {
     pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
         validate_metric_id(&value)?;
-        Ok(Self(Arc::from(value)))
+        Ok(Self(value.into()))
     }
 
     #[must_use]
@@ -358,13 +360,13 @@ impl TryFrom<&str> for MetricId {
 
 impl From<MetricId> for String {
     fn from(value: MetricId) -> Self {
-        value.0.to_string()
+        value.0.into()
     }
 }
 
 impl fmt::Debug for MetricId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.0, formatter)
+        fmt::Debug::fmt(&self.0, formatter)
     }
 }
 

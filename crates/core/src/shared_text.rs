@@ -8,8 +8,10 @@
 
 use std::borrow::Borrow;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -19,12 +21,51 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::identity::{IdentityVisitor, InternCache, intern};
 
 /// Shared immutable text; see the module documentation.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// Comparing looks at the allocation first: a value and its clones, and
+/// everything one thread decoded, are the same without reading a byte. The
+/// maps of the live state compare their keys thousands of times a second.
+#[derive(Clone)]
 pub struct SharedText(Arc<str>);
+
+impl PartialEq for SharedText {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Eq for SharedText {}
+
+impl Ord for SharedText {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            Ordering::Equal
+        } else {
+            self.0.cmp(&other.0)
+        }
+    }
+}
+
+impl PartialOrd for SharedText {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for SharedText {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl SharedText {
     pub fn new(value: impl AsRef<str>) -> Self {
         Self(Arc::from(value.as_ref()))
+    }
+
+    /// An already shared string, without a copy.
+    pub(crate) const fn of(value: Arc<str>) -> Self {
+        Self(value)
     }
 
     #[must_use]
@@ -37,7 +78,7 @@ impl SharedText {
         thread_local! {
             static CACHE: InternCache = RefCell::new(HashSet::new());
         }
-        intern(&CACHE, value, |_| Ok(())).map(Self)
+        intern(&CACHE, value, |_| Ok(()))
     }
 }
 

@@ -6,13 +6,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::num::ToF64Lossy;
 use crate::quality::RawKind;
+use crate::shared_text::SharedText;
 
 /// Errors for scalar construction and unit conversion.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -348,7 +349,7 @@ impl fmt::Display for CanonicalUnit {
 
 /// Source-declared native unit text (1..=32 bytes), e.g. `mdegC`, `uJ`, `KiB`.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NativeUnit(Arc<str>);
+pub struct NativeUnit(SharedText);
 
 impl Serialize for NativeUnit {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -380,7 +381,7 @@ impl NativeUnit {
     pub fn new(value: impl Into<String>) -> Result<Self, ValueError> {
         let value = value.into();
         validate_native_unit(&value)?;
-        Ok(Self(Arc::from(value)))
+        Ok(Self(value.into()))
     }
 
     #[must_use]
@@ -407,7 +408,7 @@ impl TryFrom<String> for NativeUnit {
 
 impl From<NativeUnit> for String {
     fn from(value: NativeUnit) -> Self {
-        value.0.to_string()
+        value.0.into()
     }
 }
 
