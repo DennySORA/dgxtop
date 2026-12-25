@@ -19,9 +19,11 @@ pub(super) fn draw_waiting(canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePal
     draw_brand(canvas, area, theme.muted_style(), theme);
     canvas.sky(Sky {
         area: Rect::new(area.x, area.y + 1, area.width, area.height - 1),
+        reach: area.height / 2,
         load: 0.35,
         ground: theme.ground,
         hues: theme.brand,
+        meteors: false,
     });
     let text = "reading the sensors…";
     canvas.buffer_mut().set_stringn(

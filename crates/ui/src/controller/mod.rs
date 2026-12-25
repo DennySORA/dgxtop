@@ -141,6 +141,9 @@ pub struct Controller {
     quit: bool,
     version: u64,
     busy_notified: bool,
+    /// The tab the live view was opened from, while it covers the screen
+    /// (D-161).
+    live: Option<views::Tab>,
     /// Collapsible modules the user expanded (presentation only).
     expanded: BTreeSet<ModuleId>,
     /// How far the user scrolled each module's scrollable part (D-70).
@@ -209,6 +212,7 @@ impl Controller {
             quit: false,
             version: 0,
             busy_notified: false,
+            live: None,
             expanded: BTreeSet::new(),
             scroll: BTreeMap::new(),
             clipboard: None,
@@ -292,6 +296,7 @@ impl Controller {
             notices: self.notices.visible(),
             awaiting_confirmation: self.confirmation.is_awaiting(),
             early_answer: self.confirmation.early_answer(),
+            live: self.live.is_some(),
             expanded: self.expanded.clone(),
             scroll: self.scroll.clone(),
             tabs: self.tabs.clone(),
@@ -379,6 +384,9 @@ impl Controller {
         sink: &S,
     ) {
         let view = current_view(context);
+        if self.live.is_some() && !works_on_the_live_view(action) {
+            return;
+        }
         self.show_panels_for(action, view);
         match action {
             KeyAction::Quit => {
@@ -386,6 +394,7 @@ impl Controller {
                 self.bump();
             }
             KeyAction::DismissNotices => self.dismiss(context),
+            KeyAction::ToggleLive => self.toggle_live(view, context),
             KeyAction::ZoomProcesses => self.toggle_expanded_named(PROCESSES_MODULE_ID),
             KeyAction::MoveDown
             | KeyAction::MoveUp
@@ -488,6 +497,15 @@ impl Controller {
     /// to dismiss, the Overview's panels come back (D-121).
     fn dismiss(&mut self, context: &ControllerContext<'_>) {
         let dismissed = self.notices.clear();
+        if let Some(tab) = self.live {
+            // The banners and marks of the views under it stay.
+            if dismissed {
+                self.bump();
+            } else {
+                self.show_tab(tab, context);
+            }
+            return;
+        }
         let hidden = context
             .model
             .is_some_and(|model| self.hidden_banners.hide_all(&model.banners));
@@ -497,14 +515,33 @@ impl Controller {
         }
     }
 
-    /// The next or the previous tab, from the view already requested so
-    /// Tab bursts advance.
-    fn cycle_tab(&mut self, forward: bool, view: ViewKind, context: &ControllerContext<'_>) {
+    /// Covers the screen with the live view, which stands on the
+    /// Overview's readings, or shows the tab it was opened from again.
+    fn toggle_live(&mut self, view: ViewKind, context: &ControllerContext<'_>) {
+        if let Some(tab) = self.live {
+            self.show_tab(tab, context);
+        } else {
+            let from = self.requested_tab(view, context);
+            self.show_tab(views::Tab::Overview, context);
+            self.live = Some(from.unwrap_or(views::Tab::Overview));
+        }
+    }
+
+    /// The tab of the view already requested, so bursts of keys advance.
+    fn requested_tab(
+        &mut self,
+        view: ViewKind,
+        context: &ControllerContext<'_>,
+    ) -> Option<views::Tab> {
         let base = self
             .drafts
             .current(context.model, context.now)
             .map_or(view, |fields| fields.view);
-        let current = views::Tab::of(base, self.history_page());
+        views::Tab::of(base, self.history_page())
+    }
+
+    fn cycle_tab(&mut self, forward: bool, view: ViewKind, context: &ControllerContext<'_>) {
+        let current = self.requested_tab(view, context);
         let target = if forward {
             views::next_tab(current)
         } else {
@@ -559,6 +596,7 @@ impl Controller {
     /// Shows `tab`: its view and, for a history tab, its page (D-75); the
     /// process history keeps an open process open.
     fn show_tab(&mut self, tab: views::Tab, context: &ControllerContext<'_>) {
+        self.live = None;
         // The processes shown alone are for a moment on the Overview (D-121).
         if tab.view() != ViewKind::Overview {
             self.unzoom_processes();
@@ -1546,6 +1584,22 @@ impl Controller {
             started_at: context.now,
         });
     }
+}
+
+/// Whether a key does something while the live view covers the panels it
+/// would act on.
+const fn works_on_the_live_view(action: KeyAction) -> bool {
+    matches!(
+        action,
+        KeyAction::Quit
+            | KeyAction::DismissNotices
+            | KeyAction::ToggleLive
+            | KeyAction::ShowTab(_)
+            | KeyAction::NextView
+            | KeyAction::PreviousView
+            | KeyAction::FasterInterval
+            | KeyAction::SlowerInterval
+    )
 }
 
 /// Where a movement key goes in the process list: a page is the rows in

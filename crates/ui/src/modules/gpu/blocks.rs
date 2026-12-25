@@ -258,7 +258,7 @@ impl CardInfo<'_> {
             "throttle",
             vec![Span::styled(
                 throttle_text(bits),
-                throttle_color(self.card, self.context),
+                throttle_color(self.card, self.context.theme),
             )],
         ))
     }

@@ -31,7 +31,8 @@ use crate::registry::{
     controls,
 };
 use crate::scene::Canvas;
-use crate::widgets::draw_divider;
+use crate::theme::ThemePalette;
+use crate::widgets::{Gauge, draw_divider};
 
 const MAX_CARD_ROWS: u16 = 3;
 
@@ -47,6 +48,66 @@ pub(crate) fn busiest_gpu(model: &ViewModel) -> f64 {
         .filter_map(|card| card.utilization.value_f64())
         .fold(0.0, f64::max)
         / 100.0
+}
+
+/// The card's memory as one bar with its value: the framebuffer in use, or
+/// what a unified-memory GPU holds of the RAM.
+pub(crate) fn memory_gauge(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    card: &GpuCard,
+    theme: &ThemePalette,
+) {
+    let [_, memory] = overview_readings(card);
+    let label = saturate_u16(memory.label.len()) + 1;
+    canvas
+        .buffer_mut()
+        .set_string(area.x, area.y, memory.label, theme.label_style());
+    let bar = Rect {
+        x: area.x + label,
+        width: area.width.saturating_sub(label),
+        ..area
+    };
+    Gauge::new(memory.ratio(), &memory.value, theme)
+        .level(memory.level())
+        .draw(canvas, bar);
+}
+
+/// `62°C   312 W   2715 MHz   fan 62%`: what the card reports of itself
+/// now, and what slows it down, as far as it fits in `room` columns.
+pub(crate) fn live_facts(card: &GpuCard, theme: &ThemePalette, room: usize) -> Line<'static> {
+    let mut facts: Vec<Vec<Span<'static>>> = Vec::new();
+    if reported(&card.temperature) {
+        let mut temperature = vec![Span::styled(
+            value_text(&card.temperature),
+            theme.temperature_style(&card.temperature),
+        )];
+        temperature.extend(slowdown_spans(card, theme));
+        facts.push(temperature);
+    }
+    let clock = card.clocks.first().map(|clock| &clock.cell);
+    for cell in std::iter::once(&card.power_draw).chain(clock) {
+        if reported(cell) {
+            facts.push(vec![Span::styled(value_text(cell), theme.text_style())]);
+        }
+    }
+    if reported(&card.fan) {
+        facts.push(vec![
+            Span::styled("fan ", theme.label_style()),
+            Span::styled(value_text(&card.fan), theme.fan_style(&card.fan)),
+        ]);
+    }
+    let mut line = Line::default();
+    for fact in facts {
+        let gap = if line.spans.is_empty() { "" } else { "   " };
+        let fact = std::iter::once(Span::raw(gap)).chain(fact);
+        let longer = Line::from_iter(line.spans.iter().cloned().chain(fact));
+        if longer.width() > room {
+            break;
+        }
+        line = longer;
+    }
+    line
 }
 
 #[derive(Debug)]
@@ -336,7 +397,7 @@ fn overview_headline(card: &GpuCard, context: &DisplayContext) -> Line<'static> 
         CellDetail::GLANCE,
         context,
     ));
-    spans.extend(slowdown_spans(card, context));
+    spans.extend(slowdown_spans(card, context.theme));
     spans.push(separator(context));
     spans.push(power_icon(context));
     spans.extend(power_spans(card, context));
@@ -463,7 +524,7 @@ fn card_headline(card: &GpuCard, context: &DisplayContext) -> Line<'static> {
         CellDetail::GLANCE,
         context,
     ));
-    spans.extend(slowdown_spans(card, context));
+    spans.extend(slowdown_spans(card, context.theme));
     spans.push(separator(context));
     spans.extend(power_spans(card, context));
     spans.extend(fan_spans(card, context));

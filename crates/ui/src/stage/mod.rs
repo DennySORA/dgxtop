@@ -7,6 +7,7 @@
 //! uncovers a new view, and the messages above it. It says how soon the next
 //! frame is wanted; nothing moving means none.
 
+mod figures;
 mod frame;
 mod glide;
 mod layers;
@@ -22,6 +23,8 @@ use ratatui::layout::Rect;
 use crate::color::Rgb;
 use crate::motion::{ease_out, progress};
 use crate::scene::{Canvas, Mark, Scene, paint_part};
+use figures::Figures;
+pub(crate) use figures::rows_for_percent;
 pub(crate) use frame::Frame;
 use glide::Glides;
 use layers::Layers;
@@ -70,6 +73,7 @@ pub(crate) struct Stage {
     /// still cells.
     began: Vec<Option<Duration>>,
     glides: Glides,
+    figures: Figures,
     layers: Layers,
     touches: Touches,
     drift: Drift,
@@ -96,6 +100,7 @@ impl Stage {
             from: Vec::new(),
             began: Vec::new(),
             glides: Glides::default(),
+            figures: Figures::default(),
             layers: Layers::default(),
             touches: Touches::default(),
             drift: Drift::default(),
@@ -156,6 +161,7 @@ impl Stage {
         }
         self.set_out(&before, &shown, entered, now);
         self.glides.aim(&self.scene.lights, now, self.moves);
+        self.figures.aim(&self.scene.figures, now, self.moves);
         self.layers.aim(&mut self.scene.layers, now, self.moves);
         self.place = place;
         self.redrawn = true;
@@ -254,6 +260,9 @@ impl Stage {
         if self.glides.paint(&mut self.frame, now) {
             need = Need::Answer;
         }
+        if self.figures.paint(&mut self.frame, now) {
+            need = need.max(Need::Glide);
+        }
         let keys = &self.scene.keys;
         if self.touches.paint_keys(&mut self.frame, keys, now) {
             need = Need::Answer;
@@ -275,14 +284,17 @@ impl Stage {
     fn paint_light(&mut self, now: Duration) -> Need {
         let mut need = Need::Rest;
         self.drift.advance(now, self.watched);
-        if let Some(sky) = &self.scene.sky {
-            self.drift.paint_sky(&mut self.frame, sky, now);
+        if let Some(sky) = &self.scene.sky
+            && self.drift.paint_sky(&mut self.frame, sky, now)
+            && self.watched
+        {
+            need = Need::Glide;
         }
         if let Some(brand) = &self.scene.brand {
             self.drift.paint_brand(&mut self.frame, brand);
         }
         if self.watched && (self.scene.sky.is_some() || self.scene.brand.is_some()) {
-            need = Need::Drift;
+            need = need.max(Need::Drift);
         }
         if let Some(area) = self.scene.pulse
             && self.touches.paint_pulse(&mut self.frame, area, now)

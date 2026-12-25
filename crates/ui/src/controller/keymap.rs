@@ -12,6 +12,8 @@ use crate::views::Tab;
 pub enum KeyAction {
     Quit,
     ShowTab(Tab),
+    /// Covers the screen with the live view, or uncovers it (D-161).
+    ToggleLive,
     NextView,
     PreviousView,
     MoveDown,
@@ -218,6 +220,7 @@ pub static KEYMAP: &[KeyBinding] = &[
     binding("Esc", "dismiss notices, hide the banners that may be hidden (a slowed GPU) and the Process History's marks; with none, the Overview's other panels again after z", None, ModeSet::NORMAL, ViewScope::All, &[KeyPattern::key(KeyCode::Esc)], KeyAction::DismissNotices),
     binding("+/-", "faster / slower sampling (SetSamplingInterval with the settings revision)", Some("interval"), ModeSet::NORMAL, ViewScope::All, &[KeyPattern::char('+'), KeyPattern::char('=')], KeyAction::FasterInterval),
     binding("-", "slower sampling", None, ModeSet::NORMAL, ViewScope::All, &[KeyPattern::char('-')], KeyAction::SlowerInterval),
+    binding("0", "the live view: every GPU in large digits / back (Esc or another view too)", Some("live"), ModeSet::NORMAL, ViewScope::All, &[KeyPattern::char('0')], KeyAction::ToggleLive),
     binding("Tab", "next view", Some("view"), ModeSet::NORMAL, ViewScope::All, &[KeyPattern::key(KeyCode::Tab)], KeyAction::NextView),
     binding("Shift-Tab", "previous view", None, ModeSet::NORMAL, ViewScope::All, &[KeyPattern::key(KeyCode::BackTab)], KeyAction::PreviousView),
     binding("1", "Overview (GPUs, system, GPU processes)", None, ModeSet::NORMAL, ViewScope::All, &[KeyPattern::char('1')], KeyAction::ShowTab(Tab::Overview)),

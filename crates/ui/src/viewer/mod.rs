@@ -11,6 +11,7 @@ mod hidden_banners;
 mod hitmap;
 mod isolation;
 pub mod layout;
+mod live;
 mod messages;
 mod notes;
 mod summary;
@@ -153,6 +154,11 @@ impl Viewer {
     ) {
         let area = canvas.area();
         let view = model.session.view;
+        if input.ui.live && view == ViewKind::Overview {
+            report.place = Some(live::draw(canvas, model, theme));
+            messages::draw_notices(canvas, area, &input.ui.notices, theme);
+            return;
+        }
         let warnings =
             messages::warnings(model, &input.ui.hidden_banners, self.registry.warnings());
         let heights: Vec<u16> = warnings

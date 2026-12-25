@@ -12,7 +12,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
 use crate::format::clean;
-use crate::registry::DisplayContext;
+use crate::theme::ThemePalette;
 
 /// Whether the GPU view lists `cell`: not when the device does not support
 /// it or reports nothing for it, which the card's notes explain.
@@ -52,14 +52,14 @@ fn slowing(card: &GpuCard) -> u64 {
 /// `▼ thermal slowdown`: what holds the GPU below its clocks right now,
 /// bold in the color of the worst reason (D-146), for the lines read at a
 /// glance.
-pub(super) fn slowdown_spans(card: &GpuCard, context: &DisplayContext) -> Vec<Span<'static>> {
+pub(super) fn slowdown_spans(card: &GpuCard, theme: &ThemePalette) -> Vec<Span<'static>> {
     let slowing = slowing(card);
     if slowing == 0 {
         return Vec::new();
     }
     vec![Span::styled(
         format!(" {SLOWED} {}", throttle_text(slowing)),
-        throttle_style(slowing, context).add_modifier(Modifier::BOLD),
+        throttle_style(slowing, theme).add_modifier(Modifier::BOLD),
     )]
 }
 
@@ -68,15 +68,14 @@ const SLOWED: &str = "▼";
 
 /// The color of the card's throttle reasons: that of the worst one that
 /// slows work down, else the text's.
-pub(super) fn throttle_color(card: &GpuCard, context: &DisplayContext) -> Style {
-    throttle_style(slowing(card), context)
+pub(super) fn throttle_color(card: &GpuCard, theme: &ThemePalette) -> Style {
+    throttle_style(slowing(card), theme)
 }
 
 /// The color of the worst reason set in `bits`: a slowdown from heat or a
 /// hardware signal is critical, a limit a warning, idle and set clocks
 /// normal.
-fn throttle_style(bits: u64, context: &DisplayContext) -> Style {
-    let theme = &context.theme;
+fn throttle_style(bits: u64, theme: &ThemePalette) -> Style {
     match throttle_severity(bits) {
         Some(ThrottleSeverity::Alert) => Style::new().fg(theme.danger),
         Some(ThrottleSeverity::Notice) => Style::new().fg(theme.warning),

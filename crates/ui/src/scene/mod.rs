@@ -123,11 +123,15 @@ pub(crate) struct Layer {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Sky {
     pub area: Rect,
+    /// The most rows the lights rise over.
+    pub reach: u16,
     /// How hard the GPUs work, 0 to 1: the lights brighten and quicken.
     pub load: f32,
     pub ground: Rgb,
     /// Their colors, from calm to busy.
     pub hues: [Rgb; 3],
+    /// Whether a meteor falls now and then.
+    pub meteors: bool,
 }
 
 /// The brand's letters, which the light drifts across.
@@ -137,12 +141,30 @@ pub(crate) struct Brand {
     pub hues: [Rgb; 3],
 }
 
+/// A percentage in large digits, which turn into the next ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Figure {
+    /// What it counts; the same figure keeps turning.
+    pub of: String,
+    /// It stands in the middle of this area, as high as the area.
+    pub area: Rect,
+    /// The digits; none for a value that is not read.
+    pub digits: String,
+    pub color: Rgb,
+}
+
+/// The upper half of a cell; the lower half is its background.
+pub(crate) const HALF: &str = "▀";
+/// A star of the sky.
+pub(crate) const STAR: &str = "·";
+
 /// Everything on a screen that is not plain cells.
 #[derive(Debug, Default)]
 pub(crate) struct Scene {
     pub parts: Vec<Part>,
     pub marks: Vec<Mark>,
     pub lights: Vec<Light>,
+    pub figures: Vec<Figure>,
     pub keys: Vec<KeyCap>,
     pub layers: Vec<Layer>,
     pub sky: Option<Sky>,
@@ -157,6 +179,7 @@ impl Scene {
         self.parts.clear();
         self.marks.clear();
         self.lights.clear();
+        self.figures.clear();
         self.keys.clear();
         self.layers.clear();
         self.sky = None;
@@ -210,6 +233,13 @@ impl<'a> Canvas<'a> {
         let area = self.on_screen(light.area);
         if !area.is_empty() {
             self.scene.lights.push(Light { area, ..light });
+        }
+    }
+
+    /// Adds a number in large digits.
+    pub(crate) fn figure(&mut self, figure: Figure) {
+        if !figure.area.is_empty() && figure.area == self.on_screen(figure.area) {
+            self.scene.figures.push(figure);
         }
     }
 

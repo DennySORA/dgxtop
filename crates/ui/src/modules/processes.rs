@@ -38,6 +38,9 @@ use std::fmt::Write as _;
 /// Its id; expanded, it takes the whole Overview (`z`, D-121).
 pub const PROCESSES_MODULE_ID: &str = "processes";
 
+/// The most rows the northern lights rise over under the table.
+const SKY_ROWS: u16 = 18;
+
 const SELECTION_MARKER: &str = "▶";
 /// The keys acting on this table, at the right of its title (D-70), the
 /// fullest that fits first; then `z`, which shows it alone on the Overview
@@ -172,9 +175,11 @@ impl DisplayModule for ProcessesModule {
         if let Some(blank) = rows.rest() {
             canvas.sky(Sky {
                 area: blank,
+                reach: SKY_ROWS,
                 load: mark(busiest_gpu(model)),
                 ground: context.theme.surface,
                 hues: context.theme.brand,
+                meteors: false,
             });
         }
         output.finish()

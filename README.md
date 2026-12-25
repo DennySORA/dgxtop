@@ -133,6 +133,13 @@ moment, to look through them and act on them; `z` again, `Esc` or another view b
 
 <img src="docs/images/screenshots/workstation-overview.png" alt="dgxtop Overview on a workstation with an RTX 5080 at 97 % and an RTX 3060, the disk and network tables, and four GPU processes, each with its color" width="100%">
 
+### Live view
+
+`0` covers the screen with the live view, made to be read from across the room: each GPU's
+utilization in digits up to 15 rows high, its memory, temperature, power and clock, the process
+holding most of its memory, and its last minutes as a skyline. A digit turns into the next one, and
+the northern lights behind them brighten with the load. `0`, `Esc` or a view's key leads back.
+
 ### GPU
 
 One GPU at a time: four live bars that stay put, then everything the driver reports. A GPU that
@@ -338,6 +345,7 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | Key | Action |
 |---|---|
 | `1`–`6`, `Tab`, `Shift-Tab` | Overview, GPU, Overview History, GPU History, Process History, Settings (`F2` too) |
+| `0` | The live view: every GPU in large digits, to be read from across the room (`0`, `Esc` or a view's key leads back) |
 | `q`, `Ctrl-C` | Quit (`q` is text while typing a filter; `Ctrl-C` always quits) |
 | `+` / `-` | Faster / slower sampling |
 | `j`/`k`, arrows, `PgUp`/`PgDn` (`Ctrl-U`/`Ctrl-D`), `Home`/`End` (`<`/`>`) | Move the selection in the Overview and Settings |

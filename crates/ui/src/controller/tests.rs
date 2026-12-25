@@ -606,6 +606,44 @@ fn z_shows_the_processes_alone_until_z_esc_or_another_view() {
     assert!(!zoomed(&harness), "the GPU view has no z");
 }
 
+/// `0` covers the screen with the live view from every view; `0`, `Esc` or
+/// a tab leads back, and keys of the panels under it do nothing (D-161).
+#[test]
+fn the_live_view_comes_and_goes_and_shields_the_panels() {
+    let mut harness = Harness::new(ViewKind::Overview);
+    let live = |harness: &Harness| harness.controller.ui_state(harness.now).live;
+    harness.keys(&[key('0')]);
+    assert!(live(&harness));
+    harness.keys(&[key('K'), key('z'), key('i')]);
+    let state = harness.controller.ui_state(harness.now);
+    assert!(state.expanded.is_empty() && state.folded.is_empty());
+    assert!(harness.submitted().is_empty(), "{:?}", harness.submitted());
+    harness.keys(&[key('0')]);
+    assert!(!live(&harness), "0 again");
+    harness.keys(&[key('0'), code(KeyCode::Esc)]);
+    assert!(!live(&harness), "Esc");
+    harness.keys(&[key('0')]);
+    harness
+        .controller
+        .notify(BannerLevel::Info, "SIGTERM sent", harness.now);
+    harness.keys(&[code(KeyCode::Esc)]);
+    assert!(live(&harness), "the notice went first");
+    harness.keys(&[key('1')]);
+    assert!(!live(&harness), "a tab");
+
+    harness.keys(&[key('4'), key('0')]);
+    assert_eq!(harness.last_session().0, ViewKind::Overview);
+    harness.keys(&[key('0')]);
+    assert_eq!(harness.last_session().0, ViewKind::History, "where it was");
+    let state = harness.controller.ui_state(harness.now);
+    assert!(
+        state
+            .tabs
+            .values()
+            .any(|page| *page == views::GPU_HISTORY_PAGE)
+    );
+}
+
 /// In an opened run `e` shows the whole command line and `y` queues it for
 /// the clipboard once; on the list neither does anything (D-76).
 #[test]

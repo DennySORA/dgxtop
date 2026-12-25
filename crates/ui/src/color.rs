@@ -27,6 +27,15 @@ impl Rgb {
         )
     }
 
+    /// The nearest color whose channels are whole `steps`.
+    pub(crate) fn stepped(self, steps: u8) -> Self {
+        let channel = |value: u8| {
+            let half = steps / 2;
+            (value.saturating_add(half) / steps).saturating_mul(steps)
+        };
+        Self(channel(self.0), channel(self.1), channel(self.2))
+    }
+
     /// The color `color` stands for; `plain` for one that names none.
     pub(crate) const fn of(color: Color, plain: Self) -> Self {
         match color {
