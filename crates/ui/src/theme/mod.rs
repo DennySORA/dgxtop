@@ -118,7 +118,7 @@ impl ThemePalette {
     /// it is not read as it should be or the CPUs are not counted.
     pub(crate) fn load_style(&self, cell: &MetricCell, cpus: usize) -> Style {
         if cpus == 0 {
-            return self.tone_style(cell_tone(cell));
+            return self.cell_style(cell);
         }
         let scale = LevelScale::share_of(cpus.to_f64_lossy());
         self.level_style(cell, scale)
@@ -139,10 +139,15 @@ impl ThemePalette {
         self.level_style(cell, LevelScale::PRESSURE)
     }
 
+    /// The style a reading is written in where no level color tells more:
+    /// the tone that says whether it was read as it should be.
+    pub(crate) const fn cell_style(&self, cell: &MetricCell) -> Style {
+        self.tone_style(cell_tone(cell))
+    }
+
     fn level_style(&self, cell: &MetricCell, scale: LevelScale) -> Style {
-        let tone = cell_tone(cell);
-        let style = self.tone_style(tone);
-        match (tone, cell.value_f64()) {
+        let style = self.cell_style(cell);
+        match (cell_tone(cell), cell.value_f64()) {
             (CellTone::Normal, Some(value)) => style.fg(self.level_color(scale.level(value))),
             _ => style,
         }

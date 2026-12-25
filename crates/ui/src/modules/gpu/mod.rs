@@ -15,18 +15,17 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use self::facts::{reported, slowdown_spans};
-use self::readings::{OVERVIEW_READINGS, overview_readings, render_bar};
+use self::facts::slowdown_spans;
+use self::readings::{OVERVIEW_READINGS, overview_readings};
 use super::Show;
-use super::common::{
-    NO_DATA_ROWS, RowCursor, cell_spans, draw_line, fan_speed_spans, message, no_data, panel,
-    power_icon, separator, split_columns, temperature_spans,
-};
-use crate::format::{CellDetail, clean, display_width, value_text};
+use super::figures::{NOT_READ, glance, named, power_icon, separator};
+use crate::format::{clean, display_width, value_text};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
-use crate::widgets::{Gauge, draw_divider};
+use crate::widgets::{
+    EMPTY_PANEL_ROWS, RowCursor, draw_divider, draw_empty_panel, draw_panel, split_columns,
+};
 
 /// The most rows a GPU takes on the Overview: its headline, its two bars and
 /// the chart under the first.
@@ -45,50 +44,35 @@ pub(crate) fn busiest_gpu(model: &ViewModel) -> f64 {
 
 /// The card's memory as one bar with its value: the framebuffer in use, or
 /// what a unified-memory GPU holds of the RAM.
-pub(crate) fn memory_gauge(
+pub(crate) fn draw_memory(
     canvas: &mut Canvas<'_>,
     area: Rect,
     card: &GpuCard,
     theme: &ThemePalette,
 ) {
     let [_, memory] = overview_readings(card);
-    let label = saturate_u16(memory.label.len()) + 1;
-    canvas
-        .buffer_mut()
-        .set_string(area.x, area.y, memory.label, theme.label_style());
-    let bar = Rect {
-        x: area.x + label,
-        width: area.width.saturating_sub(label),
-        ..area
-    };
-    Gauge::new(memory.ratio(), &memory.value, theme)
-        .level(memory.level())
-        .draw(canvas, bar);
+    memory.draw(canvas, area, (0, 0), theme);
 }
 
 /// `62°C   312 W   2715 MHz   fan 62%`: what the card reports of itself
 /// now, and what slows it down, as far as it fits in `room` columns.
 pub(crate) fn live_facts(card: &GpuCard, theme: &ThemePalette, room: usize) -> Line<'static> {
     let mut facts: Vec<Vec<Span<'static>>> = Vec::new();
-    if reported(&card.temperature) {
-        let mut temperature = vec![Span::styled(
-            value_text(&card.temperature),
-            theme.temperature_style(&card.temperature),
-        )];
+    if card.temperature.is_reported() {
+        let style = theme.temperature_style(&card.temperature);
+        let mut temperature = vec![Span::styled(value_text(&card.temperature), style)];
         temperature.extend(slowdown_spans(card, theme));
         facts.push(temperature);
     }
     let clock = card.clocks.first().map(|clock| &clock.cell);
     for cell in std::iter::once(&card.power_draw).chain(clock) {
-        if reported(cell) {
+        if cell.is_reported() {
             facts.push(vec![Span::styled(value_text(cell), theme.text_style())]);
         }
     }
-    if reported(&card.fan) {
-        facts.push(vec![
-            Span::styled("fan ", theme.label_style()),
-            Span::styled(value_text(&card.fan), theme.fan_style(&card.fan)),
-        ]);
+    if card.fan.is_reported() {
+        let speed = Span::styled(value_text(&card.fan), theme.fan_style(&card.fan));
+        facts.push(vec![named("fan", theme), speed]);
     }
     let mut line = Line::default();
     for fact in facts {
@@ -132,7 +116,7 @@ impl Shares {
 pub(crate) fn rows(show: &Show<'_>, room: u16) -> u16 {
     let gpu = show.model.modules.gpu.as_deref();
     let Some(gpu) = gpu.filter(|gpu| !gpu.cards.is_empty()) else {
-        return NO_DATA_ROWS;
+        return EMPTY_PANEL_ROWS;
     };
     let around = 2 + u16::from(gpu.unavailable_reason.is_some());
     around + Shares::of(gpu, room.saturating_sub(around)).rows()
@@ -146,10 +130,9 @@ fn cards<'a>(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'a>) -> Option<&'a
             || "no GPUs reported".to_owned(),
             |reason| format!("GPU unavailable: {}", clean(reason)),
         ),
-        None => no_data("gpu"),
+        None => NOT_READ.to_owned(),
     };
-    let inner = panel(canvas, area, "GPU", show.theme);
-    message(canvas, inner, &nothing, show.theme.muted_style());
+    draw_empty_panel(canvas, area, "GPU", &nothing, show.theme);
     None
 }
 
@@ -172,15 +155,14 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     };
     let theme = show.theme;
     let count = gpu.cards.len();
-    let inner = panel(canvas, area, &format!("GPUs  {count}x"), theme);
+    let inner = draw_panel(canvas, area, &format!("GPUs  {count}x"), &[], theme);
     let mut rows = RowCursor::new(inner);
     // Some GPUs could not be read.
     if let Some(reason) = gpu.unavailable_reason.as_deref()
         && let Some(row) = rows.next_row()
     {
         let text = format!("partial: {}", clean(reason));
-        let line = Line::from(Span::styled(text, theme.label_style()));
-        draw_line(canvas.buffer_mut(), row, &line);
+        canvas.write(row, &text, theme.label_style());
     }
     let shares = Shares::of(gpu, rows.remaining());
     // More GPUs than rows: the last row counts the ones without.
@@ -207,8 +189,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         && let Some(row) = rows.next_row()
     {
         let text = format!("+{} more GPUs", count - shown);
-        let line = Line::from(Span::styled(text, theme.muted_style()));
-        draw_line(canvas.buffer_mut(), row, &line);
+        canvas.write(row, &text, theme.muted_style());
     }
 }
 
@@ -224,7 +205,7 @@ fn draw_gpu(
 ) {
     let mut rows = RowCursor::new(area);
     if let Some(row) = rows.next_row() {
-        draw_line(canvas.buffer_mut(), row, &headline(card, theme));
+        canvas.line(row, &headline(card, theme));
     }
     let [utilization, memory] = overview_readings(card);
     let [of_utilization, of_memory] = widths.kinds;
@@ -236,17 +217,15 @@ fn draw_gpu(
             (right, memory, of_memory),
         ];
         for (half, reading, width) in beside {
-            render_bar(canvas, half, &reading, (width, width), theme);
+            reading.draw(canvas, half, (width, width), theme);
         }
         return;
     }
-    let bar = rows.take(rows.remaining().saturating_sub(1));
-    if let Some(bar) = bar.filter(|bar| !bar.is_empty()) {
-        let width = (of_utilization, widths.column);
-        render_bar(canvas, bar, &utilization, width, theme);
+    if let Some(bar) = rows.take(rows.remaining().saturating_sub(1)) {
+        utilization.draw(canvas, bar, (of_utilization, widths.column), theme);
     }
     if let Some(bar) = rows.next_row() {
-        render_bar(canvas, bar, &memory, (of_memory, widths.column), theme);
+        memory.draw(canvas, bar, (of_memory, widths.column), theme);
     }
 }
 
@@ -280,9 +259,10 @@ impl ReadingWidths {
 fn headline(card: &GpuCard, theme: &ThemePalette) -> Line<'static> {
     let mut spans = Vec::from(identity_spans(card, theme));
     spans.push(separator(theme));
-    spans.extend(temperature_spans(
-        &card.temperature,
-        CellDetail::Glance,
+    let temperature = &card.temperature;
+    spans.extend(glance(
+        temperature,
+        theme.temperature_style(temperature),
         theme,
     ));
     spans.extend(slowdown_spans(card, theme));
@@ -291,7 +271,7 @@ fn headline(card: &GpuCard, theme: &ThemePalette) -> Line<'static> {
     spans.extend(power_spans(card, theme));
     if let Some(clock) = card.clocks.first() {
         spans.push(separator(theme));
-        spans.extend(cell_spans(&clock.cell, CellDetail::Glance, theme));
+        spans.extend(glance(&clock.cell, theme.cell_style(&clock.cell), theme));
     }
     spans.extend(fan_spans(card, theme));
     Line::from(spans)
@@ -299,21 +279,22 @@ fn headline(card: &GpuCard, theme: &ThemePalette) -> Line<'static> {
 
 /// `120 W / 250 W`; the draw alone when the GPU reports no limit.
 fn power_spans(card: &GpuCard, theme: &ThemePalette) -> Vec<Span<'static>> {
-    let mut spans = cell_spans(&card.power_draw, CellDetail::Glance, theme);
-    if reported(&card.power_limit) {
+    let (draw, limit) = (&card.power_draw, &card.power_limit);
+    let mut spans = glance(draw, theme.cell_style(draw), theme);
+    if limit.is_reported() {
         spans.push(Span::styled(" / ", theme.muted_style()));
-        spans.extend(cell_spans(&card.power_limit, CellDetail::Glance, theme));
+        spans.extend(glance(limit, theme.cell_style(limit), theme));
     }
     spans
 }
 
 /// ` │ fan 45%`; nothing when the GPU reports no fan.
 fn fan_spans(card: &GpuCard, theme: &ThemePalette) -> Vec<Span<'static>> {
-    if !reported(&card.fan) {
+    if !card.fan.is_reported() {
         return Vec::new();
     }
-    let mut spans = vec![separator(theme), Span::styled("fan ", theme.label_style())];
-    spans.extend(fan_speed_spans(&card.fan, CellDetail::Glance, theme));
+    let mut spans = vec![separator(theme), named("fan", theme)];
+    spans.extend(glance(&card.fan, theme.fan_style(&card.fan), theme));
     spans
 }
 

@@ -19,10 +19,9 @@ use ratatui::text::{Line, Span};
 
 use super::panels::{Paint, Strip};
 use crate::format::{NOT_AVAILABLE, fixed, format_energy, format_value, pad_left};
-use crate::modules::common::draw_line;
 use crate::scene::Canvas;
 use crate::theme::{LevelScale, ThemePalette};
-use crate::widgets::Chart;
+use crate::widgets::{Chart, RowCursor};
 use dgxtop_core::num::ToF64Lossy;
 
 /// Marks a column where nothing was recorded.
@@ -66,14 +65,10 @@ pub(super) fn render_strip(
         area.right().saturating_sub(legend_x),
         area.height,
     );
-    for (row, line) in legend_lines(strip, area.height, theme).iter().enumerate() {
-        let y = legend.y + u16::try_from(row).unwrap_or(u16::MAX);
-        if y < legend.bottom() {
-            draw_line(
-                canvas.buffer_mut(),
-                Rect::new(legend.x, y, legend.width, 1),
-                line,
-            );
+    let mut rows = RowCursor::new(legend);
+    for line in legend_lines(strip, area.height, theme) {
+        if let Some(row) = rows.next_row() {
+            canvas.line(row, &line);
         }
     }
 }
@@ -104,16 +99,8 @@ fn render_gutter(
             Span::styled(pad_left(&text, text_width), style),
             Span::styled(tick, theme.border_style()),
         ]);
-        draw_line(
-            canvas.buffer_mut(),
-            Rect::new(
-                area.x,
-                area.y + row,
-                HISTORY_GUTTER_COLUMNS.min(area.width),
-                1,
-            ),
-            &line,
-        );
+        let width = HISTORY_GUTTER_COLUMNS.min(area.width);
+        canvas.line(Rect::new(area.x, area.y + row, width, 1), &line);
     }
 }
 
@@ -165,17 +152,12 @@ fn render_plot(
         .zip(&part_columns)
         .map(|(part, columns)| (columns.as_slice(), theme.process_color(part.slot).into()))
         .collect::<Vec<_>>();
-    let divided = !parts.is_empty();
     let chart = match strip.paint {
         Paint::Levels | Paint::Pressure => Chart::of_levels(&means, own_levels(strip), theme),
         _ => Chart::new(&means, color.into()),
     };
     let chart = chart.max(strip.scale).parts(parts);
-    if divided {
-        chart.draw(canvas, plot);
-    } else {
-        chart.fading(theme.surface).draw(canvas, plot);
-    }
+    chart.fading(theme.surface).draw(canvas, plot);
     let base = plot.bottom() - 1;
     for (column, mean) in means.iter().enumerate() {
         if mean.is_none() {

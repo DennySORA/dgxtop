@@ -16,19 +16,19 @@ use dgxtop_core::view::{ProcessGpuView, ProcessRowView, ProcessesView};
 use ratatui::layout::Rect;
 
 use super::Show;
-use super::common::{
-    ColumnSpec, FittedColumn, RowCursor, TableCell, draw_column_separators, draw_table_header,
-    draw_table_row, fit_separated_columns, fitting_keys, message, no_data, panel, panel_with_keys,
-};
+use super::figures::NOT_READ;
 use super::gpu::busiest_gpu;
 use crate::format::{
-    NOT_AVAILABLE, clean, display_width, format_optional_bytes, format_optional_percent,
+    CellTone, NOT_AVAILABLE, clean, format_optional_bytes, format_optional_percent,
 };
 use crate::num::{mark, saturate_u16};
 use crate::scene::{Canvas, Hit, Sky};
 use crate::state::ProcessList;
 use crate::theme::ThemePalette;
-use crate::widgets::{light_row, note_on_border};
+use crate::widgets::{
+    Column, RowCursor, Table, TableCell, draw_empty_panel, draw_panel, light_row, note_on_border,
+    say,
+};
 use std::fmt::Write as _;
 
 /// The most rows the northern lights rise over under the table.
@@ -51,26 +51,26 @@ const COLOR_SWATCH: &str = "■";
 const COLUMN_COUNT: usize = 13;
 /// `ENC` and `DEC` in [`COLUMNS`]: withdrawn while no listed process
 /// encodes or decodes video (D-139), and shown only in room the other
-/// columns do not want ([`fit_table`]).
+/// columns do not want ([`table_of`]).
 const VIDEO_COLUMNS: [usize; 2] = [7, 8];
 
 /// The GPU first (D-66), then identity, type and CPU use, GPU use, the
 /// memory on the CPU side and the name. Minimum widths fit one GPU's
-/// values; [`fitted_columns`] widens a column to what the rows show.
-const COLUMNS: [ColumnSpec; COLUMN_COUNT] = [
-    ColumnSpec::left("", 1, 255),
-    ColumnSpec::left("GPU", 3, 100).attached(),
-    ColumnSpec::right("PID", 7, 98),
-    ColumnSpec::left("USER", 4, 40),
-    ColumnSpec::left("TYPE", 4, 45),
-    ColumnSpec::right("CPU%", 5, 80),
-    ColumnSpec::right("GPU%", 5, 85),
-    ColumnSpec::right("ENC", 5, 30),
-    ColumnSpec::right("DEC", 5, 30),
-    ColumnSpec::right("GPU MEM", 8, 70),
-    ColumnSpec::right("CPU MEM", 8, 60),
-    ColumnSpec::left("", 1, 97),
-    ColumnSpec::left("NAME", 10, 96).flexible().attached(),
+/// values; [`table_of`] widens a column to what the rows show.
+const COLUMNS: [Column; COLUMN_COUNT] = [
+    Column::left("", 1, 255),
+    Column::left("GPU", 3, 100).attached(),
+    Column::right("PID", 7, 98),
+    Column::left("USER", 4, 40),
+    Column::left("TYPE", 4, 45),
+    Column::right("CPU%", 5, 80),
+    Column::right("GPU%", 5, 85),
+    Column::right("ENC", 5, 30),
+    Column::right("DEC", 5, 30),
+    Column::right("GPU MEM", 8, 70),
+    Column::right("CPU MEM", 8, 60),
+    Column::left("", 1, 97),
+    Column::left("NAME", 10, 96).flexible().attached(),
 ];
 
 /// The rows it takes: enough for every GPU process, so a short list leaves
@@ -85,8 +85,7 @@ pub(crate) fn rows(show: &Show<'_>) -> u16 {
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let theme = show.theme;
     let Some(view) = show.model.modules.processes.as_deref() else {
-        let inner = panel(canvas, area, "Processes", theme);
-        message(canvas, inner, &no_data("processes"), theme.muted_style());
+        draw_empty_panel(canvas, area, "GPU Processes", NOT_READ, theme);
         return;
     };
     let list = &show.ui.processes;
@@ -94,8 +93,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let zoom = if show.ui.zoomed { "z back" } else { "z zoom" };
     let forms = PROCESS_KEY_FORMS.map(|keys| format!("{keys} · {zoom}"));
     let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
-    let keys = fitting_keys(area.width, &title, &forms);
-    let inner = panel_with_keys(canvas, area, &title, keys, theme);
+    let inner = draw_panel(canvas, area, &title, &forms, theme);
     if inner.is_empty() {
         return;
     }
@@ -103,7 +101,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let listed = list.rows(view);
     if listed.is_empty() {
         if let Some(row) = rows.next_row() {
-            message(canvas, row, &empty_text(list), theme.muted_style());
+            say(canvas, row, &empty_text(list), theme);
         }
     } else if let Some(window) = draw_table(canvas, &mut rows, (list, &listed), theme) {
         let text = status_text(view, list, window);
@@ -146,20 +144,17 @@ fn draw_table(
         })
         .collect();
     let video = listed.iter().any(|row| uses_video(list, row));
-    let specs = fitted_columns(drawn.iter().map(|(_, _, cells)| cells), video);
-    let columns = fit_table(&specs, body.width.saturating_sub(1));
-    let cells = canvas.buffer_mut();
-    draw_table_header(cells, header, &specs, &columns, theme.header_style());
-    draw_column_separators(cells, header, &columns, theme.border_style());
+    let cells: Vec<&[TableCell]> = drawn.iter().map(|(_, _, cells)| &cells[..]).collect();
+    let table = table_of(&cells, video, body.width.saturating_sub(1), theme);
+    table.draw_header(canvas, header, &[]);
     if let Some(rule) = rule {
-        draw_header_rule(cells, rule, &columns, theme);
+        table.draw_divider(canvas, rule);
     }
     let mut lines = RowCursor::new(body);
     for (row, selected, cells) in drawn {
         let Some(rect) = lines.next_row() else { break };
         let style = selected.then(|| theme.chosen_style());
-        draw_table_row(canvas.buffer_mut(), rect, &columns, &cells, style);
-        draw_column_separators(canvas.buffer_mut(), rect, &columns, theme.border_style());
+        table.draw_row(canvas, rect, &cells, style);
         if selected {
             light_row(canvas, rect, "process", theme);
         }
@@ -174,30 +169,6 @@ fn uses_video(list: &ProcessList, row: &ProcessRowView) -> bool {
     let busy = |share: Option<f64>| share.is_some_and(|share| share > 0.0);
     list.gpus_of(row)
         .any(|gpu| busy(gpu.encoder_percent) || busy(gpu.decoder_percent))
-}
-
-/// A gray `────┼────` under the header that sets it apart from the rows,
-/// crossing each column separator (D-72).
-fn draw_header_rule(
-    buffer: &mut ratatui::buffer::Buffer,
-    rule: Rect,
-    columns: &[FittedColumn],
-    theme: &ThemePalette,
-) {
-    let style = theme.border_style();
-    buffer.set_stringn(
-        rule.x,
-        rule.y,
-        "─".repeat(usize::from(rule.width)),
-        usize::from(rule.width),
-        style,
-    );
-    for column in columns.iter().filter(|column| column.separated) {
-        let x = rule.x.saturating_add(column.x).saturating_sub(2);
-        if x < rule.right() {
-            buffer.set_stringn(x, rule.y, "┼", 1, style);
-        }
-    }
 }
 
 /// Which rows of the list are drawn.
@@ -273,78 +244,41 @@ fn short_gpu_label(label: &str) -> String {
         .map_or_else(|| label.clone(), str::to_owned)
 }
 
-/// [`COLUMNS`] with each column's preferred width grown to its title and
-/// the widest of its `rows`' cells (a process on several GPUs lists a value
-/// for each), `ENC` and `DEC` withdrawn unless a listed process uses the
-/// `video` engines (D-139).
-fn fitted_columns<'a>(
-    rows: impl Iterator<Item = &'a [TableCell; COLUMN_COUNT]>,
+/// The table of `rows` in `width` columns: each column as wide as its title
+/// and the widest of its cells, a process on several GPUs listing a value
+/// for each. `ENC` and `DEC` show while a listed process uses the `video`
+/// engines, and take only the room no other column wants (D-139): both
+/// whole, every other column as wide as its rows need or as it is without
+/// them, else neither. The table so never loses a column or a character to
+/// them, and a share is never cut into another figure.
+fn table_of<'a>(
+    rows: &[&[TableCell]],
     video: bool,
-) -> [ColumnSpec; COLUMN_COUNT] {
-    let mut specs = COLUMNS;
-    for column in VIDEO_COLUMNS {
-        specs[column].withdrawn = !video;
+    width: u16,
+    theme: &'a ThemePalette,
+) -> Table<'a> {
+    let table = |video: bool| {
+        let columns: [Column; COLUMN_COUNT] = std::array::from_fn(|index| {
+            let resting = VIDEO_COLUMNS.contains(&index) && !video;
+            COLUMNS[index]
+                .widened(index, rows.iter().copied())
+                .withdrawn(resting)
+        });
+        Table::ruled(&columns, width, theme)
+    };
+    let without = table(false);
+    if !video {
+        return without;
     }
-    for cells in rows {
-        for (spec, cell) in specs.iter_mut().zip(cells) {
-            spec.preferred = spec.preferred.max(saturate_u16(display_width(&cell.text)));
-        }
-    }
-    for spec in &mut specs {
-        spec.preferred = spec.preferred.max(saturate_u16(display_width(spec.title)));
-    }
-    specs
-}
-
-/// The columns of `specs` a table `width` wide shows. `ENC` and `DEC` take
-/// only the room no other column wants (D-139): both whole, every other
-/// column as wide as its rows need or as it is without them, else neither.
-/// The table so never loses a column or a character to them, and a share is
-/// never cut into another figure.
-fn fit_table(specs: &[ColumnSpec; COLUMN_COUNT], width: u16) -> Vec<FittedColumn> {
-    let with_video = fit_separated_columns(specs, width);
-    if !shows_video(&with_video) {
-        return with_video;
-    }
-    let mut resting = *specs;
-    for column in VIDEO_COLUMNS {
-        resting[column].withdrawn = true;
-    }
-    let without = fit_separated_columns(&resting, width);
-    if video_columns_are_free(specs, &with_video, &without) {
+    let with_video = table(true);
+    let whole = VIDEO_COLUMNS
+        .iter()
+        .all(|column| with_video.is_whole(*column));
+    if whole && with_video.keeps(&without) {
         with_video
     } else {
         without
     }
-}
-
-/// Whether `columns` holds `ENC` or `DEC`.
-fn shows_video(columns: &[FittedColumn]) -> bool {
-    columns
-        .iter()
-        .any(|column| VIDEO_COLUMNS.contains(&column.spec))
-}
-
-/// Whether the fit `with` the video columns shows both of them whole and
-/// costs the columns of the fit `without` them nothing they need.
-fn video_columns_are_free(
-    specs: &[ColumnSpec; COLUMN_COUNT],
-    with: &[FittedColumn],
-    without: &[FittedColumn],
-) -> bool {
-    let width_of = |spec: usize| {
-        with.iter()
-            .find(|column| column.spec == spec)
-            .map(|column| column.width)
-    };
-    let whole = VIDEO_COLUMNS
-        .iter()
-        .all(|video| width_of(*video).is_some_and(|width| width >= specs[*video].preferred));
-    let free = without.iter().all(|column| {
-        let needed = column.width.min(specs[column.spec].preferred);
-        width_of(column.spec).is_some_and(|width| width >= needed)
-    });
-    whole && free
 }
 
 fn row_cells(
@@ -353,23 +287,22 @@ fn row_cells(
     list: &ProcessList,
     theme: &ThemePalette,
 ) -> [TableCell; COLUMN_COUNT] {
-    let palette = theme;
     let gpus: Vec<&ProcessGpuView> = list.gpus_of(row).collect();
     let marker = if selected { SELECTION_MARKER } else { "" };
-    let missing_style = palette.tone_style(crate::format::CellTone::Missing);
+    let missing = theme.tone_style(CellTone::Missing);
     let numeric = |text: String| {
         let style = if text == NOT_AVAILABLE {
-            missing_style
+            missing
         } else {
-            palette.text_style()
+            theme.text_style()
         };
         TableCell::new(text, style)
     };
     [
-        TableCell::new(marker, palette.title_style()),
+        TableCell::new(marker, theme.title_style()),
         gpu_cell(&gpus, theme),
-        TableCell::new(row.key.pid.to_string(), palette.label_style()),
-        TableCell::new(clean(&row.user), palette.label_style()),
+        TableCell::new(row.key.pid.to_string(), theme.label_style()),
+        TableCell::new(clean(&row.user), theme.label_style()),
         numeric(joined(&gpus, |gpu| usage_code(gpu.usage).to_owned())),
         numeric(format_optional_percent(row.cpu_percent)),
         numeric(joined(&gpus, |gpu| {
@@ -384,23 +317,22 @@ fn row_cells(
         numeric(joined(&gpus, |gpu| format_optional_bytes(gpu.memory_bytes))),
         numeric(format_optional_bytes(row.rss_bytes)),
         swatch_cell(row, theme),
-        TableCell::new(clean(&row.name), palette.text_style()),
+        TableCell::new(clean(&row.name), theme.text_style()),
     ]
 }
 
 /// `0,1`: the number of each GPU the process uses, in the GPU's color
 /// (D-123), the commas in gray, which no GPU's color is near.
 fn gpu_cell(gpus: &[&ProcessGpuView], theme: &ThemePalette) -> TableCell {
-    let palette = theme;
     let parts = gpus.iter().enumerate().flat_map(|(position, gpu)| {
         let separator = (position > 0).then(|| (",".to_owned(), None));
         let number = (
             short_gpu_label(&gpu.gpu_label),
-            palette.gpu_label_color(&gpu.gpu_label),
+            theme.gpu_label_color(&gpu.gpu_label),
         );
         separator.into_iter().chain([number])
     });
-    TableCell::of_parts(parts, palette.label_style())
+    TableCell::of_parts(parts, theme.label_style())
 }
 
 /// `■` in the process's color when it is tracked, kept on the selected
@@ -464,7 +396,6 @@ mod tests {
     use dgxtop_core::identity::ProcessKey;
 
     use super::*;
-    use crate::modules::common::Tint;
     use crate::stage::Screen;
     use crate::state::UiState;
     use crate::test_fixtures::{drawn, processes_view, view_model};
@@ -596,23 +527,11 @@ mod tests {
         let cells = row_cells(&view.rows[0], true, &list, theme);
         assert_eq!(cells[1].text, "0,1");
         assert_eq!(cells[1].style, theme.label_style());
-        assert_eq!(
-            cells[1].tints,
-            vec![
-                Tint {
-                    columns: 0..1,
-                    color: theme.gpu_color(0)
-                },
-                Tint {
-                    columns: 2..3,
-                    color: theme.gpu_color(1)
-                },
-            ]
-        );
+        assert_eq!(cells[1].colors(), [theme.gpu_color(0), theme.gpu_color(1)]);
         list.next_gpu(&view);
         let filtered = row_cells(&view.rows[0], false, &list, theme);
         assert_eq!(filtered[1].text, "0");
-        assert_eq!(filtered[1].tints.len(), 1);
+        assert_eq!(filtered[1].colors(), [theme.gpu_color(0)]);
     }
 
     /// The GPU leads (D-66), CPU% follows the type, the host memory is
@@ -704,38 +623,27 @@ mod tests {
         let view = transcoding_view();
         let list = ProcessList::default();
         let theme = ThemePalette::dark();
-        let cells: Vec<[TableCell; COLUMN_COUNT]> = view
-            .rows
-            .iter()
+        let cells = view.rows.iter();
+        let cells: Vec<[TableCell; COLUMN_COUNT]> = cells
             .map(|row| row_cells(row, false, &list, theme))
             .collect();
-        let busy = fitted_columns(cells.iter(), true);
-        let resting = fitted_columns(cells.iter(), false);
+        let cells: Vec<&[TableCell]> = cells.iter().map(|cells| &cells[..]).collect();
+        let widths = |table: &Table<'_>| -> Vec<Option<u16>> {
+            (0..COLUMN_COUNT).map(|at| table.width_of(at)).collect()
+        };
         let (mut shown_at, mut hidden_at) = (Vec::new(), Vec::new());
         for width in 20..220_u16 {
-            let columns = fit_table(&busy, width);
-            let without = fit_table(&resting, width);
-            assert!(!shows_video(&without), "{width}: withdrawn at any width");
-            if !shows_video(&columns) {
-                assert_eq!(columns, without, "{width}: the table of resting engines");
+            let table = table_of(&cells, true, width, theme);
+            let without = table_of(&cells, false, width, theme);
+            let shown = VIDEO_COLUMNS.map(|column| table.width_of(column).is_some());
+            assert_eq!(shown[0], shown[1], "{width}: both or neither");
+            assert_eq!(without.width_of(VIDEO_COLUMNS[0]), None, "{width}: at rest");
+            if shown[0] {
+                assert!(table.keeps(&without), "{width}: a column lost room");
+                shown_at.push(width);
+            } else {
+                assert_eq!(widths(&table), widths(&without), "{width}");
                 hidden_at.push(width);
-                continue;
-            }
-            shown_at.push(width);
-            let width_of = |spec: usize| {
-                let column = columns.iter().find(|column| column.spec == spec);
-                column.map(|column| column.width)
-            };
-            for video in VIDEO_COLUMNS {
-                assert_eq!(width_of(video), Some(busy[video].preferred), "{width}");
-            }
-            for column in &without {
-                let needed = column.width.min(busy[column.spec].preferred);
-                assert!(
-                    width_of(column.spec).is_some_and(|with| with >= needed),
-                    "{width}: {} lost room",
-                    busy[column.spec].title
-                );
             }
         }
         // Narrow tables keep their columns; wide ones add the two.

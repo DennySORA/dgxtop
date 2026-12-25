@@ -14,7 +14,6 @@ use ratatui::text::{Line, Span};
 
 use super::blocks::{Block, BlockRow, Value};
 use crate::format::{display_width, pad_right, truncate_to_width};
-use crate::modules::common::draw_line;
 use crate::num::saturate_u16;
 use crate::scene::Canvas;
 use crate::theme::ThemePalette;
@@ -180,7 +179,7 @@ pub(super) fn render_columns(
                 if y >= area.bottom() {
                     return;
                 }
-                draw_line(canvas.buffer_mut(), Rect::new(x, y, width, 1), &line);
+                canvas.line(Rect::new(x, y, width, 1), &line);
                 y += 1;
             }
             y = y.saturating_add(arrangement.gap_rows);

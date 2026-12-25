@@ -47,7 +47,7 @@ use self::panels::{HistoryGpu, Page, Panel, Strip, panels, shown_gpu};
 use self::runs::render_runs;
 use self::strip::{Window, plot_width, render_strip, tallest_column};
 use super::Show;
-use super::common::{RowCursor, fitting_keys, message, no_data, panel_with_keys};
+use super::figures::NOT_READ;
 use super::folds::{draw_folded, fold_keys};
 use crate::color::Rgb;
 use crate::format::{clean, counted, display_width, format_span_ns};
@@ -56,7 +56,9 @@ use crate::scene::{Canvas, Hit};
 use crate::state::Folds;
 use crate::theme::ThemePalette;
 use crate::views::HistoryPage;
-use crate::widgets::{Choice, Tail, draw_choices, draw_divider, draw_rule};
+use crate::widgets::{
+    Choice, RowCursor, Tail, draw_choices, draw_divider, draw_panel, draw_rule, say,
+};
 use dgxtop_core::num::ToF64Lossy;
 
 /// Share of the window below which the bar says how much is recorded.
@@ -83,23 +85,17 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         // The keys turning a run's pages are on its divider (D-116).
         HistoryPage::Run => ("Process History · run", PROCESS_DETAIL_KEYS),
     };
-    let keys = fitting_keys(area.width, title, keys);
-    let inner = panel_with_keys(canvas, area, title, keys, theme);
+    let inner = draw_panel(canvas, area, title, keys, theme);
     if !page.is_charts() {
         if let Some(runs) = modules.process_history.as_deref() {
             render_runs(canvas, inner, runs, show);
         } else {
-            message(
-                canvas,
-                inner,
-                &no_data("process history"),
-                theme.muted_style(),
-            );
+            say(canvas, inner, NOT_READ, theme);
         }
         return;
     }
     let Some(history) = history else {
-        message(canvas, inner, &no_data("history"), theme.muted_style());
+        say(canvas, inner, NOT_READ, theme);
         return;
     };
     let gpu = shown_gpu(history, show.ui.history.gpu.as_ref());
@@ -163,7 +159,7 @@ fn render_history(
                 Page::Overview => "no series to chart yet",
                 Page::Gpu(_) => "no GPU to chart",
             };
-            message(canvas, body, nothing, show.theme.muted_style());
+            say(canvas, body, nothing, show.theme);
         }
         return;
     }

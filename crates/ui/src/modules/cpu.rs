@@ -16,33 +16,32 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use super::Show;
-use super::common::{
-    BAR_LABEL_WIDTH, BarRow, NO_DATA_ROWS, RowCursor, cell_spans, draw_line, fitting_keys, gap,
-    has_value, join_if_fits, labeled_cell, labeled_temperature, message, no_data, panel,
-    panel_with_keys, percent_ratio, power_icon, pressure_line, render_bar_row, render_chart,
-    separator, telling_pressure, temperature_spans, under_bar, value_styled,
-};
+use super::figures::{NOT_READ, gap, glance, named, power_icon, separator, told};
+use super::{Show, pressure};
 use crate::format::{
-    CellDetail, cell_tone, clean, display_width, fixed, truncate_to_width, value_text,
+    CellDetail, clean, fitting_text, fixed, pad_left, truncate_to_width, value_text,
 };
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
-use crate::widgets::Gauge;
+use crate::widgets::{Chart, EMPTY_PANEL_ROWS, Meter, RowCursor, draw_empty_panel, draw_panel};
 
-/// Narrowest per-core cell: id (4) + bar (5) + value (6) + gutter (1).
+/// Narrowest cell of a core: its id, a bar, its share and a gutter.
 const MIN_CORE_CELL: u16 = 16;
+/// Columns of a core's id and the blank after it.
+const CORE_ID: u16 = 4;
 /// Core rows aimed for before adding grid columns.
-const PREFERRED_CORE_ROWS: usize = 16;
+const PREFERRED_CORE_ROWS: u16 = 16;
+/// Width from which a sensor's line names its source.
+const SOURCED_SENSOR: u16 = 50;
 /// Width from which a core cell also shows frequency and temperature.
 const RICH_CORE_CELL: u16 = 40;
 /// Rows of the utilization chart under the bar (D-43).
 const CHART_ROWS: u16 = 3;
 /// Rows besides the text lines: the utilization bar and its chart.
 const BAR_AND_CHART_ROWS: u16 = 1 + CHART_ROWS;
-/// Value column of the utilization bar (`100.0%`).
-const PERCENT_WIDTH: u16 = 6;
+/// Columns of a share (`45.3%`, `100%`).
+const PERCENT_WIDTH: u16 = 5;
 /// After its title.
 const CLOSED: &str = " ▸";
 const OPEN: &str = " ▾";
@@ -61,32 +60,22 @@ const MEGAHERTZ_PER_KILOHERTZ: f64 = 0.001;
 /// around it; open, its sensors and cores too.
 pub(crate) fn rows(show: &Show<'_>, width: u16) -> u16 {
     let Some(cpu) = show.model.modules.cpu.as_deref() else {
-        return NO_DATA_ROWS;
+        return EMPTY_PANEL_ROWS;
     };
-    let text = text_lines(cpu, width.saturating_sub(2), show.theme).len();
+    let inner = width.saturating_sub(2);
+    let text = text_lines(cpu, inner, show.theme).len();
     let closed = 2 + saturate_u16(text) + BAR_AND_CHART_ROWS;
     if !show.ui.cpu_open {
         return closed;
     }
-    let count = cpu.cores.len();
-    let core_rows = if count == 0 {
-        0
-    } else {
-        let max_columns = (width.saturating_sub(2) / MIN_CORE_CELL).max(1);
-        let baseline = if count > 4 { 2 } else { 1 };
-        let columns = saturate_u16(count.div_ceil(PREFERRED_CORE_ROWS))
-            .max(baseline)
-            .clamp(1, max_columns);
-        saturate_u16(count.div_ceil(usize::from(columns)))
-    };
-    closed + saturate_u16(sensor_cells(cpu).len().max(1)) + core_rows
+    let sensors = saturate_u16(sensor_cells(cpu).len().max(1));
+    closed + sensors + Grid::of(cpu.cores.len(), inner, PREFERRED_CORE_ROWS).rows
 }
 
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let theme = show.theme;
     let Some(cpu) = show.model.modules.cpu.as_deref() else {
-        let inner = panel(canvas, area, "CPU", theme);
-        message(canvas, inner, &no_data("cpu"), theme.muted_style());
+        draw_empty_panel(canvas, area, "CPU", NOT_READ, theme);
         return;
     };
     let open = show.ui.cpu_open;
@@ -96,8 +85,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         title.push_str(&clean(name));
     }
     let keys = if open { CLOSING_KEYS } else { OPENING_KEYS };
-    let keys = fitting_keys(area.width, &title, keys);
-    let inner = panel_with_keys(canvas, area, &title, keys, theme);
+    let inner = draw_panel(canvas, area, &title, keys, theme);
     // A click on the closed panel opens it; open, only its title closes it,
     // so a click on a core does nothing.
     let handle = if open {
@@ -107,64 +95,59 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     };
     canvas.hit(handle, Hit::Cpu);
     let mut rows = RowCursor::new(inner);
-    let lines = text_lines(cpu, inner.width, theme);
-    let after_chart = saturate_u16(lines.len().saturating_sub(1));
-    let mut text = lines.into_iter();
-    if let (Some(line), Some(row)) = (text.next(), rows.next_row()) {
-        draw_line(canvas.buffer_mut(), row, &line);
-    }
-    // Closed, the chart takes the rows the panel has beyond its own, so it
-    // fills a row the memory panel beside it made taller (D-70).
-    let chart_rows = if open {
-        BAR_AND_CHART_ROWS
-    } else {
-        rows.remaining()
-            .saturating_sub(after_chart)
-            .max(BAR_AND_CHART_ROWS)
-    };
-    if let Some(area) = rows.take(chart_rows) {
-        render_utilization(canvas, area, cpu, theme);
-    }
-    for line in text {
-        let Some(row) = rows.next_row() else { break };
-        draw_line(canvas.buffer_mut(), row, &line);
-    }
+    let mut above = text_lines(cpu, inner.width, theme);
+    let mut below = above.split_off(1);
+    let around = saturate_u16(below.len()) + BAR_AND_CHART_ROWS;
+    let spare = rows.remaining().saturating_sub(1 + around);
+    let mut cores = 0;
     if open {
-        render_sensors_and_cores(canvas, &mut rows, cpu, inner.width, theme);
+        let sensors = sensor_lines(cpu, (inner.width, spare), theme);
+        let left = spare.saturating_sub(saturate_u16(sensors.len()));
+        cores = Grid::of(cpu.cores.len(), inner.width, left).rows.min(left);
+        below.extend(sensors);
+    }
+    // The chart takes the rows the others leave, so none stays blank where
+    // the panel beside it is taller or the cores fill fewer (D-70).
+    let under = saturate_u16(below.len()) + cores;
+    let chart = rows.remaining().saturating_sub(1 + under);
+    for line in above {
+        if let Some(row) = rows.next_row() {
+            canvas.line(row, &line);
+        }
+    }
+    if let Some(area) = rows.take(chart.max(BAR_AND_CHART_ROWS)) {
+        draw_utilization(canvas, area, cpu, theme);
+    }
+    for line in below {
+        if let Some(row) = rows.next_row() {
+            canvas.line(row, &line);
+        }
+    }
+    if let Some(area) = rows.take(cores) {
+        draw_cores(canvas, area, &cpu.cores, theme);
     }
 }
 
-/// Every sensor with its source (one per line while the cores still get
-/// room), then the per-core grid; the trend keeps the rows left over.
-fn render_sensors_and_cores(
-    canvas: &mut Canvas<'_>,
-    rows: &mut RowCursor,
+/// Every sensor with its source on a line of its own, or all on one where
+/// `room` would not leave the cores two rows.
+fn sensor_lines(
     cpu: &CpuView,
-    width: u16,
+    (width, room): (u16, u16),
     theme: &ThemePalette,
-) {
+) -> Vec<Line<'static>> {
     let sensors = sensor_cells(cpu);
-    if usize::from(rows.remaining()) >= sensors.len() + 2 && !sensors.is_empty() {
-        for (label, cell) in &sensors {
-            let Some(row) = rows.next_row() else { break };
-            let detail = if row.width >= 50 {
-                CellDetail::Sourced
-            } else {
-                CellDetail::Compact
-            };
-            draw_line(
-                canvas.buffer_mut(),
-                row,
-                &Line::from(sensor_spans(label, cell, detail, theme)),
-            );
-        }
-    } else if let Some(row) = rows.next_row() {
-        draw_line(canvas.buffer_mut(), row, &sensors_line(&sensors, theme));
+    if sensors.is_empty() || usize::from(room) < sensors.len() + 2 {
+        return vec![sensors_line(&sensors, theme)];
     }
-    let core_rows = core_rows_needed(cpu.cores.len(), width, rows.remaining());
-    if let Some(grid) = rows.take(core_rows) {
-        render_cores(canvas, grid, &cpu.cores, theme);
-    }
+    let detail = if width >= SOURCED_SENSOR {
+        CellDetail::Sourced
+    } else {
+        CellDetail::Compact
+    };
+    let lines = sensors.into_iter();
+    lines
+        .map(|(label, cell)| Line::from(sensor_spans(&label, cell, detail, theme)))
+        .collect()
 }
 
 /// The sensors line first, joined by load and tasks when both fit `width`,
@@ -176,43 +159,46 @@ fn text_lines(cpu: &CpuView, width: u16, theme: &ThemePalette) -> Vec<Line<'stat
     let summary = fitting_summary(cpu, &load, width, theme);
     let mut lines = join_if_fits(summary, load, width, theme);
     let breakdown = breakdown_line(cpu, theme);
-    let below_chart = match telling_pressure(cpu.pressure.as_ref()) {
-        Some(pressure) => join_if_fits(breakdown, pressure_line(pressure, theme), width, theme),
+    let below_chart = match pressure::telling(cpu.pressure.as_ref()) {
+        Some(stalls) => join_if_fits(breakdown, pressure::line(stalls, theme), width, theme),
         None => vec![breakdown],
     };
     lines.splice(1..1, below_chart);
     lines
 }
 
-/// `util ▆▆▆▆▆▆▆▆▆ 45.3%` with the utilization history under it (D-43).
-fn render_utilization(canvas: &mut Canvas<'_>, area: Rect, cpu: &CpuView, theme: &ThemePalette) {
-    let mut rows = RowCursor::new(area);
-    let Some(row) = rows.next_row() else { return };
-    let ratio = percent_ratio(&cpu.total);
-    let value = value_text(&cpu.total);
-    let gauge = render_bar_row(
-        canvas,
-        row,
-        &BarRow {
-            label: "util",
-            label_width: BAR_LABEL_WIDTH,
-            label_style: theme.label_style(),
-            ratio,
-            value: &value,
-            value_width: PERCENT_WIDTH,
-        },
-        theme,
-    );
-    Gauge::new(ratio, "", theme).draw(canvas, gauge);
-    if let Some(chart) = rows.rest() {
-        render_chart(
-            canvas,
-            under_bar(chart),
-            &cpu.utilization_trend.points,
-            Some(100.0),
-            theme,
-        );
+/// `first` and `second` on one line where both fit `width`, else each on
+/// its own.
+fn join_if_fits(
+    mut first: Line<'static>,
+    second: Line<'static>,
+    width: u16,
+    theme: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let between = separator(theme);
+    if first.width() + between.width() + second.width() > usize::from(width) {
+        return vec![first, second];
     }
+    first.push_span(between);
+    first.extend(second);
+    vec![first]
+}
+
+/// `util ▆▆▆▆▆▆▆▆▆ 45.3%` with the utilization history under it (D-43).
+fn draw_utilization(canvas: &mut Canvas<'_>, area: Rect, cpu: &CpuView, theme: &ThemePalette) {
+    let history = Chart::of_levels(&cpu.utilization_trend.points, None, theme)
+        .max(Some(100.0))
+        .fading(theme.surface);
+    let name = Span::styled("util", theme.label_style());
+    Meter::new(name, &value_text(&cpu.total), share_of(&cpu.total))
+        .value_end(PERCENT_WIDTH)
+        .history(Some(history))
+        .draw(canvas, area, theme);
+}
+
+/// A percentage as a share, 0 to 1.
+fn share_of(percent: &MetricCell) -> Option<f64> {
+    percent.value_f64().map(|percent| percent / 100.0)
 }
 
 /// `71°C │ ⚡12 W │ 2.1/2.8 GHz · 3.4/3.9 GHz` (D-66): the first temperature
@@ -237,24 +223,20 @@ fn summary_with(cpu: &CpuView, origin: Option<&str>, theme: &ThemePalette) -> Li
     let temperature = package.or_else(|| cpu.soc_temperatures.first());
     let mut parts: Vec<Vec<Span<'static>>> = Vec::new();
     if let Some(sensor) = temperature {
-        let mut spans = temperature_spans(&sensor.cell, CellDetail::Glance, theme);
-        if let Some(origin) = origin.filter(|_| package.is_some() && has_value(&sensor.cell)) {
-            spans.push(Span::styled(
-                format!(" {}", clean(origin)),
-                theme.muted_style(),
-            ));
+        let mut spans = glance(&sensor.cell, theme.temperature_style(&sensor.cell), theme);
+        let read = package.is_some() && sensor.cell.value_f64().is_some();
+        if let Some(origin) = origin.filter(|_| read) {
+            let origin = format!(" {}", clean(origin));
+            spans.push(Span::styled(origin, theme.muted_style()));
         }
         parts.push(spans);
     }
     // Shown only while it is read: a host whose CPU power cannot be read
     // has none (D-106).
-    if let Some(power) = cpu
-        .package_power
-        .first()
-        .filter(|power| has_value(&power.cell))
-    {
+    let power = cpu.package_power.first().map(|power| &power.cell);
+    if let Some(power) = power.filter(|power| power.value_f64().is_some()) {
         let mut spans = vec![power_icon(theme)];
-        spans.extend(cell_spans(&power.cell, CellDetail::Glance, theme));
+        spans.extend(glance(power, theme.cell_style(power), theme));
         parts.push(spans);
     }
     if !cpu.frequencies.is_empty() {
@@ -285,8 +267,7 @@ fn fitting_summary(
         return plain;
     };
     let width = usize::from(width);
-    let with_load =
-        |line: &Line<'_>| line.width() + display_width(&separator(theme).content) + load.width();
+    let with_load = |line: &Line<'_>| line.width() + separator(theme).width() + load.width();
     let keeps_load = with_load(&named) <= width || with_load(&plain) > width;
     if keeps_load && named.width() <= width {
         named
@@ -309,7 +290,7 @@ fn frequency_spans(groups: &[FrequencyGroup], theme: &ThemePalette) -> Vec<Span<
         }
         spans.push(gigahertz(&group.current).map_or_else(
             || Span::styled(NO_CURRENT_FREQUENCY, theme.muted_style()),
-            |current| Span::styled(current, theme.tone_style(cell_tone(&group.current))),
+            |current| Span::styled(current, theme.cell_style(&group.current)),
         ));
         if let Some((limit, maximum)) = frequency_cap(group) {
             spans.push(Span::styled("/", theme.label_style()));
@@ -331,8 +312,7 @@ fn frequency_spans(groups: &[FrequencyGroup], theme: &ThemePalette) -> Vec<Span<
 /// holds the cores below what the hardware can do; `None` while nothing
 /// caps them or either is not read.
 fn frequency_cap(group: &FrequencyGroup) -> Option<(String, String)> {
-    let megahertz = |cell: &MetricCell| cell.value_f64().filter(|_| cell.state.has_value());
-    let (limit, maximum) = (megahertz(&group.limit)?, megahertz(&group.maximum)?);
+    let (limit, maximum) = (group.limit.value_f64()?, group.maximum.value_f64()?);
     // cpufreq counts in whole kHz: anything lower than the maximum caps.
     if limit + MEGAHERTZ_PER_KILOHERTZ / 2.0 >= maximum {
         return None;
@@ -349,8 +329,7 @@ fn frequency_cap(group: &FrequencyGroup) -> Option<(String, String)> {
 
 /// A frequency cell (MHz) as GHz with one decimal; `None` without a value.
 fn gigahertz(cell: &MetricCell) -> Option<String> {
-    let mhz = cell.value_f64().filter(|_| cell.state.has_value())?;
-    Some(format!("{:.1}", mhz / 1000.0))
+    Some(format!("{:.1}", cell.value_f64()? / 1000.0))
 }
 
 /// `load 1.34 1.15 1.05 │ tasks 2/763`; on a line of its own when the
@@ -359,22 +338,19 @@ fn gigahertz(cell: &MetricCell) -> Option<String> {
 /// load of half the CPUs is amber like a half-full utilization bar, one
 /// of every CPU red, where tasks begin to wait for a CPU.
 fn load_line(cpu: &CpuView, theme: &ThemePalette) -> Line<'static> {
-    let glance = |cell: &MetricCell| cell_spans(cell, CellDetail::Glance, theme);
-    let mut spans = vec![Span::styled("load ", theme.label_style())];
+    let count = |cell: &MetricCell| glance(cell, theme.cell_style(cell), theme);
+    let mut spans = vec![named("load", theme)];
     for (index, cell) in cpu.load.iter().enumerate() {
         if index > 0 {
             spans.push(Span::raw(" "));
         }
-        spans.extend(value_styled(
-            glance(cell),
-            theme.load_style(cell, cpu.cores.len()),
-        ));
+        spans.extend(glance(cell, theme.load_style(cell, cpu.cores.len()), theme));
     }
     spans.push(separator(theme));
-    spans.push(Span::styled("tasks ", theme.label_style()));
-    spans.extend(glance(&cpu.tasks_running));
+    spans.push(named("tasks", theme));
+    spans.extend(count(&cpu.tasks_running));
     spans.push(Span::styled("/", theme.muted_style()));
-    spans.extend(glance(&cpu.tasks_total));
+    spans.extend(count(&cpu.tasks_total));
     Line::from(spans)
 }
 
@@ -405,17 +381,24 @@ fn sensor_label(prefix: &str, labeled: &LabeledCell) -> String {
     }
 }
 
-/// A sensor's `label value`, a temperature in its level color (D-104).
+/// A sensor's `label value`.
 fn sensor_spans(
     label: &str,
     cell: &MetricCell,
     detail: CellDetail,
     theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
+    let mut spans = vec![named(label, theme)];
+    spans.extend(told(cell, detail, style_of(cell, theme), theme));
+    spans
+}
+
+/// A temperature in its level color (D-104), anything else in its tone.
+fn style_of(cell: &MetricCell, theme: &ThemePalette) -> Style {
     if cell.unit == CanonicalUnit::DegC {
-        labeled_temperature(label, cell, detail, theme)
+        theme.temperature_style(cell)
     } else {
-        labeled_cell(label, cell, detail, theme)
+        theme.cell_style(cell)
     }
 }
 
@@ -451,108 +434,116 @@ fn breakdown_line(cpu: &CpuView, theme: &ThemePalette) -> Line<'static> {
             spans.push(gap(theme));
         }
         spans.push(Span::styled(SWATCH, Style::new().fg(color)));
-        spans.extend(labeled_cell(label, cell, CellDetail::Glance, theme));
+        spans.push(named(label, theme));
+        spans.extend(glance(cell, theme.cell_style(cell), theme));
     }
     Line::from(spans)
 }
 
-fn grid_columns(count: usize, width: u16, height: u16) -> u16 {
-    let max_columns = (width / MIN_CORE_CELL).max(1);
-    let rows = usize::from(height.max(1));
-    let wanted = saturate_u16(count.div_ceil(rows));
-    let preferred = if count > 4 { wanted.max(2) } else { wanted };
-    preferred.clamp(1, max_columns)
+/// The cells of the cores, in columns read top to bottom.
+#[derive(Debug, Clone, Copy)]
+struct Grid {
+    columns: u16,
+    /// Rows for every core, however many there are.
+    rows: u16,
 }
 
-/// Rows the grid would like given the width (bounded by what remains).
-fn core_rows_needed(count: usize, width: u16, remaining: u16) -> u16 {
-    if count == 0 {
-        return 0;
+impl Grid {
+    /// `count` cores in `width` columns: about `height` rows, two columns
+    /// at least once there are more than four cores.
+    fn of(count: usize, width: u16, height: u16) -> Self {
+        let wanted = saturate_u16(count.div_ceil(usize::from(height.max(1))));
+        let least = if count > 4 { 2 } else { 1 };
+        let most = (width / MIN_CORE_CELL).max(1);
+        let columns = wanted.max(least).min(most);
+        Self {
+            columns,
+            rows: saturate_u16(count.div_ceil(usize::from(columns))),
+        }
     }
-    let columns = usize::from(grid_columns(count, width, remaining));
-    saturate_u16(count.div_ceil(columns)).min(remaining)
 }
 
-fn render_cores(canvas: &mut Canvas<'_>, area: Rect, cores: &[CoreView], theme: &ThemePalette) {
+/// The cores in their grid; where not all fit, the last cell counts the
+/// rest.
+fn draw_cores(canvas: &mut Canvas<'_>, area: Rect, cores: &[CoreView], theme: &ThemePalette) {
     if cores.is_empty() || area.is_empty() {
         return;
     }
-    let columns = grid_columns(cores.len(), area.width, area.height);
-    let capacity = usize::from(columns) * usize::from(area.height);
-    let overflow = cores.len() > capacity;
-    let shown = if overflow {
-        capacity.saturating_sub(1)
+    let grid = Grid::of(cores.len(), area.width, area.height);
+    let rows = usize::from(grid.rows.min(area.height));
+    let capacity = usize::from(grid.columns) * rows;
+    let shown = if cores.len() > capacity {
+        capacity - 1
     } else {
         cores.len()
     };
-    let rows_used = saturate_u16(shown.div_ceil(usize::from(columns)).max(1)).min(area.height);
-    let cell_width = area.width / columns;
+    let width = area.width / grid.columns;
+    let cell = |index: usize| Rect {
+        x: area.x + saturate_u16(index / rows) * width,
+        y: area.y + saturate_u16(index % rows),
+        width: width.saturating_sub(1),
+        height: 1,
+    };
+    let facts: Vec<CoreFact> = CORE_FACTS
+        .into_iter()
+        .filter(|_| width > RICH_CORE_CELL)
+        .filter(|(fact, _)| cores.iter().any(|core| fact(core).is_reported()))
+        .collect();
     for (index, core) in cores.iter().take(shown).enumerate() {
-        let column = saturate_u16(index / usize::from(rows_used));
-        let row = saturate_u16(index % usize::from(rows_used));
-        let cell = Rect::new(
-            area.x + column * cell_width,
-            area.y + row,
-            cell_width.saturating_sub(1),
-            1,
-        );
-        render_core(canvas, cell, core, theme);
+        draw_core(canvas, cell(index), core, &facts, theme);
     }
-    if overflow {
-        let index = shown;
-        let column = saturate_u16(index / usize::from(rows_used)).min(columns - 1);
-        let row = saturate_u16(index % usize::from(rows_used));
+    if shown < cores.len() {
         let text = format!("+{} cores", cores.len() - shown);
-        canvas.buffer_mut().set_stringn(
-            area.x + column * cell_width,
-            area.y + row,
-            text,
-            usize::from(cell_width),
-            theme.muted_style(),
-        );
+        canvas.write(cell(shown), &text, theme.muted_style());
     }
 }
 
-fn render_core(canvas: &mut Canvas<'_>, cell: Rect, core: &CoreView, theme: &ThemePalette) {
-    if cell.width < 6 {
-        return;
-    }
+/// What a wide cell tells of a core beside its share, and the columns it
+/// takes.
+type CoreFact = (fn(&CoreView) -> &MetricCell, usize);
+const CORE_FACTS: [CoreFact; 2] = [(|core| &core.frequency, 8), (|core| &core.temperature, 5)];
+
+/// `  3 ▆▆▆▆▆▆▆▆  45.3% 3400 MHz  62°C`.
+fn draw_core(
+    canvas: &mut Canvas<'_>,
+    cell: Rect,
+    core: &CoreView,
+    facts: &[CoreFact],
+    theme: &ThemePalette,
+) {
+    let facts = facts.iter().map(|(fact, width)| {
+        let reading = fact(core);
+        let text = pad_left(&fitting_text(reading, *width), *width);
+        Span::styled(format!(" {text}"), style_of(reading, theme))
+    });
+    let facts = Line::from_iter(facts);
+    let taken = saturate_u16(facts.width()).min(cell.width);
+    let meter = Rect {
+        width: cell.width - taken,
+        ..cell
+    };
+    let beside = Rect {
+        x: meter.right(),
+        width: taken,
+        ..cell
+    };
+    canvas.line(beside, &facts);
     let id = truncate_to_width(&clean(&core.core_id), 3);
-    let id_text = format!("{id:>3} ");
-    canvas
-        .buffer_mut()
-        .set_string(cell.x, cell.y, &id_text, theme.muted_style());
-    let mut label = value_text(&core.utilization);
-    let id_width = saturate_u16(display_width(&id_text));
-    let mut gauge = Rect::new(
-        cell.x + id_width,
-        cell.y,
-        cell.width.saturating_sub(id_width),
-        1,
-    );
-    if cell.width >= RICH_CORE_CELL {
-        label = format!("{label} {}", value_text(&core.frequency));
-        // The temperature ends the cell in its own level color (D-104).
-        let temperature = value_text(&core.temperature);
-        let room = saturate_u16(display_width(&temperature)).saturating_add(1);
-        gauge.width = gauge.width.saturating_sub(room);
-        canvas.buffer_mut().set_stringn(
-            gauge.right().saturating_add(1),
-            cell.y,
-            &temperature,
-            usize::from(cell.right().saturating_sub(gauge.right())),
-            theme.temperature_style(&core.temperature),
-        );
-    }
-    Gauge::new(percent_ratio(&core.utilization), &label, theme).draw(canvas, gauge);
+    let name = Span::styled(format!("{id:>3}"), theme.muted_style());
+    let value = value_text(&core.utilization);
+    Meter::new(name, &value, share_of(&core.utilization))
+        .indent(CORE_ID)
+        .value_end(PERCENT_WIDTH)
+        .draw(canvas, meter, theme);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::at_rest;
     use crate::state::UiState;
     use crate::test_fixtures::{self, drawn, text_of, texts_of};
-    use dgxtop_core::metric::{CanonicalUnit, Scalar};
+    use dgxtop_core::metric::Scalar;
     use dgxtop_core::view::CellState;
 
     fn megahertz(value: Option<f64>) -> MetricCell {
@@ -730,6 +721,35 @@ mod tests {
         }
     }
 
+    /// Open, the panel has no blank row either: however many rows the cores
+    /// fill, the last of them stands on the lower border.
+    #[test]
+    fn the_open_panel_leaves_no_row_blank() {
+        let mut model = test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
+        let mut cpu = test_fixtures::cpu_view();
+        let core = cpu.cores[0].clone();
+        cpu.cores = (0..32)
+            .map(|id: usize| CoreView {
+                core_id: id.to_string(),
+                ..core.clone()
+            })
+            .collect();
+        model.modules.cpu = Some(std::sync::Arc::new(cpu));
+        let ui = UiState {
+            cpu_open: true,
+            ..UiState::default()
+        };
+        for height in 14..40 {
+            let screen = drawn(&model, &ui, (57, height), draw);
+            let last = screen.row(height - 2);
+            assert!(
+                last.contains('▆') || last.contains("cores"),
+                "{height}: {}",
+                screen.text()
+            );
+        }
+    }
+
     /// The CPU's stall pressure follows the breakdown on its line where
     /// both fit, else on the next one (D-135); it has no `full`. A kernel
     /// without PSI keeps the lines it had.
@@ -751,6 +771,41 @@ mod tests {
         assert_eq!(narrow[2], "pressure some 1.5% 0.7% 0.2%  (10s 1m 5m)");
         assert!(!narrow[1].contains("pressure"), "{narrow:?}");
         assert!(narrow.iter().all(|line| !line.contains("full")));
+    }
+
+    /// Every core has a cell of its own; in columns too few for them the
+    /// last cell counts the rest, and only a wide cell has the room for more
+    /// than its share, and only for what the CPU reports.
+    #[test]
+    fn the_cores_fill_a_grid_and_the_last_cell_counts_the_rest() {
+        let theme = ThemePalette::dark();
+        let core = |id: usize| CoreView {
+            core_id: id.to_string(),
+            utilization: test_fixtures::ok(45.3, CanonicalUnit::Percent),
+            frequency: megahertz(Some(3400.0)),
+            temperature: MetricCell::missing(CanonicalUnit::DegC, CellState::Unsupported),
+        };
+        let cores: Vec<CoreView> = (0..12).map(core).collect();
+        let shown = |cores: &[CoreView], width: u16, height: u16| {
+            let area = Rect::new(0, 0, width, height);
+            at_rest(area, |canvas| draw_cores(canvas, area, cores, theme))
+        };
+        let all = shown(&cores, 48, 4);
+        assert_eq!(
+            all.row(0),
+            "  0 ▆▆▆▆▆ 45.3%   4 ▆▆▆▆▆ 45.3%   8 ▆▆▆▆▆ 45.3% "
+        );
+        let few = shown(&cores, 34, 4);
+        assert_eq!(few.row(3), "  3 ▆▆▆▆▆▆ 45.3% +5 cores         ");
+        let one_column = shown(&cores, 20, 3);
+        assert!(one_column.row(0).starts_with("  0 ▆"));
+        assert!(one_column.row(2).starts_with("+10 cores"));
+        let wide = shown(&cores[..2], 50, 2);
+        assert!(
+            wide.row(1).ends_with("▆ 45.3% 3400 MHz "),
+            "{}",
+            wide.text()
+        );
     }
 
     /// While no task waited for a CPU, every average reads `0.0%` and the
@@ -800,7 +855,7 @@ mod tests {
         cpu.load[1] = MetricCell::missing(CanonicalUnit::Count, CellState::ReadFailed);
         assert_eq!(
             colors(&cpu)[1],
-            theme.tone_style(cell_tone(&cpu.load[1])).fg,
+            theme.cell_style(&cpu.load[1]).fg,
             "a load that is not read keeps its tone"
         );
         cpu.cores.clear();

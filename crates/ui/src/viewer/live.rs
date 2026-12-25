@@ -13,7 +13,7 @@ use ratatui::text::{Line, Span};
 use super::header::draw_brand;
 use crate::format::{clean, format_bytes, gpu_with_model, truncate_to_width, value_text};
 use crate::modules::Show;
-use crate::modules::gpu::{busiest_gpu, live_facts, memory_gauge};
+use crate::modules::gpu::{busiest_gpu, draw_memory, live_facts};
 use crate::num::{mark, saturate_u16};
 use crate::scene::{Canvas, Figure, Sky};
 use crate::stage::{Place, rows_for_percent};
@@ -124,7 +124,7 @@ fn draw_gpu(
     let gauge = rows.take(1);
     if gauge.height > 0 {
         let left = gauge.x + (gauge.width - block) / 2;
-        memory_gauge(canvas, Rect::new(left, gauge.y, block, 1), card, theme);
+        draw_memory(canvas, Rect::new(left, gauge.y, block, 1), card, theme);
     }
     rows.centered(canvas, &live_facts(card, theme, usize::from(area.width)));
     if let Some(line) = job(card, model, theme, usize::from(area.width)) {

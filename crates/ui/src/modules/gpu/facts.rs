@@ -1,7 +1,5 @@
-//! What the GPU view asks of a card's values (D-47 to D-50): whether the
-//! device reports one, its exact count, the throttle reasons in words and
-//! colors, and the driver's attributes. A value the device does not report
-//! is left out, so no row lists one; the card's note names it once.
+//! What the GPU view asks of a card's values (D-47 to D-50): an exact count,
+//! the throttle reasons in words and colors, and the driver's attributes.
 
 use dgxtop_core::gpu_state::{
     ThrottleSeverity, slowing_reasons, throttle_reasons, throttle_severity,
@@ -13,13 +11,6 @@ use ratatui::text::Span;
 
 use crate::format::clean;
 use crate::theme::ThemePalette;
-
-/// Whether the GPU view lists `cell`: not when the device does not support
-/// it or reports nothing for it, which the card's notes explain.
-pub(super) use crate::modules::common::reported;
-
-/// Whether `cell` holds a value to show.
-pub(super) use crate::modules::common::has_value;
 
 /// An exact count's value (the throttle bits).
 pub(super) fn exact_count(cell: &MetricCell) -> Option<u64> {
@@ -103,31 +94,15 @@ pub(super) fn attribute(card: &GpuCard, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_fixtures::{missing, ok};
+    use crate::test_fixtures::{exact, missing, ok};
     use dgxtop_core::metric::CanonicalUnit;
     use dgxtop_core::view::CellState;
 
     #[test]
-    fn unsupported_and_unreported_values_are_left_out() {
-        assert!(!reported(&missing(
-            CanonicalUnit::Count,
-            CellState::Unsupported
-        )));
-        assert!(!reported(&missing(
-            CanonicalUnit::Count,
-            CellState::Unavailable
-        )));
-        // A value that is late or unreadable says so.
-        assert!(reported(&missing(CanonicalUnit::Count, CellState::Warmup)));
-        assert!(reported(&missing(
-            CanonicalUnit::Count,
-            CellState::PermissionDenied
-        )));
-        assert!(reported(&ok(1.0, CanonicalUnit::Count)));
-        assert!(!has_value(&missing(
-            CanonicalUnit::Count,
-            CellState::Warmup
-        )));
+    fn only_a_count_read_exactly_is_one() {
+        assert_eq!(exact_count(&exact(8, CanonicalUnit::Count)), Some(8));
         assert_eq!(exact_count(&ok(1.0, CanonicalUnit::Count)), None);
+        let late = missing(CanonicalUnit::Count, CellState::Warmup);
+        assert_eq!(exact_count(&late), None);
     }
 }

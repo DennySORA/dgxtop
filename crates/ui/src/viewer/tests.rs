@@ -309,7 +309,7 @@ fn a_view_without_readings_says_so() {
     let (mut model, ui) = on(Tab::Gpu);
     model.modules.gpu = None;
     let nothing = screen(&model, &ui, (100, 30));
-    assert!(nothing.contains("no gpu data"), "{}", nothing.text());
+    assert!(nothing.contains("no readings yet"), "{}", nothing.text());
     let mut gpu = test_fixtures::gpu_view();
     gpu.cards.clear();
     gpu.unavailable_reason = Some("NVML library not found".into());

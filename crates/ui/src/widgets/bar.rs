@@ -5,133 +5,76 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::color::Rgb;
-use crate::format::{NOT_AVAILABLE, display_width, truncate_to_width};
-use crate::num::{mark, saturate_u16, scaled_round};
+use crate::num::{mark, scaled_round};
 use crate::scene::{Canvas, Mark, Paint};
 use crate::theme::ThemePalette;
 
-/// A bar with its label beside it (`▆▆▆▆▆▆▆▆▆▆ 45.3%`), in the color of its
-/// level over a dim track. A missing value draws a dotted track and `n/a`
-/// (or the caller's words) instead of an empty bar.
-#[derive(Debug, Clone)]
-pub(crate) struct Gauge<'a> {
-    ratio: Option<f64>,
-    /// Where the value sits on the level colors, when that is not its fill.
-    level: Option<f64>,
-    label: &'a str,
-    theme: &'a ThemePalette,
+/// What a bar shows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Fill {
+    /// No value: dots instead of an empty bar.
+    Unknown,
+    /// A value's share of the whole, 0 to 1, in the color of its `level`.
+    UpTo { share: f64, level: f64 },
+    /// The whole divided among shares.
+    Shares(Vec<Segment>),
 }
 
-impl<'a> Gauge<'a> {
-    /// `ratio` is the fill, 0 to 1; `None` means the value is missing.
-    pub(crate) const fn new(ratio: Option<f64>, label: &'a str, theme: &'a ThemePalette) -> Self {
-        Self {
-            ratio,
-            level: None,
-            label,
-            theme,
-        }
-    }
-
-    /// Colors the fill by `level` rather than by its share of the bar: a
-    /// temperature stays green up to 50 °C (D-126).
-    pub(crate) const fn level(mut self, level: Option<f64>) -> Self {
-        self.level = level;
-        self
-    }
-
-    pub(crate) fn draw(self, canvas: &mut Canvas<'_>, area: Rect) {
-        if area.is_empty() {
-            return;
-        }
-        let ratio = self.ratio.filter(|ratio| ratio.is_finite());
-        let label = if self.ratio.is_none() && self.label.is_empty() {
-            NOT_AVAILABLE
-        } else {
-            self.label
-        };
-        let label_width = saturate_u16(display_width(label));
-        let taken = label_width.saturating_add(u16::from(label_width > 0));
-        let bar = Rect {
-            width: area.width.saturating_sub(taken),
-            height: 1,
-            ..area
-        };
-        self.draw_bar(canvas, bar, ratio);
-        let label_x = bar.right() + u16::from(bar.width > 0 && label_width > 0);
-        let style = if ratio.is_some() {
-            self.theme.text_style()
-        } else {
-            self.theme.muted_style()
-        };
-        let room = usize::from(area.right().saturating_sub(label_x));
-        canvas
-            .buffer_mut()
-            .set_string(label_x, area.y, truncate_to_width(label, room), style);
-    }
-
-    fn draw_bar(&self, canvas: &mut Canvas<'_>, bar: Rect, ratio: Option<f64>) {
-        let Some(ratio) = ratio else {
-            let dots = "·".repeat(usize::from(bar.width));
-            canvas
-                .buffer_mut()
-                .set_string(bar.x, bar.y, dots, self.theme.muted_style());
-            return;
-        };
-        let fill = ratio.clamp(0.0, 1.0);
-        canvas.part(
-            bar,
-            Paint::Bar {
-                track: self.theme.track,
-                lit: true,
-            },
-            [Mark {
-                end: mark(fill * f64::from(bar.width)),
-                color: self.theme.level(self.level.unwrap_or(fill)),
-            }],
-        );
+impl Fill {
+    /// Up to `ratio`, colored by `level` or, without one, by itself.
+    pub(crate) fn up_to(ratio: Option<f64>, level: Option<f64>) -> Self {
+        let ratio = ratio.filter(|ratio| ratio.is_finite());
+        ratio.map_or(Self::Unknown, |ratio| Self::UpTo {
+            share: ratio.clamp(0.0, 1.0),
+            level: level.unwrap_or(ratio),
+        })
     }
 }
 
-/// A colored share of a whole bar.
+/// Draws a bar across `row`: what `fill` leaves of it is a dim track.
+pub(crate) fn draw_bar(canvas: &mut Canvas<'_>, row: Rect, fill: &Fill, theme: &ThemePalette) {
+    let row = Rect {
+        height: row.height.min(1),
+        ..row
+    };
+    let paint = |lit| Paint::Bar {
+        track: theme.track,
+        lit,
+    };
+    match fill {
+        Fill::Unknown => {
+            let dots = "·".repeat(usize::from(row.width));
+            canvas.write(row, &dots, theme.muted_style());
+        }
+        Fill::UpTo { share, level } => {
+            let filled = Mark {
+                end: mark(share * f64::from(row.width)),
+                color: theme.level(*level),
+            };
+            canvas.part(row, paint(true), [filled]);
+        }
+        Fill::Shares(segments) => {
+            let mut end = 0;
+            let widths = share_widths(segments, row.width);
+            let marks = segments.iter().zip(widths).map(|(segment, width)| {
+                end += width;
+                Mark {
+                    end: f32::from(end),
+                    color: Rgb::of(segment.color, theme.track),
+                }
+            });
+            canvas.part(row, paint(false), marks);
+        }
+    }
+}
+
+/// A colored share of a whole bar. One above zero keeps at least one cell,
+/// however small (D-133), and together they never overrun the bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Segment {
     /// 0 to 1; anything else counts as the nearest, not a number as 0.
     pub fraction: f64,
     pub color: Color,
-}
-
-/// Draws `segments` side by side from the left of the row `area`, what they
-/// leave as the track. A share above zero keeps at least one cell, however
-/// small (D-133), and together they never overrun the bar.
-pub(crate) fn draw_shares(
-    canvas: &mut Canvas<'_>,
-    area: Rect,
-    segments: &[Segment],
-    theme: &ThemePalette,
-) {
-    if area.is_empty() {
-        return;
-    }
-    let mut end = 0;
-    let marks = segments
-        .iter()
-        .zip(share_widths(segments, area.width))
-        .map(|(segment, width)| {
-            end += width;
-            Mark {
-                end: f32::from(end),
-                color: Rgb::of(segment.color, theme.track),
-            }
-        });
-    canvas.part(
-        Rect { height: 1, ..area },
-        Paint::Bar {
-            track: theme.track,
-            lit: false,
-        },
-        marks,
-    );
 }
 
 /// The cells of each segment within `width`: their edges come from the
@@ -191,10 +134,9 @@ mod tests {
     use crate::stage::at_rest;
     use ratatui::buffer::Buffer;
 
-    fn gauge(ratio: Option<f64>, label: &str, width: u16) -> Buffer {
-        let theme = ThemePalette::dark();
+    fn bar(fill: &Fill, width: u16) -> Buffer {
         at_rest(Rect::new(0, 0, width, 1), |canvas| {
-            Gauge::new(ratio, label, theme).draw(canvas, canvas.area());
+            draw_bar(canvas, canvas.area(), fill, ThemePalette::dark());
         })
         .cells
     }
@@ -212,26 +154,23 @@ mod tests {
     }
 
     #[test]
-    fn a_gauge_fills_its_share_of_the_track_beside_its_label() {
-        let theme = ThemePalette::dark();
-        let half = gauge(Some(0.5), "50.0%", 16);
-        assert_eq!(text(&half), "▆▆▆▆▆▆▆▆▆▆ 50.0%");
-        let track = Color::from(theme.track);
-        let bar = &colors(&half)[..10];
-        assert!(bar[..5].iter().all(|color| *color != track));
-        assert!(bar[5..].iter().all(|color| *color == track));
+    fn a_bar_fills_its_share_of_the_track() {
+        let track = Color::from(ThemePalette::dark().track);
+        let half = colors(&bar(&Fill::up_to(Some(0.5), None), 10));
+        assert!(half[..5].iter().all(|color| *color != track));
+        assert!(half[5..].iter().all(|color| *color == track));
         // A value between two cells colors a share of the one it ends in.
-        let ends = colors(&gauge(Some(0.55), "50.0%", 16));
+        let ends = colors(&bar(&Fill::up_to(Some(0.55), None), 10));
         assert!(ends[5] != track && ends[5] != ends[4] && ends[6] == track);
+        let full = bar(&Fill::up_to(Some(2.0), None), 4);
+        assert_eq!(text(&full), BAR.repeat(4));
+        assert!(!colors(&full).contains(&track));
     }
 
     #[test]
-    fn a_missing_value_is_said_so_and_a_corrupt_one_is_harmless() {
-        assert_eq!(text(&gauge(None, "", 12)), "········ n/a");
-        assert_eq!(text(&gauge(Some(f64::NAN), "unsupported", 2)), "u…");
-        let full = gauge(Some(2.0), "", 4);
-        assert_eq!(text(&full), BAR.repeat(4));
-        assert!(!colors(&full).contains(&Color::from(ThemePalette::dark().track)));
+    fn a_missing_or_corrupt_value_has_dots_for_a_bar() {
+        assert_eq!(text(&bar(&Fill::up_to(None, Some(0.4)), 8)), "········");
+        assert_eq!(text(&bar(&Fill::up_to(Some(f64::NAN), None), 2)), "··");
     }
 
     const MAGENTA: Color = Color::Rgb(200, 0, 200);
@@ -240,15 +179,9 @@ mod tests {
 
     /// How many cells each color takes, from the left; the track last.
     fn shares(segments: &[(f64, Color)], width: u16) -> Vec<(Color, usize)> {
-        let theme = ThemePalette::dark();
-        let segments: Vec<Segment> = segments
-            .iter()
-            .map(|&(fraction, color)| Segment { fraction, color })
-            .collect();
-        let buffer = at_rest(Rect::new(0, 0, width, 1), |canvas| {
-            draw_shares(canvas, canvas.area(), &segments, theme);
-        })
-        .cells;
+        let segments = segments.iter();
+        let segments = segments.map(|&(fraction, color)| Segment { fraction, color });
+        let buffer = bar(&Fill::Shares(segments.collect()), width);
         assert_eq!(text(&buffer), BAR.repeat(usize::from(width)));
         colors(&buffer)
             .chunk_by(|left, right| left == right)

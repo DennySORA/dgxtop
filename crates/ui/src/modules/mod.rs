@@ -1,17 +1,19 @@
 //! The panels of the views, a module each. A panel draws what the readings
 //! hold; what is missing is said, never shown as 0.
 
-mod common;
 pub(crate) mod cpu;
 pub(crate) mod disk;
+mod figures;
 pub(crate) mod folds;
 pub(crate) mod gpu;
 pub(crate) mod history;
 mod host_status;
 pub(crate) mod memory;
 pub(crate) mod network;
+mod pressure;
 mod process_memory;
 pub(crate) mod processes;
+mod rates;
 pub(crate) mod settings;
 
 use dgxtop_core::view::ViewModel;

@@ -1,5 +1,5 @@
 //! What the views are built from: bars and charts drawn from numbers,
-//! panels and the keys named on them.
+//! tables, panels and the keys named on them.
 //!
 //! Bars and charts only say on the [`Canvas`](crate::scene::Canvas) where
 //! they stand and what they show; the stage paints them on their way there.
@@ -10,12 +10,21 @@ mod bar;
 mod chart;
 mod choices;
 mod keys;
+mod meter;
 mod panel;
+mod rows;
 mod rule;
+mod table;
 
-pub(crate) use bar::{Gauge, Segment, draw_shares};
+pub(crate) use bar::Segment;
 pub(crate) use chart::{Chart, Part};
 pub(crate) use choices::{Choice, draw_choices, light_row};
 pub(crate) use keys::Caps;
-pub(crate) use panel::{EDGE, draw_panel, keys_fit, note_hidden_rows, note_on_border, paint_card};
-pub(crate) use rule::{Tail, draw_divider, draw_rule};
+pub(crate) use meter::Meter;
+pub(crate) use panel::{
+    EDGE, EMPTY_PANEL_ROWS, draw_empty_panel, draw_panel, draw_titled_panel, note_hidden_rows,
+    note_on_border, paint_card, say,
+};
+pub(crate) use rows::{RowCursor, split_columns};
+pub(crate) use rule::{Tail, draw_divider, draw_rule, page_tails};
+pub(crate) use table::{Column, Table, TableCell};

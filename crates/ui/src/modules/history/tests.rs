@@ -198,7 +198,7 @@ fn the_process_history_lists_the_runs_in_order() {
     let empty = shown_runs(&empty, &ui, (120, 30));
     assert!(empty.contains("no GPU process was seen yet"));
     let nothing = drawn(&model_of(None, None), &ui, (120, 30), draw);
-    assert!(nothing.contains("no process history data"));
+    assert!(nothing.contains("no readings yet"));
 }
 
 /// An opened run whose charts would squeeze their strips past their legends

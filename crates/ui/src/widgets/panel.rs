@@ -5,10 +5,12 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::text::Span;
 
 use super::keys::{draw_keys, keys_width};
+use super::rows::RowCursor;
 use crate::color::Rgb;
-use crate::format::{display_width, truncate_to_width};
+use crate::format::{display_width, truncate_to_width, wrap_words};
 use crate::num::saturate_u16;
 use crate::scene::Canvas;
 use crate::theme::ThemePalette;
@@ -20,38 +22,76 @@ pub(crate) const EDGE: &str = "▌";
 /// Columns of border kept between the title and the keys.
 const LEAST_RULE: u16 = 2;
 
-/// Draws a panel over `area` with its `title` in `style`; what is inside
-/// its border. Keys that would crowd the title are left out: it says what
-/// the panel shows.
+/// Draws a panel over `area`, its `title` in the color of its resource
+/// (D-74); what is inside its border. At the right of the title stands the
+/// first of `keys`, which act on the panel, that leaves it whole: the
+/// fullest form comes first (D-70).
 pub(crate) fn draw_panel(
     canvas: &mut Canvas<'_>,
     area: Rect,
-    (title, style): (&str, Style),
-    keys: &str,
+    title: &str,
+    keys: &[&str],
+    theme: &ThemePalette,
+) -> Rect {
+    let title = Span::styled(title, theme.section_title_style(title));
+    draw_titled_panel(canvas, area, &title, keys, theme)
+}
+
+/// [`draw_panel`] with a title in a style of its own.
+pub(crate) fn draw_titled_panel(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    title: &Span<'_>,
+    keys: &[&str],
     theme: &ThemePalette,
 ) -> Rect {
     let area = area.intersection(canvas.area());
     if area.width < 2 || area.height < 2 {
         return Rect { height: 0, ..area };
     }
-    let hue = style.fg.map_or_else(|| Rgb::from(theme.border), Rgb::from);
+    let hue = title
+        .style
+        .fg
+        .map_or_else(|| Rgb::from(theme.border), Rgb::from);
     draw_surface(canvas.buffer_mut(), area, hue, theme);
-    let room = usize::from(area.width - 2);
-    let label = truncate_to_width(&format!(" {title} "), room);
-    canvas
-        .buffer_mut()
-        .set_string(area.x + 1, area.y, &label, style);
-    if !keys.is_empty() && keys_fit(area.width, title, keys) {
-        let x = area.right() - 1 - keys_width(keys);
-        canvas.buffer_mut().set_string(
-            x,
-            area.y,
-            " ".repeat(usize::from(keys_width(keys))),
-            Style::new(),
-        );
-        draw_keys(canvas, (x, area.y), keys, theme);
+    let inside = area.width - 2;
+    let label = truncate_to_width(&format!(" {} ", title.content), usize::from(inside));
+    let top = Rect::new(area.x + 1, area.y, inside, 1);
+    canvas.write(top, &label, title.style);
+    let free = inside.saturating_sub(saturate_u16(display_width(&label)));
+    let fits = |keys: &&&str| keys_width(keys) + LEAST_RULE <= free;
+    if let Some(keys) = keys.iter().find(fits) {
+        let width = keys_width(keys);
+        let place = Rect::new(top.right() - width, area.y, width, 1);
+        canvas.write(place, &" ".repeat(usize::from(width)), Style::new());
+        draw_keys(canvas, (place.x, place.y), keys, theme);
     }
-    Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2)
+    Rect::new(area.x + 1, area.y + 1, inside, area.height - 2)
+}
+
+/// The rows a panel takes that only says why there is nothing in it.
+pub(crate) const EMPTY_PANEL_ROWS: u16 = 3;
+
+/// A panel that says why there is nothing in it.
+pub(crate) fn draw_empty_panel(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    title: &str,
+    why: &str,
+    theme: &ThemePalette,
+) {
+    let inner = draw_panel(canvas, area, title, &[], theme);
+    say(canvas, inner, why, theme);
+}
+
+/// Writes a sentence into `area`, its words wrapped.
+pub(crate) fn say(canvas: &mut Canvas<'_>, area: Rect, text: &str, theme: &ThemePalette) {
+    let mut rows = RowCursor::new(area);
+    for line in wrap_words(text, usize::from(area.width)) {
+        if let Some(row) = rows.next_row() {
+            canvas.write(row, &line, theme.muted_style());
+        }
+    }
 }
 
 /// Writes `text` into the right end of the lower border of the panel over
@@ -133,11 +173,4 @@ pub(crate) fn paint_card(cells: &mut Buffer, hue: Rgb, theme: &ThemePalette) {
             }
         }
     }
-}
-
-/// Whether `keys` fit at the right of the title of a panel `width` wide.
-pub(crate) fn keys_fit(width: u16, title: &str, keys: &str) -> bool {
-    let title = saturate_u16(display_width(title)).saturating_add(2);
-    let taken = title.saturating_add(keys_width(keys)).saturating_add(2);
-    width >= taken.saturating_add(LEAST_RULE)
 }

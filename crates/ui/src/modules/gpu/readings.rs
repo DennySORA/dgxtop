@@ -10,20 +10,15 @@
 //! each tracked process holds in its color (D-64), the rest of the memory
 //! in use in the color of the bar's level.
 
-use dgxtop_core::view::{GpuCard, MetricCell, Trend};
+use dgxtop_core::view::{GpuCard, MetricCell, TEMPERATURE_SCALE_C, Trend};
 use ratatui::layout::Rect;
+use ratatui::text::Span;
 
-use super::facts::{has_value, reported};
-use crate::format::{display_width, format_value, pad_left, value_text};
-use crate::modules::common::{
-    BAR_LABEL_WIDTH, BarRow, RowCursor, render_bar_row, render_chart, under_bar,
-};
+use crate::format::{format_value, value_text};
 use crate::scene::Canvas;
 use crate::theme::{LevelScale, ThemePalette};
-use crate::widgets::Gauge;
+use crate::widgets::{Chart, Meter};
 
-/// Fixed top of the temperature scale, so small changes stay small.
-const TEMPERATURE_SCALE_C: f64 = 100.0;
 /// Bars of a GPU in the overview: utilization and memory.
 pub(super) const OVERVIEW_READINGS: usize = 2;
 
@@ -61,7 +56,33 @@ impl GpuReading<'_> {
 
     /// Whether there is a bar to draw: a scale and a value on it.
     const fn is_known(&self) -> bool {
-        self.max.is_some() && reported(self.current)
+        self.max.is_some() && self.current.is_reported()
+    }
+
+    /// Draws it on the first row of `area` and its history under the bar.
+    /// The value is right-aligned in the `kind` columns of its kind, of the
+    /// `shared` ones every bar keeps for its own, so all bars end on one.
+    pub(super) fn draw(
+        &self,
+        canvas: &mut Canvas<'_>,
+        area: Rect,
+        (kind, shared): (u16, u16),
+        theme: &ThemePalette,
+    ) {
+        let history = self.trend.map(|trend| {
+            Chart::of_levels(&trend.points, None, theme)
+                .max(self.max)
+                .fading(theme.surface)
+        });
+        // Every GPU bar, its memory too, is green and turns as it fills
+        // (D-73); the temperature only past 50 °C (D-126).
+        let label = Span::styled(self.label, theme.label_style());
+        Meter::new(label, &self.value, self.ratio())
+            .level(self.level())
+            .value_end(kind)
+            .value_room(shared)
+            .history(history)
+            .draw(canvas, area, theme);
     }
 }
 
@@ -102,7 +123,7 @@ fn memory(card: &GpuCard) -> GpuReading<'_> {
         return GpuReading {
             label: "RAM",
             current: &card.process_allocated,
-            value: with_total(&card.process_allocated, Some(&card.system_ram_total)),
+            value: with_total(&card.process_allocated, &card.system_ram_total),
             trend: None,
             max: card.system_ram_total.value_f64(),
             levels: None,
@@ -111,7 +132,7 @@ fn memory(card: &GpuCard) -> GpuReading<'_> {
     GpuReading {
         label: "VRAM",
         current: &card.framebuffer_used,
-        value: with_total(&card.framebuffer_used, Some(&card.framebuffer_total)),
+        value: with_total(&card.framebuffer_used, &card.framebuffer_total),
         trend: None,
         max: card.framebuffer_total.value_f64(),
         levels: None,
@@ -135,13 +156,13 @@ fn temperature(card: &GpuCard) -> GpuReading<'_> {
 /// would make any steady draw its own peak. Without a record there is no
 /// scale, and so no bar.
 fn power(card: &GpuCard) -> GpuReading<'_> {
-    if has_value(&card.power_limit) {
+    if let Some(limit) = card.power_limit.value_f64() {
         return GpuReading {
             label: "pwr",
             current: &card.power_draw,
-            value: with_total(&card.power_draw, Some(&card.power_limit)),
+            value: with_total(&card.power_draw, &card.power_limit),
             trend: None,
-            max: card.power_limit.value_f64(),
+            max: Some(limit),
             levels: None,
         };
     }
@@ -176,48 +197,12 @@ fn power(card: &GpuCard) -> GpuReading<'_> {
 }
 
 /// `value / total` when the total is known.
-fn with_total(current: &MetricCell, total: Option<&MetricCell>) -> String {
-    total.filter(|total| has_value(total)).map_or_else(
-        || value_text(current),
-        |total| format!("{} / {}", value_text(current), value_text(total)),
-    )
-}
-
-/// A bar on the first row of `area`, its value padded on the left to
-/// `kind_width` (never cut) in a value column `column` wide (bars sharing
-/// the column line their gauges up), and its chart under the gauge in the
-/// rows below.
-pub(super) fn render_bar(
-    canvas: &mut Canvas<'_>,
-    area: Rect,
-    reading: &GpuReading<'_>,
-    (kind_width, column): (u16, u16),
-    theme: &ThemePalette,
-) {
-    let mut rows = RowCursor::new(area);
-    let Some(row) = rows.next_row() else { return };
-    let (ratio, level) = (reading.ratio(), reading.level());
-    let padded = usize::from(kind_width).max(display_width(&reading.value));
-    let gauge = render_bar_row(
-        canvas,
-        row,
-        &BarRow {
-            label: reading.label,
-            label_width: BAR_LABEL_WIDTH,
-            label_style: theme.label_style(),
-            ratio: level,
-            value: &pad_left(&reading.value, padded),
-            value_width: column,
-        },
-        theme,
-    );
-    // Every GPU bar, its memory too, is green and turns as it fills (D-73);
-    // the temperature only past 50 °C (D-126).
-    Gauge::new(ratio, "", theme)
-        .level(level)
-        .draw(canvas, gauge);
-    if let (Some(trend), Some(chart)) = (reading.trend, rows.rest()) {
-        render_chart(canvas, under_bar(chart), &trend.points, reading.max, theme);
+fn with_total(current: &MetricCell, total: &MetricCell) -> String {
+    let current = value_text(current);
+    if total.value_f64().is_some() {
+        format!("{current} / {}", value_text(total))
+    } else {
+        current
     }
 }
 
@@ -290,13 +275,7 @@ mod tests {
                 .find(|reading| reading.label == "temp")
                 .unwrap();
             let buffer = at_rest(Rect::new(0, 0, width, 1), |canvas| {
-                render_bar(
-                    canvas,
-                    Rect::new(0, 0, width, 1),
-                    temperature,
-                    (6, 6),
-                    theme,
-                );
+                temperature.draw(canvas, canvas.area(), (6, 6), theme);
             });
             (buffer[(5, 0)].fg, buffer[(width - 1, 0)].fg)
         };
@@ -319,7 +298,7 @@ mod tests {
             let [_, memory] = overview_readings(card);
             let width = 5 + 64 + 1 + 19;
             let buffer = at_rest(Rect::new(0, 0, width, 1), |canvas| {
-                render_bar(canvas, Rect::new(0, 0, width, 1), &memory, (19, 19), theme);
+                memory.draw(canvas, canvas.area(), (19, 19), theme);
             });
             buffer[(5, 0)].fg
         };

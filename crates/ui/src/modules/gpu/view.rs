@@ -14,17 +14,19 @@ use std::ops::Range;
 
 use dgxtop_core::view::{GpuCard, GpuView};
 use ratatui::layout::Rect;
+use ratatui::text::Span;
 
 use super::blocks::{Block, blocks};
 use super::columns::{Arrangement, arrange, render_columns};
-use super::readings::{render_bar, status_readings};
+use super::readings::status_readings;
 use crate::format::{clean, display_width, gpu_with_model};
 use crate::modules::Show;
-use crate::modules::common::{RowCursor, fitting_keys, page_divider_forms};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
-use crate::widgets::{Choice, draw_choices, draw_divider, draw_panel};
+use crate::widgets::{
+    Choice, RowCursor, draw_choices, draw_divider, draw_titled_panel, page_tails,
+};
 
 /// Draws the GPU view of `selected` into `area`.
 pub(super) fn render_gpu_view(
@@ -42,12 +44,12 @@ pub(super) fn render_gpu_view(
     let pages = paginate(&blocks, (inner.width, body_rows));
     let page = usize::from(show.ui.gpu_page).min(pages.count() - 1);
     let title = format!("{} · {}", clean(&selected.label), clean(&selected.name));
-    // The keys turning pages are on the divider (D-116).
-    let keys = fitting_keys(area.width, &title, SWITCH_KEYS);
-    // The GPU's name in its color (D-123).
+    // The GPU's name in its color (D-123); the keys turning pages are on
+    // the divider (D-116).
     let theme = show.theme;
     let style = theme.gpu_style(&selected.label, theme.section_title_style(&title));
-    let inner = draw_panel(canvas, area, (&title, style), keys, theme);
+    let title = Span::styled(title, style);
+    let inner = draw_titled_panel(canvas, area, &title, SWITCH_KEYS, theme);
     let mut rows = RowCursor::new(inner);
     let Some(selector) = rows.next_row() else {
         return;
@@ -59,7 +61,7 @@ pub(super) fn render_gpu_view(
         .unwrap_or(0);
     for reading in &readings {
         if let Some(bar) = rows.next_row() {
-            render_bar(canvas, bar, reading, (0, column), show.theme);
+            reading.draw(canvas, bar, (0, column), show.theme);
         }
     }
     let body = rows
@@ -81,8 +83,8 @@ pub(super) fn render_gpu_view(
         && let Some(row) = cursor.next_row()
     {
         let next = pages.titles(page + 1, &blocks);
-        let forms = page_divider_forms((page, pages.count()), &next, "section");
-        draw_divider(canvas, row, &forms, show.theme);
+        let tails = page_tails((page, pages.count()), &next, "section");
+        draw_divider(canvas, row, &tails, show.theme);
     }
     let shown = &blocks[plan.range.clone()];
     let block_height = plan.arrangement.height(shown).min(cursor.remaining());
@@ -281,11 +283,12 @@ fn render_selector(
         canvas.hit(place, Hit::Gpu(card.entity_id.clone()));
     }
     if let Some(hidden) = hidden {
-        let x = end + 1;
-        let room = usize::from(row.right().saturating_sub(x));
-        canvas
-            .buffer_mut()
-            .set_stringn(x, row.y, hidden, room, theme.label_style());
+        let rest = Rect {
+            x: end + 1,
+            width: row.right().saturating_sub(end + 1),
+            ..row
+        };
+        canvas.write(rest, hidden, theme.label_style());
     }
 }
 

@@ -16,6 +16,9 @@ use crate::theme::{LevelScale, ThemePalette};
 const ROW: u16 = 8;
 const HEADROOM: u16 = 2;
 
+/// What stands in place of a chart without a point.
+const NO_HISTORY: &str = "no trend data";
+
 /// A part of every point, aligned with the points at the newest end, and
 /// its color.
 pub(crate) type Part<'a> = (&'a [Option<f64>], Rgb);
@@ -74,7 +77,8 @@ impl<'a> Chart<'a> {
         self
     }
 
-    /// Fades the columns toward `ground` below their top.
+    /// Fades the columns toward `ground` below their top. A chart with parts
+    /// does not: they tell their own colors apart.
     pub(crate) const fn fading(mut self, ground: Rgb) -> Self {
         self.ground = Some(ground);
         self
@@ -134,8 +138,18 @@ impl<'a> Chart<'a> {
                 None => marks.resize(marks.len() + layers, Mark::default()),
             }
         }
-        let ground = self.ground;
+        let ground = self.ground.filter(|_| self.parts.is_empty());
         canvas.part(area, Paint::Chart { layers, ground }, marks);
+    }
+
+    /// Draws it, or says that there is no point to draw yet.
+    pub(crate) fn draw_or_say(&self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) {
+        if self.peak(area.width).is_some() {
+            self.draw(canvas, area);
+        } else if !area.is_empty() {
+            let bottom = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            canvas.write(bottom, NO_HISTORY, theme.muted_style());
+        }
     }
 
     /// Adds the marks of the column of `value`, `from_end` points before the

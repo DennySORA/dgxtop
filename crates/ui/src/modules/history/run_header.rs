@@ -19,7 +19,7 @@ use crate::format::{
     NOT_AVAILABLE, clean, display_width, format_local_datetime, pad_right, truncate_middle,
     truncate_to_width, wrap_words,
 };
-use crate::modules::common::separator;
+use crate::modules::figures::separator;
 use crate::theme::ThemePalette;
 
 /// Columns before the rows under the identity line, as wide as its color

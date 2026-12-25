@@ -66,6 +66,16 @@ pub fn value_text(cell: &MetricCell) -> String {
     primary(cell).0
 }
 
+/// [`value_text`], the state shortened to `width` columns.
+#[must_use]
+pub fn fitting_text(cell: &MetricCell, width: usize) -> String {
+    if cell.value_f64().is_some() {
+        value_text(cell)
+    } else {
+        state_label_for_width(cell.state, width).to_owned()
+    }
+}
+
 /// The value of a cell and what is to be told with it.
 #[must_use]
 pub fn describe_cell(cell: &MetricCell, detail: CellDetail) -> CellText {

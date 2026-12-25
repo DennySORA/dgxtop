@@ -40,14 +40,12 @@ use dgxtop_core::view::{GpuCard, GpuDetails, MetricCell};
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-use super::facts::{attribute, exact_count, has_value, reported, throttle_color, throttle_text};
+use super::facts::{attribute, exact_count, throttle_color, throttle_text};
 use crate::format::{
-    CellDetail, clean, fixed, format_duration_ms, format_energy, format_percent, format_si_rate,
-    value_text,
+    clean, fixed, format_duration_ms, format_energy, format_percent, format_si_rate, value_text,
 };
-use crate::modules::common::{
-    PRESSURE_SPANS, cell_spans, fan_speed_spans, pressure_average_spans, temperature_spans,
-};
+use crate::modules::figures::glance;
+use crate::modules::pressure;
 use crate::num::saturate_u16;
 use crate::theme::ThemePalette;
 
@@ -144,7 +142,9 @@ struct CardInfo<'a> {
 impl CardInfo<'_> {
     /// A reported cell's value with its evidence (`warming up`, `stale`).
     fn value(&self, cell: &MetricCell) -> Option<Value> {
-        reported(cell).then(|| cell_spans(cell, CellDetail::Glance, self.theme))
+        let theme = self.theme;
+        cell.is_reported()
+            .then(|| glance(cell, theme.cell_style(cell), theme))
     }
 
     fn metric(&self, key: &'static str, cell: &MetricCell) -> Option<BlockRow> {
@@ -154,13 +154,16 @@ impl CardInfo<'_> {
     /// A row of the GPU's temperature now, in its level color (D-104); its
     /// fixed thresholds stay plain.
     fn temperature(&self, key: &'static str, cell: &MetricCell) -> Option<BlockRow> {
-        reported(cell)
-            .then(|| BlockRow::new(key, temperature_spans(cell, CellDetail::Glance, self.theme)))
+        let theme = self.theme;
+        cell.is_reported()
+            .then(|| BlockRow::new(key, glance(cell, theme.temperature_style(cell), theme)))
     }
 
     /// A fan's speed in its level color (D-126), when the GPU reports it.
     fn fan_speed(&self, cell: &MetricCell) -> Option<Value> {
-        reported(cell).then(|| fan_speed_spans(cell, CellDetail::Glance, self.theme))
+        let theme = self.theme;
+        cell.is_reported()
+            .then(|| glance(cell, theme.fan_style(cell), theme))
     }
 
     /// A row of the card's details.
@@ -212,7 +215,7 @@ impl CardInfo<'_> {
     /// `P8` (P0 is the fastest state).
     fn performance_state(&self) -> Option<BlockRow> {
         let cell = &self.card.performance_state;
-        if !has_value(cell) {
+        if cell.value_f64().is_none() {
             return self.metric("P-state", cell);
         }
         Some(BlockRow::new(
@@ -248,7 +251,7 @@ impl CardInfo<'_> {
             .iter()
             .enumerate()
             .filter_map(|(position, cause)| {
-                let time = cause.cell.value_f64().filter(|_| has_value(&cause.cell))?;
+                let time = cause.cell.value_f64()?;
                 (position < USUAL_THROTTLE_CAUSES || time > 0.0).then(|| {
                     vec![
                         self.muted(format!("{} ", cause.label)),
@@ -285,7 +288,7 @@ impl CardInfo<'_> {
         if let Some(fps) = details.encoder_fps.value_f64() {
             parts.push(format!("{} fps", fixed(fps, 0)));
         }
-        if has_value(&details.encoder_latency) {
+        if details.encoder_latency.value_f64().is_some() {
             parts.push(value_text(&details.encoder_latency));
         }
         Some(BlockRow::new(
@@ -315,7 +318,7 @@ impl CardInfo<'_> {
             .iter()
             .find(|clock| clock.label == maximum_label)
             .map(|clock| &clock.cell)
-            .filter(|cell| has_value(cell));
+            .filter(|cell| cell.value_f64().is_some());
         let mut cells = vec![self.value(current)?];
         if let Some(maximum) = maximum {
             cells.push(vec![self.text(value_text(maximum))]);
@@ -359,8 +362,8 @@ impl CardInfo<'_> {
         let unified = self.details?.unified_memory.as_ref()?;
         let total = &self.card.system_ram_total;
         let mut row = self.metric("available", &unified.available)?;
-        if has_value(&unified.available)
-            && has_value(total)
+        if unified.available.value_f64().is_some()
+            && total.value_f64().is_some()
             && let Some(value) = row.cells.first_mut()
         {
             value.push(self.muted(" of "));
@@ -373,21 +376,19 @@ impl CardInfo<'_> {
     /// the time tasks lost waiting for the memory a unified-memory GPU
     /// shares (D-135), each average in its level color.
     fn memory_pressure(&self) -> Vec<BlockRow> {
-        let Some(pressure) = self
+        let Some(stalls) = self
             .details
             .and_then(|details| details.unified_memory.as_ref())
             .and_then(|unified| unified.pressure.as_ref())
         else {
             return Vec::new();
         };
-        let mut some = pressure_average_spans(&pressure.some, self.theme);
-        some.push(self.muted(format!("  {PRESSURE_SPANS}")));
+        let mut some = pressure::averages(&stalls.some, self.theme);
+        some.push(self.muted(format!("  {}", pressure::SPANS)));
         let mut rows = vec![BlockRow::new("pressure some", some)];
-        if let Some(full) = &pressure.full {
-            rows.push(BlockRow::new(
-                "pressure full",
-                pressure_average_spans(full, self.theme),
-            ));
+        if let Some(full) = &stalls.full {
+            let averages = pressure::averages(full, self.theme);
+            rows.push(BlockRow::new("pressure full", averages));
         }
         rows
     }
@@ -397,10 +398,8 @@ impl CardInfo<'_> {
         let card = self.card;
         let mut row = self.metric("used", &card.framebuffer_used)?;
         let used = card.framebuffer_used.value_f64();
-        let total = card
-            .framebuffer_total
-            .value_f64()
-            .filter(|total| has_value(&card.framebuffer_total) && *total > 0.0);
+        let total = card.framebuffer_total.value_f64();
+        let total = total.filter(|total| *total > 0.0);
         if let (Some(used), Some(total), Some(value)) = (used, total, row.cells.first_mut()) {
             value.push(self.muted(" · "));
             value.push(self.text(format_percent(used / total * 100.0)));
@@ -412,8 +411,8 @@ impl CardInfo<'_> {
     fn bar1(&self) -> Option<BlockRow> {
         let details = self.details?;
         let mut row = self.metric("BAR1", &details.bar1_used)?;
-        if has_value(&details.bar1_used)
-            && has_value(&details.bar1_total)
+        if details.bar1_used.value_f64().is_some()
+            && details.bar1_total.value_f64().is_some()
             && let Some(value) = row.cells.first_mut()
         {
             value.push(self.muted(" of "));
@@ -425,7 +424,7 @@ impl CardInfo<'_> {
     /// `256-bit`.
     fn bus_width(&self) -> Option<BlockRow> {
         let width = &self.details?.memory_bus_width;
-        has_value(width).then(|| {
+        width.value_f64().is_some().then(|| {
             BlockRow::new(
                 "bus width",
                 vec![self.text(format!("{}-bit", value_text(width)))],
@@ -437,7 +436,7 @@ impl CardInfo<'_> {
     /// bus width.
     fn peak_bandwidth(&self) -> Option<BlockRow> {
         let peak = &self.details?.memory_bandwidth_max;
-        let rate = peak.value_f64().filter(|_| has_value(peak))?;
+        let rate = peak.value_f64()?;
         Some(BlockRow::new(
             "peak bandwidth",
             vec![self.text(format_si_rate(rate)), self.muted(" theoretical")],
@@ -450,7 +449,7 @@ impl CardInfo<'_> {
         let card = self.card;
         let details = self.details;
         let link = |generation: &MetricCell, width: &MetricCell| {
-            (has_value(generation) && has_value(width)).then(|| {
+            (generation.value_f64().is_some() && width.value_f64().is_some()).then(|| {
                 vec![self.text(format!(
                     "Gen{} x{}",
                     value_text(generation),
@@ -459,9 +458,7 @@ impl CardInfo<'_> {
             })
         };
         let capacity = |cell: Option<&MetricCell>| {
-            let rate = cell
-                .filter(|cell| has_value(cell))
-                .and_then(MetricCell::value_f64)?;
+            let rate = cell.and_then(MetricCell::value_f64)?;
             Some(vec![self.text(format_si_rate(rate))])
         };
         vec![
@@ -579,11 +576,9 @@ impl CardInfo<'_> {
     fn requested_limit(&self) -> Option<BlockRow> {
         let requested = &self.details?.power_limit_requested;
         let enforced = &self.card.power_limit;
-        let same = has_value(requested)
-            && has_value(enforced)
-            && requested.value_f64().zip(enforced.value_f64()).is_some_and(
-                |(requested, enforced)| (requested - enforced).abs() < SAME_LIMIT_WATTS,
-            );
+        let both = requested.value_f64().zip(enforced.value_f64());
+        let same = both
+            .is_some_and(|(requested, enforced)| (requested - enforced).abs() < SAME_LIMIT_WATTS);
         if same {
             return None;
         }
@@ -594,7 +589,7 @@ impl CardInfo<'_> {
     fn power_range(&self) -> Option<BlockRow> {
         let details = self.details?;
         let (minimum, maximum) = (&details.power_limit_minimum, &details.power_limit_maximum);
-        (has_value(minimum) && has_value(maximum)).then(|| {
+        (minimum.value_f64().is_some() && maximum.value_f64().is_some()).then(|| {
             BlockRow::new(
                 "limit range",
                 vec![self.text(format!("{}–{}", value_text(minimum), value_text(maximum)))],
@@ -605,7 +600,7 @@ impl CardInfo<'_> {
     /// `47.4 Wh since driver load`.
     fn energy(&self) -> Option<BlockRow> {
         let cell = &self.card.energy;
-        let Some(joules) = cell.value_f64().filter(|_| has_value(cell)) else {
+        let Some(joules) = cell.value_f64() else {
             return self.metric("energy", cell);
         };
         Some(BlockRow::new(

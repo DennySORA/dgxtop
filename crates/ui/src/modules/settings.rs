@@ -7,31 +7,29 @@ use dgxtop_core::action::{PersistenceState, PersistenceStatus};
 use dgxtop_core::config::ValueOrigin;
 use dgxtop_core::view::{SettingField, SettingsView};
 use ratatui::layout::Rect;
-use ratatui::text::Line;
 
 use super::Show;
-use super::common::{
-    ColumnSpec, RowCursor, TableCell, draw_line, draw_table_header, draw_table_row, fit_columns,
-    message, no_data, panel, panel_with_keys, split_columns,
-};
+use super::figures::NOT_READ;
 use super::host_status::{host_status_rows, render_host_status};
 use crate::format::{clean, format_bytes};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
-use crate::widgets::light_row;
+use crate::widgets::{
+    Column, RowCursor, Table, TableCell, draw_empty_panel, draw_panel, light_row, split_columns,
+};
 use std::fmt::Write as _;
 
 const MODULE_LIST_WIDTH: u16 = 26;
 const SIDE_BY_SIDE: u16 = 140;
 
-const FIELD_COLUMNS: [ColumnSpec; 6] = [
-    ColumnSpec::left("SETTING", 16, 100).flexible().prefer(26),
-    ColumnSpec::left("SAVED", 9, 80).prefer(12),
-    ColumnSpec::left("EFFECTIVE", 9, 95).prefer(12),
-    ColumnSpec::left("ORIGIN", 12, 70),
-    ColumnSpec::left("RESTART", 16, 60),
-    ColumnSpec::left("NOTE", 10, 50).flexible().prefer(24),
+const FIELD_COLUMNS: [Column; 6] = [
+    Column::left("SETTING", 16, 100).flexible().prefer(26),
+    Column::left("SAVED", 9, 80).prefer(12),
+    Column::left("EFFECTIVE", 9, 95).prefer(12),
+    Column::left("ORIGIN", 12, 70),
+    Column::left("RESTART", 16, 60),
+    Column::left("NOTE", 10, 50).flexible().prefer(24),
 ];
 
 /// The keys acting on the view, at the right of its title (D-70).
@@ -40,17 +38,15 @@ const SETTINGS_KEYS: &str = "j/k/↑/↓ select · Space enable / disable";
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let theme = show.theme;
     let Some(settings) = show.model.modules.settings.as_deref() else {
-        let inner = panel(canvas, area, "Settings", theme);
-        message(canvas, inner, &no_data("settings"), theme.muted_style());
+        draw_empty_panel(canvas, area, "Settings", NOT_READ, theme);
         return;
     };
     let title = format!("Settings · revision {}", settings.revision);
-    let inner = panel_with_keys(canvas, area, &title, SETTINGS_KEYS, theme);
+    let inner = draw_panel(canvas, area, &title, &[SETTINGS_KEYS], theme);
     let mut rows = RowCursor::new(inner);
     for line in status_lines(settings) {
         let Some(row) = rows.next_row() else { break };
-        let line = Line::styled(line, theme.text_style());
-        draw_line(canvas.buffer_mut(), row, &line);
+        canvas.write(row, &line, theme.text_style());
     }
     // The data sources block takes at most a third of what is left, so the
     // fields keep most of a short terminal.
@@ -139,25 +135,18 @@ fn render_fields(
     if area.is_empty() {
         return;
     }
-    let palette = theme;
-    let columns = fit_columns(&FIELD_COLUMNS, area.width);
+    let table = Table::new(&FIELD_COLUMNS, area.width, theme);
     let mut rows = RowCursor::new(area);
     if let Some(header) = rows.next_row() {
-        draw_table_header(
-            canvas.buffer_mut(),
-            header,
-            &FIELD_COLUMNS,
-            &columns,
-            palette.header_style(),
-        );
+        table.draw_header(canvas, header, &[]);
     }
     for field in fields {
         let Some(row) = rows.next_row() else { break };
         let differs = field.saved != field.effective;
         let effective_style = if differs {
-            palette.tone_style(crate::format::CellTone::Fallback)
+            theme.tone_style(crate::format::CellTone::Fallback)
         } else {
-            palette.text_style()
+            theme.text_style()
         };
         let restart = if field.restart_required {
             "restart required"
@@ -165,20 +154,20 @@ fn render_fields(
             "live"
         };
         let cells = [
-            TableCell::new(clean(&field.path), palette.text_style()),
-            TableCell::new(clean(&field.saved), palette.label_style()),
+            TableCell::new(clean(&field.path), theme.text_style()),
+            TableCell::new(clean(&field.saved), theme.label_style()),
             TableCell::new(clean(&field.effective), effective_style),
-            TableCell::new(origin_word(field.origin), palette.label_style()),
-            TableCell::new(restart, palette.label_style()),
+            TableCell::new(origin_word(field.origin), theme.label_style()),
+            TableCell::new(restart, theme.label_style()),
             TableCell::new(
                 field
                     .overload_note
                     .as_deref()
                     .map_or_else(String::new, clean),
-                palette.label_style(),
+                theme.label_style(),
             ),
         ];
-        draw_table_row(canvas.buffer_mut(), row, &columns, &cells, None);
+        table.draw_row(canvas, row, &cells, None);
     }
 }
 
@@ -186,8 +175,7 @@ fn render_modules(canvas: &mut Canvas<'_>, area: Rect, settings: &SettingsView, 
     let theme = show.theme;
     let mut rows = RowCursor::new(area);
     if let Some(header) = rows.next_row() {
-        let title = Line::styled("modules", theme.header_style());
-        draw_line(canvas.buffer_mut(), header, &title);
+        canvas.write(header, "modules", theme.header_style());
     }
     for (index, (module_id, enabled)) in settings.modules.iter().enumerate() {
         let Some(row) = rows.next_row() else { break };
@@ -202,7 +190,7 @@ fn render_modules(canvas: &mut Canvas<'_>, area: Rect, settings: &SettingsView, 
         } else {
             theme.text_style()
         };
-        draw_line(canvas.buffer_mut(), row, &Line::styled(text, style));
+        canvas.write(row, &text, style);
         canvas.hit(row, Hit::Setting(index));
     }
 }

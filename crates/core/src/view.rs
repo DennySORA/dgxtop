@@ -116,12 +116,21 @@ impl MetricCell {
         }
     }
 
+    /// The value while the cell has a current one.
     pub fn value_f64(&self) -> Option<f64> {
         if self.state.has_value() {
             self.value.map(Scalar::to_f64_lossy)
         } else {
             None
         }
+    }
+
+    /// Whether the device reports it at all (D-56). A view leaves out what
+    /// it does not; a read that failed still shows its state.
+    #[must_use]
+    pub const fn is_reported(&self) -> bool {
+        self.value.is_some()
+            || !matches!(self.state, CellState::Unsupported | CellState::Unavailable)
     }
 }
 

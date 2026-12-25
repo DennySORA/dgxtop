@@ -6,21 +6,19 @@
 use dgxtop_core::view::{HostState, HostStatus};
 use ratatui::layout::Rect;
 
-use super::common::{
-    ColumnSpec, RowCursor, TableCell, draw_table_header, draw_table_row, fit_columns,
-};
 use crate::format::{clean, format_age, format_countdown_ms};
 use crate::num::saturate_u16;
 use crate::scene::Canvas;
 use crate::theme::ThemePalette;
+use crate::widgets::{Column, RowCursor, Table, TableCell};
 
-const HOST_COLUMNS: [ColumnSpec; 6] = [
-    ColumnSpec::left("ADAPTER", 9, 100),
-    ColumnSpec::left("STATE", 12, 99).prefer(35),
-    ColumnSpec::right("LAST OK", 10, 90),
-    ColumnSpec::right("BACKOFF", 7, 80),
-    ColumnSpec::right("FAILS", 5, 40),
-    ColumnSpec::left("DETAIL", 10, 30).flexible(),
+const HOST_COLUMNS: [Column; 6] = [
+    Column::left("ADAPTER", 9, 100),
+    Column::left("STATE", 12, 99).prefer(35),
+    Column::right("LAST OK", 10, 90),
+    Column::right("BACKOFF", 7, 80),
+    Column::right("FAILS", 5, 40),
+    Column::left("DETAIL", 10, 30).flexible(),
 ];
 /// Title of the block.
 const TITLE: &str = "data sources";
@@ -44,59 +42,40 @@ pub(super) fn render_host_status(
     if area.is_empty() {
         return;
     }
-    let palette = theme;
     let mut rows = RowCursor::new(area);
     if let Some(title) = rows.next_row() {
-        canvas.buffer_mut().set_stringn(
-            title.x,
-            title.y,
-            TITLE,
-            usize::from(title.width),
-            palette.header_style(),
-        );
+        canvas.write(title, TITLE, theme.header_style());
     }
-    let columns = fit_columns(&HOST_COLUMNS, area.width);
+    let table = Table::new(&HOST_COLUMNS, area.width, theme);
     if let Some(header) = rows.next_row() {
-        draw_table_header(
-            canvas.buffer_mut(),
-            header,
-            &HOST_COLUMNS,
-            &columns,
-            palette.label_style(),
-        );
+        table.draw_header(canvas, header, &[]);
     }
     if hosts.is_empty()
         && let Some(row) = rows.next_row()
     {
-        canvas.buffer_mut().set_stringn(
-            row.x,
-            row.y,
-            "no adapter hosts reported",
-            usize::from(row.width),
-            palette.muted_style(),
-        );
+        canvas.write(row, "no adapter hosts reported", theme.muted_style());
     }
     for host in hosts {
         let Some(row) = rows.next_row() else { break };
         let state_style = match host.state {
-            HostState::Healthy => palette.text_style().fg(palette.success),
-            HostState::Starting => palette.label_style(),
-            _ => palette.text_style().fg(palette.danger),
+            HostState::Healthy => theme.text_style().fg(theme.success),
+            HostState::Starting => theme.label_style(),
+            _ => theme.text_style().fg(theme.danger),
         };
         let last_success = last_success_text(host, now_boot_ns);
         let backoff = backoff_text(host, now_boot_ns);
         let cells = [
-            TableCell::new(clean(&host.adapter_id), palette.text_style()),
+            TableCell::new(clean(&host.adapter_id), theme.text_style()),
             TableCell::new(host.state.label(), state_style),
-            TableCell::new(last_success, palette.label_style()),
-            TableCell::new(backoff, palette.label_style()),
-            TableCell::new(host.consecutive_failures.to_string(), palette.label_style()),
+            TableCell::new(last_success, theme.label_style()),
+            TableCell::new(backoff, theme.label_style()),
+            TableCell::new(host.consecutive_failures.to_string(), theme.label_style()),
             TableCell::new(
                 host.detail.as_deref().map_or_else(String::new, clean),
-                palette.muted_style(),
+                theme.muted_style(),
             ),
         ];
-        draw_table_row(canvas.buffer_mut(), row, &columns, &cells, None);
+        table.draw_row(canvas, row, &cells, None);
     }
 }
 

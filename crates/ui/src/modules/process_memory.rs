@@ -7,7 +7,7 @@ use dgxtop_core::view::{ProcessShare, ProcessTrend};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::common::gap;
+use super::figures::gap;
 use crate::format::{clean, display_width, format_bytes};
 use crate::theme::ThemePalette;
 use crate::widgets::{Part, Segment};

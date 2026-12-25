@@ -14,124 +14,97 @@
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::view::{DiskDeviceView, DiskView, FilesystemView, MetricCell};
 use ratatui::layout::Rect;
-use ratatui::style::Style;
 
-use super::Show;
-use super::common::{
-    ColumnSpec, NO_DATA_ROWS, RATE_ROWS, RateHistory, RowCursor, TableCell, draw_colored_header,
-    draw_line, draw_table_row, fit_columns, message, metric_table_cell, no_data, panel,
-    panel_with_keys, pressure_line, rate_rows, render_rate_rows, telling_pressure,
+use super::figures::NOT_READ;
+use super::rates::{Rate, RatePanel, reading};
+use super::{Show, pressure, rates};
+use crate::format::{
+    clean, display_width, fitting_text, state_label_for_width, truncate_middle, value_text,
 };
-use super::folds::{draw_folded, fold_keys};
-use crate::format::{clean, display_width, state_label_for_width, truncate_middle};
-use crate::num::saturate_u16;
 use crate::scene::Canvas;
 use crate::theme::ThemePalette;
-use crate::widgets::note_hidden_rows;
+use crate::widgets::{Column, EMPTY_PANEL_ROWS, TableCell, draw_empty_panel};
 
-/// Table rows asked for before the rest is only counted on the border.
-const PREFERRED_TABLE_ROWS: u16 = 4;
 /// Text of a cell that does not apply to the row (no filesystem, no device).
 const NOT_APPLICABLE: &str = "–";
 /// Columns the brackets and the gap around a mount point take.
 const MOUNT_MARKS: usize = 3;
-/// Rows the table (its header and a row) and the rate histories take
-/// before the I/O pressure gets the last one.
-const MIN_ROWS_BEFORE_PRESSURE: u16 = 2 + RATE_ROWS;
 
-const COLUMNS: [ColumnSpec; 11] = [
+const COLUMNS: [Column; 11] = [
     // Room for `[DennySORA_SSD] nvme0n1p3` (D-130): the optional columns
     // give way to it first.
-    ColumnSpec::left("Device", 8, 100).flexible().prefer(26),
-    ColumnSpec::left("Type", 5, 20),
-    ColumnSpec::right("Used", 8, 70),
-    ColumnSpec::right("Free", 8, 25),
-    ColumnSpec::right("Avail", 8, 60),
-    ColumnSpec::right("Use%", 6, 80),
-    ColumnSpec::right("Read", 10, 90),
-    ColumnSpec::right("Write", 10, 90),
-    ColumnSpec::right("IOPS", 10, 40),
-    ColumnSpec::right("Await", 8, 35),
-    ColumnSpec::right("Temp", 5, 30),
+    Column::left("Device", 8, 100).flexible().prefer(26),
+    Column::left("Type", 5, 20),
+    Column::right("Used", 8, 70),
+    Column::right("Free", 8, 25),
+    Column::right("Avail", 8, 60),
+    Column::right("Use%", 6, 80),
+    Column::right("Read", 10, 90),
+    Column::right("Write", 10, 90),
+    Column::right("IOPS", 10, 40),
+    Column::right("Await", 8, 35),
+    Column::right("Temp", 5, 30),
 ];
-const DEVICE_COLUMN: usize = 0;
-/// Spec indexes of the read and write columns (their titles are the legend).
-const READ_COLUMN: usize = 6;
-const WRITE_COLUMN: usize = 7;
+/// The columns whose place is asked for.
+const DEVICE: usize = 0;
+const READ: usize = 6;
+const WRITE: usize = 7;
 
 /// The rows it takes.
 pub(crate) fn rows(show: &Show<'_>) -> u16 {
-    let Some(disk) = show.model.modules.disk.as_deref() else {
-        return NO_DATA_ROWS;
-    };
-    let rows = saturate_u16(table_rows(disk).len()).clamp(1, PREFERRED_TABLE_ROWS);
-    let pressure_row = u16::from(telling_pressure(disk.pressure.as_ref()).is_some());
-    2 + 1 + rows + RATE_ROWS + pressure_row
+    let disk = show.model.modules.disk.as_deref();
+    disk.map_or(EMPTY_PANEL_ROWS, |disk| {
+        let stalls = pressure::telling(disk.pressure.as_ref());
+        rates::rows(table_rows(disk).len(), stalls.is_some())
+    })
 }
 
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let theme = show.theme;
     let Some(disk) = show.model.modules.disk.as_deref() else {
-        let inner = panel(canvas, area, "Disk I/O", theme);
-        message(canvas, inner, &no_data("disk"), theme.muted_style());
+        draw_empty_panel(canvas, area, "Disk I/O", NOT_READ, theme);
         return;
     };
-    let title = disk.charted.as_ref().map_or_else(
+    let charted = disk.charted.as_ref();
+    let title = charted.map_or_else(
         || "Disk I/O".to_owned(),
         |charted| format!("Disk I/O [{}]", clean(&charted.name)),
     );
-    if show.ui.folds.contains("disk") {
-        draw_folded(canvas, area, &title, "disk", theme);
-        return;
-    }
-    // Its fold key, where it acts (D-114).
-    let inner = panel_with_keys(canvas, area, &title, &fold_keys("disk"), theme);
-    let rows = table_rows(disk);
-    if rows.is_empty() {
-        message(
-            canvas,
-            inner,
-            "no block devices or filesystems reported",
-            theme.muted_style(),
-        );
-        return;
-    }
-    // Read and write histories of the charted disk (D-41) below the
-    // table, which keeps every other row, then the host's I/O stall
-    // pressure, while it has something to say (D-143), on the last row
-    // once the histories have theirs (D-135).
-    let pressure = telling_pressure(disk.pressure.as_ref())
-        .filter(|_| inner.height > MIN_ROWS_BEFORE_PRESSURE);
-    let body_rows = inner.height - u16::from(pressure.is_some());
-    let history_rows = rate_rows(body_rows);
-    let charted = disk.charted.as_ref();
-    let mut cursor = RowCursor::new(inner);
-    if let Some(table) = cursor.take(body_rows - history_rows) {
-        let charted_id = charted.map(|device| &device.entity_id);
-        let hidden = render_table(canvas, table, &rows, charted_id, theme);
-        note_hidden_rows(canvas, area, hidden, theme);
-    }
-    let histories = cursor.take(history_rows);
-    if let (Some(pressure), Some(row)) = (pressure, cursor.next_row()) {
-        draw_line(canvas.buffer_mut(), row, &pressure_line(pressure, theme));
-    }
-    if let (Some(history), Some(charted)) = (histories, charted) {
-        let rates = [
-            RateHistory {
-                label: "R",
-                color: theme.success,
-                current: &charted.read_bps,
-                points: &disk.read_trend.points,
-            },
-            RateHistory {
-                label: "W",
-                color: theme.warning,
-                current: &charted.write_bps,
-                points: &disk.write_trend.points,
-            },
-        ];
-        render_rate_rows(canvas, history, &rates, theme);
-    }
+    let devices = table_rows(disk);
+    let panel = RatePanel {
+        id: "disk",
+        title,
+        columns: &COLUMNS,
+        devices: &devices,
+        count: devices.len(),
+        nothing: "no block devices or filesystems reported",
+        rates: charted.map(|charted| {
+            [
+                Rate {
+                    mark: "R",
+                    column: READ,
+                    color: theme.success,
+                    now: &charted.read_bps,
+                    points: &disk.read_trend.points,
+                },
+                Rate {
+                    mark: "W",
+                    column: WRITE,
+                    color: theme.warning,
+                    now: &charted.write_bps,
+                    points: &disk.write_trend.points,
+                },
+            ]
+        }),
+        foot: pressure::telling(disk.pressure.as_ref())
+            .map(|pressure| pressure::line(pressure, theme)),
+    };
+    panel.draw(canvas, area, show, |row, table| {
+        let id = row.device.map(|device| &device.entity_id);
+        let is_charted = id.is_some() && id == charted.map(|charted| &charted.entity_id);
+        let name_width = usize::from(table.width_of(DEVICE).unwrap_or(0));
+        (row_cells(row, name_width, theme).into(), is_charted)
+    });
 }
 
 /// One table row: a device with the capacity of the filesystem it holds, or
@@ -215,76 +188,27 @@ fn table_rows(disk: &DiskView) -> Vec<DiskRow<'_>> {
         .collect()
 }
 
-/// The table of as many of `rows` as `area` holds; how many it leaves out.
-fn render_table(
-    canvas: &mut Canvas<'_>,
-    area: Rect,
-    rows: &[DiskRow<'_>],
-    charted: Option<&EntityId>,
-    theme: &ThemePalette,
-) -> usize {
-    let palette = theme;
-    let columns = fit_columns(&COLUMNS, area.width);
-    let mut cursor = RowCursor::new(area);
-    if let Some(header) = cursor.next_row() {
-        draw_colored_header(
-            canvas.buffer_mut(),
-            header,
-            &COLUMNS,
-            &columns,
-            |spec| match spec {
-                READ_COLUMN => palette.header_style().fg(palette.success),
-                WRITE_COLUMN => palette.header_style().fg(palette.warning),
-                _ => palette.header_style(),
-            },
-        );
-    }
-    let name_width = columns
-        .iter()
-        .find(|column| column.spec == DEVICE_COLUMN)
-        .map_or(0, |column| usize::from(column.width));
-    let shown = rows.len().min(usize::from(cursor.remaining()));
-    for disk_row in rows.iter().take(shown) {
-        let Some(row) = cursor.next_row() else { break };
-        let highlight = disk_row
-            .device
-            .is_some_and(|device| Some(&device.entity_id) == charted)
-            .then(|| Style::new().bg(palette.raised.into()));
-        draw_table_row(
-            canvas.buffer_mut(),
-            row,
-            &columns,
-            &row_cells(disk_row, name_width, theme),
-            highlight,
-        );
-    }
-    rows.len() - shown
-}
-
 fn row_cells(row: &DiskRow<'_>, name_width: usize, theme: &ThemePalette) -> [TableCell; 11] {
-    let palette = theme;
-    let absent = || TableCell::new(NOT_APPLICABLE, palette.muted_style());
+    let absent = || TableCell::new(NOT_APPLICABLE, theme.muted_style());
     let capacity = |cell: fn(&FilesystemView) -> &MetricCell, width: usize| {
-        row.filesystem.map_or_else(absent, |filesystem| {
-            metric_table_cell(cell(filesystem), palette, width)
-        })
+        row.filesystem
+            .map_or_else(absent, |filesystem| reading(cell(filesystem), width, theme))
     };
     let rate = |cell: fn(&DiskDeviceView) -> &MetricCell, width: usize| {
-        row.device.map_or_else(absent, |device| {
-            metric_table_cell(cell(device), palette, width)
-        })
+        row.device
+            .map_or_else(absent, |device| reading(cell(device), width, theme))
     };
     let fs_type = row
         .filesystem
         .map(|filesystem| clean(&filesystem.fs_type))
         .filter(|fs_type| !fs_type.is_empty())
         .map_or_else(absent, |fs_type| {
-            TableCell::new(fs_type, palette.label_style())
+            TableCell::new(fs_type, theme.label_style())
         });
     let name_style = if row.device.is_some() {
-        palette.text_style()
+        theme.text_style()
     } else {
-        palette.label_style()
+        theme.label_style()
     };
     [
         TableCell::new(row.name(name_width), name_style),
@@ -297,7 +221,7 @@ fn row_cells(row: &DiskRow<'_>, name_width: usize, theme: &ThemePalette) -> [Tab
         rate(|device| &device.read_bps, 10),
         rate(|device| &device.write_bps, 10),
         row.device.map_or_else(absent, |device| {
-            TableCell::new(iops_text(device), palette.text_style())
+            TableCell::new(iops_text(device), theme.text_style())
         }),
         rate(|device| &device.await_ms, 8),
         row.device
@@ -309,9 +233,7 @@ fn row_cells(row: &DiskRow<'_>, name_width: usize, theme: &ThemePalette) -> [Tab
 /// (D-104, D-125), or the tone that says it was not read as it should be.
 fn use_percent_cell(filesystem: &FilesystemView, theme: &ThemePalette) -> TableCell {
     let cell = &filesystem.use_percent;
-    let mut table_cell = metric_table_cell(cell, theme, 6);
-    table_cell.style = theme.percent_style(cell);
-    table_cell
+    TableCell::new(fitting_text(cell, 6), theme.percent_style(cell))
 }
 
 /// The drive's temperature in its level color (D-104), or blank when it
@@ -319,20 +241,19 @@ fn use_percent_cell(filesystem: &FilesystemView, theme: &ThemePalette) -> TableC
 /// reads 0.
 fn temperature_cell(device: &DiskDeviceView, theme: &ThemePalette) -> TableCell {
     let cell = &device.temperature;
-    if cell.state.has_value() && cell.value.is_some() {
-        let mut table_cell = metric_table_cell(cell, theme, 5);
-        table_cell.style = theme.temperature_style(cell);
-        table_cell
-    } else {
-        TableCell::new("", theme.muted_style())
+    if cell.value_f64().is_none() {
+        return TableCell::new("", theme.muted_style());
     }
+    TableCell::new(value_text(cell), theme.temperature_style(cell))
 }
 
 /// `12/340` read/write operations per second, or each side's state label.
 fn iops_text(device: &DiskDeviceView) -> String {
-    let side = |cell: &MetricCell| match cell.value_f64() {
-        Some(value) if cell.state.has_value() => format!("{value:.0}"),
-        _ => state_label_for_width(cell.state, 4).to_owned(),
+    let side = |cell: &MetricCell| {
+        cell.value_f64().map_or_else(
+            || state_label_for_width(cell.state, 4).to_owned(),
+            |value| format!("{value:.0}"),
+        )
     };
     format!("{}/{}", side(&device.read_iops), side(&device.write_iops))
 }
@@ -340,7 +261,6 @@ fn iops_text(device: &DiskDeviceView) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::value_text;
     use crate::stage::Screen;
     use crate::state::UiState;
     use crate::test_fixtures::{self, disk_view, entity};
@@ -416,7 +336,7 @@ mod tests {
         );
         let write = screen.row(rows - 3);
         assert!(write.contains('W') && write.contains("peak"), "{write}");
-        let short = shown(disk, (100, 2 + MIN_ROWS_BEFORE_PRESSURE));
+        let short = shown(disk, (100, 6));
         assert!(!short.contains("pressure") && short.contains("peak"));
         // While no task waited for I/O the pressure has no row (D-143).
         let mut idle = disk_view();

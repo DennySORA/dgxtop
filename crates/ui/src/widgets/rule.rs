@@ -5,7 +5,7 @@ use ratatui::text::Span;
 
 use super::keys::{draw_keys, keys_width};
 use crate::color::Rgb;
-use crate::format::display_width;
+use crate::format::{counted, display_width};
 use crate::num::saturate_u16;
 use crate::scene::Canvas;
 use crate::theme::ThemePalette;
@@ -26,6 +26,34 @@ fn tail_width((note, keys): &(&str, &str)) -> u16 {
         saturate_u16(display_width(note)) + 2
     };
     note + keys_width(keys)
+}
+
+/// The keys turning a view's pages (D-110, D-116), the fullest first.
+const PAGE_KEYS: [&str; 2] = ["j/k/↑/↓ page", "j/k page"];
+
+/// What the divider over the pages of a view says (D-116): `page 1 of 3 ·
+/// next: PCIe, Thermal`, then the next page's count of `noun`s, then the
+/// place alone, each with the keys turning pages, then shorter keys and
+/// `1/3`; nothing on one page. `next` names what the next page holds.
+pub(crate) fn page_tails((page, count): (usize, usize), next: &[String], noun: &str) -> Vec<Tail> {
+    if count < 2 {
+        return Vec::new();
+    }
+    let [full, short] = PAGE_KEYS;
+    let place = format!("page {} of {count}", page + 1);
+    let mut tails = Vec::new();
+    if !next.is_empty() {
+        let names = [next.join(", "), counted(next.len(), noun)];
+        tails.extend(names.map(|names| (format!("{place} · next: {names}"), full)));
+    }
+    let brief = format!("{}/{count}", page + 1);
+    tails.extend([
+        (place.clone(), full),
+        (place, short),
+        (brief.clone(), short),
+        (brief, ""),
+    ]);
+    tails
 }
 
 /// Draws `lead`, then a line that loses the color `hue` on its way to the
@@ -98,5 +126,37 @@ pub(crate) fn draw_divider(
         if let Some(cell) = x.and_then(|x| canvas.buffer_mut().cell_mut((x, row.y))) {
             cell.set_symbol(joint).set_fg(theme.border);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page's divider (D-116) names the page and what comes next, the
+    /// next page's titles giving way first, then the keys' arrows, then the
+    /// words.
+    #[test]
+    fn a_page_divider_gives_way_from_the_next_titles_on() {
+        let next = ["Tasks".to_owned(), "Disk".to_owned()];
+        let tails = page_tails((0, 2), &next, "panel");
+        let tails: Vec<(&str, &str)> = tails
+            .iter()
+            .map(|(note, keys)| (note.as_str(), *keys))
+            .collect();
+        assert_eq!(
+            tails,
+            [
+                ("page 1 of 2 · next: Tasks, Disk", "j/k/↑/↓ page"),
+                ("page 1 of 2 · next: 2 panels", "j/k/↑/↓ page"),
+                ("page 1 of 2", "j/k/↑/↓ page"),
+                ("page 1 of 2", "j/k page"),
+                ("1/2", "j/k page"),
+                ("1/2", ""),
+            ]
+        );
+        let last = page_tails((1, 2), &[], "panel");
+        assert_eq!(last[0], ("page 2 of 2".to_owned(), "j/k/↑/↓ page"));
+        assert_eq!(page_tails((0, 1), &next, "panel"), []);
     }
 }

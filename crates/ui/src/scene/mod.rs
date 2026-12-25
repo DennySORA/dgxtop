@@ -18,6 +18,8 @@ use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::tiers::BarSize;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::widgets::{Clear, Widget};
 
 use crate::color::Rgb;
@@ -301,6 +303,21 @@ impl<'a> Canvas<'a> {
 
     pub(crate) fn render_widget(&mut self, widget: impl Widget, area: Rect) {
         widget.render(area, self.cells);
+    }
+
+    /// Writes `text` from the left of `row`, as far as it fits.
+    pub(crate) fn write(&mut self, row: Rect, text: &str, style: Style) {
+        if !row.is_empty() {
+            let room = usize::from(row.width);
+            self.cells.set_stringn(row.x, row.y, text, room, style);
+        }
+    }
+
+    /// Writes `line` from the left of `row`, as far as it fits.
+    pub(crate) fn line(&mut self, row: Rect, line: &Line<'_>) {
+        if !row.is_empty() {
+            self.cells.set_line(row.x, row.y, line, row.width);
+        }
     }
 
     /// Adds a moving part; what lies outside the screen is left out.

@@ -21,7 +21,6 @@ use dgxtop_core::view::{
 };
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Line;
 
 use super::axis::clock_ticks;
 use super::layout::{AXIS_ROWS, HistoryLayout, paginate, plan};
@@ -34,95 +33,35 @@ use crate::format::{
     format_value, gpu_number, gpu_with_model,
 };
 use crate::modules::Show;
-use crate::modules::common::{
-    ColumnSpec, RowCursor, TableCell, draw_line, draw_table_header, draw_table_row, fit_columns,
-    message, page_divider_forms,
-};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
 use crate::views::HistoryPage;
-use crate::widgets::{Tail, draw_divider, light_row};
+use crate::widgets::{
+    Column, RowCursor, Table, TableCell, Tail, draw_divider, light_row, page_tails, say,
+};
 use dgxtop_core::num::ToF64Lossy;
 
 const SWATCH: &str = "■";
 const MARK: &str = "✓";
 const RUNNING: &str = "running";
 
-/// A list column: title, right-aligned, priority (lower gives way first).
-struct Column {
-    title: &'static str,
-    right: bool,
-    priority: u8,
-}
-
-/// The mark, then the run's chart color, then its record.
+/// The mark, then the run's chart color, then its record. Each column is as
+/// wide as what it shows, or gives way whole.
 const COLUMNS: [Column; 13] = [
-    Column {
-        title: "",
-        right: false,
-        priority: 255,
-    },
-    Column {
-        title: "",
-        right: false,
-        priority: 255,
-    },
-    Column {
-        title: "STARTED",
-        right: false,
-        priority: 250,
-    },
-    Column {
-        title: "PID",
-        right: true,
-        priority: 245,
-    },
-    Column {
-        title: "NAME",
-        right: false,
-        priority: 240,
-    },
-    Column {
-        title: "GPU",
-        right: false,
-        priority: 120,
-    },
-    Column {
-        title: "RUNTIME",
-        right: true,
-        priority: 200,
-    },
-    Column {
-        title: "PEAK GPU MEM",
-        right: true,
-        priority: 190,
-    },
-    Column {
-        title: "PEAK RAM",
-        right: true,
-        priority: 150,
-    },
-    Column {
-        title: "GPU%",
-        right: true,
-        priority: 110,
-    },
-    Column {
-        title: "CPU%",
-        right: true,
-        priority: 100,
-    },
-    Column {
-        title: "CHILD",
-        right: true,
-        priority: 90,
-    },
-    Column {
-        title: "STATUS",
-        right: false,
-        priority: 230,
-    },
+    Column::left("", 0, 255),
+    Column::left("", 0, 255),
+    Column::left("STARTED", 0, 250),
+    Column::right("PID", 0, 245),
+    Column::left("NAME", 0, 240),
+    Column::left("GPU", 0, 120),
+    Column::right("RUNTIME", 0, 200),
+    Column::right("PEAK GPU MEM", 0, 190),
+    Column::right("PEAK RAM", 0, 150),
+    Column::right("GPU%", 0, 110),
+    Column::right("CPU%", 0, 100),
+    Column::right("CHILD", 0, 90),
+    Column::left("STATUS", 0, 230),
 ];
 
 /// The list or the opened run, under the tab's title row the caller drew.
@@ -141,7 +80,7 @@ pub(super) fn render_runs(
             render_detail(canvas, area, (run, detail), view, show);
         } else {
             let text = "nothing is recorded of this run yet";
-            message(canvas, area, text, show.theme.muted_style());
+            say(canvas, area, text, show.theme);
         }
     } else if let Some(cursor) = history.row_in(&view.runs) {
         render_list(canvas, area, (view, cursor), show);
@@ -152,7 +91,7 @@ pub(super) fn render_runs(
         } else {
             format!("no run's name or PID holds \"{filter}\" · Esc clears the filter")
         };
-        message(canvas, area, &text, show.theme.muted_style());
+        say(canvas, area, &text, show.theme);
     }
 }
 
@@ -197,7 +136,7 @@ impl<'a> RunLayout<'a> {
                 .map(|panel| clean(&panel.title))
                 .collect()
         });
-        page_divider_forms((self.page, self.pages.len()), &next, "panel")
+        page_tails((self.page, self.pages.len()), &next, "panel")
     }
 }
 
@@ -212,36 +151,14 @@ fn render_list(
         .iter()
         .map(|run| list_cells(run, view, show))
         .collect();
-    let specs: Vec<ColumnSpec> = COLUMNS
-        .iter()
-        .enumerate()
-        .map(|(index, column)| {
-            let widest = saturate_u16(
-                rows.iter()
-                    .filter_map(|cells| cells.get(index))
-                    .map(|cell| display_width(&cell.text))
-                    .max()
-                    .unwrap_or(0)
-                    .max(display_width(column.title)),
-            );
-            let spec = if column.right {
-                ColumnSpec::right(column.title, widest, column.priority)
-            } else {
-                ColumnSpec::left(column.title, widest, column.priority)
-            };
-            spec.prefer(widest.saturating_add(1))
-        })
-        .collect();
-    let fitted = fit_columns(&specs, area.width);
+    let columns: [Column; COLUMNS.len()] = std::array::from_fn(|index| {
+        let cells = rows.iter().map(Vec::as_slice);
+        COLUMNS[index].widened(index, cells).whole()
+    });
+    let table = Table::new(&columns, area.width, show.theme);
     let mut cursor_rows = RowCursor::new(area);
     if let Some(header) = cursor_rows.next_row() {
-        draw_table_header(
-            canvas.buffer_mut(),
-            header,
-            &specs,
-            &fitted,
-            show.theme.header_style(),
-        );
+        table.draw_header(canvas, header, &[]);
     }
     let visible = usize::from(cursor_rows.remaining()).max(1);
     let first = (cursor + 1).saturating_sub(visible);
@@ -250,7 +167,7 @@ fn render_list(
             break;
         };
         let style = (index == cursor).then(|| cursor_style(run, show));
-        draw_table_row(canvas.buffer_mut(), row, &fitted, cells, style);
+        table.draw_row(canvas, row, cells, style);
         if index == cursor {
             light_row(canvas, row, "run", show.theme);
         }
@@ -259,14 +176,8 @@ fn render_list(
     if view.more_runs > 0
         && let Some(row) = cursor_rows.next_row()
     {
-        draw_line(
-            canvas.buffer_mut(),
-            row,
-            &Line::styled(
-                format!("+{} earlier runs", view.more_runs),
-                show.theme.muted_style(),
-            ),
-        );
+        let text = format!("+{} earlier runs", view.more_runs);
+        canvas.write(row, &text, show.theme.muted_style());
     }
 }
 
@@ -365,17 +276,12 @@ fn render_detail(
     let mut rows = RowCursor::new(area);
     for line in &header {
         if let Some(row) = rows.next_row() {
-            draw_line(canvas.buffer_mut(), row, line);
+            canvas.line(row, line);
         }
     }
     let Some(detail) = detail.filter(|detail| !detail.loading) else {
         if let Some(body) = rows.rest() {
-            message(
-                canvas,
-                body,
-                "reading this run's history…",
-                show.theme.muted_style(),
-            );
+            say(canvas, body, "reading this run's history…", show.theme);
         }
         return;
     };
