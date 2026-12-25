@@ -77,6 +77,7 @@ mod tests {
             cycle_id: 1,
             read_group: read_group("fast"),
             source_slots: slots,
+            processes: Vec::new(),
             deadline_boot_ns: 1,
             epoch: 1,
             page: 0,

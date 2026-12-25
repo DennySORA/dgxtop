@@ -142,6 +142,7 @@ impl LiveHosts {
                 cycle_id: cycle,
                 read_group: ReadGroup::new(paged_group(group, page)).unwrap(),
                 source_slots: Vec::new(),
+                processes: Vec::new(),
                 deadline_boot_ns: self.deadline(),
                 epoch: 1,
                 page,

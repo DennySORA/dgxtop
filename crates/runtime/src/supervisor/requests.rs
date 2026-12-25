@@ -51,6 +51,7 @@ fn read_request(plan: &ReadPlan) -> Result<IpcRequest, String> {
         cycle_id: plan.cycle_id,
         read_group: plan.read_group.clone(),
         source_slots: plan.source_slots.clone(),
+        processes: plan.processes.clone(),
     })
 }
 
@@ -71,6 +72,7 @@ fn discover_request(discover: &DiscoverRequest) -> Result<IpcRequest, String> {
         cycle_id: u64::from(discover.previous_generation),
         read_group,
         source_slots: Vec::new(),
+        processes: Vec::new(),
     })
 }
 
@@ -142,6 +144,7 @@ fn supervisor_request(
         cycle_id: 0,
         read_group,
         source_slots: Vec::new(),
+        processes: Vec::new(),
     })
 }
 
@@ -189,6 +192,7 @@ mod tests {
             cycle_id: 9,
             read_group: read_group(group),
             source_slots: vec![1, 2],
+            processes: Vec::new(),
             deadline_boot_ns: 77,
             epoch: 5,
             page,

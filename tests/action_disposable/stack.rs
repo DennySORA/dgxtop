@@ -818,7 +818,6 @@ impl TableSnapshots {
             .rows
             .retain(|existing| existing.key.pid != row.key.pid);
         table.rows.push(row);
-        table.total_seen = u32::try_from(table.rows.len()).unwrap_or(u32::MAX);
         let mut next = (**latest).clone();
         next.revision = next.revision.saturating_add(1);
         next.process_table = Arc::new(table);

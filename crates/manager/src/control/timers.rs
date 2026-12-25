@@ -58,6 +58,8 @@ impl ControlCore {
         self.tick_history(now.boot_ns);
         // The process actor published what a session may show.
         if self.process_history.take_changed() {
+            self.followed.take_live_runs(&self.process_history.model());
+            self.scheduler.ask_about(self.followed.pids());
             self.sessions.mark_all_data_changed(now.boot_ns);
         }
         self.sample_overload(now.boot_ns, levels);

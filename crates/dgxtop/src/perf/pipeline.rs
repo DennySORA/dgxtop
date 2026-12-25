@@ -333,6 +333,7 @@ fn read_group(
             cycle_id: target.cycle,
             read_group,
             source_slots: Vec::new(),
+            processes: Vec::new(),
             deadline_boot_ns: target.now.saturating_add(1_000_000_000),
             epoch: 1,
             page,

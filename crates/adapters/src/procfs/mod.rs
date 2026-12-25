@@ -25,6 +25,7 @@ mod parse;
 mod pressure;
 mod probe;
 mod process;
+mod tree;
 
 use std::io;
 use std::sync::Arc;
@@ -48,7 +49,7 @@ use self::mechanics::{
     rejected_discovery, rejected_plan,
 };
 use self::memory::MemoryRead;
-use self::process::{MAX_SCANNED_PROCESSES, ProcessMemo, ProcessScan};
+use self::process::{ProcessMemo, ProcessScan};
 use crate::common::{RecordFactory, SystemFiles, read_status_of};
 use crate::registry::{AdapterOptions, compile_time_adapter_id, kernel_file_manifest};
 
@@ -303,18 +304,15 @@ pub(crate) fn availability_of(error: Option<&io::Error>) -> Availability {
 
 fn process_capability(namespace_known: bool) -> Capability {
     let (support, reason) = if namespace_known {
-        (
-            Support::Supported,
-            format!("MAX_PROCESSES:{MAX_SCANNED_PROCESSES}"),
-        )
+        (Support::Supported, None)
     } else {
-        (Support::Unknown, "PID_NAMESPACE_UNKNOWN".to_owned())
+        (Support::Unknown, Some("PID_NAMESPACE_UNKNOWN".to_owned()))
     };
     Capability {
         capability_id: "process.scan".to_owned(),
         entity_id: None,
         support,
-        reason: Some(reason),
+        reason,
         min_interval_ms: None,
     }
 }

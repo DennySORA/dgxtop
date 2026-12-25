@@ -396,6 +396,7 @@ fn read_plan(request: &IpcRequest) -> ReadPlan {
         cycle_id: request.cycle_id,
         read_group: request.read_group.clone(),
         source_slots: request.source_slots.clone(),
+        processes: request.processes.clone(),
         deadline_boot_ns: request.deadline_boot_ns,
         // The config epoch is a parent-side concept; late replies of older
         // epochs are filtered there, never inside the host.
@@ -710,6 +711,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            processes: Vec::new(),
         }
     }
 

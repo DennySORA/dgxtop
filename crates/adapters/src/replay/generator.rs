@@ -29,7 +29,7 @@ use dgxtop_core::identity::{
 };
 use dgxtop_core::metric::{NativeUnit, ids, native};
 use dgxtop_core::observation::{Attribute, EntityKind};
-use dgxtop_core::process_stat::ProcessStat;
+use dgxtop_core::process_stat::{DescendantStat, ProcessStat};
 use dgxtop_core::quality::{Quality, RawKind, ReadStatus, SampleKind};
 
 use super::fixture::{
@@ -1518,9 +1518,12 @@ impl Generator {
             let stat = ProcessStat {
                 rss_bytes: Some(rss),
                 uid: Some(process.uid),
-                ppid: Some(1),
                 state: Some('S'),
-                reaped_ticks: Some(0),
+                descendants: Some(DescendantStat {
+                    processes: 0,
+                    cpu_ticks: Some(0),
+                    rss_bytes: Some(0),
+                }),
             };
             let mut sample =
                 FixtureSample::value(rows.ticks.clone(), FixtureValue::U64(ticks[position]));

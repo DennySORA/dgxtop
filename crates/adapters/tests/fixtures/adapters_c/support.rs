@@ -303,6 +303,7 @@ pub fn read_plan(
         cycle_id: cycle,
         read_group: read_group(group),
         source_slots: slots,
+        processes: Vec::new(),
         deadline_boot_ns: deadline,
         epoch: 1,
         page,

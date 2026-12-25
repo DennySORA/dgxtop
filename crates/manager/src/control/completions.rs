@@ -7,6 +7,7 @@ use std::sync::Arc;
 use dgxtop_core::canonical::{CollectionBatch, GapRecord, ImmutableSnapshot, StoreAck};
 use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::identity::{AdapterId, CollectorId};
+use dgxtop_core::naming::{adapters, groups};
 use dgxtop_core::observation::{CatalogDelta, split_page};
 use dgxtop_core::ports::{
     AdapterFailure, AdapterFailureKind, ControlCompletion, IngestionCompletion, IngressBatch,
@@ -310,11 +311,25 @@ impl ControlCore {
         input.expires_ns =
             base.saturating_add(ms_to_ns(u64::from(period_ms)).saturating_mul(stale_factor.max(1)));
         input.arrived_ns = now;
+        if adapter_id.as_str() == adapters::NVML && reply.group == groups::PROCESS {
+            self.follow_gpu_processes(&input.batches, now);
+        }
         let (_, gaps) = self.ingestion.route(&input);
         for gap in gaps {
             self.record_gap(gap);
         }
         self.pump_collectors(now);
+    }
+
+    /// Asks about a process new on a GPU at once: its row and its run wait
+    /// for no slot.
+    fn follow_gpu_processes(&mut self, batches: &[Arc<IngressBatch>], now: u64) {
+        let news = self.followed.take_gpu_lists(batches);
+        self.scheduler.ask_about(self.followed.pids());
+        if news && let Ok(procfs) = AdapterId::new(adapters::PROCFS) {
+            self.scheduler
+                .request_early_read(&procfs, groups::PROCESS, now);
+        }
     }
 
     /// Records from a source the catalog has never seen request an early

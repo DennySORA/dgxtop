@@ -435,6 +435,7 @@ mod tests {
             cycle_id: 7,
             read_group: read_group("fast"),
             source_slots: slots,
+            processes: Vec::new(),
         }
     }
 

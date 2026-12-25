@@ -95,13 +95,10 @@ fn hardware_procfs_smoke() {
     let total = u64_value(find(&memory, ids::MEMORY_TOTAL, "memory"));
     assert!(total > 0);
     let disk = records(&read_all(adapter.as_mut(), "procfs", "disk", 1));
-    let processes = records(&read_all(adapter.as_mut(), "procfs", "process", 1));
-    let own = format!("/proc/{}", std::process::id());
-    assert!(
-        processes
-            .iter()
-            .any(|record| record.provenance.device_path == own)
-    );
+    let own = i32::try_from(std::process::id()).unwrap();
+    let processes = records(&read_processes(adapter.as_mut(), &[own], 1));
+    assert_eq!(processes.len(), 1);
+    assert_eq!(processes[0].provenance.device_path, format!("/proc/{own}"));
     eprintln!(
         "procfs: {} entities, {} sources, {cores} cores; cpu {}/{} ok, memory total {total} KiB, disk {}/{} ok, process records {} ({} ok)",
         parent.entities.len(),

@@ -212,6 +212,7 @@ pub fn read_plan(adapter: &str, group: &str, cycle: u64, page: u32, slots: Vec<u
         cycle_id: cycle,
         read_group: ReadGroup::new(group).unwrap(),
         source_slots: slots,
+        processes: Vec::new(),
         deadline_boot_ns: u64::MAX,
         epoch: 1,
         page,
@@ -250,10 +251,31 @@ pub fn read_all(
     group: &str,
     cycle: u64,
 ) -> Vec<ObservationBatch> {
+    read_pages(port, |page| {
+        read_plan(adapter, group, cycle, page, Vec::new())
+    })
+}
+
+/// [`read_all`] of the procfs process group about the processes `pids`.
+pub fn read_processes(
+    port: &mut dyn TelemetryPort,
+    pids: &[i32],
+    cycle: u64,
+) -> Vec<ObservationBatch> {
+    read_pages(port, |page| ReadPlan {
+        processes: pids.to_vec(),
+        ..read_plan("procfs", "process", cycle, page, Vec::new())
+    })
+}
+
+fn read_pages(
+    port: &mut dyn TelemetryPort,
+    plan_of: impl Fn(u32) -> ReadPlan,
+) -> Vec<ObservationBatch> {
     let mut batches = Vec::new();
     let mut page = 0;
     loop {
-        let plan = read_plan(adapter, group, cycle, page, Vec::new());
+        let plan = plan_of(page);
         let batch = port.read(&plan);
         batch.validate_against(&plan, 256).unwrap();
         let continues = batch.continues();

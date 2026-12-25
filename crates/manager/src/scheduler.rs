@@ -41,7 +41,7 @@ use dgxtop_core::clock::{
 };
 use dgxtop_core::config::Config;
 use dgxtop_core::identity::{AdapterId, ReadGroup};
-use dgxtop_core::naming::{self, PeriodClass};
+use dgxtop_core::naming::{self, PeriodClass, adapters, groups};
 use dgxtop_core::observation::{AdapterManifest, DiscoverRequest, ReadPlan, paged_group};
 use dgxtop_core::ports::{AdapterJob, Dispatch, DispatchError};
 use dgxtop_core::quality::Availability;
@@ -303,6 +303,7 @@ struct RequestContext<'a> {
     config_revision: u32,
     catalog_revision: u32,
     settings: &'a SchedulerSettings,
+    processes: &'a [i32],
 }
 
 #[derive(Debug)]
@@ -401,7 +402,7 @@ impl HostSchedule {
 
     fn rebuild_groups(&mut self, settings: &SchedulerSettings, multiplier: u32, now_ns: u64) {
         self.enabled = !(self.kind == AdapterKind::Live
-            && self.adapter_id.as_str() == naming::adapters::NVML
+            && self.adapter_id.as_str() == adapters::NVML
             && !settings.gpu_enabled);
         let inputs = self.inputs(settings, multiplier);
         let adapter = self.adapter_id.to_string();
@@ -693,6 +694,11 @@ impl HostSchedule {
             // Empty means "the whole group": adapters page through
             // PAGE_CONTINUES, so no request ever names more than 256 sources.
             source_slots: Vec::new(),
+            processes: if self.adapter_id.as_str() == adapters::PROCFS && group == groups::PROCESS {
+                request.processes.to_vec()
+            } else {
+                Vec::new()
+            },
             deadline_boot_ns: deadline_ns,
             epoch: request.epoch,
             page,
@@ -759,7 +765,7 @@ impl HostSchedule {
 /// The live group a replay group mirrors: `<live adapter>.<group>`.
 fn mirrored_spec(group: &str, gpu_enabled: bool) -> Option<(String, PeriodClass, bool)> {
     let (live_adapter, live_group) = group.split_once('.')?;
-    if live_adapter == naming::adapters::NVML && !gpu_enabled {
+    if live_adapter == adapters::NVML && !gpu_enabled {
         return None;
     }
     naming::READ_GROUPS
@@ -871,6 +877,8 @@ pub(crate) struct SamplingScheduler {
     config_revision: u32,
     multiplier: u32,
     hosts: Vec<HostSchedule>,
+    /// The PIDs the next read of the procfs `process` group is about.
+    processes: Vec<i32>,
     stopped: bool,
 }
 
@@ -908,8 +916,14 @@ impl SamplingScheduler {
             config_revision: config.revision,
             multiplier: 1,
             hosts,
+            processes: Vec::new(),
             stopped: false,
         }
+    }
+
+    /// The next read of the procfs `process` group is about `pids`.
+    pub(crate) fn ask_about(&mut self, pids: Vec<i32>) {
+        self.processes = pids;
     }
 
     pub(crate) const fn epoch(&self) -> u64 {
@@ -1043,6 +1057,7 @@ impl SamplingScheduler {
             config_revision: self.config_revision,
             catalog_revision,
             settings: &self.settings,
+            processes: &self.processes,
         };
         let host = self
             .hosts
@@ -1107,6 +1122,7 @@ impl SamplingScheduler {
             config_revision: self.config_revision,
             catalog_revision,
             settings: &self.settings,
+            processes: &self.processes,
         };
         let host = self
             .hosts
@@ -1189,6 +1205,7 @@ impl SamplingScheduler {
             config_revision: self.config_revision,
             catalog_revision: context.catalog_revision,
             settings: &self.settings,
+            processes: &self.processes,
         };
         for host in self.hosts.iter_mut().filter(|host| host.enabled) {
             host.expire(now_ns, &mut report);
@@ -1865,7 +1882,7 @@ mod tests {
     /// nothing (D-109).
     #[test]
     fn an_early_read_goes_out_at_once_and_is_rate_limited() {
-        let process = naming::groups::PROCESS;
+        let process = groups::PROCESS;
         let config = Config::defaults().unwrap();
         let mut bench = bench(&[manifest("procfs", 100)], &config);
         let procfs = adapter_id("procfs");

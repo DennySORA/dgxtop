@@ -6,8 +6,7 @@
 //! files, and how it ended. Read by a [`crate::ports::ProcessProbe`] for a
 //! few processes at a time, never for every process on the host. Its
 //! descendants come with the process table
-//! ([`crate::canonical::ProcessDescendants`], D-79), which scans every
-//! process anyway.
+//! ([`crate::canonical::ProcessDescendants`], D-79).
 
 use serde::{Deserialize, Serialize};
 

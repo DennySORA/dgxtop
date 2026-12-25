@@ -25,6 +25,8 @@ pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_RECORDS_PER_BATCH: usize = 256;
 /// Hard cap on source slots in one read request.
 pub const MAX_SOURCE_SLOTS: usize = 256;
+/// Hard cap on the processes one read request names.
+pub const MAX_NAMED_PROCESSES: usize = 256;
 /// Hard cap on reason codes per record.
 pub const MAX_REASON_CODES: usize = 32;
 /// Hard cap on catalog upserts per discovery page.
@@ -274,6 +276,9 @@ pub struct ReadPlan {
     pub read_group: ReadGroup,
     /// Catalog slots to read; empty means "all sources of the read group".
     pub source_slots: Vec<u32>,
+    /// PIDs a read of procfs's `process` group is about, in order: a
+    /// process nobody named is not reported. Empty for every other group.
+    pub processes: Vec<i32>,
     pub deadline_boot_ns: u64,
     /// Config epoch the plan belongs to; late replies of older epochs are dropped.
     pub epoch: u64,
@@ -549,6 +554,8 @@ pub struct IpcRequest {
     pub cycle_id: u64,
     pub read_group: ReadGroup,
     pub source_slots: Vec<u32>,
+    /// See [`ReadPlan::processes`].
+    pub processes: Vec<i32>,
 }
 
 impl IpcRequest {
@@ -563,12 +570,21 @@ impl IpcRequest {
         if self.source_slots.len() > MAX_SOURCE_SLOTS {
             return Err(invalid("more than 256 source slots"));
         }
-        if self.kind != IpcRequestKind::Read && !self.source_slots.is_empty() {
-            return Err(invalid("discover/shutdown carry no source slots"));
+        if self.processes.len() > MAX_NAMED_PROCESSES {
+            return Err(invalid("more than 256 processes"));
         }
-        let mut seen = std::collections::BTreeSet::new();
-        if !self.source_slots.iter().all(|slot| seen.insert(*slot)) {
+        if self.kind != IpcRequestKind::Read
+            && !(self.source_slots.is_empty() && self.processes.is_empty())
+        {
+            return Err(invalid(
+                "discover/shutdown carry no source slots and no processes",
+            ));
+        }
+        if has_repeats(&self.source_slots) {
             return Err(invalid("duplicate source slot"));
+        }
+        if has_repeats(&self.processes) || self.processes.iter().any(|pid| *pid < 1) {
+            return Err(invalid("processes must be distinct positive PIDs"));
         }
         if self.catalog_revision == 0 || self.config_revision == 0 {
             return Err(invalid("revisions start at 1"));
@@ -581,6 +597,11 @@ impl IpcRequest {
     pub fn page(&self) -> u32 {
         split_page(self.read_group.as_str()).1
     }
+}
+
+fn has_repeats<T: Ord>(items: &[T]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    !items.iter().all(|item| seen.insert(item))
 }
 
 /// Splits `group:page` into (`group`, page); a bare group is page 0.
@@ -750,6 +771,16 @@ mod tests {
         request.source_slots = vec![1];
         request.kind = IpcRequestKind::Discover;
         assert!(request.validate().is_err());
+        request.source_slots.clear();
+        request.processes = vec![7];
+        assert!(request.validate().is_err(), "a discovery names no process");
+        request.kind = IpcRequestKind::Read;
+        assert!(request.validate().is_ok());
+        for wrong in [vec![7, 7], vec![0], (1..=257).collect()] {
+            request.processes = wrong;
+            assert!(request.validate().is_err());
+        }
+        request.processes.clear();
         request.source_slots = (0..257).collect();
         request.kind = IpcRequestKind::Read;
         assert!(request.validate().is_err());

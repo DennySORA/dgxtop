@@ -327,7 +327,6 @@ fn keys_are_owned_by_one_collector_and_process_tables_are_replaced() {
 
     let mut batch = harness.batch(vec![], vec![]);
     batch.process_table = Some(ProcessTable {
-        total_seen: 3,
         cycle_id: 9,
         ..ProcessTable::default()
     });
@@ -335,12 +334,12 @@ fn keys_are_owned_by_one_collector_and_process_tables_are_replaced() {
         harness.commit_batch(batch, 3 * SECOND).status,
         AckStatus::Committed
     );
-    assert_eq!(harness.snapshots.latest().process_table.total_seen, 3);
+    assert_eq!(harness.snapshots.latest().process_table.cycle_id, 9);
     let batch = harness.batch(vec![], vec![]);
     harness.commit_batch(batch, 4 * SECOND);
     assert_eq!(
-        harness.snapshots.latest().process_table.total_seen,
-        3,
+        harness.snapshots.latest().process_table.cycle_id,
+        9,
         "absent table keeps the previous one"
     );
 }

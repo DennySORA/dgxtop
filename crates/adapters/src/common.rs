@@ -4,6 +4,7 @@
 //! counting), stable slot interning, consistent paging,
 //! unsupported-capability probe throttling and observation construction.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -22,7 +23,10 @@ use dgxtop_core::quality::{Quality, ReadStatus};
 
 /// Maximum bytes read from one pseudo file (procfs/sysfs files are small;
 /// the bound protects against unexpected huge files).
-pub const MAX_PSEUDO_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PSEUDO_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Room for the longest file read every second (`/proc/stat` of a machine
+/// with hundreds of CPUs), so a file is one read and its end.
+const READ_BUFFER_BYTES: usize = 64 * 1024;
 
 /// One directory entry name plus whether it is a directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +64,44 @@ pub trait SystemFiles: Send + Sync {
     fn owner_uid(&self, path: &str) -> io::Result<u32>;
 }
 
+thread_local! {
+    /// What [`read_whole`] reads into: kept, so a read allocates only the
+    /// text it returns.
+    static READ_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; READ_BUFFER_BYTES]);
+}
+
+/// The text of a pseudo file, in as few reads as it has parts.
+///
+/// The kernel makes up a procfs or sysfs file anew for every read of it
+/// (`/proc/vmstat` sums all its counters over every CPU each time), so the
+/// small, growing reads of the standard library cost many times the text.
+fn read_whole(mut file: impl io::Read) -> io::Result<String> {
+    READ_BUFFER.with_borrow_mut(|buffer| {
+        let mut length = 0;
+        loop {
+            if length == buffer.len() {
+                if length >= MAX_PSEUDO_FILE_BYTES {
+                    break;
+                }
+                buffer.resize((length * 2).min(MAX_PSEUDO_FILE_BYTES), 0);
+            }
+            match file.read(&mut buffer[length..]) {
+                Ok(0) => break,
+                Ok(read) => length += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let text = std::str::from_utf8(&buffer[..length])
+            .map(str::to_owned)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+        // One unusually long file must not keep its room for good.
+        buffer.truncate(READ_BUFFER_BYTES);
+        buffer.shrink_to(READ_BUFFER_BYTES);
+        text
+    })
+}
+
 /// Real filesystem rooted at `root` (`/` in production).
 #[derive(Debug, Clone)]
 pub struct RootedFiles {
@@ -88,11 +130,7 @@ impl RootedFiles {
 
 impl SystemFiles for RootedFiles {
     fn read_to_string(&self, path: &str) -> io::Result<String> {
-        use std::io::Read;
-        let file = std::fs::File::open(self.resolve(path))?;
-        let mut text = String::new();
-        file.take(MAX_PSEUDO_FILE_BYTES).read_to_string(&mut text)?;
-        Ok(text)
+        read_whole(std::fs::File::open(self.resolve(path))?)
     }
 
     fn read_dir(&self, path: &str) -> io::Result<Vec<EntryName>> {

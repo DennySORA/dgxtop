@@ -339,7 +339,7 @@ fn reference_fixture_is_byte_identical_and_matches_the_ref_workload() {
         .collect();
     assert!(process_samples.iter().all(|sample| {
         let stat = ProcessStat::from_reason_codes(&sample.reasons);
-        stat.rss_bytes.is_some() && stat.uid.is_some() && stat.ppid.is_some()
+        stat.rss_bytes.is_some() && stat.uid.is_some() && stat.descendants.is_some()
     }));
     let processes: BTreeSet<&str> = process_samples
         .iter()

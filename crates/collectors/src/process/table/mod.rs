@@ -13,11 +13,10 @@
 //! list was read (PID-reuse guard; a replay's starts are on another host's
 //! clock and are not compared). The table keeps what each GPU's list holds
 //! in all beside the rows ([`ProcessTable::gpu_listed_bytes`]), so what the
-//! rows do not carry is counted from the list they were joined from. Each
-//! GPU process's descendants are
-//! summed from the tree of every scanned process ([`ProcessTree`]) before
-//! the table is bounded with a stable priority; process metrics never
-//! become history series.
+//! rows do not carry is counted from the list they were joined from. What a
+//! process's descendants use comes summed with its record; their CPU% is
+//! the difference of two such sums. The table is bounded with a stable
+//! priority; process metrics never become history series.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -32,11 +31,10 @@ use dgxtop_core::metric::{self, Domain, MetricDescriptor, Scalar, ids, native};
 use dgxtop_core::naming::{self, adapters, groups};
 use dgxtop_core::observation::BatchStatus;
 use dgxtop_core::ports::Collector;
-use dgxtop_core::process_stat::{self, ProcessStat};
+use dgxtop_core::process_stat::{self, DescendantStat, ProcessStat};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::text::{sanitize_command_name, sanitize_display};
 
-use crate::process::tree::{DescendantUsage, ProcessTree, TreeNode};
 use crate::shared::arbitration::{self, check_namespace};
 use crate::shared::context::{self, CollectorSpec, Record, Route, Session};
 use crate::shared::counter::{self, CounterReading};
@@ -108,11 +106,6 @@ fn collect_processes(session: &mut Session<'_>) {
     }
     let clk_tck = clk_tck(session);
     let samples = host_samples(session);
-    let tree = ProcessTree::of(
-        samples
-            .iter()
-            .filter_map(|(key, sample)| tree_node(key, sample)),
-    );
     let mut rows: Vec<ProcessRow> = Vec::with_capacity(samples.len());
     for (key, sample) in &samples {
         let (row, base) = host_row(session, key, sample, clk_tck);
@@ -122,7 +115,6 @@ fn collect_processes(session: &mut Session<'_>) {
         rows.push(row);
     }
     let gpu_listed_bytes = attach_gpu_links(session, &mut rows, clk_tck);
-    attach_descendants(session, &mut rows, &tree, clk_tck);
     rows.sort_by(priority);
     prune_bases(session, &rows);
     let table = bounded_table(session, rows, gpu_listed_bytes);
@@ -199,7 +191,8 @@ fn host_samples<'a>(session: &mut Session<'a>) -> BTreeMap<ProcessKey, HostSampl
     samples
 }
 
-/// One host row plus the next CPU tick base of the process.
+/// One host row plus the next CPU tick bases of the process and its
+/// descendants.
 fn host_row(
     session: &Session<'_>,
     key: &ProcessKey,
@@ -210,6 +203,17 @@ fn host_row(
     let (cpu_percent, cpu_reason, base) = cpu_percent(session, key, record, clk_tck);
     let admitted = admits_tags(session, record);
     let (rss_bytes, rss_reason) = tagged_rss(session, sample, admitted);
+    let used = sample.stat.descendants.filter(|_| admitted.is_ok());
+    let read_boot_ns = sample.read_finished_boot_ns();
+    let descendant_ticks_now = used
+        .and_then(|used| used.cpu_ticks)
+        .map(|ticks| DescendantTicks {
+            ticks,
+            read_boot_ns,
+        });
+    let descendant_ticks_before = session
+        .committed_process(key)
+        .and_then(|base| base.descendant_ticks);
     let (name, command) = naming::split_process_channel(&record.observation.provenance.channel);
     let row = ProcessRow {
         key: key.clone(),
@@ -223,10 +227,17 @@ fn host_row(
         rss_bytes,
         missing_reason: cpu_reason.or(rss_reason).map(str::to_owned),
         gpu: Vec::new(),
-        descendants: None,
+        descendants: used.map(|used| {
+            descendants_of(used, descendant_ticks_before, descendant_ticks_now, clk_tck)
+        }),
         sample_kind: record.observation.sample_kind,
-        read_finished_boot_ns: sample.read_finished_boot_ns(),
+        read_finished_boot_ns: read_boot_ns,
     };
+    // An unknown total keeps the last known one as the next base.
+    let base = base.map(|base| ProcessBase {
+        descendant_ticks: descendant_ticks_now.or(descendant_ticks_before),
+        ..base
+    });
     (row, base)
 }
 
@@ -326,53 +337,12 @@ fn cpu_percent(
 
 // ----- descendants ----------------------------------------------------------
 
-/// A process of the tree, from its compact record; one whose parent is
-/// unknown is left out.
-fn tree_node(key: &ProcessKey, sample: &HostSample<'_>) -> Option<(i32, TreeNode)> {
-    let own_ticks = sample.record.observation.value.and_then(Scalar::as_u64);
-    let node = TreeNode {
-        parent: sample.stat.ppid?,
-        own_ticks,
-        reaped_ticks: sample.stat.reaped_ticks,
-        rss_bytes: sample.stat.rss_bytes,
-    };
-    Some((key.pid.get(), node))
-}
-
-/// What each GPU process's descendants use, their CPU since the last
-/// table counted from the base its row keeps (D-77, D-79). Only GPU
-/// processes: the process history follows no other.
-fn attach_descendants(
-    session: &mut Session<'_>,
-    rows: &mut [ProcessRow],
-    tree: &ProcessTree,
-    clk_tck: Option<u64>,
-) {
-    for row in rows.iter_mut().filter(|row| !row.gpu.is_empty()) {
-        let Some(usage) = tree.usage_of(row.key.pid.get()) else {
-            continue;
-        };
-        let now = usage.cpu_ticks.map(|ticks| DescendantTicks {
-            ticks,
-            read_boot_ns: row.read_finished_boot_ns,
-        });
-        let before = session
-            .committed_process(&row.key)
-            .and_then(|base| base.descendant_ticks);
-        row.descendants = Some(descendants_of(usage, before, now, clk_tck));
-        // An unknown total keeps the last known one as the next base.
-        if let Some(base) = session.next_processes_mut().get_mut(&row.key) {
-            base.descendant_ticks = now.or(before);
-        }
-    }
-}
-
 /// The descendants' count and memory as read, and their CPU since
 /// `before` as percent of one core; `now` is `None` when their time is
 /// unknown. Their time drops when one leaves the tree unreaped (a daemon,
 /// an orphan): that table gives no rate, and the next one counts from it.
 fn descendants_of(
-    usage: DescendantUsage,
+    used: DescendantStat,
     before: Option<DescendantTicks>,
     now: Option<DescendantTicks>,
     clk_tck: Option<u64>,
@@ -385,9 +355,9 @@ fn descendants_of(
         counter::rate_of(cpu_seconds, elapsed).map(|share| share * 100.0)
     });
     ProcessDescendants {
-        processes: usage.processes,
+        processes: used.processes,
         cpu_percent,
-        rss_bytes: usage.rss_bytes,
+        rss_bytes: used.rss_bytes,
     }
 }
 
@@ -662,7 +632,6 @@ fn bounded_table(
     let limits = session.plan().limits;
     let max_rows = usize::try_from(limits.max_processes).unwrap_or(usize::MAX);
     let max_links = usize::try_from(limits.max_process_gpu_links).unwrap_or(usize::MAX);
-    let total_seen = u32::try_from(rows.len()).unwrap_or(u32::MAX);
     let truncated = rows.len() > max_rows;
     rows.truncate(max_rows);
     let mut links = 0usize;
@@ -684,7 +653,6 @@ fn bounded_table(
         rows,
         truncated,
         gpu_links_truncated,
-        total_seen,
         cycle_id: session.plan().cycle_id,
         gpu_listed_bytes,
     }

@@ -2,8 +2,7 @@
 //! (D-76, D-77, D-79): disk read and write rates from the IO counters, and
 //! the threads, swap and open files as read.
 //!
-//! The descendants come with the process table
-//! ([`crate::process::table`]), which scans every process.
+//! The descendants come with the process table ([`crate::process::table`]).
 //!
 //! Like every collector it keeps nothing between calls: the previous
 //! reading's [`ProbeState`] comes in and the next one goes out, as

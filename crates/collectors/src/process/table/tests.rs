@@ -24,9 +24,8 @@ fn host(pid: i32, start: u64, ticks: u64, rss_kib: u64, at: u64) -> Vec<Observat
     let record = ProcessStat {
         rss_bytes: Some(rss_kib * 1024),
         uid: Some(1000),
-        ppid: Some(1),
         state: Some('S'),
-        reaped_ticks: Some(0),
+        descendants: None,
     };
     vec![compact(pid, start, ticks, record, at)]
 }
@@ -716,7 +715,6 @@ fn truncation_keeps_gpu_processes_then_busiest() {
     let order: Vec<i32> = table.rows.iter().map(|row| row.key.pid.get()).collect();
     assert_eq!(order, vec![4, 3, 2]);
     assert!(table.truncated);
-    assert_eq!(table.total_seen, 4);
     assert!(table.gpu_links_truncated);
     assert_eq!(table.rows[0].gpu.len(), 1);
 }
@@ -840,141 +838,87 @@ fn bases_stay_bounded_under_heavy_process_churn() {
 
 // ----- descendants ----------------------------------------------------------
 
-/// A compact record of `pid` under `parent` with its own and reaped ticks
-/// and RSS bytes.
-fn child(pid: i32, parent: i32, ticks: u64, reaped: u64, rss: Option<u64>, at: u64) -> Observation {
+/// A training process (42) whose workers used `cpu_ticks` in all by `at`.
+fn training(at: u64, cpu_ticks: Option<u64>, rss_bytes: Option<u64>) -> Vec<Observation> {
     let stat = ProcessStat {
-        rss_bytes: rss,
+        rss_bytes: Some(4096),
         uid: Some(1000),
-        ppid: Some(parent),
         state: Some('S'),
-        reaped_ticks: Some(reaped),
+        descendants: Some(DescendantStat {
+            processes: 3,
+            cpu_ticks,
+            rss_bytes,
+        }),
     };
-    compact(pid, 1, ticks, stat, at)
+    vec![compact(42, 1, 500, stat, at)]
 }
 
-/// A training process (42) on a GPU with two dataloader workers, one with
-/// a helper of its own, beside an unrelated process (60).
-fn training(at: u64, worker_ticks: u64) -> Vec<Observation> {
-    vec![
-        child(1, 0, 9_999, 0, Some(1), at),
-        child(42, 1, 500, 40, Some(4096), at),
-        child(50, 42, worker_ticks, 0, Some(1_000 * 4096), at),
-        child(51, 42, 200, 5, Some(2_000 * 4096), at),
-        child(52, 51, 7, 0, Some(10 * 4096), at),
-        child(60, 1, 77, 0, Some(5 * 4096), at),
-    ]
-}
-
-fn on_gpu(pid: i32, at: u64) -> Vec<Observation> {
-    vec![gpu_memory(
-        "GPU-a",
-        pid,
-        reasons::GPU_USAGE_COMPUTE,
-        1 << 30,
-        at,
-    )]
-}
-
-/// Collects `first` at 1 s and `second` at 3 s under `limits`; returns
-/// both batches.
-fn descendants_cycles(
-    first: Vec<Observation>,
-    second: Vec<Observation>,
-    limits: CollectionLimits,
-) -> (CollectionBatch, CollectionBatch) {
+/// What the tables of `readings` (the second read at, the ticks, the
+/// memory) say the descendants use, one after the other.
+fn descendants_over(readings: &[(u64, Option<u64>, Option<u64>)]) -> Vec<ProcessDescendants> {
     let collector = ProcessCollector::new().unwrap();
-    let warmup = collect(
-        &collector,
-        &plan(first, on_gpu(42, SECOND), SECOND + 1)
-            .limits(limits)
-            .build(),
-    );
-    let next = collect(
-        &collector,
-        &plan(second, on_gpu(42, 3 * SECOND), 3 * SECOND + 1)
-            .limits(limits)
-            .after(&warmup)
-            .cycle(2)
-            .build(),
-    );
-    (warmup, next)
+    let mut previous: Option<CollectionBatch> = None;
+    let mut found = Vec::new();
+    for (second, cpu_ticks, rss_bytes) in readings {
+        let at = second * SECOND;
+        let mut builder = plan(training(at, *cpu_ticks, *rss_bytes), vec![], at + 1).cycle(*second);
+        if let Some(previous) = &previous {
+            builder = builder.after(previous);
+        }
+        let batch = collect(&collector, &builder.build());
+        found.push(row(&batch, 42).descendants.unwrap());
+        previous = Some(batch);
+    }
+    found
 }
 
-/// The descendants at any depth, their CPU time with what reaped ones
-/// left, and their memory (D-77) are counted from every scanned process,
-/// also those the bounded table drops (D-79).
+/// The number and memory of the descendants are as read; their CPU is what
+/// the sum of their time grew by since the last table (D-77).
 #[test]
-fn descendants_count_before_the_table_is_bounded() {
-    let (first, second) = descendants_cycles(
-        training(SECOND, 120),
-        training(3 * SECOND, 420),
-        table_limits(1, 8),
-    );
-    let table = second.process_table.as_ref().unwrap();
-    assert!(table.truncated);
-    let kept: Vec<i32> = table.rows.iter().map(|row| row.key.pid.get()).collect();
-    assert_eq!(kept, vec![42], "the workers are not kept");
-    let warm = row(&first, 42).descendants.unwrap();
-    assert_eq!(warm.processes, 3);
-    assert_eq!(warm.rss_bytes, Some(3_010 * 4096));
-    assert_eq!(warm.cpu_percent, None, "a rate needs two tables");
+fn descendants_cpu_counts_from_the_last_table() {
+    let used = descendants_over(&[
+        (1, Some(372), Some(3_010 * 4096)),
+        (3, Some(672), Some(3_010 * 4096)),
+    ]);
+    assert_eq!(used[0].processes, 3);
+    assert_eq!(used[0].rss_bytes, Some(3_010 * 4096));
+    assert_eq!(used[0].cpu_percent, None, "a rate needs two tables");
     // 300 ticks in 2 s at 100 a second: one and a half cores.
-    let measured = row(&second, 42).descendants.unwrap();
-    assert_eq!(measured.cpu_percent, Some(150.0));
-    assert_eq!(measured.processes, 3);
-    let base = second
-        .next_state
-        .processes
-        .iter()
-        .find(|(key, _)| key.pid.get() == 42)
-        .map(|(_, base)| base.descendant_ticks);
-    assert_eq!(
-        base,
-        Some(Some(DescendantTicks {
-            ticks: 40 + 420 + 205 + 7,
-            read_boot_ns: 3 * SECOND,
-        }))
-    );
-}
-
-/// Only GPU processes are followed: the others carry no descendants.
-#[test]
-fn only_gpu_processes_carry_descendants() {
-    let (_, second) =
-        descendants_cycles(training(SECOND, 120), training(3 * SECOND, 420), limits());
-    assert!(row(&second, 42).descendants.is_some());
-    assert_eq!(row(&second, 1).descendants, None);
-    assert_eq!(row(&second, 51).descendants, None);
+    assert_eq!(used[1].cpu_percent, Some(150.0));
 }
 
 /// A descendant that left the tree unreaped takes its time along: no rate
 /// for that table, and the next counts from it.
 #[test]
 fn a_descendant_that_left_gives_no_rate() {
-    let mut gone = training(3 * SECOND, 120);
-    gone.retain(|record| record.provenance.channel.as_ref() != "worker-51");
-    let (_, second) = descendants_cycles(training(SECOND, 120), gone, limits());
-    let descendants = row(&second, 42).descendants.unwrap();
-    assert_eq!(descendants.cpu_percent, None);
-    assert_eq!(descendants.processes, 1, "52 left with its parent 51");
+    let used = descendants_over(&[
+        (1, Some(500), None),
+        (2, Some(90), None),
+        (3, Some(190), None),
+    ]);
+    let rates: Vec<Option<f64>> = used.iter().map(|used| used.cpu_percent).collect();
+    assert_eq!(rates, [None, None, Some(100.0)]);
 }
 
-/// An unknown memory makes the descendants' unknown, never a smaller sum.
+/// A total that is unknown once gives that table no rate, and the next
+/// counts from the last known one: never from zero, which would spike.
 #[test]
-fn an_unknown_memory_is_no_descendants_memory() {
-    let mut unknown = training(SECOND, 120);
-    unknown[2] = child(50, 42, 120, 0, None, SECOND);
-    let (first, _) = descendants_cycles(unknown, training(3 * SECOND, 420), limits());
-    let descendants = row(&first, 42).descendants.unwrap();
-    assert_eq!(descendants.rss_bytes, None);
-    assert_eq!(descendants.processes, 3);
+fn an_unknown_descendants_total_gives_no_spike() {
+    let used = descendants_over(&[
+        (1, Some(1_000), None),
+        (2, None, None),
+        (3, Some(1_010), None),
+    ]);
+    let rates: Vec<Option<f64>> = used.iter().map(|used| used.cpu_percent).collect();
+    // 10 ticks in 2 s at 100 a second, counted from the first table.
+    assert_eq!(rates, [None, None, Some(5.0)]);
+    assert_eq!(used[1].rss_bytes, None, "an unknown memory stays unknown");
 }
 
 /// Without clock ticks per second the descendants' CPU has no rate.
 #[test]
 fn descendants_cpu_needs_the_clock_ticks() {
-    let usage = DescendantUsage {
+    let used = DescendantStat {
         processes: 4,
         cpu_ticks: Some(100),
         rss_bytes: None,
@@ -987,70 +931,11 @@ fn descendants_cpu_needs_the_clock_ticks() {
     };
     let before = at(0, SECOND);
     let now = at(100, 2 * SECOND);
-    assert_eq!(
-        descendants_of(usage, before, now, Some(100)).cpu_percent,
-        Some(100.0)
-    );
-    assert_eq!(descendants_of(usage, before, now, None).cpu_percent, None);
-    assert_eq!(
-        descendants_of(usage, before, now, Some(0)).cpu_percent,
-        None
-    );
-    assert_eq!(
-        descendants_of(usage, at(0, 2 * SECOND), now, Some(100)).cpu_percent,
-        None,
-        "no time passed"
-    );
-    assert_eq!(descendants_of(usage, before, now, None).processes, 4);
-}
-
-/// Records that name no parent make no tree: no descendants.
-#[test]
-fn processes_without_parents_have_no_descendants() {
-    let orphan = |pid: i32| {
-        let stat = ProcessStat {
-            rss_bytes: Some(1),
-            ..ProcessStat::default()
-        };
-        compact(pid, 1, 0, stat, SECOND)
-    };
-    let collector = ProcessCollector::new().unwrap();
-    let batch = collect(
-        &collector,
-        &plan(vec![orphan(42), orphan(50)], on_gpu(42, SECOND), SECOND + 1).build(),
-    );
-    assert_ne!(row(&batch, 42).gpu, [] as [ProcessGpuLink; 0]);
-    assert_eq!(row(&batch, 42).descendants, None);
-}
-
-/// A descendant whose ticks could not be read once makes that table's
-/// descendants' CPU unknown, and the next table counts from the last known
-/// total: never from a total that counted the failed read as zero.
-#[test]
-fn a_failed_descendant_tick_read_gives_no_spike() {
-    let collector = ProcessCollector::new().unwrap();
-    let cycle = |procfs: Vec<Observation>, second: u64, after: Option<&CollectionBatch>| {
-        let mut builder =
-            plan(procfs, on_gpu(42, second * SECOND), second * SECOND + 1).cycle(second);
-        if let Some(previous) = after {
-            builder = builder.after(previous);
-        }
-        collect(&collector, &builder.build())
-    };
-    let first = cycle(training(SECOND, 1_000), 1, None);
-    let mut failed = training(2 * SECOND, 0);
-    failed[2].value = None;
-    failed[2].read_status = ReadStatus::Error;
-    failed[2]
-        .reason_codes
-        .insert(0, "CPU_TICKS_OVERFLOW".to_owned());
-    let second = cycle(failed, 2, Some(&first));
-    let unknown = row(&second, 42).descendants.unwrap();
-    assert_eq!(unknown.cpu_percent, None, "a total with an unread child");
-    assert_eq!(unknown.processes, 3);
-    let third = cycle(training(3 * SECOND, 1_010), 3, Some(&second));
-    // 10 ticks in 2 s at 100 a second, counted from the first table.
-    assert_eq!(row(&third, 42).descendants.unwrap().cpu_percent, Some(5.0));
+    let rate = |before, clk_tck| descendants_of(used, before, now, clk_tck).cpu_percent;
+    assert_eq!(rate(before, Some(100)), Some(100.0));
+    assert_eq!(rate(before, None), None);
+    assert_eq!(rate(before, Some(0)), None);
+    assert_eq!(rate(at(0, 2 * SECOND), Some(100)), None, "no time passed");
 }
 
 /// The adapter's own reason for an unread RSS reaches the row, not a

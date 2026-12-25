@@ -58,6 +58,16 @@
         "minimum": 0,
         "maximum": 2147483647
       }
+    },
+    "processes": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2147483647
+      }
     }
   },
   "required": [
@@ -71,7 +81,8 @@
     "config_revision",
     "cycle_id",
     "read_group",
-    "source_slots"
+    "source_slots",
+    "processes"
   ],
   "allOf": [
     {
@@ -88,6 +99,9 @@
       "then": {
         "properties": {
           "source_slots": {
+            "maxItems": 0
+          },
+          "processes": {
             "maxItems": 0
           }
         }

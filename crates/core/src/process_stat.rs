@@ -2,10 +2,10 @@
 //! D-86).
 //!
 //! One `process.cpu.ticks` observation per process instead of one per
-//! metric, its other `stat` facts riding along as `proc.<field>:<value>`
-//! reason codes. The observation schema stays as it is: a record already
-//! carries free tags this way (NVML's `gpu_usage:*`), and a tag costs a few
-//! bytes where a separate record repeats the whole key and provenance.
+//! metric, its other facts riding along as `proc.<field>:<value>` reason
+//! codes. The observation schema stays as it is: a record already carries
+//! free tags this way (NVML's `gpu_usage:*`), and a tag costs a few bytes
+//! where a separate record repeats the whole key and provenance.
 //!
 //! A field the adapter could not read is left out, never sent as zero.
 
@@ -14,9 +14,10 @@ pub const TAG_PREFIX: &str = "proc.";
 
 const RSS: &str = "proc.rss:";
 const UID: &str = "proc.uid:";
-const PPID: &str = "proc.ppid:";
 const STATE: &str = "proc.state:";
-const REAPED_TICKS: &str = "proc.reaped_ticks:";
+const DESCENDANTS: &str = "proc.descendants:";
+const DESCENDANT_TICKS: &str = "proc.descendant_ticks:";
+const DESCENDANT_RSS: &str = "proc.descendant_rss:";
 
 /// Reason codes the adapter attaches when it could not read the RSS; the
 /// collector passes the one it finds on to the row.
@@ -38,50 +39,88 @@ pub fn rss_failure<'a>(codes: impl IntoIterator<Item = &'a String>) -> Option<&'
         .find_map(|code| RSS_FAILURES.into_iter().find(|failure| code == failure))
 }
 
-/// What one `stat` read (and the cached owner) says of a process besides
-/// its own CPU ticks, which are the record's value.
+/// What the read says of a process besides its own CPU ticks, which are
+/// the record's value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessStat {
     /// Resident memory, bytes (pages × page size).
     pub rss_bytes: Option<u64>,
     /// Owner of `/proc/<pid>`.
     pub uid: Option<u32>,
-    pub ppid: Option<i32>,
     /// The state letter (`R`, `S`, `Z`, …).
     pub state: Option<char>,
-    /// CPU time of its reaped children (`cutime + cstime`), ticks.
-    pub reaped_ticks: Option<u64>,
+    /// What its descendants use; `None` when nobody looked.
+    pub descendants: Option<DescendantStat>,
+}
+
+/// What a process's descendants, at any depth, use, as counters (D-77).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DescendantStat {
+    /// Descendants running now.
+    pub processes: u64,
+    /// CPU time, clock ticks, of the descendants running now and of those
+    /// reaped since the process started (the kernel adds a reaped child's
+    /// time to its parent's): it only grows while the descendants stay in
+    /// the tree. `None` when one's time is unknown: a total that left it
+    /// out would drop and the next would count its whole time as new.
+    pub cpu_ticks: Option<u64>,
+    /// Resident memory of the descendants running now; `None` when one's
+    /// is unknown.
+    pub rss_bytes: Option<u64>,
 }
 
 impl ProcessStat {
     /// The tags this stat travels as, in a fixed order.
     pub fn reason_codes(&self) -> Vec<String> {
-        let mut codes = Vec::with_capacity(5);
-        let mut push = |prefix: &str, value: Option<String>| {
+        let mut codes = Vec::with_capacity(6);
+        let mut push = |prefix: &str, value: Option<u64>| {
             if let Some(value) = value {
                 codes.push(format!("{prefix}{value}"));
             }
         };
-        push(RSS, self.rss_bytes.map(|value| value.to_string()));
-        push(UID, self.uid.map(|value| value.to_string()));
-        push(PPID, self.ppid.map(|value| value.to_string()));
-        push(STATE, self.state.map(String::from));
-        push(
-            REAPED_TICKS,
-            self.reaped_ticks.map(|value| value.to_string()),
-        );
+        push(RSS, self.rss_bytes);
+        push(UID, self.uid.map(u64::from));
+        if let Some(descendants) = self.descendants {
+            push(DESCENDANTS, Some(descendants.processes));
+            push(DESCENDANT_TICKS, descendants.cpu_ticks);
+            push(DESCENDANT_RSS, descendants.rss_bytes);
+        }
+        if let Some(state) = self.state {
+            codes.push(format!("{STATE}{state}"));
+        }
         codes
     }
 
     /// The stat in a record's reason codes; a field without its tag, or
-    /// whose value does not parse, is absent.
+    /// whose value does not parse, is absent. What the descendants use
+    /// counts only beside their number.
     pub fn from_reason_codes<'a>(codes: impl IntoIterator<Item = &'a String>) -> Self {
         let mut stat = Self::default();
-        for code in codes {
-            if code.starts_with(TAG_PREFIX) {
-                stat.take(code);
+        let mut counted = false;
+        let mut used = DescendantStat::default();
+        for code in codes
+            .into_iter()
+            .filter(|code| code.starts_with(TAG_PREFIX))
+        {
+            if let Some(value) = code.strip_prefix(RSS) {
+                stat.rss_bytes = value.parse().ok();
+            } else if let Some(value) = code.strip_prefix(UID) {
+                stat.uid = value.parse().ok();
+            } else if let Some(value) = code.strip_prefix(STATE) {
+                let mut letters = value.chars();
+                stat.state = letters.next().filter(|_| letters.next().is_none());
+            } else if let Some(value) = code.strip_prefix(DESCENDANTS) {
+                if let Ok(processes) = value.parse() {
+                    used.processes = processes;
+                    counted = true;
+                }
+            } else if let Some(value) = code.strip_prefix(DESCENDANT_TICKS) {
+                used.cpu_ticks = value.parse().ok();
+            } else if let Some(value) = code.strip_prefix(DESCENDANT_RSS) {
+                used.rss_bytes = value.parse().ok();
             }
         }
+        stat.descendants = counted.then_some(used);
         stat
     }
 
@@ -89,24 +128,11 @@ impl ProcessStat {
     /// writes it (a replay fixture may carry it as a sample reason).
     #[must_use]
     pub fn is_tag(code: &str) -> bool {
-        let mut stat = Self::default();
-        stat.take(code);
-        stat.reason_codes() == [code]
-    }
-
-    fn take(&mut self, code: &str) {
-        if let Some(value) = code.strip_prefix(RSS) {
-            self.rss_bytes = value.parse().ok();
-        } else if let Some(value) = code.strip_prefix(UID) {
-            self.uid = value.parse().ok();
-        } else if let Some(value) = code.strip_prefix(PPID) {
-            self.ppid = value.parse().ok();
-        } else if let Some(value) = code.strip_prefix(STATE) {
-            let mut letters = value.chars();
-            self.state = letters.next().filter(|_| letters.next().is_none());
-        } else if let Some(value) = code.strip_prefix(REAPED_TICKS) {
-            self.reaped_ticks = value.parse().ok();
-        }
+        // The parts of the descendants' use are read beside their number.
+        let count = format!("{DESCENDANTS}0");
+        let alone = Self::from_reason_codes([&code.to_owned()]).reason_codes();
+        let beside = Self::from_reason_codes([&count, &code.to_owned()]).reason_codes();
+        alone == [code] || beside == [count.as_str(), code]
     }
 }
 
@@ -119,9 +145,12 @@ mod tests {
         ProcessStat {
             rss_bytes: Some(u64::MAX),
             uid: Some(u32::MAX),
-            ppid: Some(i32::MAX),
             state: Some('S'),
-            reaped_ticks: Some(u64::MAX),
+            descendants: Some(DescendantStat {
+                processes: u64::MAX,
+                cpu_ticks: Some(u64::MAX),
+                rss_bytes: Some(u64::MAX),
+            }),
         }
     }
 
@@ -129,7 +158,7 @@ mod tests {
     fn a_stat_round_trips_through_its_tags() {
         let stat = full();
         let codes = stat.reason_codes();
-        assert_eq!(codes.len(), 5);
+        assert_eq!(codes.len(), 6);
         assert_eq!(ProcessStat::from_reason_codes(&codes), stat);
     }
 
@@ -204,17 +233,14 @@ mod tests {
             "proc.uid:",
             "proc.unknown:5",
             RSS_BYTES_OVERFLOW,
-            "proc.ppid:1",
+            "proc.descendant_ticks:9",
         ]
         .map(str::to_owned)
         .to_vec();
-        let stat = ProcessStat::from_reason_codes(&codes);
         assert_eq!(
-            stat,
-            ProcessStat {
-                ppid: Some(1),
-                ..ProcessStat::default()
-            }
+            ProcessStat::from_reason_codes(&codes),
+            ProcessStat::default(),
+            "descendants without their number are nothing"
         );
     }
 }

@@ -357,8 +357,7 @@ pub struct ProcessRow {
     pub read_finished_boot_ns: u64,
 }
 
-/// What a process's descendants, at any depth, use: counted from every
-/// process the table scanned, also those it does not keep.
+/// What a process's descendants, at any depth, use.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ProcessDescendants {
     /// Descendants running now.
@@ -379,7 +378,6 @@ pub struct ProcessTable {
     /// More processes existed than `max_processes`; a stable-priority subset is kept.
     pub truncated: bool,
     pub gpu_links_truncated: bool,
-    pub total_seen: u32,
     pub read_finished_boot_ns: u64,
     pub cycle_id: u64,
     /// What each GPU's process list holds in all, by the list the rows'
@@ -426,8 +424,7 @@ pub struct SelectionMemo {
 pub struct ProcessBase {
     pub ticks: u64,
     pub sample_boot_ns: u64,
-    /// A GPU process's descendants' CPU time as last read; `None` for the
-    /// others.
+    /// Its descendants' CPU time as last read; `None` before it was.
     #[serde(default)]
     pub descendant_ticks: Option<DescendantTicks>,
 }

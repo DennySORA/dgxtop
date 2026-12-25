@@ -242,6 +242,7 @@ impl DecodedSize for IpcRequest {
             .saturating_add(arc_text(self.adapter_id.as_str()))
             .saturating_add(arc_text(self.read_group.as_str()))
             .saturating_add(vector_inline(&self.source_slots))
+            .saturating_add(vector_inline(&self.processes))
     }
 }
 

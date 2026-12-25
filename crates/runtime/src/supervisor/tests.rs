@@ -127,6 +127,7 @@ impl Harness {
             cycle_id: cycle,
             read_group: read_group("fast"),
             source_slots: vec![1, 2],
+            processes: Vec::new(),
             deadline_boot_ns: self.clock.now_boot_ns() + ms_to_ns(deadline_ms),
             epoch: 1,
             page: 0,

@@ -107,6 +107,7 @@ impl Pipeline {
                     read_group: dgxtop_core::identity::ReadGroup::new(paged_group(&group, page))
                         .unwrap(),
                     source_slots: Vec::new(),
+                    processes: Vec::new(),
                     deadline_boot_ns: self.clock.now_boot_ns() + 1_000_000_000,
                     epoch: 1,
                     page,

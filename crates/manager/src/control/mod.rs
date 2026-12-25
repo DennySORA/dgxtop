@@ -30,6 +30,7 @@ use crate::catalog::DeviceCatalog;
 use crate::config::ConfigurationService;
 use crate::effects::Effects;
 use crate::error::ManagerError;
+use crate::followed::FollowedProcesses;
 use crate::history::{HistoryService, HistorySettings};
 use crate::hosts::HostTable;
 use crate::ingestion::{IngestionPorts, IngestionService, IngestionSettings, collection_limits};
@@ -100,6 +101,8 @@ pub(crate) struct ControlCore {
     /// such periods, D-64).
     process_period_ms: u64,
     process_history: ProcessHistoryLink,
+    /// The processes the process table is about.
+    followed: FollowedProcesses,
     history: HistoryService,
     config: ConfigurationService,
     process: ProcessService,
@@ -213,6 +216,7 @@ impl ControlCore {
             trends: ports.trends,
             process_period_ms: process_ms,
             process_history,
+            followed: FollowedProcesses::default(),
             sessions: ViewSessionService::new(effective.viewer.max_sessions),
             presentation: PresentationService::new(
                 ports.ledger.clone(),

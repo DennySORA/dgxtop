@@ -473,7 +473,6 @@ impl Fixture {
 
     pub(crate) fn set_processes(&mut self, rows: Vec<ProcessRow>) {
         let table = dgxtop_core::canonical::ProcessTable {
-            total_seen: u32::try_from(rows.len()).unwrap(),
             rows,
             ..Default::default()
         };

@@ -17,6 +17,7 @@ mod config;
 mod control;
 mod effects;
 mod error;
+mod followed;
 mod history;
 mod hosts;
 mod ingestion;
