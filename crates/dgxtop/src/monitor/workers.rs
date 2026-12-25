@@ -33,13 +33,19 @@ pub(super) const COMPLETION_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A worker whose bounded stop is part of shutdown.
 trait StopOnShutdown {
+    /// Takes no further work; what is queued is still done.
+    fn close(&self) {}
+
     fn stop_within(&self, timeout: Duration) -> Option<String>;
 }
 
 impl<J: Send + 'static> StopOnShutdown for PoolHandle<J> {
+    fn close(&self) {
+        self.close();
+    }
+
     fn stop_within(&self, timeout: Duration) -> Option<String> {
-        let report = self.stop(timeout);
-        (report.detached > 0).then(|| still_busy(self.name(), report.detached))
+        (!self.stop(timeout)).then(|| still_busy(self.name()))
     }
 }
 
@@ -52,15 +58,17 @@ struct LoopThread {
 }
 
 impl StopOnShutdown for LoopThread {
+    /// Told now and not in `close`: what it writes last has to hold what
+    /// the workers before it recorded.
     fn stop_within(&self, timeout: Duration) -> Option<String> {
         self.stop.send(()).unwrap_or_default();
         let waited = self.ended.recv_timeout(timeout);
-        (waited == Err(mpsc::RecvTimeoutError::Timeout)).then(|| still_busy(self.name, 1))
+        (waited == Err(mpsc::RecvTimeoutError::Timeout)).then(|| still_busy(self.name))
     }
 }
 
-fn still_busy(name: &str, threads: usize) -> String {
-    format!("worker {name} still busy at shutdown ({threads} detached)")
+fn still_busy(name: &str) -> String {
+    format!("worker {name} still busy at shutdown")
 }
 
 /// Every worker spawned for this run, in spawn order: each one spawned
@@ -129,6 +137,10 @@ impl Workers {
     /// Stops every worker in spawn order, each within the time `timeout`
     /// leaves it; returns a warning per worker still busy.
     pub(super) fn stop_each(&self, timeout: impl Fn() -> Duration) -> Vec<String> {
+        // First of all, so that they end beside each other.
+        for worker in &self.spawned {
+            worker.close();
+        }
         self.spawned
             .iter()
             .filter_map(|worker| worker.stop_within(timeout()))
@@ -316,8 +328,8 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "worker acme-busy still busy at shutdown (1 detached)",
-                "worker acme-loop still busy at shutdown (1 detached)",
+                "worker acme-busy still busy at shutdown",
+                "worker acme-loop still busy at shutdown",
             ]
         );
     }

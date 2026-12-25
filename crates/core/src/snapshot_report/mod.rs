@@ -554,15 +554,13 @@ mod tests {
             generation: 1,
             pid: Some(4242),
             last_success_boot_ns: None,
-            timeouts_total: 0,
             consecutive_failures: 0,
-            restarts_total: 0,
             backoff_until_boot_ns: None,
             detail: detail.map(str::to_owned),
         };
         let hosts = [
             host("procfs", HostState::Healthy, None),
-            host("nvml", HostState::Unavailable, Some("driver not loaded")),
+            host("nvml", HostState::CircuitOpen, Some("it ended")),
         ];
         let mut replayed = context(&users);
         replayed.namespace = Namespace::Replay;
@@ -574,8 +572,8 @@ mod tests {
         assert_eq!(json["adapters"][0]["id"], "procfs");
         assert_eq!(json["adapters"][0]["state"], "healthy");
         assert!(json["adapters"][0]["detail"].is_null());
-        assert_eq!(json["adapters"][1]["state"], "unavailable");
-        assert_eq!(json["adapters"][1]["detail"], "driver not loaded");
+        assert_eq!(json["adapters"][1]["state"], "circuit_open");
+        assert_eq!(json["adapters"][1]["detail"], "it ended");
         assert!(json["adapters"][0].get("pid").is_none());
         assert_eq!(json["format"], "dgxtop-snapshot/1");
         assert_eq!(json["dgxtop_version"], "9.9.9");

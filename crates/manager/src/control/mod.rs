@@ -47,6 +47,8 @@ use crate::slowdown::GpuSlowdowns;
 
 /// Total time the shutdown waits for the configuration and the histories.
 const SHUTDOWN_WAIT_NS: u64 = 3_000_000_000;
+/// How often the shutdown looks whether the last writes are done.
+const DRAIN_LOOK_NS: u64 = 2_000_000;
 /// Cadence of state maintenance requests (retention, minute rollover).
 const MAINTAIN_NS: u64 = 1_000_000_000;
 /// Safety timeout of a collector job: this many fast periods (≥ 10 s).
@@ -258,10 +260,9 @@ impl ControlCore {
     /// Earliest instant at which some timer or deadline needs the loop.
     pub(crate) fn next_deadline(&self) -> Option<u64> {
         let frame = self.screen.next_frame_ns(&self.frame_pacing());
-        let draining = match &self.phase {
-            Phase::Draining(draining) => Some(draining.deadline_ns),
-            _ => None,
-        };
+        // What the stores have written reaches no channel this loop waits on.
+        let draining = matches!(self.phase, Phase::Draining(_))
+            .then(|| self.now_boot_ns().saturating_add(DRAIN_LOOK_NS));
         let running = self.is_running();
         [
             running.then(|| self.scheduler.next_deadline()).flatten(),

@@ -1,10 +1,7 @@
 //! A panel that fails while it is drawn says so in its place; the others go
 //! on.
 
-use std::any::Any;
-use std::cell::Cell;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
+use dgxtop_core::isolated::isolated;
 use dgxtop_core::text::truncate_utf8;
 use ratatui::layout::Rect;
 
@@ -16,16 +13,6 @@ use crate::theme::ThemePalette;
 /// The most of a panic's message that is shown.
 const MAX_MESSAGE_BYTES: usize = 200;
 
-thread_local! {
-    static DRAWING: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Whether this thread draws a panel: a panic in it ends the panel, not the
-/// program, so the panic hook keeps quiet.
-pub(crate) fn is_drawing() -> bool {
-    DRAWING.with(Cell::get)
-}
-
 /// Draws the panel `title` in `area`, or what went wrong with it.
 pub(super) fn draw(
     canvas: &mut Canvas<'_>,
@@ -35,23 +22,11 @@ pub(super) fn draw(
     paint: impl FnOnce(&mut Canvas<'_>),
 ) {
     let before = canvas.mark();
-    DRAWING.with(|drawing| drawing.set(true));
-    // What a failed panel left behind is taken back below.
-    let drawn = catch_unwind(AssertUnwindSafe(|| paint(canvas)));
-    DRAWING.with(|drawing| drawing.set(false));
-    if let Err(panic) = drawn {
+    if let Err(panic) = isolated(|| paint(canvas)) {
         canvas.take_back(&before, area);
-        notes::draw_failure(canvas, area, title, &message(panic.as_ref()), theme);
+        let message = clean(truncate_utf8(&panic, MAX_MESSAGE_BYTES));
+        notes::draw_failure(canvas, area, title, &message, theme);
     }
-}
-
-fn message(panic: &(dyn Any + Send)) -> String {
-    let text = panic
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
-    let text = text.unwrap_or("it did not say why");
-    clean(truncate_utf8(text, MAX_MESSAGE_BYTES))
 }
 
 #[cfg(test)]
@@ -73,7 +48,6 @@ mod tests {
                 .buffer_mut()
                 .set_string(0, 0, "stays", theme.text_style());
             draw(canvas, failed, "Disk", theme, |canvas| {
-                assert!(is_drawing());
                 canvas.hit(failed, Hit::Cpu);
                 let paint = Paint::Bar {
                     track: Rgb(9, 9, 9),
@@ -85,7 +59,6 @@ mod tests {
                     .set_string(0, 3, "goes", theme.text_style());
                 panic!("no room for {}", 42);
             });
-            assert!(!is_drawing());
         });
         assert_eq!(screen.scene.hits.len(), 1);
         assert!(screen.contains("stays") && !screen.contains("goes"));

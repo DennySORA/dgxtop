@@ -762,9 +762,7 @@ pub(crate) fn host_statuses() -> Vec<HostStatus> {
             generation: 4,
             pid: None,
             last_success_boot_ns: None,
-            timeouts_total: 3,
             consecutive_failures: 3,
-            restarts_total: 2,
             // 7 s after the projection was generated.
             backoff_until_boot_ns: Some(12_000_000_000),
             detail: Some("child not reaped".into()),
@@ -776,9 +774,7 @@ pub(crate) fn host_statuses() -> Vec<HostStatus> {
             pid: Some(5000),
             // 3 s before the projection was generated.
             last_success_boot_ns: Some(2_000_000_000),
-            timeouts_total: 0,
             consecutive_failures: 0,
-            restarts_total: 0,
             backoff_until_boot_ns: None,
             detail: None,
         },

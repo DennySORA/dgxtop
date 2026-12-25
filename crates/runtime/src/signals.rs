@@ -1,4 +1,4 @@
-//! Termination flag (AT39).
+//! Termination flag.
 //!
 //! SIGTERM, SIGINT and SIGHUP only store `true` into an atomic; all real
 //! shutdown work happens on normal threads that poll the flag. The handler
@@ -42,7 +42,3 @@ pub fn install_termination_flag() -> Result<Arc<AtomicBool>, InfraError> {
     drop(installed);
     Ok(flag)
 }
-
-// The end-to-end test (a child process receiving SIGTERM from its parent)
-// lives in `tests/supervisor_hosts.rs`, so the unit-test binary keeps the
-// default dispositions for Ctrl-C.

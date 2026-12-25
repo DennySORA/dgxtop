@@ -835,8 +835,6 @@ pub enum HostState {
     Degraded,
     CircuitOpen,
     Quarantined,
-    Disabled,
-    Unavailable,
 }
 
 impl HostState {
@@ -848,13 +846,11 @@ impl HostState {
             Self::Degraded => "degraded",
             Self::CircuitOpen => "circuit open",
             Self::Quarantined => "quarantined (requires intervention)",
-            Self::Disabled => "disabled",
-            Self::Unavailable => "unavailable",
         }
     }
 }
 
-/// Runtime status of one adapter host (also used by the supervisor port).
+/// How the reader of one adapter stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostStatus {
     pub adapter_id: String,
@@ -862,9 +858,7 @@ pub struct HostStatus {
     pub generation: u32,
     pub pid: Option<i32>,
     pub last_success_boot_ns: Option<u64>,
-    pub timeouts_total: u64,
     pub consecutive_failures: u32,
-    pub restarts_total: u64,
     pub backoff_until_boot_ns: Option<u64>,
     pub detail: Option<String>,
 }

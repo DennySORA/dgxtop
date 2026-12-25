@@ -385,10 +385,9 @@ fn unavailable_reason(no_cards: bool, environment: GpuEnvironment<'_>) -> Option
         match status.state {
             HostState::Starting if no_cards => return Some(DISCOVERY_REASON.to_owned()),
             HostState::Healthy | HostState::Degraded | HostState::Starting => {}
-            HostState::CircuitOpen
-            | HostState::Quarantined
-            | HostState::Disabled
-            | HostState::Unavailable => return Some(host_state_text("NVML", status)),
+            HostState::CircuitOpen | HostState::Quarantined => {
+                return Some(host_state_text("NVML", status));
+            }
         }
     }
     no_cards.then(|| NO_GPU_REASON.to_owned())

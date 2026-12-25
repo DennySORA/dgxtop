@@ -18,7 +18,7 @@ use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::config::Config;
 use dgxtop_core::ports::{Collector, ConfigJob, ControlCompletion, IngestionCompletion, StateJob};
 use dgxtop_manager::ManagerInboxes;
-use dgxtop_runtime::queues::{PoolHandle, StopReport, spawn_actor, spawn_pool};
+use dgxtop_runtime::queues::{PoolHandle, spawn_actor, spawn_pool};
 use dgxtop_state::StateWriter;
 use dgxtop_store::config::FileConfigRepository;
 
@@ -53,8 +53,8 @@ impl Completions {
     }
 }
 
-/// Bounded stop of one worker (its `PoolHandle::stop`).
-type Stopper = Box<dyn Fn(Duration) -> StopReport + Send>;
+/// Bounded stop of one worker (its `PoolHandle::stop`): whether it ended.
+type Stopper = Box<dyn Fn(Duration) -> bool + Send>;
 
 /// Every worker of one rig, stopped (bounded) together.
 #[derive(Default)]
@@ -70,11 +70,12 @@ impl WorkerSet {
             .push((name, Box::new(move |timeout| handle.stop(timeout))));
     }
 
-    /// Stops every worker, each within `timeout` (busy ones are detached).
-    pub fn stop_all(&mut self, timeout: Duration) -> Vec<(String, StopReport)> {
+    /// Stops every worker, each within `timeout`; the ones that are busy
+    /// for longer.
+    pub fn stop_all(&mut self, timeout: Duration) -> Vec<String> {
         self.workers
             .drain(..)
-            .map(|(name, stop)| (name, stop(timeout)))
+            .filter_map(|(name, stop)| (!stop(timeout)).then_some(name))
             .collect()
     }
 }

@@ -64,9 +64,9 @@ fn collectors_manager_and_viewer_never_touch_files_processes_or_sockets() {
 }
 
 #[test]
-fn only_the_supervisor_launches_processes_and_nothing_runs_nvidia_smi() {
-    // AT34: no resident nvidia-smi; hosts are the same binary, no shell.
-    // Runtime code only: build scripts run at compile time.
+fn dgxtop_starts_no_process_but_itself() {
+    // No resident nvidia-smi and no shell. Runtime code only: build scripts
+    // run at compile time.
     let crates = repository().join("crates");
     for crate_entry in std::fs::read_dir(&crates).unwrap().flatten() {
         let source = crate_entry.path().join("src");
@@ -81,10 +81,7 @@ fn only_the_supervisor_launches_processes_and_nothing_runs_nvidia_smi() {
                 .into_owned();
             assert!(!line.contains("nvidia-smi"), "{relative}: {line}");
             if line.contains("Command::new") {
-                assert_eq!(
-                    relative, "runtime/src/supervisor/launch.rs",
-                    "only the host launcher may spawn processes: {line}"
-                );
+                assert!(line.contains("\"/proc/self/exe\""), "{relative}: {line}");
             }
         }
     }

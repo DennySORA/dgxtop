@@ -16,8 +16,6 @@ use dgxtop_core::commands::ViewKind;
 use dgxtop_core::view::{CellState, MetricCell, ViewModel};
 use ratatui::layout::Rect;
 
-pub(crate) use isolation::is_drawing;
-
 use crate::modules::{Show, gpu, history, settings};
 use crate::scene::Canvas;
 use crate::stage::Place;

@@ -1,33 +1,30 @@
 //! `--diagnostics-json`: version, dependency, SQLite, capability and bounded
 //! health summary.
 //!
-//! Capabilities come from a real catalog discovery through the isolated
-//! adapter hosts (never from in-process driver calls); output contains no
-//! secrets (host identity is already a hash, no command lines).
+//! Capabilities come from a real catalog discovery through the adapters'
+//! readers; output contains no secrets (host identity is already a hash, no
+//! command lines).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
-use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
-use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::AdapterId;
-use dgxtop_core::naming;
+use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider};
+use dgxtop_core::identity::{AdapterId, HostId};
 use dgxtop_core::observation::{CatalogDelta, DiscoverRequest};
-use dgxtop_core::ports::{AdapterJob, Dispatch, IngestionCompletion, NullLogger};
-use dgxtop_core::view::{HostState, HostStatus};
+use dgxtop_core::ports::{AdapterJob, Dispatch, IngestionCompletion, Logger, NullLogger};
+use dgxtop_core::view::HostStatus;
 use dgxtop_runtime::clock::{BootClock, host_identity, host_name, kernel_release};
-use dgxtop_runtime::supervisor::{
-    HostLaunch, HostSpec, Supervisor, SupervisorConfig, SupervisorHandle,
-};
+use dgxtop_runtime::readers::Readers;
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::cli::Cli;
 use crate::modes::{EXIT_FAILURE, fail};
+use crate::sources;
 use crate::startup;
 use crate::version::BuildInfo;
 
@@ -95,12 +92,8 @@ fn collect(cli: &Cli) -> Result<DiagnosticsReport, String> {
     let clock: Arc<dyn TimeProvider> =
         Arc::new(BootClock::new().map_err(|error| error.to_string())?);
     let host_id = host_identity(std::path::Path::new("/")).map_err(|error| error.to_string())?;
-    let adapters: Vec<&str> = naming::adapters::LIVE
-        .iter()
-        .copied()
-        .filter(|adapter| effective.sampling.gpu_enabled || *adapter != naming::adapters::NVML)
-        .collect();
-    let reports = discover_adapters(&adapters, &effective, &Arc::clone(&clock))?;
+    let reports = discover_adapters(effective.sampling.gpu_enabled, &clock, &host_id)
+        .map_err(|error| error.to_string())?;
     Ok(DiagnosticsReport {
         version: build.version.to_owned(),
         commit: build.commit.to_owned(),
@@ -123,127 +116,55 @@ fn collect(cli: &Cli) -> Result<DiagnosticsReport, String> {
 }
 
 fn discover_adapters(
-    adapters: &[&str],
-    config: &dgxtop_core::config::Config,
+    gpu_enabled: bool,
     clock: &Arc<dyn TimeProvider>,
-) -> Result<Vec<AdapterReport>, String> {
-    let program = std::env::current_exe().map_err(|error| error.to_string())?;
-    let ledger = ByteLedger::new(config.partition_limits());
-    let ingress = QueueGate::new(
-        "ingress",
-        usize::try_from(config.queues.collection_batches).unwrap_or(32),
-        u64::from(config.queues.ingress_bytes),
-        ledger.clone(),
-        Partition::Ingress,
-    );
+    host_id: &HostId,
+) -> io::Result<Vec<AdapterReport>> {
+    let sources = sources::live(gpu_enabled, clock, host_id);
+    let adapters: Vec<AdapterId> = sources.iter().map(|(id, _)| id.clone()).collect();
     let (sender, completions) = bounded(1024);
-    let handle = Supervisor::start(
-        SupervisorConfig::from_config(config),
-        host_specs(adapters, &program)?,
-        &ledger,
-        ingress,
-        sender,
-        Arc::clone(clock),
-        Arc::new(NullLogger),
-    )
-    .map_err(|error| error.to_string())?;
+    let logger: Arc<dyn Logger> = Arc::new(NullLogger);
+    let readers = Readers::start(sources, sender, clock, &logger)?;
     let deadline = Instant::now() + DISCOVERY_BUDGET;
-    let mut reports = Vec::new();
-    for adapter in adapters {
-        let status = wait_for_host(&handle, &completions, adapter, deadline);
-        let catalog = match &status {
-            Some(host) if host.state == HostState::Healthy => discover_pages(
-                &handle,
-                &completions,
-                adapter,
-                host.generation,
-                clock.as_ref(),
-                deadline,
-            ),
-            _ => Vec::new(),
-        };
-        reports.push(adapter_report(adapter, status.as_ref(), &catalog));
-    }
-    let shutdown = handle.shutdown(Duration::from_secs(3));
-    if !shutdown.completed_within_deadline {
-        crate::output::error_line("dgxtop: warning: adapter hosts did not all stop within 3 s");
-    }
+    let catalogs: Vec<_> = adapters
+        .iter()
+        .map(|adapter| discover_pages(&readers, &completions, adapter, clock.as_ref(), deadline))
+        .collect();
+    let reports = readers
+        .statuses()
+        .iter()
+        .zip(&catalogs)
+        .map(|(status, catalog)| adapter_report(status, catalog))
+        .collect();
+    readers.stop();
     Ok(reports)
 }
 
-fn host_specs(adapters: &[&str], program: &std::path::Path) -> Result<Vec<HostSpec>, String> {
-    adapters
-        .iter()
-        .map(|adapter| {
-            Ok(HostSpec {
-                adapter_id: AdapterId::new(*adapter).map_err(|error| error.to_string())?,
-                launch: HostLaunch::ChildProcess {
-                    program: PathBuf::from(program),
-                    args: vec!["--adapter-host".to_owned(), (*adapter).to_owned()],
-                },
-            })
-        })
-        .collect()
-}
-
-fn wait_for_host(
-    handle: &SupervisorHandle,
-    completions: &Receiver<IngestionCompletion>,
-    adapter: &str,
-    deadline: Instant,
-) -> Option<HostStatus> {
-    loop {
-        let status = handle
-            .statuses()
-            .into_iter()
-            .find(|host| host.adapter_id == adapter);
-        let settled = status
-            .as_ref()
-            .is_some_and(|host| host.state != HostState::Starting);
-        if settled || Instant::now() >= deadline {
-            return status;
-        }
-        drop(completions.recv_timeout(Duration::from_millis(50)));
-    }
-}
-
 fn discover_pages(
-    handle: &SupervisorHandle,
+    readers: &Readers,
     completions: &Receiver<IngestionCompletion>,
-    adapter: &str,
-    generation: u32,
+    adapter_id: &AdapterId,
     clock: &dyn TimeProvider,
     deadline: Instant,
 ) -> Vec<CatalogDelta> {
     let mut pages = Vec::new();
-    let mut page = 0;
-    while Instant::now() < deadline {
-        let Ok(adapter_id) = AdapterId::new(adapter) else {
-            break;
-        };
+    let mut next_page = Some(0);
+    while let Some(page) = next_page.take() {
         let request = DiscoverRequest {
             request_id: Uuid::new_v4(),
-            adapter_id,
-            host_generation: generation,
+            adapter_id: adapter_id.clone(),
+            host_generation: 1,
             catalog_revision: 1,
             config_revision: 1,
-            deadline_boot_ns: clock.now_boot_ns() + 2_000_000_000,
+            deadline_boot_ns: clock.now_boot_ns() + 2 * NANOS_PER_SECOND,
             previous_generation: 0,
             page,
         };
         let request_id = request.request_id;
-        if handle.try_dispatch(AdapterJob::Discover(request)).is_err() {
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
-        }
-        let Some(delta) = await_catalog(completions, request_id, deadline) else {
-            break;
-        };
-        let next = delta.next_page.filter(|_| !delta.complete);
-        pages.push(delta);
-        match next {
-            Some(next_page) => page = next_page,
-            None => break,
+        let asked = readers.try_dispatch(AdapterJob::Discover(request)).is_ok();
+        if asked && let Some(delta) = await_catalog(completions, request_id, deadline) {
+            next_page = delta.next_page.filter(|_| !delta.complete);
+            pages.push(delta);
         }
     }
     pages
@@ -268,11 +189,7 @@ fn await_catalog(
     None
 }
 
-fn adapter_report(
-    adapter: &str,
-    status: Option<&HostStatus>,
-    catalog: &[CatalogDelta],
-) -> AdapterReport {
+fn adapter_report(status: &HostStatus, catalog: &[CatalogDelta]) -> AdapterReport {
     let mut capabilities: BTreeMap<String, usize> = BTreeMap::new();
     let mut issues = Vec::new();
     for capability in catalog.iter().flat_map(|page| &page.capabilities) {
@@ -285,11 +202,9 @@ fn adapter_report(
         }
     }
     AdapterReport {
-        adapter_id: adapter.to_owned(),
-        host_state: status
-            .map_or("not started", |host| host.state.label())
-            .to_owned(),
-        host_detail: status.and_then(|host| host.detail.clone()),
+        adapter_id: status.adapter_id.clone(),
+        host_state: status.state.label().to_owned(),
+        host_detail: status.detail.clone(),
         availability: catalog
             .iter()
             .find_map(|page| page.availability)

@@ -4,12 +4,11 @@
 //! A panic on either thread is caught at the thread boundary: shutdown is
 //! requested so the frontend restores the terminal, and the process exits
 //! with a failure status. Driver aborts, aborting UI modules and host OOM
-//! are outside what `catch_unwind` can guarantee.
+//! are outside what catching a panic can guarantee.
 
-use std::any::Any;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use dgxtop_core::isolated::isolated;
 use dgxtop_core::ports::{LogLevel, Logger};
 use dgxtop_core::text::sanitize_message;
 
@@ -99,13 +98,9 @@ impl FailStop {
 
     /// Runs `work`; a panic is turned into a fail-stop and yields `None`.
     pub fn guard<T>(&self, component: &str, work: impl FnOnce() -> T) -> Option<T> {
-        match catch_unwind(AssertUnwindSafe(work)) {
-            Ok(value) => Some(value),
-            Err(payload) => {
-                self.halt(component, &panic_text(payload.as_ref()));
-                None
-            }
-        }
+        isolated(work)
+            .map_err(|panic| self.halt(component, &panic))
+            .ok()
     }
 
     fn request_shutdown(&self, reason: &str) {
@@ -113,14 +108,6 @@ impl FailStop {
             request(&format!("fail-stop: {reason}"));
         }
     }
-}
-
-fn panic_text(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|text| (*text).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "panic with a non-text payload".to_owned())
 }
 
 #[cfg(test)]

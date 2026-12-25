@@ -80,7 +80,7 @@ pub(super) fn render_host_status(
         let Some(row) = rows.next_row() else { break };
         let state_style = match host.state {
             HostState::Healthy => palette.text_style().fg(palette.success),
-            HostState::Starting | HostState::Disabled => palette.label_style(),
+            HostState::Starting => palette.label_style(),
             _ => palette.text_style().fg(palette.danger),
         };
         let last_success = last_success_text(host, now_boot_ns);

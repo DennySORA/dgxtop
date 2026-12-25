@@ -1,21 +1,19 @@
 //! Monitor mode: wires every component and runs the terminal frontend.
 //!
 //! Startup order: CLI → safe paths and the
-//! instance lock → configuration and admission → workers → Manager and
-//! adapter hosts → frontend (published before slow sources
-//! warm up). Shutdown is bounded: frontend, Manager, workers, hosts.
+//! instance lock → configuration and admission → adapters' readers →
+//! workers → Manager → frontend (published before slow sources warm up).
+//! Shutdown is bounded: frontend, readers, Manager, workers.
 //!
 //! * [`assemble`]: the shared pieces and the order everything is built in.
 //! * [`workers`]: the state, history and control workers, tracked for the
 //!   bounded stop.
 //! * [`process`]: the history's process actor with its probe and stores.
-//! * [`hosts`]: the adapter hosts of a live run or a replay.
 //! * [`signals`]: termination signals and the bounded frontend wait.
 //! * [`snapshot`]: the headless frontend of `--snapshot-json`.
 //! * [`stops`]: the threads that end processes.
 
 mod assemble;
-mod hosts;
 mod process;
 mod signals;
 mod snapshot;
@@ -33,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::bounded;
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::ports::{CatalogReader, Logger, SessionPort, SnapshotReader};
+use dgxtop_core::ports::{CatalogReader, LogLevel, Logger, SessionPort, SnapshotReader};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::snapshot_report::SnapshotReport;
 use dgxtop_core::view::HostState;
@@ -41,7 +39,7 @@ use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::{SessionHandle, ShutdownTrigger};
 use dgxtop_runtime::clock::BootClock;
 use dgxtop_runtime::logger::FileLogger;
-use dgxtop_runtime::supervisor::SupervisorHandle;
+use dgxtop_runtime::readers::Readers;
 use dgxtop_runtime::terminal::{NonBlockingTerminal, TtyInputGate};
 use dgxtop_store::config::copy_trusted_document;
 use dgxtop_store::fs::RealFileSystem;
@@ -160,7 +158,7 @@ struct Application {
     fail_stop: FailStop,
     /// `None` result: the control thread panicked (fail-stop).
     manager_thread: Option<std::thread::JoinHandle<Option<dgxtop_manager::ShutdownSummary>>>,
-    supervisor: SupervisorHandle,
+    adapters: Readers,
     workers: Workers,
     unsent_signals: UnsentSignals,
     logger: Arc<FileLogger>,
@@ -220,7 +218,7 @@ impl Application {
         let readers = &self.readers;
         let stopped = || self.session.shutdown_requested() || self.fail_stop.reason().is_some();
         let starting = || {
-            self.supervisor
+            self.adapters
                 .statuses()
                 .iter()
                 .any(|host| host.state == HostState::Starting)
@@ -237,7 +235,7 @@ impl Application {
         .snapshot();
         // No frontend is left for a termination signal to wait for.
         self.frontend_finished.store(true, Ordering::Release);
-        let adapters = self.supervisor.statuses();
+        let adapters = self.adapters.statuses();
         let reporting = Reporting {
             catalog: readers.catalog.as_ref(),
             clock: readers.clock.as_ref(),
@@ -270,6 +268,7 @@ impl Application {
 
     fn run_frontend(&self) -> ExitCode {
         dgxtop_ui::install_panic_hook();
+        log_panics(Arc::clone(&self.logger));
         let terminal = NonBlockingTerminal::from_borrowed(std::io::stdout())
             .and_then(|transport| Ok((transport, TtyInputGate::controlling_terminal()?)));
         let (transport, input_gate) = match terminal {
@@ -299,6 +298,7 @@ impl Application {
         let total = ShutdownDeadline::start(SHUTDOWN_BUDGET);
         let control = ShutdownDeadline::start(SHUTDOWN_BUDGET.saturating_sub(LOG_FLUSH_RESERVE));
         self.trigger.trigger("frontend exited");
+        self.adapters.stop();
         if let Some(thread) = self.manager_thread.take() {
             match join_within(thread, control.remaining(SHUTDOWN_BUDGET)) {
                 Some(Some(summary)) => {
@@ -326,19 +326,21 @@ impl Application {
             self.workers
                 .stop_each(|| control.remaining(WORKER_STOP_CAP)),
         );
-        let report = self.supervisor.shutdown(control.remaining(SHUTDOWN_BUDGET));
-        if !report.completed_within_deadline {
-            warnings
-                .push("adapter hosts did not all stop within the 3 s shutdown budget".to_owned());
-        }
-        for host in report.unreaped() {
-            warnings.push(format!("adapter host may still be running: {host:?}"));
-        }
         let _ = self.logger.flush(total.remaining(LOG_FLUSH_RESERVE));
         let _ = self.logger.stop(total.remaining(LOG_FLUSH_RESERVE));
         self.private_root.remove();
         warnings
     }
+}
+
+/// Every panic reaches the log, also one that only ended a job and that
+/// nobody sees.
+fn log_panics(logger: Arc<FileLogger>) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        logger.log(LogLevel::Error, "panic", &panic.to_string());
+        previous(panic);
+    }));
 }
 
 /// One deadline shared by consecutive shutdown waits, so their sum stays

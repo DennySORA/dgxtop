@@ -2,10 +2,10 @@
 //! composition root, the integration rigs and the benches, so a panicking
 //! or unknown collector is reported the same way everywhere.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use dgxtop_core::canonical::CollectionPlan;
+use dgxtop_core::isolated::isolated;
 use dgxtop_core::ports::{Collector, IngestionCompletion};
 
 /// The failure message of a collector that panicked on a plan.
@@ -31,8 +31,8 @@ pub fn run_collection(
     else {
         return failure(UNKNOWN_COLLECTOR);
     };
-    catch_unwind(AssertUnwindSafe(|| collector.collect(plan))).map_or_else(
-        |_| failure(COLLECTOR_PANICKED),
+    isolated(|| collector.collect(plan)).map_or_else(
+        |_panic| failure(COLLECTOR_PANICKED),
         |batch| IngestionCompletion::Collected(Box::new(batch)),
     )
 }

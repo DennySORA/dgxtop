@@ -111,12 +111,12 @@ pub fn restore_terminal() {
 }
 
 /// Installs a panic hook that restores the terminal before the previous
-/// hook prints. Panics caught by the viewer's module isolation are not
-/// reported (they are drawn as a module-error box instead).
+/// hook prints. A panic that ends only its own work, as a panel's does, is
+/// left to whoever started that work.
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if crate::viewer::is_drawing() {
+        if dgxtop_core::isolated::is_isolated() {
             return;
         }
         restore_terminal();

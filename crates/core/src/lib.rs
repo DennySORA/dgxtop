@@ -19,6 +19,7 @@ pub mod errors;
 pub mod gpu_bandwidth;
 pub mod gpu_state;
 pub mod identity;
+pub mod isolated;
 pub mod json_size;
 pub mod metric;
 pub mod naming;

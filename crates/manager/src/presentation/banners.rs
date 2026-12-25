@@ -129,16 +129,14 @@ fn settings_file_banner(status: &PersistenceStatus, banners: &mut Vec<Banner>) {
     push(banners, level, note_text(&text));
 }
 
-/// Quarantined hosts need intervention (error); degraded, circuit-open and
-/// unavailable hosts are warnings. NVML is skipped when GPU sampling is off.
+/// Quarantined hosts need intervention (error); degraded and circuit-open
+/// hosts are warnings. NVML is skipped when GPU sampling is off.
 fn host_banners(hosts: &[HostStatus], gpu_enabled: bool, banners: &mut Vec<Banner>) {
     for host in hosts {
         let level = match host.state {
             HostState::Quarantined => BannerLevel::Error,
-            HostState::Degraded | HostState::CircuitOpen | HostState::Unavailable => {
-                BannerLevel::Warning
-            }
-            HostState::Starting | HostState::Healthy | HostState::Disabled => continue,
+            HostState::Degraded | HostState::CircuitOpen => BannerLevel::Warning,
+            HostState::Starting | HostState::Healthy => continue,
         };
         if host.adapter_id == adapters::NVML && !gpu_enabled {
             continue;
@@ -341,12 +339,12 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.hosts = vec![host_status(
             "nvml",
-            HostState::Unavailable,
+            HostState::CircuitOpen,
             Some("no driver"),
         )];
         assert_eq!(
             build(&fixture, &NO_FACTS)[0].text,
-            "adapter nvml unavailable: no driver"
+            "adapter nvml circuit open: no driver"
         );
         fixture.effective.sampling.gpu_enabled = false;
         assert_eq!(build(&fixture, &NO_FACTS).len(), 0);

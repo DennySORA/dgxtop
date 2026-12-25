@@ -7,12 +7,12 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use dgxtop::{cli, diagnostics, host_mode, modes, monitor};
+use dgxtop::{cli, diagnostics, modes, monitor, sources};
 
 fn main() -> ExitCode {
     let cli = cli::Cli::parse();
-    if cli.adapter_host.is_some() {
-        return host_mode::run(&cli);
+    if let Some(adapter) = &cli.adapter_host {
+        return sources::run_child(adapter);
     }
     if cli.version {
         return modes::print_version(cli.verbose);

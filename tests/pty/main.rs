@@ -1,7 +1,8 @@
 //! PTY suite: runs the real `dgxtop` binary inside a pseudo terminal against
 //! the shipped replay fixture (simulated data, isolated temporary HOME/XDG
-//! directories) and checks keyboard handling, terminal restoration and
-//! non-blocking output under a stalled reader (AT11, AT12, AT26, AT39).
+//! directories) and checks keyboard handling, terminal restoration,
+//! non-blocking output under a stalled reader, and what becomes of its
+//! child processes. Only processes the suite started are ever signalled.
 
 // A test-only crate: its helpers may unwrap and panic, so a broken fixture
 // fails loudly (`allow-*-in-tests` reaches the whole crate).
@@ -14,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::pty::{OpenptyResult, Winsize, openpty};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_dgxtop");
 
@@ -149,6 +152,26 @@ impl PtySession {
         rustix::termios::tcsetwinsize(&self.master, size).unwrap();
     }
 
+    fn signal(&self, signal: Signal) {
+        kill(pid_of(self.child.id()), signal).unwrap();
+    }
+
+    /// The process dgxtop reads the file systems in, other than `known`.
+    fn filesystem_child(&mut self, known: Option<Pid>) -> Pid {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = children_of(self.child.id())
+                .into_iter()
+                .find(|(pid, command)| command.contains("filesystem") && Some(*pid) != known);
+            if let Some((pid, _)) = found {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no such process");
+            self.drain();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Waits for exit while draining output; `None` on timeout.
     fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
         let deadline = Instant::now() + timeout;
@@ -172,6 +195,42 @@ impl Drop for PtySession {
             self.child.wait().unwrap_or_default();
         }
     }
+}
+
+fn pid_of(id: u32) -> Pid {
+    Pid::from_raw(i32::try_from(id).unwrap())
+}
+
+/// The running child processes of `parent` with their command lines.
+fn children_of(parent: u32) -> Vec<(Pid, String)> {
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(id) = entry.file_name().to_str().and_then(|id| id.parse().ok()) else {
+            continue;
+        };
+        let read = |file: &str| std::fs::read_to_string(entry.path().join(file));
+        // "pid (name) state parent …"
+        if let Ok(stat) = read("stat")
+            && let Some((_, rest)) = stat.rsplit_once(") ")
+            && !rest.starts_with('Z')
+            && rest.split(' ').nth(1) == Some(&parent.to_string())
+        {
+            children.push((pid_of(id), read("cmdline").unwrap_or_default()));
+        }
+    }
+    children
+}
+
+/// Waits until a process is gone.
+fn ends(pid: Pid) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while kill(pid, None).is_ok() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// Removes CSI/OSC escape sequences so assertions see plain text.
@@ -222,6 +281,53 @@ fn live_mode_without_gpu_starts_isolated_hosts_and_quits() {
         .wait_exit(Duration::from_secs(5))
         .expect("q did not exit within 5 s");
     assert!(status.success(), "exit status {status:?}");
+    assert!(String::from_utf8_lossy(&session.output).contains("\u{1b}[?1049l"));
+}
+
+#[test]
+#[ignore = "end-to-end PTY run (opt-in): cargo test --test pty -- --ignored"]
+fn a_broken_child_is_replaced_and_a_frozen_one_holds_neither_screen_nor_exit() {
+    let mut session = PtySession::spawn("frozen", 160, 50, &["--no-gpu"]);
+    assert!(session.wait_for_text("Overview", STARTUP));
+    let first = session.filesystem_child(None);
+    kill(first, Signal::SIGKILL).unwrap();
+    let second = session.filesystem_child(Some(first));
+
+    // It hangs as in a dead network mount: it does not even see its pipe.
+    kill(second, Signal::SIGSTOP).unwrap();
+    for view in [b"3", b"1"] {
+        let seen = session.output.len();
+        session.send(view);
+        std::thread::sleep(Duration::from_millis(1_200));
+        session.drain();
+        assert!(session.output.len() > seen, "the screen stands still");
+    }
+    session.send(b"q");
+    let status = session.wait_exit(Duration::from_secs(1));
+    assert!(status.expect("a frozen child holds the exit").success());
+    assert!(ends(second), "it outlives dgxtop");
+}
+
+#[test]
+#[ignore = "end-to-end PTY run (opt-in): cargo test --test pty -- --ignored"]
+fn a_hung_child_does_not_outlive_a_killed_dgxtop() {
+    let mut session = PtySession::spawn("orphan", 160, 50, &["--no-gpu"]);
+    assert!(session.wait_for_text("Overview", STARTUP));
+    let child = session.filesystem_child(None);
+    kill(child, Signal::SIGSTOP).unwrap();
+    session.signal(Signal::SIGKILL);
+    assert!(session.wait_exit(Duration::from_secs(5)).is_some());
+    assert!(ends(child));
+}
+
+#[test]
+#[ignore = "end-to-end PTY run (opt-in): cargo test --test pty -- --ignored"]
+fn sigterm_ends_it_like_q() {
+    let mut session = spawn_replay("sigterm", 160, 50);
+    assert!(session.wait_for_text("Overview", STARTUP));
+    session.signal(Signal::SIGTERM);
+    let status = session.wait_exit(Duration::from_secs(5));
+    assert!(status.expect("SIGTERM did not end it").success());
     assert!(String::from_utf8_lossy(&session.output).contains("\u{1b}[?1049l"));
 }
 

@@ -10,8 +10,8 @@ use dgxtop_core::identity::{AdapterId, CollectorId};
 use dgxtop_core::naming::{adapters, groups};
 use dgxtop_core::observation::{CatalogDelta, split_page};
 use dgxtop_core::ports::{
-    AdapterFailure, AdapterFailureKind, ControlCompletion, IngestionCompletion, IngressBatch,
-    LogLevel, PersistError, PersistReceipt,
+    AdapterFailure, ControlCompletion, IngestionCompletion, IngressBatch, LogLevel, PersistError,
+    PersistReceipt,
 };
 use dgxtop_core::process_model::ProcessTableSample;
 use dgxtop_core::quality::Availability;
@@ -148,18 +148,18 @@ impl ControlCore {
                     };
                     self.read_succeeded(identity, &reply, batch, now);
                 }
-                Err(failure) => self.read_failed(adapter_id, &failure, now),
+                Err(failure) => self.read_failed(adapter_id, failure, now),
             },
         }
     }
 
-    fn read_failed(&mut self, adapter_id: &AdapterId, failure: &AdapterFailure, now: u64) {
+    fn read_failed(&mut self, adapter_id: &AdapterId, failure: AdapterFailure, now: u64) {
         let records = self
             .ingestion
             .pages()
             .abandon(adapter_id)
             .map_or(0, |cycle| cycle.records);
-        let reason = format!("read_{}", failure_label(failure.kind));
+        let reason = format!("read_{}", failure_label(failure));
         let gap = self.adapter_gap(adapter_id, &reason, records, now);
         self.record_gap(gap);
     }
@@ -329,9 +329,8 @@ impl ControlCore {
                         LogLevel::Info,
                         "manager.catalog",
                         &format!(
-                            "{adapter_id}: discovery failed ({}): {}",
-                            failure_label(failure.kind),
-                            sanitize_display(&failure.message, 256)
+                            "{adapter_id}: discovery failed ({})",
+                            failure_label(failure)
                         ),
                     );
                 }
@@ -533,12 +532,10 @@ impl ReplyIdentity<'_> {
     }
 }
 
-const fn failure_label(kind: AdapterFailureKind) -> &'static str {
-    match kind {
-        AdapterFailureKind::TimedOut => "timed_out",
-        AdapterFailureKind::HostUnavailable => "host_unavailable",
-        AdapterFailureKind::Protocol => "protocol",
-        AdapterFailureKind::CapacityExceeded => "capacity_exceeded",
-        AdapterFailureKind::Shutdown => "shutdown",
+const fn failure_label(failure: AdapterFailure) -> &'static str {
+    match failure {
+        AdapterFailure::TimedOut => "timed_out",
+        AdapterFailure::HostUnavailable => "host_unavailable",
+        AdapterFailure::Protocol => "protocol",
     }
 }

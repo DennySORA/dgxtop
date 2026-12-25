@@ -1,6 +1,6 @@
-//! The order everything is built in: the live state and its history, the
-//! stores, the control workers, the process history, the adapter hosts and
-//! the Manager on its own thread.
+//! The order everything is built in: the adapters' readers, the live state
+//! and its history, the stores, the control workers, the process history
+//! and the Manager on its own thread.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use dgxtop_runtime::clock::{
     current_euid, host_identity, host_name, kernel_release, pid_namespace_of, sudo_uid,
 };
 use dgxtop_runtime::logger::FileLogger;
-use dgxtop_runtime::supervisor::{Supervisor, SupervisorConfig};
+use dgxtop_runtime::readers::Readers;
 use dgxtop_runtime::timezone::local_utc_offset_s;
 use dgxtop_runtime::users::local_user_names;
 use dgxtop_state::LiveState;
@@ -28,13 +28,13 @@ use dgxtop_store::config::FileConfigRepository;
 use dgxtop_store::lock::InstanceLock;
 use dgxtop_store::paths::StatePaths;
 
-use super::hosts::host_specs;
 use super::signals::SignalWatch;
 use super::stops::Stops;
 use super::workers::{Completions, Workers};
 use super::{Application, LiveReaders, PrivateRoot, StartError};
 use crate::cli::Cli;
 use crate::fail_stop::FailStop;
+use crate::sources;
 use crate::startup::LoadedConfiguration;
 use crate::version::BuildInfo;
 
@@ -112,6 +112,18 @@ impl Wiring {
             control: inboxes.control.clone(),
             logger: Arc::clone(&self.logger),
         };
+        // They start and find their devices while the rest is built.
+        let sources = match &cli.replay {
+            Some(fixture) => sources::replay(fixture.clone(), &self.clock, &host_id)
+                .map(|source| vec![source])
+                .map_err(|error| StartError::invalid(format!("replay fixture: {error}")))?,
+            None => sources::live(effective.sampling.gpu_enabled, &self.clock, &host_id),
+        };
+        let manifests = sources
+            .iter()
+            .map(|(adapter_id, _)| sources::manifest(adapter_id))
+            .collect();
+        let adapters = Readers::start(sources, inboxes.ingestion, &self.clock, &self.logger)?;
         let mut workers = Workers::default();
 
         let (writer, snapshots) = LiveState::new(
@@ -156,17 +168,6 @@ impl Wiring {
             &mut workers,
         )?;
 
-        let (specs, manifests) = host_specs(cli, effective, self.namespace, &self.clock, &host_id)?;
-        let supervisor = Supervisor::start(
-            SupervisorConfig::from_config(effective),
-            specs,
-            &self.ledger.clone(),
-            self.ingress.clone(),
-            inboxes.ingestion,
-            Arc::clone(&self.clock),
-            Arc::clone(&self.logger),
-        )?;
-
         let setup = ManagerSetup {
             saved_config: loaded.saved.clone(),
             effective_config: effective.clone(),
@@ -188,7 +189,7 @@ impl Wiring {
         };
         let ports = ManagerPorts {
             clock: Arc::clone(&self.clock),
-            adapters: Box::new(supervisor.clone()),
+            adapters: Box::new(adapters.clone()),
             collectors: Box::new(collectors),
             collector_registry,
             state: Box::new(state),
@@ -238,7 +239,7 @@ impl Wiring {
             frontend_finished,
             fail_stop: self.fail_stop,
             manager_thread: Some(manager_thread),
-            supervisor,
+            adapters,
             workers,
             unsent_signals,
             logger,

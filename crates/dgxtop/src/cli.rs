@@ -100,17 +100,9 @@ pub struct Cli {
     #[arg(long, requires = "version")]
     pub verbose: bool,
 
-    /// Internal: run as a managed adapter host (only valid behind the supervisor's pipe handshake).
+    /// Internal: the child process that runs one adapter for the dgxtop that started it.
     #[arg(long, hide = true, value_name = "ADAPTER_ID")]
     pub adapter_host: Option<String>,
-
-    /// Internal: generation assigned to the adapter host by the supervisor.
-    #[arg(long, hide = true, value_name = "N")]
-    pub host_generation: Option<u32>,
-
-    /// Internal: replay fixture served by a replay adapter host.
-    #[arg(long, hide = true, value_name = "FIXTURE")]
-    pub replay_fixture: Option<PathBuf>,
 }
 
 /// Invalid command line values (reported before anything starts).

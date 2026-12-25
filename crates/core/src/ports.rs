@@ -422,8 +422,9 @@ pub trait Dispatch<J>: Send {
     fn try_dispatch(&self, job: J) -> Result<(), DispatchError>;
 }
 
-/// Adapter host work.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A question to an adapter's reader. Serialized for the adapters that run
+/// in a child process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdapterJob {
     Read(ReadPlan),
     Discover(DiscoverRequest),
@@ -484,21 +485,15 @@ impl Deref for IngressBatch {
     }
 }
 
-/// Why an adapter request produced no batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdapterFailureKind {
+/// Why an adapter gave no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdapterFailure {
+    /// None before the deadline.
     TimedOut,
+    /// Its thread or process broke or is not running.
     HostUnavailable,
+    /// What came was no answer.
     Protocol,
-    CapacityExceeded,
-    Shutdown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdapterFailure {
-    pub kind: AdapterFailureKind,
-    pub message: String,
 }
 
 /// Data-path completions delivered to the Manager.

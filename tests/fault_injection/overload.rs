@@ -226,9 +226,7 @@ fn ghost_status() -> HostStatus {
         generation: 1,
         pid: None,
         last_success_boot_ns: None,
-        timeouts_total: 0,
         consecutive_failures: 0,
-        restarts_total: 0,
         backoff_until_boot_ns: None,
         detail: None,
     }
