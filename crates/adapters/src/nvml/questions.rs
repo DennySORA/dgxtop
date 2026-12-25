@@ -2,9 +2,11 @@
 //! values are of.
 
 use dgxtop_core::entity::{
-    SCOPE_GPU, SCOPE_LINK_GENERATION, SCOPE_LINK_WIDTH, SCOPE_MAX_OPERATING, SCOPE_SHUTDOWN,
-    SCOPE_SLOWDOWN, SCOPE_TARGET, SCOPE_THROTTLE_BOARD_LIMIT, SCOPE_THROTTLE_POWER,
-    SCOPE_THROTTLE_RELIABILITY, SCOPE_THROTTLE_SYNC_BOOST, SCOPE_THROTTLE_THERMAL,
+    SCOPE_ERROR_CORRECTABLE, SCOPE_ERROR_FATAL, SCOPE_ERROR_NON_FATAL, SCOPE_GPU,
+    SCOPE_LINK_GENERATION, SCOPE_LINK_WIDTH, SCOPE_MAX_OPERATING, SCOPE_SHUTDOWN, SCOPE_SLOWDOWN,
+    SCOPE_TARGET, SCOPE_THROTTLE_BOARD_LIMIT, SCOPE_THROTTLE_HARDWARE_THERMAL,
+    SCOPE_THROTTLE_POWER, SCOPE_THROTTLE_POWER_BRAKE, SCOPE_THROTTLE_RELIABILITY,
+    SCOPE_THROTTLE_SYNC_BOOST, SCOPE_THROTTLE_THERMAL,
 };
 use dgxtop_core::metric::{Metric, Scalar};
 use dgxtop_core::num::ToF64Lossy;
@@ -93,10 +95,14 @@ const fn ask_once(call: Call, values: &'static [Value]) -> Question {
     }
 }
 
-/// The speed of one of the GPU's fans.
-pub(super) const fn fan(number: u32) -> Question {
+/// The speed of one of the GPU's fans, in percent and in turns a minute.
+pub(super) const fn of_fan(number: u32) -> [Question; 2] {
     const SPEED: &[Value] = &[Value::of("fan", Metric::GpuFanSpeed)];
-    ask(ReadGroup::GpuFans, Call::Fan(number), SPEED)
+    const TURNS: &[Value] = &[Value::of("fan.rpm", Metric::GpuFanRpm)];
+    [
+        ask(ReadGroup::GpuFans, Call::Fan(number), SPEED),
+        ask(ReadGroup::GpuRpm, Call::FanTurns(number), TURNS),
+    ]
 }
 
 /// Asked of every GPU.
@@ -290,7 +296,18 @@ pub(super) const QUESTIONS: &[Question] = &[
             Value::of("throttle.time.reliability", Metric::GpuThrottleTime)
                 .scope(SCOPE_THROTTLE_RELIABILITY)
                 .unit(MILLIONTHS),
+            Value::of("throttle.time.hardware_thermal", Metric::GpuThrottleTime)
+                .scope(SCOPE_THROTTLE_HARDWARE_THERMAL)
+                .unit(MILLIONTHS),
+            Value::of("throttle.time.power_brake", Metric::GpuThrottleTime)
+                .scope(SCOPE_THROTTLE_POWER_BRAKE)
+                .unit(MILLIONTHS),
             Value::of("pcie.replays", Metric::GpuPcieReplays),
+            Value::of("pcie.recoveries", Metric::GpuPcieRecoveries),
+            Value::of("pcie.errors.correctable", Metric::GpuPcieErrors)
+                .scope(SCOPE_ERROR_CORRECTABLE),
+            Value::of("pcie.errors.non_fatal", Metric::GpuPcieErrors).scope(SCOPE_ERROR_NON_FATAL),
+            Value::of("pcie.errors.fatal", Metric::GpuPcieErrors).scope(SCOPE_ERROR_FATAL),
         ],
     ),
     ask(

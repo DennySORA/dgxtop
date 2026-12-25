@@ -8,6 +8,7 @@ mod banners;
 mod cells;
 mod cpu;
 mod disk;
+mod fans;
 mod gpu;
 mod gpus;
 mod history_charts;
@@ -19,6 +20,7 @@ mod processes;
 mod ranking;
 mod runs;
 mod slowdown_banner;
+mod system;
 #[cfg(test)]
 pub(crate) mod testkit;
 
@@ -154,6 +156,13 @@ fn modules(moment: &Moment<'_>, cells: &Cells<'_>) -> ModuleViews {
             process_history: Some(Arc::new(runs::runs_view(moment, cells))),
             ..nothing
         },
+        ViewKind::System => ModuleViews {
+            system: Some(Arc::new(system::system_view(
+                cells,
+                usize::from(moment.columns),
+            ))),
+            ..nothing
+        },
         ViewKind::Settings => ModuleViews {
             settings: Some(Arc::new(settings_view(moment.readers))),
             ..nothing
@@ -242,6 +251,7 @@ mod tests {
             ("processes", modules.processes.is_some()),
             ("history", modules.history.is_some()),
             ("runs", modules.process_history.is_some()),
+            ("system", modules.system.is_some()),
             ("settings", modules.settings.is_some()),
         ];
         let filled = filled.into_iter().filter(|(_, is_filled)| *is_filled);
@@ -269,6 +279,7 @@ mod tests {
         for (view, expected) in [
             (ViewKind::GpuDetail, "gpu"),
             (ViewKind::History, "runs"),
+            (ViewKind::System, "system"),
             (ViewKind::Settings, "settings"),
         ] {
             stage.session.view = view;

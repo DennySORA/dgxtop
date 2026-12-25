@@ -11,9 +11,9 @@
 //! its right with what the next page holds and the keys turning pages.
 //! Marked runs carry a mark, in the warning color, for the deletion (D-108).
 
-use std::ops::Range;
-
+use dgxtop_core::entity::gpu_with_model;
 use dgxtop_core::metric::Unit;
+use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::process_history::{GpuFigure, RUN_GPU_SLOTS, RunMetric};
 use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{
@@ -21,29 +21,27 @@ use dgxtop_core::view::{
 };
 use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::text::Span;
 
-use super::axis::clock_ticks;
-use super::layout::{AXIS_ROWS, HistoryLayout, paginate, plan};
-use super::panels::{Paint, Panel, Series, Strip};
+use super::axis::Window;
+use super::layout::{AXIS_ROWS, paginate, plan};
+use super::panels::Panel;
 use super::run_header::header_lines;
-use super::strip::Window;
-use super::{draw_bar_sizes, draw_note, render_axes, render_bands};
+use super::strip::{Paint, Strip};
+use super::{draw_bands, draw_bar_row, strip_counts};
 use crate::format::{
-    NOT_AVAILABLE, clean, counted, display_width, format_local_short, format_span_seconds,
-    format_value, gpu_number, gpu_with_model,
+    NOT_AVAILABLE, clean, counted, display_width, format_local_short, format_optional,
+    format_span_ns, format_span_seconds, format_value, gpu_number,
 };
 use crate::modules::Show;
-use crate::num::saturate_u16;
+use crate::modules::figures::NOT_READ;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
 use crate::widgets::{
-    Column, RowCursor, Table, TableCell, Tail, draw_divider, light_row, page_tails, say,
+    Column, RowCursor, Table, TableCell, draw_divider, draw_panel, light_row, page_tails, say,
 };
-use dgxtop_core::num::ToF64Lossy;
 
-const SWATCH: &str = "■";
 const MARK: &str = "✓";
-const RUNNING: &str = "running";
 
 /// The mark, then the run's chart color, then its record. Each column is as
 /// wide as what it shows, or gives way whole.
@@ -63,138 +61,104 @@ const COLUMNS: [Column; 13] = [
     Column::left("STATUS", 0, 230),
 ];
 
-/// The list or the opened run, under the tab's title row the caller drew.
-pub(super) fn render_runs(
-    canvas: &mut Canvas<'_>,
-    area: Rect,
-    view: &ProcessHistoryView,
-    show: &Show<'_>,
-) {
+/// The keys of the list (D-72, D-75, D-108), the fullest that fits first.
+const LIST_KEYS: &[&str] = &[
+    "j/k/↑/↓ select · g/G top/end · Space mark · a all · d delete · / filter · Enter open",
+    "g top · Space mark · a all · d delete · / filter · Enter open",
+    "Space mark · d delete · / filter · Enter open",
+    "Space mark · d delete · Enter open",
+];
+/// An opened run's: the keys turning its pages are on its divider (D-116).
+const RUN_KEYS: &[&str] = &[
+    "h/l/←/→ bar · Enter back · e command · y copy · d delete",
+    "h/l bar · Enter back · e command · y copy · d delete",
+    "h/l bar · Enter back · y copy · d delete",
+    "Enter back · d delete",
+];
+
+/// The list, its filter in the title (D-113), or the opened run.
+pub(super) fn draw_runs(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
+    let theme = show.theme;
     let history = &show.ui.history;
-    if history.opened_from.is_some() {
+    let filter = clean(history.filter.text().trim());
+    let (title, keys) = if history.opened_from.is_some() {
+        ("Process History · run".to_owned(), RUN_KEYS)
+    } else if filter.is_empty() {
+        ("Process History".to_owned(), LIST_KEYS)
+    } else {
+        (format!("Process History · /{filter}"), LIST_KEYS)
+    };
+    let inner = draw_panel(canvas, area, &title, keys, theme);
+    let Some(view) = show.model.modules.process_history.as_deref() else {
+        say(canvas, inner, NOT_READ, theme);
+        return;
+    };
+    let nothing = if history.opened_from.is_some() {
         let opened = history.run.as_ref();
         if let Some(run) = view.runs.iter().find(|run| Some(&run.key) == opened) {
-            let detail = view.opened.as_ref();
-            let detail = detail.filter(|detail| detail.info.key == run.key);
-            render_detail(canvas, area, (run, detail), view, show);
-        } else {
-            let text = "nothing is recorded of this run yet";
-            say(canvas, area, text, show.theme);
+            draw_run(canvas, inner, (run, view), show);
+            return;
         }
+        "nothing is recorded of this run yet"
     } else if let Some(cursor) = history.row_in(&view.runs) {
-        render_list(canvas, area, (view, cursor), show);
+        draw_list(canvas, inner, (view, cursor), show);
+        return;
+    } else if filter.is_empty() {
+        "no GPU process was seen yet"
     } else {
-        let filter = clean(history.filter.text().trim());
-        let text = if filter.is_empty() {
-            "no GPU process was seen yet".to_owned()
-        } else {
-            format!("no run's name or PID holds \"{filter}\" · Esc clears the filter")
-        };
-        say(canvas, area, &text, show.theme);
-    }
+        &format!("no run's name or PID holds \"{filter}\" · Esc clears the filter")
+    };
+    say(canvas, inner, nothing, theme);
 }
 
-/// The panels of an opened run and the page of them shown (D-112).
-struct RunLayout<'a> {
-    panels: Vec<Panel<'a>>,
-    /// Each page's panels, as positions.
-    pages: Vec<Range<usize>>,
-    page: usize,
-}
-
-impl<'a> RunLayout<'a> {
-    /// Pages `detail`'s panels for the charts' rows `body`, under the
-    /// divider: its bands, then the time axis.
-    fn new((run, detail): (&'a RunRowView, &'a RunDetailView), body: Rect, page: usize) -> Self {
-        let panels = run_panels(run, detail);
-        let strips: Vec<u16> = panels
-            .iter()
-            .map(|panel| saturate_u16(panel.strips.len()))
-            .collect();
-        let pages = paginate(body.width, body.height.saturating_sub(AXIS_ROWS), &strips);
-        let page = page.min(pages.len().saturating_sub(1));
-        Self {
-            panels,
-            pages,
-            page,
-        }
-    }
-
-    /// The panels of the page shown.
-    fn shown(&self) -> &[Panel<'a>] {
-        let shown = self.pages.get(self.page).cloned().unwrap_or_default();
-        &self.panels[shown]
-    }
-
-    /// What the divider says (D-116): `page 1 of 2 · next: GPU · 120 GiB,
-    /// Tasks, Disk, Network · host` with the keys turning pages, in shorter
-    /// forms; nothing on one page.
-    fn divider_forms(&self) -> Vec<Tail> {
-        let next: Vec<String> = self.pages.get(self.page + 1).map_or_default(|next| {
-            self.panels[next.clone()]
-                .iter()
-                .map(|panel| clean(&panel.title))
-                .collect()
-        });
-        page_tails((self.page, self.pages.len()), &next, "panel")
-    }
-}
-
-fn render_list(
+fn draw_list(
     canvas: &mut Canvas<'_>,
     area: Rect,
     (view, cursor): (&ProcessHistoryView, usize),
     show: &Show<'_>,
 ) {
-    let rows: Vec<Vec<TableCell>> = view
-        .runs
-        .iter()
-        .map(|run| list_cells(run, view, show))
-        .collect();
+    let theme = show.theme;
+    let is_marked = |run: &RunRowView| show.ui.history.marked.contains(&run.key);
+    let cells = view.runs.iter();
+    let cells = cells.map(|run| list_cells(run, view, is_marked(run), theme));
+    let cells: Vec<[TableCell; COLUMNS.len()]> = cells.collect();
     let columns: [Column; COLUMNS.len()] = std::array::from_fn(|index| {
-        let cells = rows.iter().map(Vec::as_slice);
-        COLUMNS[index].widened(index, cells).whole()
+        let rows = cells.iter().map(<[TableCell; COLUMNS.len()]>::as_slice);
+        COLUMNS[index].widened(index, rows).whole()
     });
-    let table = Table::new(&columns, area.width, show.theme);
-    let mut cursor_rows = RowCursor::new(area);
-    if let Some(header) = cursor_rows.next_row() {
+    let table = Table::new(&columns, area.width, theme);
+    let mut rows = RowCursor::new(area);
+    if let Some(header) = rows.next_row() {
         table.draw_header(canvas, header, &[]);
     }
-    let visible = usize::from(cursor_rows.remaining()).max(1);
-    let first = (cursor + 1).saturating_sub(visible);
-    for (index, (cells, run)) in rows.iter().zip(&view.runs).enumerate().skip(first) {
-        let Some(row) = cursor_rows.next_row() else {
-            break;
-        };
-        let style = (index == cursor).then(|| cursor_style(run, show));
-        table.draw_row(canvas, row, cells, style);
+    let first = (cursor + 1).saturating_sub(usize::from(rows.remaining()).max(1));
+    for (index, (cells, run)) in cells.iter().zip(&view.runs).enumerate().skip(first) {
+        let Some(row) = rows.next_row() else { break };
+        // The row under the cursor is bright, a marked run's still a warning.
+        let highlight = (index == cursor).then(|| match theme.chosen_style() {
+            bright if is_marked(run) => bright.fg(theme.warning),
+            bright => bright,
+        });
+        table.draw_row(canvas, row, cells, highlight);
         if index == cursor {
-            light_row(canvas, row, "run", show.theme);
+            light_row(canvas, row, "run", theme);
         }
         canvas.hit(row, Hit::Run(run.key.clone()));
     }
     if view.more_runs > 0
-        && let Some(row) = cursor_rows.next_row()
+        && let Some(row) = rows.next_row()
     {
         let text = format!("+{} earlier runs", view.more_runs);
-        canvas.write(row, &text, show.theme.muted_style());
+        canvas.write(row, &text, theme.muted_style());
     }
 }
 
-/// The cursor's row in bright letters, a marked run still in the warning
-/// color.
-fn cursor_style(run: &RunRowView, show: &Show<'_>) -> Style {
-    let bright = show.theme.chosen_style();
-    if show.ui.history.marked.contains(&run.key) {
-        bright.fg(show.theme.warning)
-    } else {
-        bright
-    }
-}
-
-fn list_cells(run: &RunRowView, view: &ProcessHistoryView, show: &Show<'_>) -> Vec<TableCell> {
-    let theme = show.theme;
-    let marked = show.ui.history.marked.contains(&run.key);
+fn list_cells(
+    run: &RunRowView,
+    view: &ProcessHistoryView,
+    marked: bool,
+    theme: &ThemePalette,
+) -> [TableCell; COLUMNS.len()] {
     let (text, label) = if marked {
         let warning = Style::new().fg(theme.warning);
         (warning, warning)
@@ -203,441 +167,283 @@ fn list_cells(run: &RunRowView, view: &ProcessHistoryView, show: &Show<'_>) -> V
     } else {
         (theme.muted_style(), theme.muted_style())
     };
-    // A share of its whole in the gauge colors (D-77): the GPUs it used,
-    // the host's CPUs.
-    let gpu_scale = 100.0 * run.gpus.len().max(1).to_f64_lossy();
-    let level = |value: Option<f64>, scale: Option<f64>| match (value, scale) {
-        (Some(value), Some(scale)) if scale > 0.0 && value.is_finite() => {
-            Style::new().fg(theme.level_color(value / scale))
-        }
-        _ => text,
+    let figure = |value, unit| TableCell::new(format_optional(value, unit), text);
+    // A share of its whole in the gauge colors (D-77): of the GPUs it used,
+    // of the host's CPUs.
+    let share = |value: Option<f64>, whole: Option<f64>| {
+        let level = value.zip(whole).map(|(value, whole)| value / whole);
+        let color = level.map(|level| theme.level_color(level));
+        let style = color.map_or(text, |color| Style::new().fg(color));
+        TableCell::new(format_optional(value, Unit::Percent), style)
     };
-    // Kept on the cursor's row, as in the process table (D-64).
-    let swatch = run.slot.map_or_else(
-        || TableCell::new(" ", text),
-        |slot| TableCell::colored(SWATCH, theme.process_color(slot)),
-    );
-    vec![
+    let gpu_scale = 100.0 * run.gpus.len().max(1).to_f64_lossy();
+    // Each GPU in its color (D-123), but on a marked row.
+    let gpus = theme.gpu_parts(&gpu_names(run, usize::MAX)).into_iter();
+    let gpus = gpus.map(|(name, color)| (name, color.filter(|_| !marked)));
+    let started = format_local_short(run.started_utc_ns, view.utc_offset_s);
+    let status = status(run, theme);
+    [
         TableCell::new(if marked { MARK } else { " " }, text),
-        swatch,
-        TableCell::new(
-            format_local_short(run.started_utc_ns, view.utc_offset_s),
-            label,
-        ),
+        TableCell::swatch(run.slot, theme),
+        TableCell::new(started, label),
         TableCell::new(run.key.pid.to_string(), label),
         TableCell::new(clean(&run.name), text),
-        gpu_cell(run, marked, label, show.theme),
-        TableCell::new(runtime_text(run.runtime_ns), text),
-        TableCell::new(bytes_text(run.peak_gpu_memory), text),
-        TableCell::new(bytes_text(run.peak_memory), text),
-        TableCell::new(
-            percent_text(run.mean_gpu_utilization),
-            level(run.mean_gpu_utilization, Some(gpu_scale)),
-        ),
-        TableCell::new(
-            percent_text(run.mean_cpu),
-            level(run.mean_cpu, view.cpu_scale),
-        ),
-        TableCell::new(count_text(run.peak_children), text),
-        TableCell::new(status_text(run), status_style(run, show.theme)),
+        TableCell::of_parts(gpus, label),
+        TableCell::new(runtime(run), text),
+        figure(run.peak_gpu_memory, Unit::Bytes),
+        figure(run.peak_memory, Unit::Bytes),
+        share(run.mean_gpu_utilization, Some(gpu_scale)),
+        share(run.mean_cpu, view.cpu_scale),
+        figure(run.peak_children, Unit::Count),
+        TableCell::new(status.content, status.style),
     ]
-}
-
-/// The GPUs a run used, each in its color (D-123); a marked run keeps the
-/// warning color all along its row.
-fn gpu_cell(run: &RunRowView, marked: bool, style: Style, theme: &ThemePalette) -> TableCell {
-    let parts = gpu_parts(&run.gpus, &run.gpu_names)
-        .into_iter()
-        .map(|(text, gpu)| {
-            let color = gpu
-                .filter(|_| !marked)
-                .and_then(|gpu| theme.gpu_label_color(gpu));
-            (text, color)
-        });
-    TableCell::of_parts(parts, style)
 }
 
 /// The run's page (module docs): its fixed top, the header and the bar
 /// sizes, then the divider and the page of charts shown.
-fn render_detail(
+fn draw_run(
     canvas: &mut Canvas<'_>,
     area: Rect,
-    (run, detail): (&RunRowView, Option<&RunDetailView>),
-    view: &ProcessHistoryView,
+    (run, view): (&RunRowView, &ProcessHistoryView),
     show: &Show<'_>,
 ) {
-    let whole = show.ui.history.whole_command;
-    let header = header_lines(
-        (run, detail),
-        view.utc_offset_s,
-        (area.width, whole),
-        show.theme,
-    );
+    let theme = show.theme;
+    let history = &show.ui.history;
+    let detail = view.opened.as_ref();
+    let detail = detail.filter(|detail| detail.info.key == run.key);
+    let place = (area.width, history.whole_command);
     let mut rows = RowCursor::new(area);
-    for line in &header {
-        if let Some(row) = rows.next_row() {
-            canvas.line(row, line);
-        }
-    }
+    let header = header_lines((run, detail), view.utc_offset_s, place, theme);
+    rows.write(canvas, &header);
     let Some(detail) = detail else {
-        if let Some(body) = rows.rest() {
-            say(canvas, body, "reading this run's history…", show.theme);
-        }
+        let body = rows.rest().unwrap_or_default();
+        say(canvas, body, "reading this run's history…", theme);
         return;
     };
     let (Some(bar_row), Some(divider)) = (rows.next_row(), rows.next_row()) else {
         return;
     };
-    let body = rows
-        .rest()
-        .unwrap_or_else(|| Rect::new(area.x, area.bottom(), area.width, 0));
-    let pages = RunLayout::new((run, detail), body, show.ui.page());
-    let shown = pages.shown();
-    let strips: Vec<u16> = shown
-        .iter()
-        .map(|panel| saturate_u16(panel.strips.len()))
-        .collect();
-    let layout = plan(
-        body.width,
-        body.height.saturating_sub(AXIS_ROWS),
-        &strips,
-        0,
-    );
-    render_bar_row(
-        canvas,
-        bar_row,
-        (detail, show.ui.history.run_bar),
-        layout.below.panels,
-        show.theme,
-    );
-    draw_divider(canvas, divider, &pages.divider_forms(), show.theme);
-    render_charts(
-        canvas,
-        body,
-        (detail, view.utc_offset_s),
-        (&layout, shown),
-        show,
-    );
-    let last = pages.pages.len().saturating_sub(1);
-    canvas.pages(pages.page, last - pages.page);
-}
+    let panels = run_panels(run, detail, theme);
+    let strips = strip_counts(&panels);
+    let band_rows = rows.remaining().saturating_sub(AXIS_ROWS);
+    let pages = paginate(area.width, band_rows, &strips);
+    let last = pages.len().saturating_sub(1);
+    let page = show.ui.page().min(last);
+    let panels_of = |page: usize| pages.get(page).cloned().unwrap_or_default();
+    let shown = panels_of(page);
+    let layout = plan(area.width, band_rows, &strips[shown.clone()], 0);
 
-/// A page of the run's panels in `layout`, then the time axis, laid out
-/// like the Overview History's (module docs).
-fn render_charts(
-    canvas: &mut Canvas<'_>,
-    area: Rect,
-    (detail, offset_s): (&RunDetailView, i32),
-    (layout, panels): (&HistoryLayout, &[Panel<'_>]),
-    show: &Show<'_>,
-) {
-    let mut rows = RowCursor::new(area);
+    let sizes = (BarSize::ALL.as_slice(), history.run_bar);
+    let notes = bar_notes(detail, history.run_bar, layout.below.panels);
+    draw_bar_row(canvas, bar_row, sizes, std::iter::empty(), &notes, theme);
+    let next = panels[panels_of(page + 1)].iter();
+    let next: Vec<String> = next.map(|panel| panel.title.clone()).collect();
+    let tails = page_tails((page, pages.len()), &next, "panel");
+    draw_divider(canvas, divider, &tails, theme);
     let window = Window {
         start_ns: detail.window_start_utc_ns,
         end_ns: detail.window_end_utc_ns,
+        utc_offset_s: view.utc_offset_s,
     };
-    render_bands(canvas, &mut rows, (layout, panels), window, show);
-    if let Some(axis) = rows.next_row() {
-        let utc = |ns: u64| i64::try_from(ns).unwrap_or(i64::MAX);
-        let span = (utc(window.start_ns), utc(window.end_ns));
-        render_axes(
-            canvas,
-            axis,
-            layout,
-            |width| clock_ticks(span, offset_s, width),
-            show.theme,
-        );
-    }
+    let bands = (&layout, &panels[shown]);
+    draw_bands(canvas, &mut rows, bands, &window, theme);
+    canvas.pages(page, last - page);
 }
 
-/// ` auto  1m  5m … 24h `, the session's size marked, then at the right
-/// what a bar is and how long the charts span, and the panels of the page
-/// that did not fit.
-fn render_bar_row(
-    canvas: &mut Canvas<'_>,
-    row: Rect,
-    (detail, chosen): (&RunDetailView, BarSize),
-    below: usize,
-    theme: &ThemePalette,
-) {
-    let rest = draw_bar_sizes(canvas, row, &BarSize::ALL, chosen, theme);
-    let bars = bar_note(detail, chosen);
-    let notes = match below {
-        0 => vec![bars],
-        below => {
-            let waiting = format!("+{} on a taller terminal", counted(below, "panel"));
-            vec![format!("{waiting} · {bars}"), bars, waiting]
-        }
-    };
-    draw_note(canvas, rest, &notes, theme);
-}
-
-/// `auto: 10m a bar · 13h 20m shown`, `24h a bar · 80d shown`.
-fn bar_note(detail: &RunDetailView, chosen: BarSize) -> String {
-    let seconds = detail
-        .window_end_utc_ns
-        .saturating_sub(detail.window_start_utc_ns)
-        / 1_000_000_000;
-    let shown = if seconds >= 86_400 && seconds.is_multiple_of(86_400) {
-        format!("{}d", seconds / 86_400)
-    } else {
-        format_span_seconds(seconds)
-    };
+/// `auto: 10m a bar · 13h 20m shown`: what a bar is and how long the charts
+/// span, with the panels of the page that did not fit.
+fn bar_notes(detail: &RunDetailView, chosen: BarSize, below: usize) -> Vec<String> {
     let lead = if chosen == BarSize::Auto {
         "auto: "
     } else {
         ""
     };
-    format!("{lead}{} a bar · {shown} shown", detail.bar.token())
+    let span = detail.window_end_utc_ns - detail.window_start_utc_ns;
+    let (bar, span) = (detail.bar.token(), format_span_ns(span));
+    let bars = format!("{lead}{bar} a bar · {span} shown");
+    if below == 0 {
+        return vec![bars];
+    }
+    let waiting = format!("+{} on a taller terminal", counted(below, "panel"));
+    vec![format!("{waiting} · {bars}"), bars, waiting]
 }
 
-/// A strip of a run panel: its metric, label and paint.
-type Member = (RunMetric, &'static str, Paint);
-
 /// The panels of a run, in order: CPU, memory, its GPUs' utilization and
-/// memory ([`RunCharts::gpu_panel`]), tasks, disk and the host's network. Six, so two a band they
-/// pair up to the last (D-117), the disk beside the network as in the
-/// Overview History. The open files stay a strip of the tasks: they are
-/// read of one's own processes only (D-77), and a panel of their own would
-/// stand empty for another user's run. A strip without a sample gives way
-/// to the others of its panel; a panel keeps its first strip so it says it
-/// has none.
-fn run_panels<'a>(run: &'a RunRowView, detail: &'a RunDetailView) -> Vec<Panel<'a>> {
-    let charts = RunCharts { run, detail };
-    [
-        charts.panel(
-            charts.titled("CPU", RunMetric::Cpu),
-            &[
-                (RunMetric::Cpu, "self", Paint::Levels),
-                (RunMetric::ChildrenCpu, "child", Paint::Levels),
-            ],
-        ),
-        charts.panel(
-            charts.titled("Memory", RunMetric::Memory),
-            &[
-                (RunMetric::Memory, "rss", Paint::Levels),
-                (RunMetric::ChildrenMemory, "child", Paint::Levels),
-                (RunMetric::Swap, "swap", Paint::Levels),
-            ],
-        ),
+/// memory, tasks, disk and the host's network. Six, so two a band they pair
+/// up to the last (D-117), the disk beside the network as in the Overview
+/// History. The open files stay a strip of the tasks: they are read of one's
+/// own processes only (D-77), and a panel of their own would stand empty for
+/// another user's run.
+fn run_panels<'a>(
+    run: &'a RunRowView,
+    detail: &'a RunDetailView,
+    theme: &'a ThemePalette,
+) -> Vec<Panel<'a>> {
+    let charts = RunCharts { run, detail, theme };
+    let cpus = charts.top_of(RunMetric::Cpu).map(|percent| {
+        let cpus = format_value(percent / 100.0, Unit::Count);
+        format!("{cpus} CPUs")
+    });
+    let ram = charts.top_of(RunMetric::Memory);
+    let ram = ram.map(|bytes| format_value(bytes, Unit::Bytes));
+    let panels = [
+        charts
+            .panel(
+                "CPU",
+                &[(RunMetric::Cpu, "self"), (RunMetric::ChildrenCpu, "child")],
+            )
+            .of(cpus),
+        charts
+            .panel(
+                "Memory",
+                &[
+                    (RunMetric::Memory, "rss"),
+                    (RunMetric::ChildrenMemory, "child"),
+                    (RunMetric::Swap, "swap"),
+                ],
+            )
+            .of(ram),
         charts.gpu_panel(),
         charts.panel(
-            "Tasks".to_owned(),
+            "Tasks",
             &[
-                (RunMetric::Threads, "thread", Paint::Plain),
-                (RunMetric::Children, "child", Paint::Plain),
-                (RunMetric::OpenFiles, "files", Paint::Plain),
+                (RunMetric::Threads, "thread"),
+                (RunMetric::Children, "child"),
+                (RunMetric::OpenFiles, "files"),
             ],
         ),
         charts.panel(
-            "Disk".to_owned(),
+            "Disk",
             &[
-                (RunMetric::DiskRead, "read", Paint::Read),
-                (RunMetric::DiskWrite, "write", Paint::Write),
+                (RunMetric::DiskRead, "read"),
+                (RunMetric::DiskWrite, "write"),
             ],
         ),
         // The kernel counts no traffic per process.
         charts.panel(
-            "Network · host".to_owned(),
+            "Network · host",
             &[
-                (RunMetric::HostNetworkReceive, "rx", Paint::Receive),
-                (RunMetric::HostNetworkTransmit, "tx", Paint::Transmit),
+                (RunMetric::HostNetworkReceive, "rx"),
+                (RunMetric::HostNetworkTransmit, "tx"),
             ],
         ),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    ];
+    let panels = panels.into_iter();
+    panels.filter(|panel| !panel.strips.is_empty()).collect()
 }
 
-/// The opened run's charts as strips and panels; its row names its GPUs'
-/// models.
+/// The opened run's charts as strips and panels; its row names its GPUs, in
+/// the order of its figures of each.
 struct RunCharts<'a> {
     run: &'a RunRowView,
     detail: &'a RunDetailView,
+    theme: &'a ThemePalette,
 }
 
 impl<'a> RunCharts<'a> {
     fn chart(&self, metric: RunMetric) -> Option<&'a RunChartView> {
-        self.detail
-            .charts
-            .iter()
-            .find(|chart| chart.metric == metric)
+        let mut charts = self.detail.charts.iter();
+        charts.find(|chart| chart.metric == metric)
     }
 
-    fn series(&self, chart: &'a RunChartView) -> Series<'a> {
+    fn top_of(&self, metric: RunMetric) -> Option<f64> {
+        self.chart(metric)?.scale_max
+    }
+
+    fn is_sampled(&self, metric: RunMetric) -> bool {
+        let chart = self.chart(metric);
+        chart.is_some_and(|chart| !chart.points.is_empty())
+    }
+
+    /// A strip for each of `metrics` that has a sample; the first says that
+    /// it has none where all of them do.
+    fn panel(&self, title: &str, metrics: &[(RunMetric, impl AsRef<str>)]) -> Panel<'a> {
+        let sampled = |(metric, _): &&(RunMetric, _)| self.is_sampled(*metric);
+        let mut strips: Vec<Strip<'a>> = Vec::new();
+        for (metric, label) in metrics.iter().filter(sampled) {
+            strips.extend(self.strip(*metric, label.as_ref()));
+        }
+        if strips.is_empty()
+            && let Some((metric, label)) = metrics.first()
+        {
+            strips.extend(self.strip(*metric, label.as_ref()));
+        }
+        Panel::new(title, strips)
+    }
+
+    fn strip(&self, metric: RunMetric, label: &str) -> Option<Strip<'a>> {
+        let (chart, theme) = (self.chart(metric)?, self.theme);
+        // A GPU's figures are in its color (D-123).
+        let gpu = metric.gpu_slot().map(|(slot, _)| slot);
+        let gpu = gpu.and_then(|slot| self.run.gpus.get(slot));
+        let color = gpu.and_then(|gpu| theme.gpu_label_color(gpu));
+        let (paint, scale) = match metric {
+            RunMetric::DiskRead | RunMetric::HostNetworkReceive => {
+                (Paint::One(theme.success), None)
+            }
+            RunMetric::DiskWrite => (Paint::One(theme.warning), None),
+            RunMetric::HostNetworkTransmit => (Paint::One(theme.accent), None),
+            _ => Paint::up_to(
+                chart.scale_max,
+                chart.peak,
+                chart.unit,
+                color.unwrap_or(theme.primary),
+            ),
+        };
         let latest = if self.run.end.is_none() {
             "now"
         } else {
             "last"
         };
-        Series {
+        let title = theme.title_style();
+        Some(Strip {
+            label: Span::styled(
+                label.to_owned(),
+                color.map_or(title, |color| title.fg(color)),
+            ),
             points: &chart.points,
             parts: &[],
             unit: chart.unit,
+            paint,
+            scale,
             latest: (latest, chart.latest),
             mean: chart.mean,
             peak: chart.peak,
             energy: None,
-        }
-    }
-
-    /// `CPU · 20 CPUs`, `Memory · 128.0 GiB`: the title with its scale.
-    fn titled(&self, title: &str, metric: RunMetric) -> String {
-        let Some((scale, unit)) = self
-            .chart(metric)
-            .and_then(|chart| Some((chart.scale_max?, chart.unit)))
-        else {
-            return title.to_owned();
-        };
-        match unit {
-            Unit::Percent => format!(
-                "{title} · {} CPUs",
-                format_value(scale / 100.0, Unit::Count)
-            ),
-            unit => format!("{title} · {}", format_value(scale, unit)),
-        }
-    }
-
-    fn strip(&self, (metric, label, paint): (RunMetric, String, Paint)) -> Option<Strip<'a>> {
-        let chart = self.chart(metric)?;
-        let paint = match paint {
-            Paint::Levels => Paint::of_scale(chart.scale_max),
-            paint => paint,
-        };
-        let scale = match paint {
-            Paint::Levels => chart.scale_max,
-            // A run has no stall pressure of its own; one would scale like
-            // a count, to its peak.
-            Paint::Plain | Paint::Pressure => positive(chart.peak),
-            Paint::Read | Paint::Write | Paint::Receive | Paint::Transmit => None,
-        };
-        // A GPU's figures are in its color (D-123).
-        let gpu = metric
-            .gpu_slot()
-            .and_then(|(slot, _)| self.detail.info.gpus.get(slot).cloned());
-        Some(Strip {
-            label,
-            series: self.series(chart),
-            scale,
-            paint,
-            gpu,
         })
-    }
-
-    fn panel(&self, title: String, members: &[Member]) -> Option<Panel<'a>> {
-        let labelled = members
-            .iter()
-            .map(|(metric, label, paint)| (*metric, (*label).to_owned(), *paint))
-            .collect();
-        self.labelled_panel(title, labelled)
     }
 
     /// The GPU panel (D-117, D-120): for each GPU the run used, in the
     /// order it first used them, its utilization there, else the GPU's own
     /// (`dev`) where the driver sampled no process (GB10), then its memory
-    /// there. A run recorded before the GPUs were kept apart shows the
-    /// sums over its GPUs.
-    fn gpu_panel(&self) -> Option<Panel<'a>> {
-        let has_points = |metric| {
-            self.chart(metric)
-                .is_some_and(|chart| !chart.points.is_empty())
-        };
-        let mut members = Vec::new();
-        for (slot, label) in self.detail.info.gpus.iter().enumerate().take(RUN_GPU_SLOTS) {
-            let (Some(utilization), Some(device), Some(memory)) = (
-                RunMetric::of_gpu(slot, GpuFigure::Utilization),
-                RunMetric::of_gpu(slot, GpuFigure::Device),
-                RunMetric::of_gpu(slot, GpuFigure::Memory),
-            ) else {
-                continue;
+    /// there; the sums where it used more GPUs than are kept apart. A run
+    /// recorded before the GPUs were kept apart shows the sums alone.
+    fn gpu_panel(&self) -> Panel<'a> {
+        let mut metrics = Vec::new();
+        for (slot, gpu) in self.run.gpus.iter().enumerate() {
+            let labelled = |figure, stem| {
+                let metric = RunMetric::of_gpu(slot, figure)?;
+                Some((metric, gpu_strip_label(stem, gpu, slot)))
             };
-            members.push(if has_points(utilization) {
-                (
-                    utilization,
-                    gpu_strip_label("util", label, slot),
-                    Paint::Levels,
-                )
-            } else {
-                (device, gpu_strip_label("dev", label, slot), Paint::Levels)
-            });
-            members.push((memory, gpu_strip_label("mem", label, slot), Paint::Levels));
+            let own = labelled(GpuFigure::Utilization, "util");
+            let own = own.filter(|(metric, _)| self.is_sampled(*metric));
+            metrics.extend(own.or_else(|| labelled(GpuFigure::Device, "dev")));
+            metrics.extend(labelled(GpuFigure::Memory, "mem"));
         }
-        // The GPUs past those kept apart are in the sums only.
-        if self.detail.info.gpus.len() > RUN_GPU_SLOTS {
-            members.push((
-                RunMetric::GpuUtilization,
-                "util Σ".to_owned(),
-                Paint::Levels,
-            ));
-            members.push((RunMetric::GpuMemory, "mem Σ".to_owned(), Paint::Levels));
+        if self.run.gpus.len() > RUN_GPU_SLOTS {
+            metrics.push((RunMetric::GpuUtilization, "util Σ".to_owned()));
+            metrics.push((RunMetric::GpuMemory, "mem Σ".to_owned()));
         }
-        if !members.iter().any(|(metric, ..)| has_points(*metric)) {
-            return self.panel(
-                self.titled("GPU", RunMetric::GpuMemory),
-                &[
-                    (RunMetric::GpuUtilization, "util", Paint::Levels),
-                    (RunMetric::GpuMemory, "memory", Paint::Levels),
-                ],
-            );
+        if metrics.iter().any(|(metric, _)| self.is_sampled(*metric)) {
+            return self.panel(&gpu_names(self.run, RUN_GPU_SLOTS), &metrics);
         }
-        self.labelled_panel(String::new(), members)
-            .map(|panel| panel.titled_by(self.gpu_title()))
-    }
-
-    /// `GPU 0 · RTX 5080, GPU 1 · RTX 3060` in parts: the GPUs the panel
-    /// keeps apart with their models, so `util 0` tells which card it is
-    /// (D-122), each with its label, whose color it takes (D-123), and how
-    /// many more the sums hold.
-    fn gpu_title(&self) -> Vec<(String, Option<String>)> {
-        let shown = &self.detail.info.gpus[..self.detail.info.gpus.len().min(RUN_GPU_SLOTS)];
-        let run = self.run;
-        let names: Vec<String> = shown
-            .iter()
-            .map(|label| {
-                run.gpus
-                    .iter()
-                    .position(|gpu| gpu == label)
-                    .and_then(|at| run.gpu_names.get(at))
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect();
-        let mut parts: Vec<(String, Option<String>)> = gpu_parts(shown, &names)
-            .into_iter()
-            .map(|(text, gpu)| (text, gpu.map(str::to_owned)))
-            .collect();
-        let more = self.detail.info.gpus.len() - shown.len();
-        if more > 0 {
-            parts.push((format!(" +{more}"), None));
-        }
-        parts
-    }
-
-    fn labelled_panel(
-        &self,
-        title: String,
-        members: Vec<(RunMetric, String, Paint)>,
-    ) -> Option<Panel<'a>> {
-        let strips: Vec<Strip<'a>> = members
-            .into_iter()
-            .filter_map(|member| self.strip(member))
-            .collect();
-        let first = strips.first().cloned();
-        let mut shown: Vec<Strip<'a>> = strips
-            .into_iter()
-            .filter(|strip| !strip.series.points.is_empty())
-            .collect();
-        if shown.is_empty() {
-            shown.extend(first);
-        }
-        (!shown.is_empty()).then_some(Panel {
-            title,
-            title_parts: Vec::new(),
-            strips: shown,
-            fold: None,
-            strips_fold: None,
-        })
+        let sums = [
+            (RunMetric::GpuUtilization, "util"),
+            (RunMetric::GpuMemory, "memory"),
+        ];
+        let memory = self.top_of(RunMetric::GpuMemory);
+        let memory = memory.map(|bytes| format_value(bytes, Unit::Bytes));
+        self.panel("GPU", &sums).of(memory)
     }
 }
 
@@ -646,12 +452,11 @@ impl<'a> RunCharts<'a> {
 /// labelled without its number (no NVML index) by its letter in the run,
 /// `util a`, never a number it does not have.
 fn gpu_strip_label(stem: &str, label: &str, slot: usize) -> String {
-    let mark = gpu_number(label)
-        .filter(|number| *number < 100)
-        .map_or_else(
-            || char::from(b'a'.saturating_add(u8::try_from(slot).unwrap_or(u8::MAX))).to_string(),
-            |number| number.to_string(),
-        );
+    let number = gpu_number(label).filter(|number| *number < 100);
+    let mark = number.map_or_else(
+        || char::from(b'a'.saturating_add(u8::try_from(slot).unwrap_or(u8::MAX))).to_string(),
+        |number| number.to_string(),
+    );
     let spaced = format!("{stem} {mark}");
     if display_width(&spaced) < usize::from(HISTORY_GUTTER_COLUMNS) {
         spaced
@@ -660,71 +465,31 @@ fn gpu_strip_label(stem: &str, label: &str, slot: usize) -> String {
     }
 }
 
-fn positive(value: Option<f64>) -> Option<f64> {
-    value.filter(|value| value.is_finite() && *value > 0.0)
-}
-
-/// `2h 15m`, `3d 4h`: how long a run ran.
-pub(super) fn runtime_text(runtime_ns: u64) -> String {
-    format_span_seconds(runtime_ns / 1_000_000_000)
-}
-
-fn bytes_text(value: Option<f64>) -> String {
-    value.map_or_else(
-        || NOT_AVAILABLE.to_owned(),
-        |value| format_value(value, Unit::Bytes),
-    )
-}
-
-fn count_text(value: Option<f64>) -> String {
-    value.map_or_else(
-        || NOT_AVAILABLE.to_owned(),
-        |value| format_value(value, Unit::Count),
-    )
-}
-
-fn percent_text(value: Option<f64>) -> String {
-    value.map_or_else(
-        || NOT_AVAILABLE.to_owned(),
-        |value| format_value(value, Unit::Percent),
-    )
-}
-
-/// `GPU 0 · RTX 5080, GPU 1 · RTX 3060`: each GPU with its model now, so a
-/// label tells which card it is (D-122), in parts, each GPU's with the label
-/// whose color it takes (D-123).
-pub(super) fn gpu_parts<'a>(
-    gpus: &'a [String],
-    names: &[String],
-) -> Vec<(String, Option<&'a str>)> {
-    if gpus.is_empty() {
-        return vec![(NOT_AVAILABLE.to_owned(), None)];
+/// `GPU 0 · RTX 5080, GPU 1 · RTX 3060, +1`: the GPUs the run used, `most`
+/// of them by name, each with its model now, so a label tells which card it
+/// is (D-122).
+pub(super) fn gpu_names(run: &RunRowView, most: usize) -> String {
+    if run.gpus.is_empty() {
+        return NOT_AVAILABLE.to_owned();
     }
-    let mut parts = Vec::new();
-    for (index, gpu) in gpus.iter().enumerate() {
-        if index > 0 {
-            parts.push((", ".to_owned(), None));
-        }
-        let name = names.get(index).map_or("", String::as_str);
-        parts.push((
-            gpu_with_model(&clean(gpu), &clean(name)),
-            Some(gpu.as_str()),
-        ));
-    }
-    parts
+    let names = run.gpus.iter().zip(&run.gpu_names).take(most);
+    let names = names.map(|(label, model)| gpu_with_model(&clean(label), &clean(model)));
+    let more = run.gpus.len().saturating_sub(most);
+    let more = (more > 0).then(|| format!("+{more}"));
+    names.chain(more).collect::<Vec<String>>().join(", ")
 }
 
-pub(super) fn status_text(run: &RunRowView) -> String {
-    run.end
-        .map_or_else(|| RUNNING.to_owned(), |end| end.cause.text())
+/// `2h 15m`, `3d 4h`: how long it ran.
+pub(super) fn runtime(run: &RunRowView) -> String {
+    format_span_seconds(run.runtime_ns / 1_000_000_000)
 }
 
-/// Running in the text color, a kill as a warning, any other end muted.
-pub(super) const fn status_style(run: &RunRowView, theme: &ThemePalette) -> Style {
-    match run.end {
-        Some(end) if end.cause.was_killed() => theme.danger_style(),
-        Some(_) => theme.muted_style(),
-        None => theme.text_style(),
+/// How it ended, a kill as a warning, any other end muted, or that it runs.
+pub(super) fn status(run: &RunRowView, theme: &ThemePalette) -> Span<'static> {
+    match run.end.map(|end| end.cause) {
+        None => Span::styled("running", theme.text_style()),
+        Some(cause) if cause.was_killed() => Span::styled(cause.text(), theme.danger_style()),
+        Some(cause) => Span::styled(cause.text(), theme.muted_style()),
     }
 }
 
@@ -740,11 +505,5 @@ mod tests {
         assert_eq!(gpu_strip_label("util", "GPU 10", 1), "util10");
         assert_eq!(gpu_strip_label("mem", "GPU 10", 1), "mem 10");
         assert_eq!(gpu_strip_label("dev", "GPU cccc3333", 2), "dev c");
-    }
-
-    #[test]
-    fn runtimes_read_in_hours_and_minutes() {
-        assert_eq!(runtime_text(135 * 60 * 1_000_000_000), "2h 15m");
-        assert_eq!(runtime_text(42 * 1_000_000_000), "42s");
     }
 }

@@ -210,7 +210,7 @@ fn hottest_of<'a>(cells: &Cells<'_>, package: &Entry, clusters: &'a [Entry]) -> 
 }
 
 /// A row for everything `metric` is told of.
-fn rows_of(cells: &Cells<'_>, metric: Metric) -> Vec<LabeledCell> {
+pub(super) fn rows_of(cells: &Cells<'_>, metric: Metric) -> Vec<LabeledCell> {
     let entries = ordered(cells.snapshot, metric);
     let rows = entries.iter().take(MAX_ROWS);
     rows.map(|entry| labeled(cells, entry, &entries)).collect()

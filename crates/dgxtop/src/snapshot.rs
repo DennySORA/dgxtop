@@ -1,8 +1,9 @@
 //! `--snapshot-json`: one look at everything, as a document (D-140).
 //!
-//! The readers run until every rate had its second reading, which takes
-//! about a second. Nothing else of the monitor is there: no screen, no
-//! history, no file of its own, so it runs beside a running dgxtop.
+//! The readers run until every rate had its second reading, which follows
+//! a quarter of a second after the first. Nothing else of the monitor is
+//! there: no screen, no history, no file of its own, so it runs beside a
+//! running dgxtop.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -51,6 +52,7 @@ fn take(cli: &Cli) -> Result<SnapshotReport, Failure> {
         interval_ms: settings.interval_ms,
         gpus: settings.gpu_enabled,
         gpu_details: true,
+        system_details: true,
         processes: Vec::new(),
     }));
     let host = sources.host.clone();

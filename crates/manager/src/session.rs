@@ -157,7 +157,7 @@ impl SessionPort for SessionHandle {
         self.shared.has_ended.load(Ordering::Acquire)
     }
 
-    fn set_viewport(&self, columns: u16, _rows: u16) {
+    fn set_columns(&self, columns: u16) {
         self.shared.columns.store(columns, Ordering::Release);
         // A resized screen does not wait for the next readings.
         self.shutdown.wake();
@@ -236,7 +236,7 @@ mod tests {
         assert!(handle.take_model().is_none());
 
         assert_eq!(session.columns(), DEFAULT_COLUMNS);
-        handle.set_viewport(213, 41);
+        handle.set_columns(213);
         assert!(woken.try_recv().is_ok());
         assert_eq!(session.columns(), 213);
         handle.request_shutdown("quit");

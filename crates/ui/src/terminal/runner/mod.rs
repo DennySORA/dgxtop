@@ -116,7 +116,7 @@ impl TuiLoop {
         remote: bool,
         viewport: (u16, u16),
     ) -> Self {
-        session.set_viewport(viewport.0, viewport.1);
+        session.set_columns(viewport.0);
         Self {
             session,
             input,
@@ -210,7 +210,7 @@ impl TuiLoop {
         self.touched_at = now;
         match event {
             Event::Resize(columns, rows) => {
-                self.session.set_viewport(*columns, *rows);
+                self.session.set_columns(*columns);
                 self.viewport = (*columns, *rows);
             }
             Event::FocusGained => {

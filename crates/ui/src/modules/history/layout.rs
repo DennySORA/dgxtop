@@ -14,6 +14,7 @@
 use std::ops::Range;
 
 use dgxtop_core::view::{HISTORY_PANEL_GAP, HISTORY_TWO_COLUMN_WIDTH};
+use ratatui::layout::Rect;
 
 /// Rows of the time axis under the bands.
 pub(super) const AXIS_ROWS: u16 = 1;
@@ -50,9 +51,13 @@ pub(super) struct Unseen {
 }
 
 impl HistoryLayout {
-    /// Left edge of the panel in `column`, from the view's left edge.
-    pub(super) const fn panel_offset(&self, column: u16) -> u16 {
-        column * (self.panel_width + HISTORY_PANEL_GAP)
+    /// The `column` of panels in `area`, the rows of a band or the axis.
+    pub(super) const fn column(&self, area: Rect, column: u16) -> Rect {
+        Rect {
+            x: area.x + column * (self.panel_width + HISTORY_PANEL_GAP),
+            width: self.panel_width,
+            ..area
+        }
     }
 }
 

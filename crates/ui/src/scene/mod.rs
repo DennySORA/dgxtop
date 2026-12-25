@@ -181,6 +181,19 @@ pub(crate) struct Figure {
     pub color: Rgb,
 }
 
+/// Columns of a [`Wheel`].
+pub(crate) const WHEEL_WIDTH: u16 = 2;
+
+/// A small fan that turns as fast as a real one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Wheel {
+    pub x: u16,
+    pub y: u16,
+    /// The turns a minute of the real one.
+    pub rpm: f32,
+    pub color: Rgb,
+}
+
 /// What a click does where it lands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Hit {
@@ -235,6 +248,7 @@ pub(crate) struct Scene {
     pub marks: Vec<Mark>,
     pub lights: Vec<Light>,
     pub figures: Vec<Figure>,
+    pub wheels: Vec<Wheel>,
     pub keys: Vec<KeyCap>,
     pub layers: Vec<Layer>,
     pub sky: Option<Sky>,
@@ -256,6 +270,7 @@ impl Scene {
         self.marks.clear();
         self.lights.clear();
         self.figures.clear();
+        self.wheels.clear();
         self.keys.clear();
         self.layers.clear();
         self.sky = None;
@@ -305,6 +320,7 @@ pub(crate) struct SceneMark {
     marks: usize,
     lights: usize,
     figures: usize,
+    wheels: usize,
     keys: usize,
     layers: usize,
     hits: usize,
@@ -378,6 +394,11 @@ impl<'a> Canvas<'a> {
         if !figure.area.is_empty() && figure.area == self.on_screen(figure.area) {
             self.scene.figures.push(figure);
         }
+    }
+
+    /// Adds a fan that turns.
+    pub(crate) fn wheel(&mut self, wheel: Wheel) {
+        self.scene.wheels.push(wheel);
     }
 
     /// Says what a click on `area` does.
@@ -458,6 +479,7 @@ impl<'a> Canvas<'a> {
             marks: self.scene.marks.len(),
             lights: self.scene.lights.len(),
             figures: self.scene.figures.len(),
+            wheels: self.scene.wheels.len(),
             keys: self.scene.keys.len(),
             layers: self.scene.layers.len(),
             hits: self.scene.hits.len(),
@@ -470,6 +492,7 @@ impl<'a> Canvas<'a> {
         self.scene.marks.truncate(mark.marks);
         self.scene.lights.truncate(mark.lights);
         self.scene.figures.truncate(mark.figures);
+        self.scene.wheels.truncate(mark.wheels);
         self.scene.keys.truncate(mark.keys);
         self.scene.layers.truncate(mark.layers);
         self.scene.hits.truncate(mark.hits);

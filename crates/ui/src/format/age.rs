@@ -41,19 +41,21 @@ pub fn format_interval_ms(interval_ms: u32) -> String {
     }
 }
 
-/// Requested history span: whole units when exact (`5m`, `1h`, `24h`).
+/// The span of a chart in its two largest units, in whole minutes past the
+/// first: `30s`, `45m`, `1h 12m`, `2h`, `3d 8h`, `80d`.
 #[must_use]
 pub fn format_span_ns(span_ns: u64) -> String {
     let seconds = span_ns / 1_000_000_000;
-    if seconds == 0 {
-        return format!("{} ms", span_ns / 1_000_000);
-    }
-    if seconds.is_multiple_of(3600) {
-        format!("{}h", seconds / 3600)
-    } else if seconds.is_multiple_of(60) {
-        format!("{}m", seconds / 60)
-    } else {
-        format_span_seconds(seconds)
+    let (minutes, hours, days) = (seconds / 60, seconds / 3600, seconds / 86_400);
+    let (first, second) = match (days, hours, minutes) {
+        (0, 0, 0) => ((seconds, "s"), (0, "")),
+        (0, 0, _) => ((minutes, "m"), (0, "")),
+        (0, ..) => ((hours, "h"), (minutes % 60, "m")),
+        _ => ((days, "d"), (hours % 24, "h")),
+    };
+    match (first, second) {
+        ((count, unit), (0, _)) => format!("{count}{unit}"),
+        ((count, unit), (rest, smaller)) => format!("{count}{unit} {rest}{smaller}"),
     }
 }
 
@@ -69,6 +71,25 @@ mod tests {
         assert_eq!(format_age(7_380_000), "2h 03m ago");
         assert_eq!(format_age(100_800_000), "1d 4h ago");
         assert_eq!(format_age(u64::MAX), "213503982334d 14h ago");
+    }
+
+    #[test]
+    fn a_span_leaves_out_what_is_zero() {
+        const MINUTE: u64 = 60 * 1_000_000_000;
+        for (minutes, text) in [
+            (45, "45m"),
+            (72, "1h 12m"),
+            (120, "2h"),
+            (400, "6h 40m"),
+            (24 * 60, "1d"),
+            (80 * 60, "3d 8h"),
+            (80 * 24 * 60, "80d"),
+        ] {
+            assert_eq!(format_span_ns(minutes * MINUTE), text);
+        }
+        assert_eq!(format_span_ns(MINUTE / 2), "30s");
+        assert_eq!(format_span_ns(MINUTE * 3 / 2), "1m");
+        assert_eq!(format_span_ns(0), "0s");
     }
 
     #[test]

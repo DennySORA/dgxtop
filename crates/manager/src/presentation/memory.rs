@@ -174,7 +174,7 @@ mod tests {
         ];
         snapshot.processes = process_table(1, rows);
         let mut trends = Trends::default();
-        trends.record(&snapshot);
+        trends.record(&snapshot, 0);
 
         let tracked = |slot, pid: i32, name: &str, gpu: &str, bytes| TrackedProcess {
             slot,

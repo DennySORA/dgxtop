@@ -7,6 +7,7 @@
 //! quarter of its rows empty (D-52), so neither ever touches its neighbor.
 
 mod bar;
+mod blocks;
 mod chart;
 mod choices;
 mod keys;
@@ -18,7 +19,8 @@ mod scroll;
 mod table;
 
 pub(crate) use bar::{Fill, Segment, draw_bar};
-pub(crate) use chart::{Chart, Part};
+pub(crate) use blocks::{Block, BlockRow, Lead, Value, blocks_height, draw_blocks};
+pub(crate) use chart::Chart;
 pub(crate) use choices::{Choice, draw_choices, light_box, light_row};
 pub(crate) use keys::{Caps, draw_keys, keys_width};
 pub(crate) use meter::Meter;

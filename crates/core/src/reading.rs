@@ -76,16 +76,26 @@ impl AdapterId {
     #[must_use]
     pub const fn groups(self) -> &'static [ReadGroup] {
         use ReadGroup::{
-            Capacity, Cpu, Disk, DriveTemperature, Energy, Gpu, GpuCounters, GpuFans, GpuHealth,
-            GpuProcess, Interfaces, Memory, Pcie, Process, Sensors, Zones,
+            Board, Capacity, Cpu, Disk, DriveTemperature, Energy, Gpu, GpuActivity, GpuCounters,
+            GpuFans, GpuHealth, GpuProcess, GpuRpm, Interfaces, Kernel, Memory, Pcie, Process,
+            Protocols, Sensors, Zones,
         };
         match self {
-            Self::Procfs => &[Cpu, Memory, Disk, Process],
-            Self::Hwmon => &[Sensors, DriveTemperature],
+            Self::Procfs => &[Cpu, Memory, Disk, Process, Kernel],
+            Self::Hwmon => &[Sensors, DriveTemperature, Board],
             Self::Thermal => &[Zones],
             Self::Powercap => &[Energy],
-            Self::Nvml => &[Gpu, GpuProcess, GpuFans, GpuHealth, GpuCounters, Pcie],
-            Self::Network => &[Interfaces],
+            Self::Nvml => &[
+                Gpu,
+                GpuProcess,
+                GpuActivity,
+                GpuFans,
+                GpuRpm,
+                GpuHealth,
+                GpuCounters,
+                Pcie,
+            ],
+            Self::Network => &[Interfaces, Protocols],
             Self::Filesystem => &[Capacity],
             Self::Replay => &[
                 Cpu,
@@ -98,12 +108,17 @@ impl AdapterId {
                 Energy,
                 Gpu,
                 GpuProcess,
+                GpuActivity,
                 GpuFans,
+                GpuRpm,
                 GpuHealth,
                 GpuCounters,
                 Pcie,
                 Interfaces,
                 Capacity,
+                Kernel,
+                Protocols,
+                Board,
             ],
         }
     }
@@ -115,15 +130,22 @@ impl AdapterId {
 pub enum ReadGroup {
     /// CPU times, load, frequencies and the CPU's pressure.
     Cpu,
-    /// RAM, swap and the memory's pressure.
+    /// The RAM and who holds it, swap and the memory's pressure.
     Memory,
     /// Every block device's counters and the I/O pressure.
     Disk,
+    /// What the kernel does, and what slowed the CPUs down.
+    Kernel,
+    /// The connections of the whole host.
+    Protocols,
     /// The processes the GPUs list and the followed runs.
     Process,
     /// Temperatures and power of the CPU and the `SoC`.
     Sensors,
     DriveTemperature,
+    /// The mainboard's sensors and fans: asking its chip keeps a CPU busy
+    /// for 50 ms on some.
+    Board,
     /// Thermal zones.
     Zones,
     /// Energy counters.
@@ -131,8 +153,12 @@ pub enum ReadGroup {
     /// What a GPU does now.
     Gpu,
     GpuProcess,
+    /// The chip's own counters.
+    GpuActivity,
     /// The driver takes milliseconds to ask a fan.
     GpuFans,
+    /// How fast the fans turn, which takes as long once more.
+    GpuRpm,
     /// Limits, totals, error counts.
     GpuHealth,
     /// The energy total and how long the clocks were held back.
@@ -149,15 +175,27 @@ impl ReadGroup {
     #[must_use]
     pub const fn period_ms(self, interval_ms: u32) -> u32 {
         let least = match self {
-            Self::Cpu | Self::Memory | Self::Disk | Self::Process | Self::Interfaces => 0,
+            Self::Cpu
+            | Self::Memory
+            | Self::Disk
+            | Self::Process
+            | Self::Interfaces
+            | Self::Kernel
+            | Self::Protocols => 0,
             Self::Sensors
             | Self::DriveTemperature
             | Self::Zones
             | Self::Energy
             | Self::Gpu
             | Self::GpuProcess
+            | Self::GpuActivity
             | Self::Pcie => DEVICE_MINIMUM_MS,
-            Self::GpuFans | Self::GpuHealth | Self::GpuCounters | Self::Capacity => SLOW_MS,
+            Self::GpuFans
+            | Self::GpuRpm
+            | Self::GpuHealth
+            | Self::GpuCounters
+            | Self::Capacity
+            | Self::Board => SLOW_MS,
         };
         if interval_ms < least {
             least
@@ -166,20 +204,18 @@ impl ReadGroup {
         }
     }
 
-    /// Whether it is read only while someone looks at a GPU's details: the
-    /// driver takes milliseconds for each of its values.
-    #[must_use]
-    pub const fn is_on_demand(self) -> bool {
-        matches!(self, Self::GpuCounters | Self::Pcie)
-    }
-
     /// Whether the driver takes so long to answer it that the rest of the
     /// beat does not wait for it.
     #[must_use]
     pub const fn is_slow(self) -> bool {
         matches!(
             self,
-            Self::GpuFans | Self::GpuHealth | Self::GpuCounters | Self::Pcie
+            Self::GpuFans
+                | Self::GpuRpm
+                | Self::GpuHealth
+                | Self::GpuCounters
+                | Self::Pcie
+                | Self::Board
         )
     }
 

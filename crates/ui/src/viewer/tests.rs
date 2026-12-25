@@ -130,7 +130,7 @@ fn the_overview_tells_the_whole_machine() {
         "GPU 0 │ NVIDIA GB10 │",
         "GPU 1 │ NVIDIA GB10 │",
         "Disk I/O [nvme0n1]",
-        "Network [enp1s0]",
+        "Network [enp1s0 · 1 Gb/s]",
         "GPU Processes",
         "python3",
         "interval 1 s",

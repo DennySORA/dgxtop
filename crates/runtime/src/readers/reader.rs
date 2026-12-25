@@ -498,6 +498,7 @@ mod tests {
                     interval_ms: 1_000,
                     gpus: true,
                     gpu_details: false,
+                    system_details: false,
                     processes: Vec::new(),
                 })),
                 deliveries: sender,

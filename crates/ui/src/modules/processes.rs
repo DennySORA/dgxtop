@@ -11,6 +11,7 @@
 //! charts. The selected row is marked with `▶` (not only by color): `K`
 //! ends the process drawn so, `Enter` opens its history.
 
+use dgxtop_core::metric::Unit;
 use dgxtop_core::process_table::GpuUsageKind;
 use dgxtop_core::view::{ProcessGpuView, ProcessRowView, ProcessesView};
 use ratatui::layout::Rect;
@@ -18,9 +19,7 @@ use ratatui::layout::Rect;
 use super::Show;
 use super::figures::NOT_READ;
 use super::gpu::busiest_gpu;
-use crate::format::{
-    CellTone, NOT_AVAILABLE, clean, format_optional_bytes, format_optional_percent,
-};
+use crate::format::{CellTone, NOT_AVAILABLE, clean, format_optional, format_optional_bytes};
 use crate::num::{mark, saturate_u16};
 use crate::scene::{Canvas, Hit, Meteors, Sky};
 use crate::state::ProcessList;
@@ -45,8 +44,6 @@ const PROCESS_KEY_FORMS: [&str; 5] = [
     "Enter history · s sort · / filter · K end · F9 kill",
     "Enter history · K end",
 ];
-/// A tracked process's color, before its name (D-64).
-const COLOR_SWATCH: &str = "■";
 /// Columns of the table, shown or not.
 const COLUMN_COUNT: usize = 13;
 /// `ENC` and `DEC` in [`COLUMNS`]: withdrawn while no listed process
@@ -282,19 +279,19 @@ fn row_cells(
         TableCell::new(row.key.pid.to_string(), theme.label_style()),
         TableCell::new(clean(&row.user), theme.label_style()),
         numeric(joined(&gpus, |gpu| usage_code(gpu.usage).to_owned())),
-        numeric(format_optional_percent(row.cpu_percent)),
+        numeric(format_optional(row.cpu_percent, Unit::Percent)),
         numeric(joined(&gpus, |gpu| {
-            format_optional_percent(gpu.utilization_percent)
+            format_optional(gpu.utilization_percent, Unit::Percent)
         })),
         numeric(joined(&gpus, |gpu| {
-            format_optional_percent(gpu.encoder_percent)
+            format_optional(gpu.encoder_percent, Unit::Percent)
         })),
         numeric(joined(&gpus, |gpu| {
-            format_optional_percent(gpu.decoder_percent)
+            format_optional(gpu.decoder_percent, Unit::Percent)
         })),
         numeric(joined(&gpus, |gpu| format_optional_bytes(gpu.memory_bytes))),
         numeric(format_optional_bytes(row.rss_bytes)),
-        swatch_cell(row, theme),
+        TableCell::swatch(row.color_slot, theme),
         TableCell::new(clean(&row.name), theme.text_style()),
     ]
 }
@@ -311,15 +308,6 @@ fn gpu_cell(gpus: &[&ProcessGpuView], theme: &ThemePalette) -> TableCell {
         separator.into_iter().chain([number])
     });
     TableCell::of_parts(parts, theme.label_style())
-}
-
-/// `■` in the process's color when it is tracked, kept on the selected
-/// row, else nothing.
-fn swatch_cell(row: &ProcessRowView, theme: &ThemePalette) -> TableCell {
-    row.color_slot.map_or_else(
-        || TableCell::new("", theme.text_style()),
-        |slot| TableCell::colored(COLOR_SWATCH, theme.process_color(slot)),
-    )
 }
 
 /// What the table's `window` does not show: that the list goes on or was
@@ -461,14 +449,14 @@ mod tests {
         view.rows[0].color_slot = Some(1);
         let list = ProcessList::default();
         let cells = row_cells(&view.rows[0], true, &list, theme);
-        assert_eq!(cells[SWATCH_COLUMN].text, COLOR_SWATCH);
+        assert_eq!(cells[SWATCH_COLUMN].text, "■");
         assert_eq!(cells[SWATCH_COLUMN].style.fg, Some(theme.process_color(1)));
         let untracked = row_cells(&view.rows[1], false, &list, theme);
-        assert_eq!(untracked[SWATCH_COLUMN].text, "");
+        assert_eq!(untracked[SWATCH_COLUMN].text, " ");
         let ui = selecting(&view.rows[0].key);
         let screen = shown_with(view, &ui, (120, 6));
         let swatch = (0..120)
-            .find(|x| screen[(*x, 3)].symbol() == COLOR_SWATCH)
+            .find(|x| screen[(*x, 3)].symbol() == "■")
             .expect("the selected row draws its swatch");
         assert_eq!(screen[(swatch, 3)].fg, theme.process_color(1));
         assert_ne!(screen[(swatch, 3)].bg, screen[(swatch, 4)].bg, "lit");

@@ -24,26 +24,18 @@ pub enum ViewKind {
     Overview,
     GpuDetail,
     History,
+    System,
     Settings,
 }
 
 impl ViewKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Overview,
         Self::GpuDetail,
         Self::History,
+        Self::System,
         Self::Settings,
     ];
-
-    #[must_use]
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::Overview => "Overview",
-            Self::GpuDetail => "GPU",
-            Self::History => "History",
-            Self::Settings => "Settings",
-        }
-    }
 }
 
 /// What the user wants.

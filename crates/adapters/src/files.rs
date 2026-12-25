@@ -81,8 +81,7 @@ impl Root {
     /// `None` where it says nothing.
     #[must_use]
     pub fn label(&self, path: &str) -> Option<String> {
-        let label = sanitize_display(&self.word(path)?, MAX_LABEL_BYTES);
-        Some(label.trim().to_owned()).filter(|label| !label.is_empty())
+        label(&self.word(path)?)
     }
 
     /// What the ids of a device's sources call it: its driver's `name` and
@@ -244,6 +243,12 @@ impl KeptFile {
     }
 }
 
+/// `text` as it fits on a screen; `None` where nothing is left of it.
+pub(crate) fn label(text: &str) -> Option<String> {
+    let label = sanitize_display(text, MAX_LABEL_BYTES);
+    Some(label.trim().to_owned()).filter(|label| !label.is_empty())
+}
+
 /// Reads `file` from its start to its end: how much that is.
 fn read_whole(file: &File, buffer: &mut Vec<u8>) -> io::Result<usize> {
     let mut length = 0;
@@ -316,6 +321,12 @@ pub(crate) mod tests {
         /// that is removed can be, by who has it open: the kernel's cannot.
         pub(crate) fn spoil(&self, path: &str) {
             fs::write(self.made(path), [0xff]).unwrap();
+        }
+
+        /// Gives a folder another name. Who has a file of it open keeps it, as
+        /// with one of the kernel's.
+        pub(crate) fn rename(&self, from: &str, to: &str) {
+            fs::rename(self.root().place(from), self.made(to)).unwrap();
         }
 
         /// Links `path` to `target`, both written as on the host.

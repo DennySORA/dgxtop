@@ -182,19 +182,14 @@ impl Columns {
 
 /// Every value beside the other, the light behind the one it has.
 fn draw_values(canvas: &mut Canvas<'_>, place: Rect, field: Field, show: &Show<'_>) {
-    let values = field.values(&show.ui.settings);
-    let choices: Vec<Choice> = values
-        .iter()
-        .map(|value| Choice {
-            text: value.text.clone(),
-            chosen: value.chosen,
-            color: value.color,
-        })
-        .collect();
-    let places = draw_choices(canvas, place, field.light(), &choices, show.theme);
-    for (place, value) in places.into_iter().zip(values) {
-        canvas.hit(place, Hit::Set(value.sets));
-    }
+    let values = field.values(&show.ui.settings).into_iter();
+    let choices = values.map(|value| Choice {
+        text: value.text,
+        chosen: value.chosen,
+        color: value.color,
+        hit: Hit::Set(value.sets),
+    });
+    draw_choices(canvas, place, field.light(), choices, show.theme);
 }
 
 /// `◂ 1 s ▸ ▆▆▆▆▆▆▆▆▆▆`: the value between the ones beside it, then how far

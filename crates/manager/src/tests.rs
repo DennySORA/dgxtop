@@ -54,6 +54,7 @@ fn bench_with(start: StartSettings, time: Arc<dyn TimeProvider>, clock: Arc<Fake
         interval_ms: settings.interval_ms,
         gpus: settings.gpu_enabled,
         gpu_details: false,
+        system_details: false,
         processes: Vec::new(),
     }));
     let host = testing::host();
@@ -245,7 +246,7 @@ fn the_screen_changes_once_for_a_beat() {
     assert!(bench.turn().is_none());
     bench.clock.advance_ms(1);
     assert!(bench.turn().is_some());
-    bench.screen.set_viewport(200, 50);
+    bench.screen.set_columns(200);
     assert!(bench.turn().is_some());
     assert!(bench.turn().is_none());
 }
@@ -258,6 +259,7 @@ fn the_readers_hear_what_is_wanted() {
     for view in ViewKind::ALL {
         bench.show(view);
         assert_eq!(wanted(&bench).gpu_details, view == ViewKind::GpuDetail);
+        assert_eq!(wanted(&bench).system_details, view == ViewKind::System);
     }
     bench.command(Command::Set(Setting::Interval(2_000)));
     let model = bench.command(Command::Set(Setting::GpuEnabled(false)));
@@ -523,7 +525,7 @@ fn the_thread_wakes_for_what_arrives() {
     wakes.recv_timeout(PATIENCE).unwrap();
     let shown = screen.take_model().unwrap();
     assert_eq!(shown.session.view, ViewKind::Settings);
-    screen.set_viewport(200, 50);
+    screen.set_columns(200);
     wakes.recv_timeout(PATIENCE).unwrap();
     stop.trigger("test");
     thread.join().unwrap();

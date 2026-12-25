@@ -1,4 +1,4 @@
-//! The host itself: what it is called, its CPU's name and how many tasks
+//! The host itself: what it is called and what it is, and how many tasks
 //! want to run.
 
 use dgxtop_core::entity::{Entity, EntityKind, HOST, SCOPE_HOST, attributes};
@@ -7,8 +7,9 @@ use dgxtop_core::metric::{Metric, Scalar};
 use dgxtop_core::reading::{Catalog, Missing, ReadGroup, Readings, Sample, Source};
 
 use super::arm_cores::arm_core_kinds;
+use super::machine;
 use crate::files::{KeptFile, Root, missing};
-use crate::told::tell_row;
+use crate::told::{tell_row, with_facts};
 
 const LOADS: [(&str, Metric); 5] = [
     ("1m", Metric::CpuLoad1m),
@@ -20,7 +21,7 @@ const LOADS: [(&str, Metric); 5] = [
 
 #[derive(Debug)]
 pub(super) struct Host {
-    /// Nothing of it changes before the next boot.
+    /// With what stays as it is until the next boot.
     entity: Entity,
     loads: KeptFile,
     /// The place of the first of [`LOADS`].
@@ -31,21 +32,20 @@ impl Host {
     pub(super) fn new(root: &Root) -> Self {
         let name = root.word("/proc/sys/kernel/hostname");
         let ticks = rustix::param::clock_ticks_per_second();
-        let mut entity = Entity::new(HOST, EntityKind::Host, name.unwrap_or_else(|| HOST.into()))
+        let entity = Entity::new(HOST, EntityKind::Host, name.unwrap_or_else(|| HOST.into()))
             .with(attributes::CLK_TCK, ticks.to_string());
         let cpuinfo = root.text("/proc/cpuinfo").unwrap_or_default();
-        if let Some(model) = cpu_model(&cpuinfo) {
-            entity = entity.with(attributes::CPU_MODEL, model);
-        }
+        let entity = with_facts(entity, [(attributes::CPU_MODEL, cpu_model(&cpuinfo))]);
         Self {
-            entity,
+            entity: with_facts(entity, machine::built(root)),
             loads: root.keep("/proc/loadavg"),
             first: 0,
         }
     }
 
-    pub(super) fn discover(&mut self, found: &mut Catalog) {
-        found.entities.push(self.entity.clone());
+    pub(super) fn discover(&mut self, root: &Root, found: &mut Catalog) {
+        let host = with_facts(self.entity.clone(), machine::set_up(root));
+        found.entities.push(host);
         let places = LOADS.map(|(channel, metric)| {
             let series = Series::new(metric, HOST, SCOPE_HOST);
             let id = format!("procfs:loadavg:{channel}");
@@ -87,6 +87,27 @@ fn cpu_model(cpuinfo: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::tests::Tree;
+
+    #[test]
+    fn what_changes_is_looked_at_again() {
+        let tree = Tree::new("host-set-up");
+        tree.write("/sys/class/dmi/id/product_name", "Box 7\n");
+        let mut host = Host::new(&tree.root());
+        let mut told = || {
+            let mut found = Catalog::default();
+            host.discover(&tree.root(), &mut found);
+            let host = found.entities.remove(0);
+            let told = [attributes::PRODUCT, attributes::RESTART_REQUIRED];
+            told.map(|key| host.attribute(key).map(str::to_owned))
+        };
+        let product = Some("Box 7".to_owned());
+        assert_eq!(told(), [product.clone(), None]);
+        tree.write("/run/reboot-required", "");
+        assert_eq!(told(), [product.clone(), Some("yes".to_owned())]);
+        tree.remove("/run/reboot-required");
+        assert_eq!(told(), [product, None]);
+    }
 
     #[test]
     fn a_cpu_is_named_by_its_model_or_else_by_its_cores() {

@@ -56,7 +56,7 @@ impl Grid {
                 (session.overview_bar.for_overview(), plot)
             }
             ViewKind::GpuDetail => (BarSize::OneDay, POWER_DAYS),
-            ViewKind::Overview | ViewKind::Settings => return None,
+            ViewKind::Overview | ViewKind::System | ViewKind::Settings => return None,
         };
         Some(Self { bar, columns })
     }
@@ -139,7 +139,6 @@ impl HistoryCharts {
         let (start_utc_ns, end_utc_ns) = (utc(window.0), utc(window.1));
         let charts = charts.iter();
         HistoryView {
-            requested_span_ns: end_utc_ns.saturating_sub(start_utc_ns),
             start_utc_ns,
             end_utc_ns,
             utc_offset_s: self.utc_offset_s,
@@ -299,7 +298,6 @@ mod tests {
         let mut desk = Desk::new(KATHMANDU_S);
         let now = u64::try_from(desk.clock.now_utc_ns()).unwrap();
         let view = desk.history(BarSize::OneHour, &[cpu()]);
-        assert_eq!(view.requested_span_ns, 60 * HOUR);
         assert_eq!(view.end_utc_ns - view.start_utc_ns, 60 * HOUR);
         assert!(view.end_utc_ns > now && view.end_utc_ns - now <= HOUR);
         let local_ns = view.end_utc_ns + 20_700 * SECOND;
@@ -310,7 +308,8 @@ mod tests {
         );
 
         let days = desk.view(ViewKind::GpuDetail, BarSize::OneHour, &[]).drawn;
-        assert_eq!(days.unwrap().requested_span_ns, 30 * 24 * HOUR);
+        let days = days.unwrap();
+        assert_eq!(days.end_utc_ns - days.start_utc_ns, 30 * 24 * HOUR);
         for nothing in [ViewKind::Overview, ViewKind::Settings] {
             assert!(
                 desk.view(nothing, BarSize::OneHour, &[cpu()])

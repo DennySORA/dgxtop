@@ -20,10 +20,26 @@ pub struct Wanted {
     pub interval_ms: u32,
     /// Whether the GPUs' driver is asked at all.
     pub gpus: bool,
-    /// Somebody looks at a GPU's details ([`ReadGroup::is_on_demand`]).
+    /// Somebody looks at a GPU's details, at the machine's.
     pub gpu_details: bool,
+    pub system_details: bool,
     /// The processes someone asks about, by PID.
     pub processes: Vec<Pid>,
+}
+
+impl Wanted {
+    /// Whether someone looks at what `group` tells. What one view alone
+    /// shows is read only while it is shown: most of it keeps a driver
+    /// busy for milliseconds.
+    #[must_use]
+    pub const fn wants(&self, group: ReadGroup) -> bool {
+        match group {
+            ReadGroup::GpuActivity | ReadGroup::GpuCounters | ReadGroup::Pcie => self.gpu_details,
+            ReadGroup::GpuRpm => self.gpu_details || self.system_details,
+            ReadGroup::Kernel | ReadGroup::Board => self.system_details,
+            _ => true,
+        }
+    }
 }
 
 /// What a reader finds when it looks.
@@ -167,6 +183,7 @@ mod tests {
             interval_ms: 1_000,
             gpus: true,
             gpu_details: false,
+            system_details: false,
             processes: Vec::new(),
         }))
     }
@@ -188,7 +205,8 @@ mod tests {
         };
         schedule.change(|wanted| wanted.gpu_details = true);
         let (seen, waited) = reader.join().unwrap();
-        assert!(seen.wanted.gpu_details);
+        assert!(seen.wanted.wants(ReadGroup::Pcie) && seen.wanted.wants(ReadGroup::Cpu));
+        assert!(!seen.wanted.wants(ReadGroup::Board), "nobody looks at it");
         assert!(waited < LONG);
         // What changed before the wait began is not waited for.
         let started = Instant::now();

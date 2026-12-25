@@ -4,6 +4,7 @@
 //! readings under them, over its last minutes as a skyline. Behind it all
 //! hang the northern lights, which brighten with the load.
 
+use dgxtop_core::entity::gpu_with_model;
 use dgxtop_core::process_table::GpuUsageKind;
 use dgxtop_core::view::{GpuCard, ProcessRowView, ViewModel};
 use ratatui::layout::Rect;
@@ -11,8 +12,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::header::draw_brand;
-use crate::format::{clean, format_bytes, gpu_with_model, truncate_to_width, value_text};
+use crate::format::{clean, format_bytes, truncate_to_width, value_text};
 use crate::modules::Show;
+use crate::modules::figures::swatch;
 use crate::modules::gpu::{busiest_gpu, draw_memory, live_facts};
 use crate::num::{mark, saturate_u16};
 use crate::scene::{Canvas, Figure, Meteors, Sky};
@@ -188,7 +190,7 @@ fn job(
     let (largest, bytes) = jobs.first()?;
     let color = theme.job_color(largest.color_slot);
     let mut spans = vec![
-        Span::styled("■ ", Style::new().fg(color)),
+        swatch(color),
         Span::styled(
             truncate_to_width(&clean(&largest.name), room / 2),
             theme.title_style(),

@@ -1,7 +1,7 @@
 //! Colors that say what something is, the same in every theme: processes,
 //! GPUs, resources and the rows of the memory panel.
 
-use dgxtop_core::view::PROCESS_COLOR_SLOTS;
+use dgxtop_core::view::{MemoryHolder, PROCESS_COLOR_SLOTS};
 use ratatui::style::Color;
 
 /// Colors of the tracked GPU processes, in slot order (D-64, D-65), the
@@ -50,7 +50,7 @@ pub(super) const GPUS: [Color; 8] = [
 /// Title colors of the resources (D-74), bright and the same in every
 /// theme, so a resource's panels look alike on every page; the host's
 /// power (D-106) takes the teal the removed Sources view had.
-pub(super) const SECTIONS: [(&str, Color); 10] = [
+pub(super) const SECTIONS: [(&str, Color); 11] = [
     ("GPU Processes", Color::Rgb(0xff, 0x9e, 0x64)),
     ("CPU", Color::Rgb(0x7a, 0xa2, 0xf7)),
     ("Memory", Color::Rgb(0x9e, 0xce, 0x6a)),
@@ -61,6 +61,18 @@ pub(super) const SECTIONS: [(&str, Color); 10] = [
     ("History", Color::Rgb(0xf7, 0x76, 0x8e)),
     ("Settings", Color::Rgb(0xc0, 0xca, 0xf5)),
     ("Power", Color::Rgb(0x73, 0xda, 0xca)),
+    ("System", Color::Rgb(0xb4, 0xf9, 0xf8)),
+];
+
+/// Who holds the RAM (D-167), the same in every theme: any two stay apart by
+/// `OKLab` ΔE ≥ 18.5 (≥ 12.0 under protanopia and deuteranopia). What files
+/// left there is set back, since it goes as soon as somebody needs the room.
+pub(super) const MEMORY_HOLDERS: [(MemoryHolder, Color); 5] = [
+    (MemoryHolder::Programs, Color::Rgb(0x7a, 0xa2, 0xf7)),
+    (MemoryHolder::Devices, Color::Rgb(0xe0, 0xaf, 0x68)),
+    (MemoryHolder::Shared, Color::Rgb(0x73, 0xda, 0xca)),
+    (MemoryHolder::Kernel, Color::Rgb(0xd5, 0x6f, 0xa8)),
+    (MemoryHolder::Cache, Color::Rgb(0x5b, 0x64, 0x8c)),
 ];
 
 /// What a row of the memory panel speaks of (D-143); each has a label

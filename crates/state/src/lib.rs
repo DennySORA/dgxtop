@@ -194,7 +194,7 @@ impl State {
     pub fn settle(&mut self, now_ns: u64) {
         self.join_processes(now_ns);
         self.work_out(now_ns);
-        self.trends.record(&self.snapshot);
+        self.trends.record(&self.snapshot, now_ns);
         self.snapshot.revision += 1;
     }
 

@@ -20,6 +20,7 @@ pub(crate) enum Tab {
     OverviewHistory,
     GpuHistory,
     ProcessHistory,
+    System,
     Settings,
 }
 
@@ -63,12 +64,13 @@ pub(crate) const fn panel_title(panel: OverviewPanel) -> &'static str {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Overview,
         Self::Gpu,
         Self::OverviewHistory,
         Self::GpuHistory,
         Self::ProcessHistory,
+        Self::System,
         Self::Settings,
     ];
 
@@ -77,6 +79,7 @@ impl Tab {
             Self::Overview => ViewKind::Overview,
             Self::Gpu => ViewKind::GpuDetail,
             Self::OverviewHistory | Self::GpuHistory | Self::ProcessHistory => ViewKind::History,
+            Self::System => ViewKind::System,
             Self::Settings => ViewKind::Settings,
         }
     }
@@ -88,6 +91,7 @@ impl Tab {
             Self::OverviewHistory => "Overview History",
             Self::GpuHistory => "GPU History",
             Self::ProcessHistory => "Process History",
+            Self::System => "System",
             Self::Settings => "Settings",
         }
     }
@@ -125,7 +129,7 @@ mod tests {
             assert_eq!(Tab::of_key(tab.key()), Some(tab));
         }
         assert_eq!(Tab::Overview.beside(false), Tab::Settings);
-        assert_eq!(Tab::Settings.key(), KeyCode::Char('6'));
-        assert_eq!(Tab::of_key(KeyCode::Char('7')), None);
+        assert_eq!(Tab::Settings.key(), KeyCode::Char('7'));
+        assert_eq!(Tab::of_key(KeyCode::Char('8')), None);
     }
 }

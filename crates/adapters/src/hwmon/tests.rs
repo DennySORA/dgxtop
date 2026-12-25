@@ -1,4 +1,4 @@
-use dgxtop_core::metric::Scalar;
+use dgxtop_core::entity::EntityKind;
 use dgxtop_core::reading::{Quality, Sample};
 use dgxtop_core::testing::FakeClock;
 
@@ -63,10 +63,14 @@ fn hwmon(tree: &Tree) -> Hwmon {
 
 type Told = (String, String, Answer);
 
-/// The sources of both groups with what they tell, as
+/// The sources of all groups with what they tell, as
 /// `metric entity scope rank`.
 fn told_by(hwmon: &mut Hwmon, catalog: &Catalog) -> Vec<Told> {
-    let groups = [ReadGroup::Sensors, ReadGroup::DriveTemperature];
+    let groups = [
+        ReadGroup::Sensors,
+        ReadGroup::DriveTemperature,
+        ReadGroup::Board,
+    ];
     let readings = groups.map(|group| hwmon.read(group, &[]));
     let mut told = Vec::new();
     for (place, source) in (0..).zip(&catalog.sources) {
@@ -343,4 +347,190 @@ fn a_disk_with_two_ways_to_it_has_a_temperature_only_from_one_controller() {
     nvme(&tree, 2, second, "50000");
     way(second, "nvme0c1n1", "259:7");
     assert_eq!(disks(&tree), 0);
+}
+
+/// The fans and the parts of the board by what they are called, with the
+/// group they are read in.
+fn parts(hwmon: &mut Hwmon) -> Vec<(String, ReadGroup, Answer)> {
+    drop(hwmon.discover());
+    let catalog = hwmon.told.clone().unwrap();
+    let told = told_by(hwmon, &catalog);
+    let parts = catalog.sources.iter().zip(told);
+    let parts = parts.filter_map(|(source, (_, _, answer))| {
+        let mut entities = catalog.entities.iter();
+        let part = entities.find(|it| it.id == source.series.entity)?;
+        let (kind, metric) = (part.kind, source.series.metric);
+        let is_right = match metric {
+            Metric::FanSpeed => kind == EntityKind::Fan,
+            Metric::BoardTemperature => kind == EntityKind::Sensor,
+            _ => return None,
+        };
+        assert!(is_right, "{metric} of {part:?}");
+        Some((part.name.clone(), source.group, answer))
+    });
+    parts.collect()
+}
+
+fn on_board(name: &str, answer: Answer) -> (String, ReadGroup, Answer) {
+    (name.to_owned(), ReadGroup::Board, answer)
+}
+
+const BOARD: &str = "platform/nct6775.656";
+
+/// A header nobody put a fan on tells 0 like a fan that stands still.
+#[test]
+fn a_fan_counts_from_the_moment_it_turned() {
+    let tree = Tree::new("hwmon-fans");
+    let fans = [
+        ("fan1_input", "1187"),
+        ("fan2_input", "0"),
+        ("fan2_min", "300"),
+        ("fan10_input", "900"),
+    ];
+    let folder = chip(&tree, 1, BOARD, "nct6798", &fans);
+    let mut hwmon = hwmon(&tree);
+    let expected = |second| {
+        [
+            on_board("fan 1", Ok(level(1_187.0))),
+            on_board("fan 2", second),
+            on_board("fan 3", Ok(level(900.0))),
+        ]
+    };
+    assert_eq!(parts(&mut hwmon), expected(Err(Missing::Unsupported)));
+    let second = format!("{folder}/fan2_input");
+    tree.write(&second, "450\n");
+    assert_eq!(parts(&mut hwmon), expected(Ok(level(450.0))));
+    tree.write(&second, "0\n");
+    assert_eq!(parts(&mut hwmon), expected(Ok(level(0.0))), "it stands");
+    // The chips are looked at anew because of a disk.
+    block(&tree, "pci0000:00/ata1/block", "sda", "8:0");
+    let look = Look::at(&hwmon.root);
+    assert_ne!(look, hwmon.seen);
+    assert_eq!(parts(&mut hwmon), expected(Ok(level(0.0))));
+    assert_eq!(look, hwmon.seen);
+}
+
+/// Those of ACPI are read in no time, so they go with the CPU's sensors.
+#[test]
+fn the_fans_of_all_chips_are_counted_together() {
+    let tree = Tree::new("hwmon-acpi-fans");
+    let own = [
+        ("fan1_input", "800"),
+        ("fan2_input", "2500"),
+        ("fan2_label", "PUMP"),
+    ];
+    chip(&tree, 1, BOARD, "nct6798", &own);
+    // The kernel lists them in the order it finds them.
+    chip(
+        &tree,
+        2,
+        "platform/PNP0C0B:01",
+        "acpi_fan",
+        &[("fan1_input", "2191")],
+    );
+    chip(
+        &tree,
+        3,
+        "platform/PNP0C0B:00",
+        "acpi_fan",
+        &[("fan1_input", "2139")],
+    );
+    let fast = |name: &str, speed| (name.to_owned(), ReadGroup::Sensors, Ok(level(speed)));
+    assert_eq!(
+        parts(&mut hwmon(&tree)),
+        [
+            fast("fan 1", 2_139.0),
+            fast("fan 2", 2_191.0),
+            on_board("fan 3", Ok(level(800.0))),
+            on_board("PUMP", Ok(level(2_500.0))),
+        ]
+    );
+}
+
+#[test]
+fn a_part_of_the_board_is_known_by_its_chip_or_its_label() {
+    let tree = Tree::new("hwmon-board");
+    let board = [
+        ("temp1_input", "24000"),
+        ("temp1_label", "SYSTIN"),
+        ("temp2_input", "35000"),
+        ("temp2_label", "CPUTIN"),
+        ("temp3_input", "127000"),
+        ("temp3_label", "AUXTIN0"),
+        ("temp13_input", "44000"),
+        ("temp13_label", "PCH_CHIP_TEMP"),
+        ("in0_input", "1200"),
+    ];
+    chip(&tree, 1, BOARD, "nct6798", &board);
+    let module = |number, address: &str, temperature| {
+        let device = format!("pci0000:00/0000:00:1f.4/i2c-14/14-{address}");
+        let files = [("temp1_input", temperature), ("temp1_crit", "85000")];
+        chip(&tree, number, &device, "spd5118", &files)
+    };
+    let second = module(2, "0053", "35500");
+    module(3, "0051", "36500");
+    let warm = [("temp1_input", "33000")];
+    chip(
+        &tree,
+        4,
+        "virtual/thermal/thermal_zone1",
+        "iwlwifi_1",
+        &warm,
+    );
+    let card = [
+        ("temp1_input", "61000"),
+        ("temp1_label", "asic"),
+        ("temp2_input", "50000"),
+        ("temp2_label", "module0"),
+    ];
+    chip(&tree, 5, "pci0000:00/0000:01:00.0", "mlx5", &card);
+    let mut hwmon = hwmon(&tree);
+    let told = |hwmon: &mut Hwmon| {
+        let mut parts = parts(hwmon);
+        parts.sort_by(|left, right| left.0.cmp(&right.0));
+        parts
+    };
+    let warm = |name: &str, degrees| on_board(name, Ok(level(degrees)));
+    let expected = [
+        warm("RAM module 1", 36.5),
+        warm("RAM module 2", 35.5),
+        warm("Wi-Fi", 33.0),
+        warm("chipset", 44.0),
+        warm("mainboard", 24.0),
+        warm("network card", 61.0),
+    ];
+    assert_eq!(told(&mut hwmon), expected);
+    let catalog = hwmon.told.clone().unwrap();
+    let chipset = catalog
+        .sources
+        .iter()
+        .find(|it| it.id.as_str().ends_with(":temp13"));
+    let id = chipset.unwrap().series.entity.as_str();
+    assert_eq!(id, "sensor:hwmon:nct6798@platform/nct6775.656:temp13");
+
+    // One of the modules goes; the other needs no number.
+    tree.remove(&second);
+    tree.remove(&format!("{CLASS}/hwmon2"));
+    assert_eq!(told(&mut hwmon)[0], warm("RAM module", 36.5));
+}
+
+/// The chip of a mainboard works 50 ms before it gives a label.
+#[test]
+fn a_label_is_read_once() {
+    let tree = Tree::new("hwmon-labels");
+    let board = [("temp1_input", "24000"), ("temp1_label", "SYSTIN")];
+    let folder = chip(&tree, 1, BOARD, "nct6798", &board);
+    let mut hwmon = hwmon(&tree);
+    let mainboard = [on_board("mainboard", Ok(level(24.0)))];
+    assert_eq!(parts(&mut hwmon), mainboard);
+    tree.spoil(&format!("{folder}/temp1_label"));
+    block(&tree, "pci0000:00/ata1/block", "sda", "8:0");
+    assert_eq!(parts(&mut hwmon), mainboard);
+    // One that was not there yet is read as soon as it is.
+    tree.write(&format!("{folder}/temp2_input"), "44000\n");
+    block(&tree, "pci0000:00/ata2/block", "sdb", "8:16");
+    assert_eq!(parts(&mut hwmon), mainboard);
+    tree.write(&format!("{folder}/temp2_label"), "PCH_CHIP_TEMP\n");
+    let names: Vec<String> = parts(&mut hwmon).into_iter().map(|it| it.0).collect();
+    assert_eq!(names, ["mainboard", "chipset"]);
 }

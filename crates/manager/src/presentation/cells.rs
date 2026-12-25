@@ -4,12 +4,15 @@
 //! in every other state it says why, and never shows 0 for it.
 
 use dgxtop_core::clock::ns_to_ms;
+use dgxtop_core::entity::EntityKind;
 use dgxtop_core::metric::{Metric, Scalar, Unit};
 use dgxtop_core::num::sum_present;
 use dgxtop_core::reading::Missing;
 use dgxtop_core::snapshot::{Entry, LastGood, Snapshot};
 use dgxtop_core::view::{CellState, LastGoodView, MetricCell, Trend};
 use dgxtop_state::Trends;
+
+use super::labels::label_text;
 
 /// Points [`Cells::recent_rate`] looks back.
 const RECENT_POINTS: usize = 60;
@@ -63,6 +66,20 @@ impl<'a> Cells<'a> {
 
     pub(crate) fn entry(&self, metric: Metric, entity: &str) -> Option<&'a Entry> {
         self.snapshot.values.of_entity(metric, entity).first()
+    }
+
+    /// What is told of `metric` of each entity of `kind`, by the name of the
+    /// entity.
+    pub(crate) fn each(&self, kind: EntityKind, metric: Metric) -> Vec<(String, &'a Entry)> {
+        let entities = self.snapshot.entities.values();
+        let of_kind = entities.filter(|entity| entity.kind == kind);
+        let told = of_kind.filter_map(|entity| {
+            let entry = self.entry(metric, entity.id.as_str())?;
+            Some((label_text(&entity.name), entry))
+        });
+        let mut told: Vec<(String, &Entry)> = told.collect();
+        told.sort_by(|(left, _), (right, _)| natural(left).cmp(&natural(right)));
+        told
     }
 
     /// Whether anything is known of one of `metrics` of `entity`.
@@ -130,6 +147,13 @@ const fn state_without_value(why: Missing) -> CellState {
         Missing::Warmup | Missing::CounterReset => CellState::Warmup,
         _ => CellState::Unavailable,
     }
+}
+
+/// `fan 2` before `fan 10`.
+fn natural(name: &str) -> (&str, u64) {
+    let number = name.rsplit_once(' ');
+    let number = number.and_then(|(kind, number)| Some((kind, number.parse().ok()?)));
+    number.unwrap_or((name, 0))
 }
 
 /// Mean of the points that hold a value.

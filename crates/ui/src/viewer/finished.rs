@@ -9,6 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::format::{clean, display_width, format_span_seconds, format_value, truncate_to_width};
+use crate::modules::figures::swatch;
 use crate::num::saturate_u16;
 use crate::scene::{Above, Canvas, Hit};
 use crate::state::{Mode, UiState};
@@ -20,7 +21,6 @@ const WIDEST: u16 = 64;
 const MARGINS: u16 = 4;
 /// Two lines and the keys, between a margin above and below.
 const ROWS: u16 = 5;
-const SWATCH: &str = "■ ";
 const KEYS: &str = "Enter history · Esc close";
 
 /// Draws the run that has its turn at the foot of `body`; what is left
@@ -79,10 +79,12 @@ pub(super) fn draw(
 /// `■ acme_llm.train  exited (code 0)`.
 fn headline(run: &FinishedRun, room: usize, theme: &ThemePalette) -> Line<'static> {
     let end = format!("  {}", run.end.cause.text());
-    let room = room.saturating_sub(display_width(SWATCH) + display_width(&end));
-    let own = Style::new().fg(theme.job_color(run.slot));
+    let color = theme.job_color(run.slot);
+    let swatch = swatch(color);
+    let room = room.saturating_sub(swatch.width() + display_width(&end));
+    let own = Style::new().fg(color);
     Line::from(vec![
-        Span::styled(SWATCH, own),
+        swatch,
         Span::styled(
             truncate_to_width(&clean(&run.name), room),
             own.add_modifier(Modifier::BOLD),

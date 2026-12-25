@@ -193,6 +193,9 @@ mod tests {
         assert_eq!(of(busy, 25, 100), Ok(Scalar::Real(25.0)));
         assert_eq!(of(busy, 105, 100), Ok(Scalar::Real(100.0)));
         assert_eq!(of(busy, 0, 0), Err(Missing::NoElapsedTicks));
+        // Requests that were there for 2.5 s in one second, all together.
+        assert_eq!(of(Metric::DiskQueue, 2_500, 1_000), Ok(Scalar::Real(2.5)));
+        assert_eq!(of(Metric::DiskBusy, 1_001, 1_000), Ok(Scalar::Real(100.0)));
         // 12 ms of I/O time in 8 requests.
         assert_eq!(of(Metric::DiskAwait, 12, 8), Ok(Scalar::Real(1.5)));
         assert_eq!(of(Metric::DiskAwait, 0, 0), Err(Missing::NoCompletedIo));

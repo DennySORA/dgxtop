@@ -362,9 +362,16 @@ impl TableCell {
         }
     }
 
-    /// `text` all in `color`: a process's swatch.
-    pub(crate) fn colored(text: impl Into<String>, color: Color) -> Self {
-        Self::of_parts([(text.into(), Some(color))], Style::new().fg(color))
+    /// `■` in the color of the process that holds `slot`, also on a
+    /// highlighted row (D-64); blank without one.
+    pub(crate) fn swatch(slot: Option<u8>, theme: &ThemePalette) -> Self {
+        slot.map_or_else(
+            || Self::new(" ", theme.text_style()),
+            |slot| {
+                let color = theme.process_color(slot);
+                Self::of_parts([("■".to_owned(), Some(color))], Style::new().fg(color))
+            },
+        )
     }
 
     /// `parts` one after the other, each in its own color, else in `style`.

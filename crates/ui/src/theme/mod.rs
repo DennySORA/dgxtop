@@ -6,12 +6,15 @@ mod colors;
 mod levels;
 mod palettes;
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use dgxtop_core::config::Theme;
+use dgxtop_core::metric::Unit;
 use dgxtop_core::num::ToF64Lossy;
-use dgxtop_core::view::{BannerLevel, MetricCell};
+use dgxtop_core::view::{BannerLevel, MemoryHolder, MetricCell};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
 
 use crate::color::{Rgb, mix_oklab};
 use crate::format::{CellTone, cell_tone, gpu_number};
@@ -104,7 +107,12 @@ impl ThemePalette {
     /// The style a fan speed is written in (D-126): green up to 50 %, then
     /// the gradient to red at 100 % ([`LevelScale::FAN`]), else its tone.
     pub(crate) fn fan_style(&self, cell: &MetricCell) -> Style {
-        self.level_style(cell, LevelScale::FAN)
+        // How fast it turns says nothing without how fast it could.
+        if cell.unit == Unit::Percent {
+            self.level_style(cell, LevelScale::FAN)
+        } else {
+            self.cell_style(cell)
+        }
     }
 
     /// The style a load average is written in (D-143): the level color of
@@ -125,6 +133,14 @@ impl ThemePalette {
             .iter()
             .find(|(of, _)| *of == row)
             .map_or_else(|| self.label_style(), |(_, color)| Style::new().fg(*color))
+    }
+
+    /// The color of what `holder` has of the RAM; the free part is the track
+    /// of its bar.
+    pub(crate) fn memory_holder_color(&self, holder: MemoryHolder) -> Color {
+        let colors = &mut colors::MEMORY_HOLDERS.iter();
+        let color = colors.find(|(of, _)| *of == holder);
+        color.map_or_else(|| self.track.into(), |(_, color)| *color)
     }
 
     /// The style a stall pressure is written in (D-135): green up to 1 %,
@@ -166,8 +182,8 @@ impl ThemePalette {
         colors::GPUS[slot]
     }
 
-    /// Color of the GPU labelled `label` (`GPU 0`); none for a GPU labelled
-    /// by its UUID, which has no number.
+    /// Color of the GPU a text names (`GPU 0`, `GPU 0 · RTX 5080`); none for
+    /// a GPU labelled by its UUID, which has no number.
     pub(crate) fn gpu_label_color(&self, label: &str) -> Option<Color> {
         gpu_number(label).map(|number| self.gpu_color(number))
     }
@@ -176,6 +192,27 @@ impl ThemePalette {
     pub(crate) fn gpu_style(&self, label: &str, style: Style) -> Style {
         self.gpu_label_color(label)
             .map_or(style, |color| style.fg(color))
+    }
+
+    /// `text` in parts, each GPU it lists in its color (D-123): `GPU 0 ·
+    /// RTX 5080, GPU 1 · RTX 3060`.
+    pub(crate) fn gpu_parts(&self, text: &str) -> Vec<(String, Option<Color>)> {
+        let mut parts = Vec::new();
+        for name in text.split(", ") {
+            if !parts.is_empty() {
+                parts.push((", ".to_owned(), None));
+            }
+            parts.push((name.to_owned(), self.gpu_label_color(name)));
+        }
+        parts
+    }
+
+    /// `text` in `style`, each GPU it lists in its color.
+    pub(crate) fn gpu_spans(&self, text: &str, style: Style) -> Vec<Span<'static>> {
+        let parts = self.gpu_parts(text).into_iter();
+        parts
+            .map(|(part, color)| Span::styled(part, color.map_or(style, |color| style.fg(color))))
+            .collect()
     }
 
     /// The color of a process that holds `slot`, or none of its own.
@@ -240,6 +277,16 @@ impl ThemePalette {
                 || self.title_style(),
                 |(_, color)| self.title_style().fg(*color),
             )
+    }
+
+    /// `text` as a value is written.
+    pub(crate) fn value(&self, text: impl Into<Cow<'static, str>>) -> Span<'static> {
+        Span::styled(text, self.text_style())
+    }
+
+    /// `text` set back, beside a value.
+    pub(crate) fn aside(&self, text: impl Into<Cow<'static, str>>) -> Span<'static> {
+        Span::styled(text, self.muted_style())
     }
 
     pub(crate) const fn title_style(&self) -> Style {
@@ -378,7 +425,7 @@ mod tests {
     #[test]
     fn a_load_is_colored_by_the_cpus_it_keeps_busy() {
         let palette = ThemePalette::for_theme(Theme::Dark);
-        let load = |value: f64| test_fixtures::ok(value, dgxtop_core::metric::Unit::Count);
+        let load = |value: f64| test_fixtures::ok(value, Unit::Count);
         assert_eq!(
             palette.load_style(&load(10.0), 20).fg,
             Some(palette.warning)
@@ -456,10 +503,7 @@ mod tests {
         assert_eq!(test_fixtures::temperature_color(120.0), palette.danger);
         let fan = |percent: f64| {
             palette
-                .fan_style(&test_fixtures::ok(
-                    percent,
-                    dgxtop_core::metric::Unit::Percent,
-                ))
+                .fan_style(&test_fixtures::ok(percent, Unit::Percent))
                 .fg
         };
         assert_eq!(fan(45.0), Some(palette.success));
@@ -469,10 +513,7 @@ mod tests {
         // A stall pressure (D-135): green up to 1 %, red from 20 %.
         let pressure = |percent: f64| {
             palette
-                .pressure_style(&test_fixtures::ok(
-                    percent,
-                    dgxtop_core::metric::Unit::Percent,
-                ))
+                .pressure_style(&test_fixtures::ok(percent, Unit::Percent))
                 .fg
         };
         assert_eq!(pressure(0.0), Some(palette.success));

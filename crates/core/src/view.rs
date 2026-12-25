@@ -257,6 +257,8 @@ pub struct GpuCard {
     pub retired_double: MetricCell,
     pub encoder: MetricCell,
     pub decoder: MetricCell,
+    pub jpeg: MetricCell,
+    pub optical_flow: MetricCell,
     pub nvlink_active: MetricCell,
     /// Performance state, 0 (maximum performance) to 15 (D-47).
     pub performance_state: MetricCell,
@@ -299,6 +301,9 @@ pub struct GpuDetails {
     pub pcie_tx_driver_kb: Option<f64>,
     pub pcie_rx_driver_kb: Option<f64>,
     pub pcie_replays: MetricCell,
+    pub pcie_recoveries: MetricCell,
+    /// The errors on the link by how bad they were, the mildest first.
+    pub pcie_errors: Vec<LabeledCell>,
     /// CUDA cores and the width of the memory bus in bits.
     pub cores: MetricCell,
     pub memory_bus_width: MetricCell,
@@ -315,8 +320,11 @@ pub struct GpuDetails {
     pub power_limit_requested: MetricCell,
     /// The driver's instantaneous reading beside the averaged draw (D-54).
     pub power_instant: MetricCell,
-    /// Each fan's speed, in fan order (`fan 0`, `fan 1`, ...).
-    pub fans: Vec<LabeledCell>,
+    /// What the driver asks of each fan and how fast it turns, in fan order.
+    pub fans: Vec<FanView>,
+    /// What the chip's own counters say its parts do; `None` on a GPU
+    /// without them.
+    pub activity: Option<GpuActivity>,
     /// Hottest the GPU runs before it may drop below its base clock, and
     /// the temperature its fans aim for.
     pub temperature_max_operating: MetricCell,
@@ -333,6 +341,33 @@ pub struct GpuDetails {
     /// Identity, firmware and the driver and CUDA stack, by attribute key
     /// ([`crate::entity::attributes`]).
     pub attributes: Vec<(String, String)>,
+}
+
+/// What a GPU did in the last second by its own counters (GPM, D-167), each
+/// as a share of what it could have done.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuActivity {
+    /// The graphics engine and the SMs had work.
+    pub graphics: MetricCell,
+    pub sm: MetricCell,
+    /// How full of work the SMs were.
+    pub sm_occupancy: MetricCell,
+    pub tensor: MetricCell,
+    pub fp64: MetricCell,
+    pub fp32: MetricCell,
+    pub fp16: MetricCell,
+    pub integer: MetricCell,
+    /// Of the bandwidth to its memory.
+    pub memory: MetricCell,
+}
+
+/// A fan of a GPU or of the machine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FanView {
+    pub label: String,
+    /// What is asked of it, in percent; nobody says it of the machine's own.
+    pub speed: MetricCell,
+    pub rpm: MetricCell,
 }
 
 /// The system memory a unified-memory GPU allocates from (D-135): such a
@@ -396,6 +431,108 @@ pub struct MemoryView {
     pub gpu_process_trends: Vec<ProcessTrend>,
 }
 
+/// What holds a part of the RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryHolder {
+    Programs,
+    Shared,
+    /// The GPU on unified memory, else the drivers.
+    Devices,
+    Kernel,
+    /// Of files, given up as soon as somebody needs the room.
+    Cache,
+    Free,
+}
+
+/// A part of the RAM, now and lately.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryPart {
+    pub holder: MemoryHolder,
+    pub bytes: u64,
+    pub trend: Trend,
+}
+
+/// The machine itself (D-167): where its memory is, how warm its parts are,
+/// what its fans, its drives and its kernel do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemView {
+    pub memory_total: MetricCell,
+    /// The parts that make up the whole, in the order they are drawn in;
+    /// empty while one is not known.
+    pub memory_parts: Vec<MemoryPart>,
+    /// Whether the GPU takes its memory from the RAM.
+    pub unified_memory: bool,
+    pub memory: MemoryCounters,
+    pub temperatures: Vec<PartTemperature>,
+    pub fans: Vec<FanView>,
+    pub drives: Vec<DriveView>,
+    pub links: Vec<InterfaceView>,
+    pub connections: ConnectionsView,
+    pub kernel: KernelView,
+    /// The machine and what it runs, by attribute key
+    /// ([`crate::entity::attributes`]).
+    pub attributes: Vec<(String, String)>,
+}
+
+/// What the kernel counts of the memory beside who holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryCounters {
+    pub huge_pages: MetricCell,
+    pub dirty: MetricCell,
+    pub writeback: MetricCell,
+    pub committed: MetricCell,
+    pub commit_limit: MetricCell,
+    pub major_faults: MetricCell,
+}
+
+/// How warm one part of the machine is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartTemperature {
+    pub label: String,
+    pub cell: MetricCell,
+    pub trend: Trend,
+}
+
+/// A whole drive, whatever is on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DriveView {
+    pub entity_id: EntityId,
+    pub name: String,
+    pub model: Option<String>,
+    /// Its `PCIe` link (`Gen5 x4`).
+    pub link: Option<String>,
+    pub read_bps: MetricCell,
+    pub write_bps: MetricCell,
+    pub busy: MetricCell,
+    pub queue: MetricCell,
+    pub await_ms: MetricCell,
+    pub temperature: MetricCell,
+}
+
+/// The connections of the whole host.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionsView {
+    pub tcp: MetricCell,
+    /// What was sent once more in a second because no answer came.
+    pub tcp_retransmits: MetricCell,
+    pub sockets: MetricCell,
+}
+
+/// What the kernel does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KernelView {
+    pub context_switches: MetricCell,
+    pub interrupts: MetricCell,
+    pub tasks_started: MetricCell,
+    pub tasks_running: MetricCell,
+    pub tasks_blocked: MetricCell,
+    pub tasks_total: MetricCell,
+    /// How long heat slowed each CPU package down since the boot.
+    pub throttle_time: Vec<LabeledCell>,
+    /// CPUs whose firmware gave them less than was asked for.
+    pub cpus_held_back: MetricCell,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiskDeviceView {
     pub entity_id: EntityId,
@@ -408,6 +545,8 @@ pub struct DiskDeviceView {
     /// The drive's temperature (D-92); a partition, or a volume stacked on
     /// one device, shows its disk's (D-124).
     pub temperature: MetricCell,
+    /// The share of the time it had something to do.
+    pub busy: MetricCell,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -447,6 +586,8 @@ pub struct InterfaceView {
     pub entity_id: EntityId,
     pub name: String,
     pub state: Option<String>,
+    /// Of its link, in Mb/s.
+    pub link_speed: Option<u64>,
     pub rx_bps: MetricCell,
     pub tx_bps: MetricCell,
     pub rx_packets: MetricCell,
@@ -465,6 +606,7 @@ pub struct NetworkView {
     pub rx_trend: Trend,
     /// Transmit rate trend of the first (busiest) interface.
     pub tx_trend: Trend,
+    pub connections: ConnectionsView,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -618,8 +760,7 @@ pub struct HistoryChartView {
     /// merge several samples).
     pub peak: Option<f64>,
     /// Time the history holds in the window: the time its aligned buckets
-    /// recorded (D-50, D-82), of the view's
-    /// [`HistoryView::requested_span_ns`].
+    /// recorded (D-50, D-82), of the view's span.
     pub covered_ns: Option<u64>,
     /// The tracked processes' parts of a memory chart, in slot order
     /// (D-64); empty for other charts.
@@ -740,7 +881,6 @@ pub enum DiskHistory {
 /// below the other on one time axis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryView {
-    pub requested_span_ns: u64,
     /// The time axis every chart shares, on the wall clock (D-51):
     /// `[start_utc_ns, end_utc_ns)`, a bar for each plot column on the
     /// local clock, ending with the bar being filled now (D-82).
@@ -929,6 +1069,7 @@ pub struct ModuleViews {
     pub history: Option<Arc<HistoryView>>,
     /// Built beside `history`, for the Process History tab (D-76).
     pub process_history: Option<Arc<ProcessHistoryView>>,
+    pub system: Option<Arc<SystemView>>,
     pub settings: Option<Arc<SettingsView>>,
 }
 

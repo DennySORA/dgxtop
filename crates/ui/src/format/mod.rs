@@ -17,10 +17,11 @@ pub use cell::{
 };
 pub use clock::{format_local_clock, format_local_date, format_local_datetime, format_local_short};
 pub use text::{
-    clean, counted, display_width, gpu_number, gpu_with_model, pad_left, pad_right,
-    truncate_middle, truncate_to_width, wrap_words,
+    clean, counted, display_width, gpu_number, pad_left, pad_right, truncate_middle,
+    truncate_to_width, wrap_words,
 };
 pub use units::{
     NOT_AVAILABLE, fixed, format_bytes, format_compact_count, format_duration_ms, format_energy,
-    format_optional_bytes, format_optional_percent, format_percent, format_si_rate, format_value,
+    format_link_speed, format_optional, format_optional_bytes, format_percent, format_scale_top,
+    format_si_rate, format_value,
 };

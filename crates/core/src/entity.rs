@@ -25,6 +25,8 @@ pub enum EntityKind {
     NetworkInterface,
     PowerDomain,
     Sensor,
+    /// Of the machine; a GPU's own ones are scopes of the GPU.
+    Fan,
 }
 
 /// One part of the host, as the adapter that found it describes it.
@@ -120,6 +122,14 @@ pub const SCOPE_THROTTLE_THERMAL: &str = "thermal";
 pub const SCOPE_THROTTLE_SYNC_BOOST: &str = "sync_boost";
 pub const SCOPE_THROTTLE_BOARD_LIMIT: &str = "board_limit";
 pub const SCOPE_THROTTLE_RELIABILITY: &str = "reliability";
+/// So hot that the chip itself halves its clocks, and a power supply that
+/// asks it to.
+pub const SCOPE_THROTTLE_HARDWARE_THERMAL: &str = "hardware_thermal";
+pub const SCOPE_THROTTLE_POWER_BRAKE: &str = "power_brake";
+/// Scopes of the errors on a GPU's `PCIe` link: how bad they were.
+pub const SCOPE_ERROR_CORRECTABLE: &str = "correctable";
+pub const SCOPE_ERROR_NON_FATAL: &str = "non_fatal";
+pub const SCOPE_ERROR_FATAL: &str = "fatal";
 
 /// Leads the id of every GPU.
 pub const GPU_PREFIX: &str = "gpu:";
@@ -192,6 +202,12 @@ pub fn sensor(adapter: &str, device: &str, channel: &str) -> EntityId {
     format!("sensor:{adapter}:{device}:{channel}").into()
 }
 
+/// A fan of the machine.
+#[must_use]
+pub fn fan(adapter: &str, device: &str, channel: &str) -> EntityId {
+    format!("fan:{adapter}:{device}:{channel}").into()
+}
+
 /// A powercap domain.
 #[must_use]
 pub fn power_domain(domain: &str) -> EntityId {
@@ -216,6 +232,25 @@ pub fn gpu_label(gpu: &EntityId, index: Option<u64>) -> String {
         .take(SHORT_UUID_CHARS)
         .collect();
     sanitize_display(&format!("GPU {short}"), MAX_GPU_LABEL_BYTES)
+}
+
+/// `RTX 5080` of `NVIDIA GeForce RTX 5080`, `GB10` of `NVIDIA GB10`: a GPU's
+/// model without the maker's and the product line's words, so a narrow
+/// place still tells two GPUs apart (D-122).
+fn short_gpu_model(name: &str) -> &str {
+    let name = name.trim();
+    let name = name.strip_prefix("NVIDIA ").unwrap_or(name);
+    name.strip_prefix("GeForce ").unwrap_or(name).trim()
+}
+
+/// `GPU 0 · RTX 5080`: a GPU's label with its short model; the label alone
+/// when the model is unknown.
+#[must_use]
+pub fn gpu_with_model(label: &str, name: &str) -> String {
+    match short_gpu_model(name) {
+        "" => label.to_owned(),
+        model => format!("{label} · {model}"),
+    }
 }
 
 /// Values of [`attributes::BLOCK_LAYER`] (D-124), read from sysfs.
@@ -288,8 +323,27 @@ pub mod attributes {
     /// Where a block device sits in its stack (D-124), one of
     /// [`super::block_layer`]; absent when sysfs cannot tell.
     pub const BLOCK_LAYER: &str = "block_layer";
+    /// What the maker calls a drive.
+    pub const MODEL: &str = "model";
+    /// The `PCIe` link of a drive as it is now (`Gen5 x4`).
+    pub const PCIE_LINK: &str = "pcie_link";
     pub const IFNAME: &str = "ifname";
+    /// Of a network interface, in Mb/s; absent without a link.
+    pub const LINK_SPEED: &str = "link_speed";
     pub const OPERSTATE: &str = "operstate";
+    // The machine and what it runs (D-167).
+    /// Its maker and model, or its mainboard's.
+    pub const PRODUCT: &str = "product";
+    /// The firmware's version and date (`5.36_0ACUM028 2026-09-04`).
+    pub const FIRMWARE: &str = "firmware";
+    pub const OPERATING_SYSTEM: &str = "operating_system";
+    /// The release of NVIDIA's software for a DGX (`7.6.0`).
+    pub const DGX_RELEASE: &str = "dgx_release";
+    /// An update asks for a restart.
+    pub const RESTART_REQUIRED: &str = "restart_required";
+    /// How the CPUs' clocks are steered (`performance`), and by which driver.
+    pub const CPU_GOVERNOR: &str = "cpu_governor";
+    pub const CPU_FREQUENCY_DRIVER: &str = "cpu_frequency_driver";
     pub const CLK_TCK: &str = "clk_tck";
     pub const CPU_MODEL: &str = "cpu_model";
     pub const PHYSICAL_PACKAGE: &str = "physical_package";
@@ -310,5 +364,23 @@ mod tests {
         assert_eq!(gpu_uuid(&indexed.id), Some("GPU-1a2b3c4d-5e6f"));
         assert_eq!(gpu_label(&indexed.id, None), "GPU 1a2b3c4d");
         assert_eq!(gpu_label(&"gpu:\u{7}x".into(), None), "GPU x");
+    }
+
+    /// A GPU reads by its label and short model, so `GPU 0` and `GPU 1`
+    /// tell which card each is (D-122).
+    #[test]
+    fn a_gpu_reads_by_label_and_model() {
+        assert_eq!(short_gpu_model("NVIDIA GeForce RTX 5080"), "RTX 5080");
+        assert_eq!(short_gpu_model("NVIDIA GB10"), "GB10");
+        assert_eq!(short_gpu_model("NVIDIA H100 80GB HBM3"), "H100 80GB HBM3");
+        assert_eq!(
+            short_gpu_model("Tesla V100-SXM2-16GB"),
+            "Tesla V100-SXM2-16GB"
+        );
+        assert_eq!(
+            gpu_with_model("GPU 1", "NVIDIA GeForce RTX 3060"),
+            "GPU 1 · RTX 3060"
+        );
+        assert_eq!(gpu_with_model("GPU 1", ""), "GPU 1");
     }
 }

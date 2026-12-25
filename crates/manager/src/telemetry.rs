@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dgxtop_core::clock::ms_to_ns;
+use dgxtop_core::commands::ViewKind;
 use dgxtop_core::identity::{EntityId, Pid};
 use dgxtop_core::reading::{AdapterId, GpuProcessList, ReadGroup};
 use dgxtop_core::schedule::{Beat, Delivery, Schedule};
@@ -182,10 +183,13 @@ impl Telemetry {
         });
     }
 
-    /// Somebody looks at a GPU's details, or nobody any more.
-    pub fn show_gpu_details(&self, are_shown: bool) {
-        self.schedule
-            .change(|wanted| wanted.gpu_details = are_shown);
+    /// Somebody looks at `view`: what only it shows is read too, what only
+    /// the one before showed no more.
+    pub fn show(&self, view: ViewKind) {
+        self.schedule.change(|wanted| {
+            wanted.gpu_details = view == ViewKind::GpuDetail;
+            wanted.system_details = view == ViewKind::System;
+        });
     }
 
     /// Has the processes read again, now: one of them ended.
@@ -265,6 +269,7 @@ mod tests {
             interval_ms: 1_000,
             gpus: true,
             gpu_details: false,
+            system_details: false,
             processes: Vec::new(),
         }));
         let mut telemetry = Telemetry::new(testing::host(), adapters, schedule);

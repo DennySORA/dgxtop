@@ -55,6 +55,8 @@ pub(super) struct RatePanel<'a, D> {
     pub rates: Option<[Rate<'a>; 2]>,
     /// A last line, where the histories leave it a row.
     pub foot: Option<Line<'static>>,
+    /// The last line where a row would stay blank beside a taller panel.
+    pub filler: Option<Line<'static>>,
 }
 
 /// The rows a panel of `devices` takes.
@@ -84,7 +86,10 @@ impl<D> RatePanel<'_, D> {
             say(canvas, inner, self.nothing, theme);
             return;
         }
+        let taken = 1 + saturate_u16(self.devices.len()) + RATE_ROWS;
+        let filler = self.filler.as_ref().filter(|_| inner.height > taken);
         let foot = self.foot.as_ref().filter(|_| inner.height > LEAST_ROWS);
+        let foot = foot.or(filler);
         let body = inner.height - u16::from(foot.is_some());
         let histories = if body >= LEAST_ROWS { RATE_ROWS } else { 0 };
         let mut rows = RowCursor::new(inner);

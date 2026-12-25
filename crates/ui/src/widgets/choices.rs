@@ -7,47 +7,50 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::color::Rgb;
 use crate::format::display_width;
 use crate::num::saturate_u16;
-use crate::scene::{Canvas, Light};
+use crate::scene::{Canvas, Hit, Light};
 use crate::theme::ThemePalette;
 
-/// One thing to choose, in a color of its own if it has one.
+/// One thing to choose, in a color of its own if it has one, and what a
+/// click on it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Choice {
     pub text: String,
     pub chosen: bool,
     pub color: Option<Color>,
+    pub hit: Hit,
 }
 
 /// Draws `choices` from the left end of `row`, as far as they fit, the
-/// light `of` behind the chosen one; their places.
+/// light `of` behind the chosen one; what is left of the row.
 pub(crate) fn draw_choices(
     canvas: &mut Canvas<'_>,
     row: Rect,
     of: &'static str,
-    choices: &[Choice],
+    choices: impl IntoIterator<Item = Choice>,
     theme: &ThemePalette,
-) -> Vec<Rect> {
-    let mut places = Vec::with_capacity(choices.len());
-    let mut x = row.x;
+) -> Rect {
+    let mut rest = row;
     for choice in choices {
         let text = format!(" {} ", choice.text);
-        let place = Rect::new(x, row.y, saturate_u16(display_width(&text)), 1);
-        if place.right() > row.right() {
+        let width = saturate_u16(display_width(&text));
+        if width > rest.width {
             break;
         }
+        let place = Rect { width, ..rest };
         let style = match (choice.color, choice.chosen) {
             (Some(color), chosen) => bold_if(Style::new().fg(color), chosen),
             (None, true) => bold_if(theme.text_style(), true),
             (None, false) => theme.muted_style(),
         };
-        canvas.buffer_mut().set_string(x, row.y, &text, style);
+        canvas.write(place, &text, style);
         if choice.chosen {
             light_box(canvas, place, of, choice.color, theme);
         }
-        places.push(place);
-        x = place.right();
+        canvas.hit(place, choice.hit);
+        rest.x += width;
+        rest.width -= width;
     }
-    places
+    rest
 }
 
 const fn bold_if(style: Style, chosen: bool) -> Style {

@@ -1,10 +1,11 @@
-//! The driver's library, and the only place that knows its types.
+//! The driver's library. Only this and [`super::gpm`] know its types.
 //!
 //! A handle of a GPU borrows the library, so each reading looks its GPU up:
 //! by its place in the driver's list and then whether it is still the one
 //! with that UUID, which together take a few microseconds.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
+use std::sync::Arc;
 
 use dgxtop_core::entity::attributes;
 use dgxtop_core::gpu_state::{GpuLink, GpuPeer, PeerAccess, format_peers};
@@ -21,6 +22,8 @@ use nvml_wrapper::structs::device::FieldId;
 use nvml_wrapper::sys_exports::field_id as field;
 use nvml_wrapper::{Device, Nvml, cuda_driver_version_major, cuda_driver_version_minor};
 
+use super::activity::Means;
+use super::gpm::{self, Gpm};
 use super::processes::{Listed, Sampled};
 
 const MAX_GPUS: u32 = 64;
@@ -64,14 +67,23 @@ const RETIRED_PAGES: [u32; 2] = [
     field::NVML_FI_DEV_RETIRED_SBE,
     field::NVML_FI_DEV_RETIRED_DBE,
 ];
-const COUNTERS: [u32; 7] = [
+/// The numbers the vendor gives them today, which are not the crate's.
+const HARDWARE_THERMAL: u32 = 270;
+const POWER_BRAKE: u32 = 271;
+const COUNTERS: [u32; 13] = [
     field::NVML_FI_DEV_TOTAL_ENERGY_CONSUMPTION,
     field::NVML_FI_DEV_PERF_POLICY_POWER,
     field::NVML_FI_DEV_PERF_POLICY_THERMAL,
     field::NVML_FI_DEV_PERF_POLICY_SYNC_BOOST,
     field::NVML_FI_DEV_PERF_POLICY_BOARD_LIMIT,
     field::NVML_FI_DEV_PERF_POLICY_RELIABILITY,
+    HARDWARE_THERMAL,
+    POWER_BRAKE,
     field::NVML_FI_DEV_PCIE_REPLAY_COUNTER,
+    field::NVML_FI_DEV_PCIE_L0_TO_RECOVERY_COUNTER,
+    field::NVML_FI_DEV_PCIE_COUNT_CORRECTABLE_ERRORS,
+    field::NVML_FI_DEV_PCIE_COUNT_NON_FATAL_ERROR,
+    field::NVML_FI_DEV_PCIE_COUNT_FATAL_ERROR,
 ];
 /// The links to the CPU in one package with it, and what one of them moves.
 const C2C_LINKS: [u32; 2] = [
@@ -95,6 +107,8 @@ pub(super) struct Gpu {
 pub(super) struct Description {
     pub(super) name: String,
     pub(super) fans: u32,
+    /// Its chip lets its own counters be read.
+    pub(super) has_activity: bool,
     pub(super) attributes: Vec<(&'static str, String)>,
 }
 
@@ -113,6 +127,7 @@ pub(super) enum Call {
     Encoder,
     Decoder,
     Fan(u32),
+    FanTurns(u32),
     PowerLimits,
     MaximumClocks,
     Thresholds,
@@ -135,6 +150,9 @@ pub(super) trait Driver: Send {
     fn describe(&self, gpu: &Gpu, gpus: &[Gpu]) -> Result<Description, Missing>;
     /// The answers to each of `calls`, or why the GPU answers none.
     fn ask(&self, gpu: &Gpu, calls: &[Call]) -> Result<Vec<Vec<Raw>>, Missing>;
+    /// What the chip's own counters say of the time since this was asked
+    /// before; nothing the first time.
+    fn activity(&self, gpu: &Gpu) -> Result<Option<Means>, Missing>;
     fn compute_processes(&self, gpu: &Gpu) -> Result<Vec<Listed>, Missing>;
     fn graphics_processes(&self, gpu: &Gpu) -> Result<Vec<Listed>, Missing>;
     /// What the driver sampled of the processes after `since_us`, on its own
@@ -148,8 +166,11 @@ pub(super) trait Driver: Send {
 /// Loads the library the system has, which finds the driver.
 pub(super) fn open() -> Result<Box<dyn Driver>, String> {
     let nvml = Nvml::init().map_err(|error| why_not_open(&error))?;
-    let is_lost = Cell::new(false);
-    Ok(Box::new(Library { nvml, is_lost }))
+    Ok(Box::new(Library {
+        gpm: OnceCell::new(),
+        nvml: Arc::new(nvml),
+        is_lost: Cell::new(false),
+    }))
 }
 
 fn why_not_open(error: &NvmlError) -> String {
@@ -183,8 +204,24 @@ const fn why(error: &NvmlError) -> Option<Missing> {
     })
 }
 
+/// The handle of `gpu`, or that it is lost: it may have left its place to
+/// another one.
+pub(super) fn device<'nvml>(nvml: &'nvml Nvml, gpu: &Gpu) -> Result<Device<'nvml>, NvmlError> {
+    let device = match nvml.device_by_index(gpu.index) {
+        Err(NvmlError::NotFound | NvmlError::InvalidArg) => Err(NvmlError::GpuLost),
+        answer => answer,
+    }?;
+    if device.uuid()? == gpu.uuid {
+        Ok(device)
+    } else {
+        Err(NvmlError::GpuLost)
+    }
+}
+
 struct Library {
-    nvml: Nvml,
+    /// Since the first question to it; `None` where it does not start.
+    gpm: OnceCell<Option<Gpm>>,
+    nvml: Arc<Nvml>,
     is_lost: Cell<bool>,
 }
 
@@ -201,15 +238,7 @@ impl Library {
     }
 
     fn device(&self, gpu: &Gpu) -> Result<Device<'_>, Missing> {
-        let device = match self.nvml.device_by_index(gpu.index) {
-            Err(NvmlError::NotFound | NvmlError::InvalidArg) => Err(Missing::Removed),
-            answer => self.told(answer),
-        }?;
-        if self.told(device.uuid())? == gpu.uuid {
-            Ok(device)
-        } else {
-            Err(Missing::Removed)
-        }
+        self.told(device(&self.nvml, gpu))
     }
 
     fn one(&self, answer: Result<impl Into<u64>, NvmlError>) -> Raw {
@@ -276,6 +305,7 @@ impl Library {
             Call::Encoder => vec![self.one(device.encoder_utilization().map(|it| it.utilization))],
             Call::Decoder => vec![self.one(device.decoder_utilization().map(|it| it.utilization))],
             Call::Fan(fan) => vec![self.one(device.fan_speed(fan))],
+            Call::FanTurns(fan) => vec![self.one(device.fan_speed_rpm(fan))],
             Call::PowerLimits => self.fields(device, POWER_LIMITS),
             Call::Thresholds => THRESHOLDS
                 .map(|it| self.one(device.temperature_threshold(it)))
@@ -418,6 +448,7 @@ impl Driver for Library {
         Ok(Description {
             name: device.name().unwrap_or_default(),
             fans: device.num_fans().unwrap_or_default(),
+            has_activity: gpm::is_open(&device),
             attributes: told,
         })
     }
@@ -426,6 +457,14 @@ impl Driver for Library {
         let device = self.device(gpu)?;
         let calls = calls.iter();
         Ok(calls.map(|call| self.answer(&device, *call)).collect())
+    }
+
+    fn activity(&self, gpu: &Gpu) -> Result<Option<Means>, Missing> {
+        let start = || Gpm::start(Arc::clone(&self.nvml));
+        let gpm = self.gpm.get_or_init(start).as_ref();
+        let compared = gpm.and_then(|gpm| gpm.means(gpu));
+        let means = self.told(compared.ok_or(Missing::Failed)?)?;
+        Ok(means.map(|means| means.map(|mean| self.told(mean))))
     }
 
     fn compute_processes(&self, gpu: &Gpu) -> Result<Vec<Listed>, Missing> {

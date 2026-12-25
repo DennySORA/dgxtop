@@ -6,12 +6,15 @@ mod command;
 mod cpu;
 mod disk;
 mod host;
+mod kernel;
+mod machine;
 mod memory;
 mod pressure;
 mod probe;
 mod process;
 mod running;
 mod stat;
+mod throttle;
 mod tree;
 mod vmstat;
 
@@ -26,10 +29,12 @@ use dgxtop_core::reading::{Adapter, Catalog, ReadGroup, Readings};
 use self::cpu::Cpus;
 use self::disk::Disks;
 use self::host::Host;
+use self::kernel::Kernel;
 use self::memory::Memory;
 use self::pressure::Pressure;
 pub use self::probe::ProcfsProcessProbe;
 use self::process::Processes;
+use self::throttle::Throttle;
 use crate::files::Root;
 use crate::told::Told;
 
@@ -45,6 +50,8 @@ pub struct Procfs {
     memory_pressure: Pressure,
     disks: Disks,
     io_pressure: Pressure,
+    kernel: Kernel,
+    throttle: Throttle,
     /// `None` while nobody asks about one.
     processes: Option<Processes>,
     told: Told,
@@ -70,6 +77,8 @@ impl Procfs {
             memory_pressure: Pressure::new(&root, PressureResource::Memory),
             disks: Disks::new(&root),
             io_pressure: Pressure::new(&root, PressureResource::Io),
+            kernel: Kernel::new(&root),
+            throttle: Throttle::default(),
             processes: None,
             told: Told::default(),
             buffer: Vec::new(),
@@ -93,13 +102,15 @@ impl Adapter for Procfs {
     fn discover(&mut self) -> Option<Catalog> {
         let mut found = Catalog::default();
         let buffer = &mut self.buffer;
-        self.host.discover(&mut found);
+        self.host.discover(&self.root, &mut found);
         self.cpus.discover(&self.root, buffer, &mut found);
         self.cpu_pressure.discover(buffer, &mut found);
         self.memory.discover(buffer, &mut found);
         self.memory_pressure.discover(buffer, &mut found);
         self.disks.discover(&self.root, buffer, &mut found);
         self.io_pressure.discover(buffer, &mut found);
+        self.kernel.discover(&mut found);
+        self.throttle.discover(&self.root, &self.cpus, &mut found);
         if let Some(processes) = &mut self.processes {
             processes.begin_again();
         }
@@ -122,6 +133,10 @@ impl Adapter for Procfs {
             ReadGroup::Disk => {
                 self.disks.read(buffer, &mut readings);
                 self.io_pressure.read(buffer, &mut readings);
+            }
+            ReadGroup::Kernel => {
+                self.kernel.read(buffer, &mut readings);
+                self.throttle.read(buffer, &mut readings);
             }
             ReadGroup::Process => self.read_processes(processes, &mut readings),
             _ => {}
@@ -161,7 +176,13 @@ mod tests {
         assert_eq!(procfs.discover(), None, "no news");
         assert_eq!(found.entities[0].name, "spark");
         let mut told = 0;
-        for group in [ReadGroup::Cpu, ReadGroup::Memory, ReadGroup::Disk] {
+        let of_the_host = [
+            ReadGroup::Cpu,
+            ReadGroup::Memory,
+            ReadGroup::Disk,
+            ReadGroup::Kernel,
+        ];
+        for group in of_the_host {
             clock.advance_ns(1);
             let readings = procfs.read(group, &[]);
             assert_eq!(readings.at_ns, clock.now_boot_ns());

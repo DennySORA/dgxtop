@@ -3,6 +3,7 @@
 //! is never formatted here (callers render the state text instead).
 
 use dgxtop_core::metric::{Scalar, Unit};
+use dgxtop_core::num::ToF64Lossy as _;
 
 /// Text for a value nobody told (never `0`, never blank).
 pub const NOT_AVAILABLE: &str = "n/a";
@@ -36,6 +37,7 @@ pub fn format_value(value: f64, unit: Unit) -> String {
         Unit::CountPerSecond => format!("{}/s", format_count(value)),
         Unit::Milliseconds => format!("{} ms", magnitude_fixed(value)),
         Unit::Joules => si_scaled(value, "J"),
+        Unit::Rpm => format!("{} rpm", fixed(value, 0)),
     }
 }
 
@@ -52,9 +54,12 @@ pub fn format_percent(value: f64) -> String {
     }
 }
 
-/// A process's percent, which may not be known.
-pub fn format_optional_percent(value: Option<f64>) -> String {
-    value.map_or_else(|| NOT_AVAILABLE.to_owned(), format_percent)
+/// A value which may not be known.
+pub fn format_optional(value: Option<f64>, unit: Unit) -> String {
+    value.map_or_else(
+        || NOT_AVAILABLE.to_owned(),
+        |value| format_value(value, unit),
+    )
 }
 
 /// Exact byte count with binary prefixes (`1.5 GiB`).
@@ -66,6 +71,28 @@ pub fn format_bytes(bytes: u64) -> String {
 /// A process's bytes, which may not be known.
 pub fn format_optional_bytes(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| NOT_AVAILABLE.to_owned(), format_bytes)
+}
+
+/// The top of a scale in the few columns beside its chart: `100%`, `2.4%`
+/// (its tenth below 10 %), `80G`, `2.8M/s`, `100°C`, `250W`.
+#[must_use]
+pub fn format_scale_top(value: f64, unit: Unit) -> String {
+    let bytes = |suffix: &str| {
+        let (number, prefix) = prefixed(value, 1024.0, &BINARY_PREFIXES);
+        let decimals = usize::from(number < 10.0 && !prefix.is_empty());
+        let prefix = prefix.trim_end_matches('i');
+        format!("{}{prefix}{suffix}", fixed(number, decimals))
+    };
+    match unit {
+        Unit::Percent => {
+            let decimals = usize::from(value < 10.0 && value.fract() != 0.0);
+            format!("{}%", fixed(value, decimals))
+        }
+        Unit::Watts => format!("{}W", fixed(value, 0)),
+        Unit::Bytes => bytes(""),
+        Unit::BytesPerSecond => bytes("/s"),
+        _ => format_value(value, unit),
+    }
 }
 
 /// Joules in the units of an electricity bill: watt-hours below 1 kWh
@@ -173,28 +200,36 @@ fn si_scaled(value: f64, suffix: &str) -> String {
 }
 
 fn scaled(value: f64, base: f64, prefixes: &[&str], suffix: &str) -> String {
-    let mut magnitude = value.abs();
-    let mut index = 0usize;
-    while magnitude >= base && index + 1 < prefixes.len() {
-        magnitude /= base;
-        index += 1;
+    let (number, prefix) = prefixed(value, base, prefixes);
+    let number = if prefix.is_empty() && suffix.starts_with('B') {
+        fixed(number, 0)
+    } else {
+        magnitude_fixed(number)
+    };
+    format!("{number} {prefix}{suffix}")
+}
+
+/// `value` in the largest of `prefixes` that leaves it at least 1.
+fn prefixed<'a>(mut value: f64, base: f64, prefixes: &[&'a str]) -> (f64, &'a str) {
+    let mut left = prefixes.iter().copied();
+    let mut prefix = left.next().unwrap_or_default();
+    while value.abs() >= base
+        && let Some(larger) = left.next()
+    {
+        value /= base;
+        prefix = larger;
     }
-    let number = if index == 0 {
-        if suffix.starts_with('B') {
-            fixed(magnitude, 0)
-        } else {
-            magnitude_fixed(magnitude)
-        }
-    } else {
-        magnitude_fixed(magnitude)
-    };
-    let sign = if value < 0.0 && number.chars().any(|c| c.is_ascii_digit() && c != '0') {
-        "-"
-    } else {
-        ""
-    };
-    let prefix = prefixes.get(index).copied().unwrap_or_default();
-    format!("{sign}{number} {prefix}{suffix}")
+    (value, prefix)
+}
+
+/// `1 Gb/s`, `2.5 Gb/s`, `100 Mb/s`: the speed of a link in Mb/s, as it
+/// stands on a cable.
+#[must_use]
+pub fn format_link_speed(megabits: u64) -> String {
+    if megabits < 1_000 {
+        return format!("{megabits} Mb/s");
+    }
+    format!("{} Gb/s", megabits.to_f64_lossy() / 1_000.0)
 }
 
 #[cfg(test)]
@@ -261,6 +296,7 @@ mod tests {
 
     #[test]
     fn energy_uses_si_prefixes() {
+        assert_eq!(value(1_187.0, Unit::Rpm), "1187 rpm");
         assert_eq!(value(123.4, Unit::Joules), "123 J");
         assert_eq!(value(12.34, Unit::Joules), "12.3 J");
         assert_eq!(value(4_560_000.0, Unit::Joules), "4.6 MJ");
@@ -270,7 +306,7 @@ mod tests {
     fn non_finite_and_missing_values_are_not_zero() {
         assert_eq!(value(f64::NAN, Unit::Watts), NOT_AVAILABLE);
         assert_eq!(format_percent(f64::INFINITY), NOT_AVAILABLE);
-        assert_eq!(format_optional_percent(None), NOT_AVAILABLE);
+        assert_eq!(format_optional(None, Unit::Percent), NOT_AVAILABLE);
         assert_eq!(format_optional_bytes(None), NOT_AVAILABLE);
         assert_eq!(format_optional_bytes(Some(0)), "0 B");
     }
@@ -280,5 +316,11 @@ mod tests {
         assert_eq!(value(-5.0, Unit::DegC), "-5°C");
         assert_eq!(value(-2048.0, Unit::Bytes), "-2.0 KiB");
         assert_eq!(fixed(-0.04, 1), "0.0");
+    }
+
+    #[test]
+    fn a_link_reads_as_on_the_cable() {
+        let speeds = [100, 1_000, 2_500, 200_000].map(format_link_speed);
+        assert_eq!(speeds, ["100 Mb/s", "1 Gb/s", "2.5 Gb/s", "200 Gb/s"]);
     }
 }

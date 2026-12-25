@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::process_table::GpuUsageKind;
 use dgxtop_core::reading::{Answer, Quality, Sample, SampleKind};
 use dgxtop_core::testing::FakeClock;
 
+use super::activity::{Mean, Means, VALUES};
 use super::processes::{Listed, Sampled};
 use super::*;
 use crate::files::tests::Tree;
@@ -21,6 +23,9 @@ struct Fake(Arc<Mutex<Told>>);
 struct Told {
     uuids: Vec<&'static str>,
     description: Description,
+    /// The GPUs whose own counters can be read.
+    counting: Vec<&'static str>,
+    means: Option<Means>,
     answers: HashMap<Call, Vec<Raw>>,
     compute: Result<Vec<Listed>, Missing>,
     graphics: Result<Vec<Listed>, Missing>,
@@ -41,6 +46,8 @@ impl Fake {
         Self(Arc::new(Mutex::new(Told {
             uuids: uuids.to_vec(),
             description: Description::default(),
+            counting: Vec::new(),
+            means: None,
             answers: HashMap::new(),
             compute: Ok(Vec::new()),
             graphics: Err(Missing::Unsupported),
@@ -62,6 +69,13 @@ impl Fake {
         self.change(|told| told.answers.insert(call, answers.to_vec()));
     }
 
+    /// The chip's counters tell `means`, and 0 of everything else.
+    fn counts(&self, means: &[(&str, Mean)]) {
+        let of = |channel| means.iter().find(|(known, _)| *known == channel);
+        let all = VALUES.map(|(channel, _)| of(channel).map_or(Ok(0.0), |(_, mean)| *mean));
+        self.change(|told| told.means = Some(all));
+    }
+
     /// The calls since the last time.
     fn calls(&self) -> Vec<Call> {
         self.change(|told| std::mem::take(&mut told.calls))
@@ -80,8 +94,13 @@ impl Driver for Fake {
         })
     }
 
-    fn describe(&self, _gpu: &Gpu, _gpus: &[Gpu]) -> Result<Description, Missing> {
-        self.change(|told| Ok(told.description.clone()))
+    fn describe(&self, gpu: &Gpu, _gpus: &[Gpu]) -> Result<Description, Missing> {
+        self.change(|told| {
+            Ok(Description {
+                has_activity: told.counting.contains(&gpu.uuid.as_str()),
+                ..told.description.clone()
+            })
+        })
     }
 
     fn ask(&self, gpu: &Gpu, calls: &[Call]) -> Result<Vec<Vec<Raw>>, Missing> {
@@ -93,6 +112,15 @@ impl Driver for Fake {
             let cannot = vec![Err(Missing::Unsupported); 8];
             let answers = calls.iter().map(|call| told.answers.get(call));
             Ok(answers.map(|it| it.unwrap_or(&cannot).clone()).collect())
+        })
+    }
+
+    fn activity(&self, gpu: &Gpu) -> Result<Option<Means>, Missing> {
+        self.change(|told| {
+            if told.fallen_off == Some(gpu.uuid.as_str()) {
+                return Err(Missing::Removed);
+            }
+            Ok(told.means)
         })
     }
 
@@ -135,24 +163,45 @@ fn nvml(fake: &Fake) -> (Nvml, Arc<FakeClock>) {
     (nvml_below(nothing, fake, clock.clone()), clock)
 }
 
-/// What the sources of `group` tell, by the ends of their ids.
-fn told(nvml: &mut Nvml, group: ReadGroup) -> HashMap<String, Answer> {
+type Samples = HashMap<String, Result<Sample, Missing>>;
+
+/// What the sources of `group` give, by the ends of their ids.
+fn samples(nvml: &mut Nvml, group: ReadGroup) -> Samples {
     let readings = nvml.read(group, &[]);
     let sources = &nvml.told.as_ref().unwrap().sources;
-    let mut told = HashMap::new();
+    let mut samples = HashMap::new();
     for reading in &readings.values {
         let source = &sources[usize::try_from(reading.source).unwrap()];
         assert_eq!(source.group, group);
-        let answer = reading.sample.map(|sample| match sample {
-            Sample::Level(level) => level,
-            other => panic!("the driver tells levels, not {other:?}"),
-        });
         let id = source.id.as_str().strip_prefix("nvml:GPU-").unwrap();
-        assert_eq!(told.insert(id.to_owned(), answer), None, "{id} twice");
+        let twice = samples.insert(id.to_owned(), reading.sample);
+        assert_eq!(twice, None, "{id} twice");
     }
     let of_group = sources.iter().filter(|source| source.group == group);
-    assert_eq!(told.len(), of_group.count(), "every source tells something");
-    told
+    assert_eq!(samples.len(), of_group.count(), "every source gives one");
+    samples
+}
+
+/// What the sources of `group` tell, which are levels.
+fn told(nvml: &mut Nvml, group: ReadGroup) -> HashMap<String, Answer> {
+    let level = |sample| match sample {
+        Sample::Level(level) => level,
+        other => panic!("a level, not {other:?}"),
+    };
+    let samples = samples(nvml, group).into_iter();
+    samples.map(|(id, it)| (id, it.map(level))).collect()
+}
+
+/// What the readings `before` and `now` say of the time between them;
+/// `None` where nothing was measured in it.
+fn mean(before: &Samples, now: &Samples, id: &str) -> Option<f64> {
+    let counted = |samples: &Samples| match samples[id].unwrap() {
+        Sample::Share { part, whole } => (part, whole),
+        other => panic!("a share, not {other:?}"),
+    };
+    let ((part, whole), (part_now, whole_now)) = (counted(before), counted(now));
+    let grown = |before: u64, now: u64| (now - before).to_f64_lossy();
+    (whole_now > whole).then(|| grown(part, part_now) / grown(whole, whole_now))
 }
 
 const fn real(level: f64) -> Scalar {
@@ -168,9 +217,13 @@ fn a_gpu_tells_its_values_in_the_units_of_their_metrics() {
     fake.answers(Call::ThrottleReasons, &[Ok(0x404)]);
     fake.answers(Call::Memory, &[Ok(3), Ok(5), Ok(10), Ok(2)]);
     fake.answers(Call::Fan(1), &[Ok(43)]);
+    fake.answers(Call::FanTurns(0), &[Ok(1_250)]);
     fake.answers(Call::EncoderSessions, &[Ok(1), Ok(60), Ok(2_500)]);
     let seconds = 1_000_000_000;
-    let counters = [90_500, 3 * seconds, 0, 0, 0, seconds / 2, 7].map(Ok);
+    let throttled = [3 * seconds, 0, 0, 0, seconds / 2, 0, 0];
+    let on_the_link = [7, 43, 2, 0, 1];
+    let counters = [&[90_500], &throttled[..], &on_the_link[..]].concat();
+    let counters: Vec<Raw> = counters.into_iter().map(Ok).collect();
     fake.answers(Call::Counters, &counters);
     fake.answers(Call::PcieThroughput, &[Ok(9), Ok(8), Ok(9), Ok(8)]);
     let (mut nvml, _) = nvml(&fake);
@@ -192,6 +245,9 @@ fn a_gpu_tells_its_values_in_the_units_of_their_metrics() {
     let fans = told(&mut nvml, ReadGroup::GpuFans);
     assert_eq!(fans["rtx:fan.0"], Err(Missing::Unsupported));
     assert_eq!(fans["rtx:fan.1"], Ok(Scalar::Whole(43)));
+    let turns = told(&mut nvml, ReadGroup::GpuRpm);
+    assert_eq!(turns["rtx:fan.0.rpm"], Ok(Scalar::Whole(1_250)));
+    assert_eq!(turns["rtx:fan.1.rpm"], Err(Missing::Unsupported));
     let health = told(&mut nvml, ReadGroup::GpuHealth);
     assert_eq!(health["rtx:encoder.fps"], Ok(Scalar::Whole(60)));
     assert_eq!(health["rtx:encoder.latency"], Ok(real(2.5)));
@@ -200,6 +256,8 @@ fn a_gpu_tells_its_values_in_the_units_of_their_metrics() {
     assert_eq!(counters["rtx:throttle.time.power"], Ok(real(3_000.0)));
     assert_eq!(counters["rtx:throttle.time.reliability"], Ok(real(500.0)));
     assert_eq!(counters["rtx:pcie.replays"], Ok(Scalar::Whole(7)));
+    assert_eq!(counters["rtx:pcie.recoveries"], Ok(Scalar::Whole(43)));
+    assert_eq!(counters["rtx:pcie.errors.fatal"], Ok(Scalar::Whole(1)));
     let pcie = told(&mut nvml, ReadGroup::Pcie);
     assert_eq!(pcie["rtx:pcie.tx"], Err(Missing::UnitUnverified));
     assert_eq!(pcie["rtx:pcie.rx.driver"], Ok(Scalar::Whole(8)));
@@ -216,6 +274,93 @@ fn a_gpu_with_the_memory_of_the_system_says_so() {
     assert_eq!(told(&mut nvml, ReadGroup::GpuFans).len(), 0);
     let pcie = told(&mut nvml, ReadGroup::Pcie);
     assert!(pcie.values().all(|it| *it == Err(Missing::Unsupported)));
+}
+
+/// The driver's own measurement of the traffic waits 20 ms for each way.
+#[test]
+fn a_chip_that_counts_its_traffic_is_not_measured() {
+    let fake = Fake::new(&[RTX, OTHER]);
+    fake.change(|told| told.counting = vec![RTX]);
+    let (mut nvml, _) = nvml(&fake);
+    let catalog = nvml.discover().unwrap();
+    let ids = |group, uuid: &str| {
+        let of = format!("nvml:{uuid}:");
+        let ids = catalog.sources.iter().filter(|it| it.group == group);
+        ids.filter(|it| it.id.as_str().starts_with(&of)).count()
+    };
+    assert_eq!(ids(ReadGroup::GpuActivity, RTX), VALUES.len());
+    assert_eq!(ids(ReadGroup::Pcie, RTX), 0);
+    assert_eq!(ids(ReadGroup::GpuActivity, OTHER), 0);
+    assert_eq!(ids(ReadGroup::Pcie, OTHER), 4);
+    fake.calls();
+    told(&mut nvml, ReadGroup::Pcie);
+    assert_eq!(fake.calls(), [Call::PcieThroughput], "of the other one");
+}
+
+#[test]
+fn the_chips_counters_tell_the_time_between_two_looks() {
+    let fake = Fake::new(&[RTX]);
+    fake.change(|told| told.counting = vec![RTX]);
+    let (mut nvml, _) = nvml(&fake);
+    nvml.discover();
+    let first = samples(&mut nvml, ReadGroup::GpuActivity);
+    fake.counts(&[("activity.sm", Ok(62.5)), ("pcie.tx", Ok(2.0))]);
+    let second = samples(&mut nvml, ReadGroup::GpuActivity);
+    assert_eq!(mean(&first, &second, "rtx:activity.sm"), Some(0.625));
+    assert_eq!(mean(&first, &second, "rtx:activity.fp64"), Some(0.0));
+    let bytes = mean(&first, &second, "rtx:pcie.tx");
+    assert_eq!(bytes, Some(2.0 * 1_048_576.0));
+    fake.counts(&[("activity.sm", Ok(99.5))]);
+    let third = samples(&mut nvml, ReadGroup::GpuActivity);
+    assert_eq!(mean(&second, &third, "rtx:activity.sm"), Some(0.995));
+    assert_eq!(mean(&second, &third, "rtx:pcie.tx"), Some(0.0));
+}
+
+#[test]
+fn a_counter_that_tells_nonsense_takes_only_its_own_value() {
+    let fake = Fake::new(&[RTX]);
+    fake.change(|told| told.counting = vec![RTX]);
+    let (mut nvml, _) = nvml(&fake);
+    nvml.discover();
+    let half = ("activity.sm", Ok(50.0));
+    fake.counts(&[half, ("activity.memory", Ok(20.0))]);
+    let before = samples(&mut nvml, ReadGroup::GpuActivity);
+    for (nonsense, why) in [
+        (Ok(f64::NAN), Missing::Invalid),
+        (Ok(f64::INFINITY), Missing::Invalid),
+        (Ok(-0.5), Missing::Invalid),
+        (Err(Missing::Unsupported), Missing::Unsupported),
+    ] {
+        fake.counts(&[half, ("activity.memory", nonsense)]);
+        let now = samples(&mut nvml, ReadGroup::GpuActivity);
+        assert_eq!(now["rtx:activity.memory"], Err(why));
+        assert_eq!(mean(&before, &now, "rtx:activity.sm"), Some(0.5));
+    }
+    fake.counts(&[half, ("activity.memory", Ok(30.0))]);
+    let after = samples(&mut nvml, ReadGroup::GpuActivity);
+    let memory = mean(&before, &after, "rtx:activity.memory");
+    assert_eq!(memory, Some(0.3), "what was not told counts for nothing");
+}
+
+#[test]
+fn a_gpu_that_came_back_is_not_compared_with_what_it_was() {
+    let fake = Fake::new(&[RTX]);
+    fake.change(|told| told.counting = vec![RTX]);
+    let (mut nvml, _) = nvml(&fake);
+    nvml.discover();
+    fake.counts(&[("activity.sm", Ok(80.0))]);
+    let before = samples(&mut nvml, ReadGroup::GpuActivity);
+    fake.change(|told| told.fallen_off = Some(RTX));
+    let gone = samples(&mut nvml, ReadGroup::GpuActivity);
+    assert!(gone.values().all(|it| *it == Err(Missing::Removed)));
+
+    fake.change(|told| (told.fallen_off, told.means) = (None, None));
+    let back = samples(&mut nvml, ReadGroup::GpuActivity);
+    let first = mean(&before, &back, "rtx:activity.sm");
+    assert_eq!(first, None, "nothing is known yet, and that is no 0 %");
+    fake.counts(&[("activity.sm", Ok(10.0))]);
+    let now = samples(&mut nvml, ReadGroup::GpuActivity);
+    assert_eq!(mean(&back, &now, "rtx:activity.sm"), Some(0.1));
 }
 
 #[test]

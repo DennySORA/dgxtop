@@ -56,7 +56,7 @@ pub struct Cli {
     #[arg(long)]
     pub diagnostics_json: bool,
 
-    /// Print every current metric and the GPU processes as one JSON document and exit. Reads for about a second, so rates have a value. It keeps nothing and runs beside a running dgxtop.
+    /// Print every current metric and the GPU processes as one JSON document and exit. Reads twice within a moment, so rates have a value. It keeps nothing and runs beside a running dgxtop.
     #[arg(
         long,
         conflicts_with_all = [

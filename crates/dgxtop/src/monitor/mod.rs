@@ -128,6 +128,7 @@ impl Monitor {
             interval_ms: in_force.interval_ms,
             gpus: in_force.gpu_enabled,
             gpu_details: false,
+            system_details: false,
             processes: Vec::new(),
         }));
         let inbox = Inbox::default();

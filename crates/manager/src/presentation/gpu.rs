@@ -5,20 +5,22 @@
 //! leaves it out (D-52).
 
 use dgxtop_core::entity::{
-    Entity, MEMORY, SCOPE_LINK_GENERATION, SCOPE_LINK_WIDTH, SCOPE_MAX_OPERATING, SCOPE_SHUTDOWN,
-    SCOPE_SLOWDOWN, SCOPE_TARGET, SCOPE_THROTTLE_BOARD_LIMIT, SCOPE_THROTTLE_POWER,
-    SCOPE_THROTTLE_RELIABILITY, SCOPE_THROTTLE_SYNC_BOOST, SCOPE_THROTTLE_THERMAL, attributes,
-    gpu_uuid,
+    Entity, MEMORY, SCOPE_ERROR_CORRECTABLE, SCOPE_ERROR_FATAL, SCOPE_ERROR_NON_FATAL,
+    SCOPE_LINK_GENERATION, SCOPE_LINK_WIDTH, SCOPE_MAX_OPERATING, SCOPE_SHUTDOWN, SCOPE_SLOWDOWN,
+    SCOPE_TARGET, SCOPE_THROTTLE_BOARD_LIMIT, SCOPE_THROTTLE_HARDWARE_THERMAL,
+    SCOPE_THROTTLE_POWER, SCOPE_THROTTLE_POWER_BRAKE, SCOPE_THROTTLE_RELIABILITY,
+    SCOPE_THROTTLE_SYNC_BOOST, SCOPE_THROTTLE_THERMAL, attributes, gpu_uuid,
 };
 use dgxtop_core::gpu_bandwidth::{memory_peak_bytes_per_second, pcie_bytes_per_second};
 use dgxtop_core::metric::{Metric, Scalar, Unit};
 use dgxtop_core::pressure::PressureResource;
 use dgxtop_core::view::{
-    CellState, DiskHistory, GpuCard, GpuDetails, GpuView, HistoryChartKind, HistoryView,
-    LabeledCell, MetricCell, ReaderState, ReaderStatus, Trend, UnifiedMemoryView,
+    CellState, DiskHistory, GpuActivity, GpuCard, GpuDetails, GpuView, HistoryChartKind,
+    HistoryView, LabeledCell, MetricCell, ReaderState, ReaderStatus, Trend, UnifiedMemoryView,
 };
 
-use super::cells::{Cells, worked_out};
+use super::cells::{Cells, nothing, worked_out};
+use super::fans::{cooling_fans, fastest};
 use super::gpus::{gpus, has_unified_memory, model_of};
 use super::labels::{label_text, reader_text};
 use super::pressure::pressure_view;
@@ -69,12 +71,21 @@ const DETAIL_KEYS: [&str; 22] = [
     attributes::C2C_LINK_BANDWIDTH,
 ];
 /// Why clocks were held back, in the order the view lists it.
-const THROTTLE_CAUSES: [(&str, &str); 5] = [
+const THROTTLE_CAUSES: [(&str, &str); 7] = [
     (SCOPE_THROTTLE_POWER, "power"),
     (SCOPE_THROTTLE_THERMAL, "thermal"),
     (SCOPE_THROTTLE_SYNC_BOOST, "sync boost"),
     (SCOPE_THROTTLE_BOARD_LIMIT, "board limit"),
     (SCOPE_THROTTLE_RELIABILITY, "reliability"),
+    (SCOPE_THROTTLE_HARDWARE_THERMAL, "too hot"),
+    (SCOPE_THROTTLE_POWER_BRAKE, "power brake"),
+];
+
+/// The errors on its link, the mildest first.
+const PCIE_ERRORS: [(&str, &str); 3] = [
+    (SCOPE_ERROR_CORRECTABLE, "corrected"),
+    (SCOPE_ERROR_NON_FATAL, "not corrected"),
+    (SCOPE_ERROR_FATAL, "fatal"),
 ];
 
 /// How much of each GPU a view shows.
@@ -170,7 +181,11 @@ fn card(cells: &Cells<'_>, gpu: &Entity, depth: Depth) -> GpuCard {
         power_draw: cell(Metric::GpuPowerDraw),
         power_limit: cell(Metric::GpuPowerLimit),
         clocks: clocks(cells, id),
-        fan: cell(Metric::GpuFanSpeed),
+        fan: if is_unified {
+            fastest(cooling_fans(cells, gpu)).map_or_else(|| nothing(Unit::Rpm), |fan| fan.rpm)
+        } else {
+            cell(Metric::GpuFanSpeed)
+        },
         framebuffer_used: cell(Metric::GpuMemoryFbUsed),
         framebuffer_free: cell(Metric::GpuMemoryFbFree),
         framebuffer_total: cell(Metric::GpuMemoryFbTotal),
@@ -190,6 +205,8 @@ fn card(cells: &Cells<'_>, gpu: &Entity, depth: Depth) -> GpuCard {
         retired_double: cell(Metric::GpuRetiredPagesDouble),
         encoder: cell(Metric::GpuEncoderUtilization),
         decoder: cell(Metric::GpuDecoderUtilization),
+        jpeg: cell(Metric::GpuJpegUtilization),
+        optical_flow: cell(Metric::GpuOpticalFlowUtilization),
         nvlink_active: cell(Metric::GpuNvlinkActive),
         performance_state: cell(Metric::GpuPerformanceState),
         throttle_reasons: cell(Metric::GpuThrottleReasons),
@@ -222,6 +239,8 @@ fn details(cells: &Cells<'_>, gpu: &Entity, card: &GpuCard) -> GpuDetails {
         pcie_tx_driver_kb: cell(Metric::GpuPcieTxDriver).value_f64(),
         pcie_rx_driver_kb: cell(Metric::GpuPcieRxDriver).value_f64(),
         pcie_replays: cell(Metric::GpuPcieReplays),
+        pcie_recoveries: cell(Metric::GpuPcieRecoveries),
+        pcie_errors: by_scope(cells, id, Metric::GpuPcieErrors, &PCIE_ERRORS),
         cores: cell(Metric::GpuCores),
         memory_bandwidth_max: memory_bandwidth(
             &scoped(Metric::GpuClockMaximum, "memory"),
@@ -235,25 +254,34 @@ fn details(cells: &Cells<'_>, gpu: &Entity, card: &GpuCard) -> GpuDetails {
         power_limit_maximum: cell(Metric::GpuPowerLimitMaximum),
         power_limit_requested: cell(Metric::GpuPowerLimitRequested),
         power_instant: cell(Metric::GpuPowerInstant),
-        fans: fans(cells, id),
+        fans: cooling_fans(cells, gpu),
+        activity: activity(cells, id),
         temperature_max_operating: scoped(Metric::GpuTemperatureThreshold, SCOPE_MAX_OPERATING),
         temperature_target: scoped(Metric::GpuTemperatureThreshold, SCOPE_TARGET),
         encoder_sessions: cell(Metric::GpuEncoderSessions),
         encoder_fps: cell(Metric::GpuEncoderFps),
         encoder_latency: cell(Metric::GpuEncoderLatency),
-        throttle_time: THROTTLE_CAUSES
-            .iter()
-            .map(|(scope, label)| LabeledCell {
-                label: (*label).to_owned(),
-                cell: scoped(Metric::GpuThrottleTime, scope),
-            })
-            .collect(),
+        throttle_time: by_scope(cells, id, Metric::GpuThrottleTime, &THROTTLE_CAUSES),
         unified_memory: card.unified_memory.then(|| UnifiedMemoryView {
             available: cells.cell(Metric::MemoryAvailable, MEMORY),
             pressure: pressure_view(cells, PressureResource::Memory, MEMORY),
         }),
         attributes: attributes_of(gpu, &DETAIL_KEYS),
     }
+}
+
+/// `metric` of `gpu` in each of `scopes`, by the label beside it.
+fn by_scope(
+    cells: &Cells<'_>,
+    gpu: &str,
+    metric: Metric,
+    scopes: &[(&str, &str)],
+) -> Vec<LabeledCell> {
+    let scopes = scopes.iter().map(|(scope, label)| LabeledCell {
+        label: (*label).to_owned(),
+        cell: cells.cell_in(metric, gpu, scope),
+    });
+    scopes.collect()
 }
 
 /// The clocks now, which say why where they are missing, then the maximum of
@@ -274,23 +302,21 @@ fn clocks(cells: &Cells<'_>, gpu: &str) -> Vec<LabeledCell> {
     now.chain(best).collect()
 }
 
-/// The speed of each fan: 2 before 10.
-fn fans(cells: &Cells<'_>, gpu: &str) -> Vec<LabeledCell> {
-    let told = cells.snapshot.values.of_entity(Metric::GpuFanSpeed, gpu);
-    let mut fans: Vec<(u32, MetricCell)> = told
-        .iter()
-        .filter_map(|entry| {
-            let (_, number) = entry.series.scope.as_str().split_once(':')?;
-            Some((number.parse().ok()?, cells.cell_of(entry)))
-        })
-        .collect();
-    fans.sort_by_key(|(number, _)| *number);
-    fans.into_iter()
-        .map(|(number, cell)| LabeledCell {
-            label: format!("fan {number}"),
-            cell,
-        })
-        .collect()
+/// The chip's own counters, where it has them.
+fn activity(cells: &Cells<'_>, gpu: &str) -> Option<GpuActivity> {
+    let cell = |metric| cells.cell(metric, gpu);
+    cells.entry(Metric::GpuActivitySm, gpu)?;
+    Some(GpuActivity {
+        graphics: cell(Metric::GpuActivityGraphics),
+        sm: cell(Metric::GpuActivitySm),
+        sm_occupancy: cell(Metric::GpuActivitySmOccupancy),
+        tensor: cell(Metric::GpuActivityTensor),
+        fp64: cell(Metric::GpuActivityFp64),
+        fp32: cell(Metric::GpuActivityFp32),
+        fp16: cell(Metric::GpuActivityFp16),
+        integer: cell(Metric::GpuActivityInteger),
+        memory: cell(Metric::GpuActivityMemory),
+    })
 }
 
 /// What of `keys` the driver tells of `gpu`, in their order.
@@ -334,7 +360,7 @@ mod tests {
 
     fn view(snapshot: &Snapshot, nvml: Option<&ReaderStatus>, depth: Depth) -> GpuView {
         let mut trends = Trends::default();
-        trends.record(snapshot);
+        trends.record(snapshot, 0);
         let cells = Cells {
             snapshot,
             trends: &trends,
@@ -483,6 +509,7 @@ mod tests {
                 (Metric::GpuFanSpeed, "fan:10", measured(30.0, 1)),
                 (Metric::GpuFanSpeed, "fan:2", measured(47.0, 1)),
                 (Metric::GpuFanSpeed, "fan:0", measured(45.0, 1)),
+                (Metric::GpuFanRpm, "fan:2", measured(1_480.0, 1)),
                 (Metric::GpuClockMaximum, "sm", measured(3_090.0, 1)),
                 (
                     Metric::GpuThrottleTime,
@@ -500,12 +527,16 @@ mod tests {
         };
         let row = |label: &str, value| (label.to_owned(), value);
         let rtx = details(&view, 1);
-        let fans = [
-            row("fan 0", Some(45.0)),
-            row("fan 2", Some(47.0)),
-            row("fan 10", Some(30.0)),
+        let fans = rtx.fans.iter();
+        let fans: Vec<(&str, Option<f64>, Option<f64>)> = fans
+            .map(|fan| (&*fan.label, fan.speed.value_f64(), fan.rpm.value_f64()))
+            .collect();
+        let told_fans = [
+            ("fan 0", Some(45.0), None),
+            ("fan 2", Some(47.0), Some(1_480.0)),
+            ("fan 10", Some(30.0), None),
         ];
-        assert_eq!(told(&rtx.fans), fans);
+        assert_eq!(fans, told_fans);
         let clocks = told(&view.cards[1].clocks);
         assert_eq!(clocks.len(), 5, "{clocks:?}");
         assert_eq!(clocks[4], row("sm max", Some(3_090.0)));
@@ -568,7 +599,6 @@ mod tests {
         let peaks = |disk| {
             let mut view = view(&two_gpus(), None, EVERYTHING);
             let history = HistoryView {
-                requested_span_ns: 0,
                 start_utc_ns: 0,
                 end_utc_ns: 0,
                 utc_offset_s: 0,

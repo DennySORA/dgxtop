@@ -1,6 +1,9 @@
 //! The rows of an area, handed out from the top, and two halves of a row.
 
 use ratatui::layout::Rect;
+use ratatui::text::Line;
+
+use crate::scene::Canvas;
 
 /// Hands out the rows of an area, one or several at a time.
 #[derive(Debug, Clone, Copy)]
@@ -11,6 +14,10 @@ pub(crate) struct RowCursor {
 impl RowCursor {
     pub(crate) const fn new(area: Rect) -> Self {
         Self { left: area }
+    }
+
+    pub(crate) const fn width(self) -> u16 {
+        self.left.width
     }
 
     pub(crate) const fn remaining(self) -> u16 {
@@ -35,6 +42,14 @@ impl RowCursor {
 
     pub(crate) fn rest(&mut self) -> Option<Rect> {
         self.take(self.left.height)
+    }
+
+    /// Writes `lines` into the next rows, as many as there are rows for.
+    pub(crate) fn write(&mut self, canvas: &mut Canvas<'_>, lines: &[Line<'_>]) {
+        for line in lines {
+            let Some(row) = self.next_row() else { return };
+            canvas.line(row, line);
+        }
     }
 }
 

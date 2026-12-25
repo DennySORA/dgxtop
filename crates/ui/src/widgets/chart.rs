@@ -21,7 +21,7 @@ const NO_HISTORY: &str = "no trend data";
 
 /// A part of every point, aligned with the points at the newest end, and
 /// its color.
-pub(crate) type Part<'a> = (&'a [Option<f64>], Rgb);
+type Part<'a> = (&'a [Option<f64>], Rgb);
 
 /// How a column gets its color.
 #[derive(Debug, Clone, Copy)]

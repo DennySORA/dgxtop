@@ -116,8 +116,8 @@ pub trait SessionPort: Send {
     fn request_shutdown(&self, reason: &str);
     /// The Manager stops, and the frontend with it.
     fn shutdown_requested(&self) -> bool;
-    /// The size of the screen, which says how many bars a chart has.
-    fn set_viewport(&self, columns: u16, rows: u16);
+    /// The width of the screen, which says how many bars a chart has.
+    fn set_columns(&self, columns: u16);
 }
 
 /// Non-blocking terminal output, implemented in the runtime with `O_NONBLOCK`

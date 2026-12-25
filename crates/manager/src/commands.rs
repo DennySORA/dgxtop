@@ -2,7 +2,7 @@
 //! of it, told in words.
 
 use dgxtop_core::action::{Refusal, Signal, StopOutcome, StopReport, StopRequest};
-use dgxtop_core::commands::{About, Command, CommandResult, Setting, ViewKind};
+use dgxtop_core::commands::{About, Command, CommandResult, Setting};
 use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::ports::ControlCompletion;
 use dgxtop_core::view::BannerLevel;
@@ -16,8 +16,7 @@ impl Manager {
             Command::Show(asked) => {
                 self.session.show(asked);
                 let shown = self.session.state().view;
-                self.telemetry
-                    .show_gpu_details(shown == ViewKind::GpuDetail);
+                self.telemetry.show(shown);
             }
             Command::StopProcess { target, signal } => self.stop_process(target, signal),
             Command::Set(setting) => self.change_setting(&setting),

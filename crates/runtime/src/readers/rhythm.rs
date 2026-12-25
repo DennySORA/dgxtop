@@ -188,11 +188,10 @@ impl Rhythm {
     }
 
     fn wanted(&self, wanted: &Wanted) -> impl Iterator<Item = (ReadGroup, Option<Last>)> {
-        let details = wanted.gpu_details;
         self.groups
             .iter()
             .copied()
-            .filter(move |(group, _)| details || !group.is_on_demand())
+            .filter(|(group, _)| wanted.wants(*group))
     }
 
     fn next_of(&self, group: ReadGroup, last: Option<Last>, interval_ms: u32) -> u64 {
@@ -248,6 +247,7 @@ mod tests {
             interval_ms,
             gpus: true,
             gpu_details: false,
+            system_details: false,
             processes: Vec::new(),
         }
     }

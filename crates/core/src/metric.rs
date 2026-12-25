@@ -72,6 +72,8 @@ pub enum Unit {
     Milliseconds,
     #[serde(rename = "joules")]
     Joules,
+    #[serde(rename = "rpm")]
+    Rpm,
 }
 
 impl Unit {
@@ -88,6 +90,7 @@ impl Unit {
             Self::CountPerSecond => "/s",
             Self::Milliseconds => "ms",
             Self::Joules => "J",
+            Self::Rpm => "rpm",
         }
     }
 }
@@ -151,6 +154,12 @@ metrics! {
 
     SocTemperature = "soc.temperature", DegC, "SoC temperature";
 
+    /// A sensor of the machine beside those of its CPU, its GPUs and its drives; the entity
+    /// says what it sits on.
+    BoardTemperature = "board.temperature", DegC, "Board temperature";
+    /// A fan the machine turns itself, not one a GPU's driver tells of.
+    FanSpeed = "fan.speed", Rpm, "Fan";
+
     CpuPowerPackage = "cpu.power.package", Watts, "CPU package power";
     CpuPowerPlatform = "cpu.power.platform", Watts, "Platform power";
 
@@ -164,6 +173,16 @@ metrics! {
     CpuLoad15m = "cpu.load.15m", Count, "Load 15m";
     CpuTasksRunning = "cpu.tasks.running", Count, "Tasks running";
     CpuTasksTotal = "cpu.tasks.total", Count, "Tasks total";
+    /// Tasks that wait for a disk or the network and could not be ended meanwhile.
+    CpuTasksBlocked = "cpu.tasks.blocked", Count, "Tasks waiting for I/O";
+    /// Processes and threads that began, those that ended since included.
+    CpuTasksStarted = "cpu.tasks.started", CountPerSecond, "Tasks started";
+    CpuContextSwitches = "cpu.context_switches", CountPerSecond, "Context switches";
+    CpuInterrupts = "cpu.interrupts", CountPerSecond, "Interrupts";
+    /// How long heat slowed a CPU package down since the boot (x86).
+    CpuThrottleTime = "cpu.throttle.time", Milliseconds, "CPU slowed by heat";
+    /// CPUs whose firmware gave them less than was asked for since the boot (arm64).
+    CpuHeldBack = "cpu.held_back", Count, "CPUs held back";
     /// What a group of a package's cores draws, scope `cluster:p` or `cluster:e` (GB10); a
     /// package without a sensor of its own draws the two together.
     CpuPowerCluster = "cpu.power.cluster", Watts, "CPU cluster power";
@@ -179,6 +198,29 @@ metrics! {
     /// page counters.
     MemorySwapInBps = "memory.swap_in.bytes_per_second", BytesPerSecond, "Swap in";
     MemorySwapOutBps = "memory.swap_out.bytes_per_second", BytesPerSecond, "Swap out";
+    /// Who holds the RAM (D-167), six parts that make up all of it: nobody, the programs for
+    /// themselves, the programs together, and the kernel with its objects, its stacks and the
+    /// tables that find every page;
+    MemoryFree = "memory.free", Bytes, "RAM free";
+    MemoryPrograms = "memory.programs", Bytes, "RAM of programs";
+    MemoryShared = "memory.shared", Bytes, "Shared memory";
+    MemoryKernel = "memory.kernel", Bytes, "RAM of the kernel";
+    /// the files, whose pages go as soon as somebody needs the room;
+    MemoryFiles = "memory.files", Bytes, "RAM of files";
+    /// What the kernel counts nowhere: on unified memory the GPU\'s
+    /// allocations, else what the drivers keep for their devices.
+    MemoryDevices = "memory.devices", Bytes, "RAM of devices";
+    /// Part of the programs' and the files' memory, in pages of 2 MiB and more.
+    MemoryHugePages = "memory.huge_pages", Bytes, "Huge pages";
+    /// Changed pages of files that wait to be written, and those on their way.
+    MemoryDirty = "memory.dirty", Bytes, "Waiting to be written";
+    MemoryWriteback = "memory.writeback", Bytes, "Being written";
+    /// What the programs would use if they used all they asked for, and how much of that a
+    /// kernel that never promises more than it has would allow.
+    MemoryCommitted = "memory.committed", Bytes, "Committed memory";
+    MemoryCommitLimit = "memory.commit_limit", Bytes, "Commit limit";
+    /// Pages a program waited for until a disk had read them.
+    MemoryMajorFaults = "memory.major_faults", CountPerSecond, "Pages waited for";
     /// Processes the kernel's OOM killer killed since boot (D-135).
     MemoryOomKills = "memory.oom_kills", Count, "OOM kills";
 
@@ -212,6 +254,8 @@ metrics! {
     /// Scope names the clock domain (`graphics`, `memory`, `sm`, `video`).
     GpuClockMaximum = "gpu.clock.maximum", MHz, "Max clock";
     GpuFanSpeed = "gpu.fan.speed", Percent, "Fan";
+    /// How fast it turns; `gpu.fan.speed` is what the driver asks of it.
+    GpuFanRpm = "gpu.fan.rpm", Rpm, "Fan";
     GpuMemoryFbUsed = "gpu.memory.framebuffer.used", Bytes, "Framebuffer used";
     GpuMemoryFbFree = "gpu.memory.framebuffer.free", Bytes, "Framebuffer free";
     GpuMemoryFbTotal = "gpu.memory.framebuffer.total", Bytes, "Framebuffer total";
@@ -230,6 +274,21 @@ metrics! {
     GpuRetiredPagesDouble = "gpu.retired_pages.double", Count, "Retired pages (DBE)";
     GpuEncoderUtilization = "gpu.encoder.utilization", Percent, "Encoder";
     GpuDecoderUtilization = "gpu.decoder.utilization", Percent, "Decoder";
+    GpuJpegUtilization = "gpu.jpeg.utilization", Percent, "JPEG decoder";
+    GpuOpticalFlowUtilization = "gpu.optical_flow.utilization", Percent, "Optical flow";
+    /// What the chip's own counters say its parts did (GPM, D-167): the share of the time the
+    /// graphics engine and the SMs (its cores in groups of 128) had work, how full of work the
+    /// SMs were, and how much of what each kind of arithmetic and the memory could have done
+    /// was done.
+    GpuActivityGraphics = "gpu.activity.graphics", Percent, "Graphics engine active";
+    GpuActivitySm = "gpu.activity.sm", Percent, "SM active";
+    GpuActivitySmOccupancy = "gpu.activity.sm_occupancy", Percent, "SM occupancy";
+    GpuActivityTensor = "gpu.activity.tensor", Percent, "Tensor cores active";
+    GpuActivityFp64 = "gpu.activity.fp64", Percent, "FP64 active";
+    GpuActivityFp32 = "gpu.activity.fp32", Percent, "FP32 active";
+    GpuActivityFp16 = "gpu.activity.fp16", Percent, "FP16 active";
+    GpuActivityInteger = "gpu.activity.integer", Percent, "Integer active";
+    GpuActivityMemory = "gpu.activity.memory", Percent, "Memory bandwidth used";
     GpuNvlinkActive = "gpu.nvlink.active", Count, "NVLink active links";
     /// Performance state, 0 (maximum performance) to 15 (minimum).
     GpuPerformanceState = "gpu.performance_state", Count, "GPU performance state";
@@ -260,8 +319,13 @@ metrics! {
     GpuEncoderLatency = "gpu.encoder.latency", Milliseconds, "Encoder latency";
     /// `PCIe` link-level retransmissions since the GPU was reset.
     GpuPcieReplays = "gpu.pcie.replays", Count, "PCIe replays";
+    /// Times the link lost its place and found it again, some of them when it changes its speed.
+    GpuPcieRecoveries = "gpu.pcie.recoveries", Count, "PCIe recoveries";
+    /// Errors on the link; scope says how bad they were (`correctable`, `non_fatal`, `fatal`).
+    GpuPcieErrors = "gpu.pcie.errors", Count, "PCIe errors";
     /// Time the clocks were held back since the driver loaded; scope names the cause (`power`,
-    /// `thermal`, `sync_boost`, `board_limit`, `reliability`).
+    /// `thermal`, `sync_boost`, `board_limit`, `reliability`, `hardware_thermal`,
+    /// `power_brake`).
     GpuThrottleTime = "gpu.throttle.time", Milliseconds, "Clock throttle time";
 
     DiskReadBps = "disk.read.bytes_per_second", BytesPerSecond, "Disk read";
@@ -269,6 +333,10 @@ metrics! {
     DiskReadIops = "disk.read.iops", CountPerSecond, "Read IOPS";
     DiskWriteIops = "disk.write.iops", CountPerSecond, "Write IOPS";
     DiskAwait = "disk.await", Milliseconds, "Await";
+    /// The share of the time the device had something to do, and how many requests it had at
+    /// once on average.
+    DiskBusy = "disk.busy", Percent, "Busy";
+    DiskQueue = "disk.queue", Count, "Queue";
     /// A drive's own temperature (`NVMe` `Composite`, SATA/SAS `drivetemp`) on each block
     /// device of the drive, scope `device` (D-92).
     DiskTemperature = "disk.temperature", DegC, "Drive temperature";
@@ -287,6 +355,10 @@ metrics! {
     NetTxErrors = "network.tx.errors", Count, "TX errors";
     NetRxDrops = "network.rx.drops", Count, "RX drops";
     NetTxDrops = "network.tx.drops", Count, "TX drops";
+    /// Of the whole host.
+    NetTcpConnections = "network.tcp.connections", Count, "TCP connections";
+    NetTcpRetransmits = "network.tcp.retransmits", CountPerSecond, "TCP retransmits";
+    NetSockets = "network.sockets", Count, "Sockets";
 }
 
 impl Metric {

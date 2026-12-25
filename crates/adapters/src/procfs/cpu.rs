@@ -16,9 +16,9 @@ use dgxtop_core::reading::{Answer, Catalog, Missing, ReadGroup, Readings, Remark
 
 use crate::files::{KeptFile, Root, missing};
 use crate::rows::{Rows, numbers};
-use crate::told::{fail, lacks, next_place, tell_row};
+use crate::told::{fail, lacks, next_place, tell_row, with_facts};
 
-const CPUS: &str = "/sys/devices/system/cpu";
+pub(super) const CPUS: &str = "/sys/devices/system/cpu";
 /// How the row of all CPUs together begins.
 const TOGETHER: &str = "cpu ";
 const SHARES: [Metric; 5] = [
@@ -99,6 +99,19 @@ impl Cpus {
             core.discover(root, *number, buffer, found);
         }
         self.places = first..next_place(found);
+    }
+
+    /// Those that are switched on.
+    pub(super) fn numbers(&self) -> impl Iterator<Item = u32> {
+        self.cores.keys().copied()
+    }
+
+    /// The packages, each with the first of its CPUs.
+    pub(super) fn one_of_each_package(&self) -> BTreeMap<u32, u32> {
+        let cores = self.cores.iter().rev();
+        cores
+            .filter_map(|(number, core)| Some((core.package?, *number)))
+            .collect()
     }
 
     pub(super) fn read(&mut self, buffer: &mut Vec<u8>, readings: &mut Readings) {
@@ -184,21 +197,13 @@ impl Core {
     }
 
     fn discover(&mut self, root: &Root, number: u32, buffer: &mut Vec<u8>, found: &mut Catalog) {
-        let mut entity = Entity::new(
-            cpu_core(number),
-            EntityKind::CpuCore,
-            format!("CPU {number}"),
-        )
-        .within(CPU);
+        let name = format!("CPU {number}");
+        let entity = Entity::new(cpu_core(number), EntityKind::CpuCore, name).within(CPU);
         let facts = [
             (attributes::PHYSICAL_PACKAGE, self.package),
             (attributes::CORE_ID, self.physical),
         ];
-        for (attribute, fact) in facts {
-            if let Some(fact) = fact {
-                entity = entity.with(attribute, fact.to_string());
-            }
-        }
+        let entity = with_facts(entity, facts);
         let series = Series::new(SHARES[0], entity.id.clone(), scope_core(number));
         found.entities.push(entity);
         self.shares = add_shares(found, &format!("cpu{number}"), &series);

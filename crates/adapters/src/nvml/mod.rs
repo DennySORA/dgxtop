@@ -5,7 +5,9 @@
 //! What never changes and what a GPU cannot do is asked once in a while and
 //! told from memory in between.
 
+mod activity;
 mod driver;
+mod gpm;
 mod processes;
 mod questions;
 mod software;
@@ -22,9 +24,11 @@ use dgxtop_core::reading::{
 };
 use dgxtop_core::text::sanitize_display;
 
+use self::activity::Activity;
 use self::driver::{Call, Description, Driver, Gpu, NO_GPU, Raw};
 use self::questions::{QUESTIONS, Question};
 use crate::files::Root;
+use crate::told::next_place;
 
 /// How long "I cannot do that" holds: a driver that starts up says it too.
 const REFUSAL_HOLDS_NS: u64 = 60 * NANOS_PER_SECOND;
@@ -62,6 +66,8 @@ struct KnownGpu {
     gpu: Gpu,
     entity: EntityId,
     asked: Vec<Asked>,
+    /// Where its chip lets its own counters be read.
+    activity: Option<Activity>,
     /// The place of what its processes hold together.
     process_memory: u32,
     /// Of the newest sample of its processes, on the driver's clock.
@@ -111,19 +117,25 @@ impl Asked {
 
 impl KnownGpu {
     /// Adds what can be read of `gpu` to `found`.
-    fn added(gpu: Gpu, fans: u32, found: &mut Catalog) -> Self {
+    fn added(gpu: Gpu, description: &Description, found: &mut Catalog) -> Self {
         let entity = entity::gpu(&gpu.uuid);
         let source = |channel: &str, metric, scope: Scope, group| {
             let series = Series::new(metric, entity.clone(), scope);
             Source::new(format!("nvml:{}:{channel}", gpu.uuid), series, group).usable()
         };
-        let fans = (0..fans.min(MAX_FANS)).map(questions::fan);
+        // The driver waits 20 ms to measure the traffic of each way: it is
+        // only asked to where the chip does not count it.
+        let has_activity = description.has_activity;
+        let questions = QUESTIONS.iter().copied();
+        let questions = questions.filter(|it| it.group != ReadGroup::Pcie || !has_activity);
+        let fans = (0..description.fans.min(MAX_FANS)).flat_map(questions::of_fan);
         let mut asked = Vec::new();
-        for question in QUESTIONS.iter().copied().chain(fans) {
-            let place = u32::try_from(found.sources.len()).unwrap_or(u32::MAX);
+        for question in questions.chain(fans) {
+            let place = next_place(found);
             for value in question.values {
                 let (channel, scope) = match question.call {
                     Call::Fan(fan) => (format!("fan.{fan}"), entity::scope_gpu_fan(fan)),
+                    Call::FanTurns(fan) => (format!("fan.{fan}.rpm"), entity::scope_gpu_fan(fan)),
                     _ => (value.channel.to_owned(), value.scope.into()),
                 };
                 found.add(source(&channel, value.metric, scope, question.group));
@@ -135,6 +147,18 @@ impl KnownGpu {
                 holds_until_ns: 0,
             });
         }
+        let activity = has_activity.then(|| {
+            let place = next_place(found);
+            for (channel, metric) in activity::VALUES {
+                found.add(source(
+                    channel,
+                    metric,
+                    SCOPE_GPU.into(),
+                    ReadGroup::GpuActivity,
+                ));
+            }
+            Activity::at(place)
+        });
         let process_memory = source(
             "process.memory_allocated",
             Metric::GpuMemoryProcessAllocated,
@@ -146,6 +170,7 @@ impl KnownGpu {
             gpu,
             entity,
             asked,
+            activity,
             sampled_us: 0,
         }
     }
@@ -165,6 +190,12 @@ impl KnownGpu {
         }
         for asked in asked {
             asked.tell(gone, readings);
+        }
+    }
+
+    fn read_activity(&mut self, driver: &dyn Driver, readings: &mut Readings) {
+        if let Some(activity) = &mut self.activity {
+            activity.tell(driver.activity(&self.gpu), readings);
         }
     }
 
@@ -263,11 +294,10 @@ impl Nvml {
                 _ => None,
             };
             is_whole &= memory_model.is_some();
-            let fans = description.fans;
+            let known = KnownGpu::added(gpu.clone(), &description, &mut found);
+            self.gpus.push(known);
             let part = part(gpu, description, memory_model, &look.software);
             found.entities.push(part);
-            let known = KnownGpu::added(gpu.clone(), fans, &mut found);
-            self.gpus.push(known);
         }
         self.seen = is_whole.then_some(look);
         found
@@ -334,10 +364,10 @@ impl Adapter for Nvml {
             return readings;
         };
         for gpu in &mut self.gpus {
-            if group == ReadGroup::GpuProcess {
-                gpu.read_processes(driver, &mut readings);
-            } else {
-                gpu.read(driver, &mut readings);
+            match group {
+                ReadGroup::GpuProcess => gpu.read_processes(driver, &mut readings),
+                ReadGroup::GpuActivity => gpu.read_activity(driver, &mut readings),
+                _ => gpu.read(driver, &mut readings),
             }
         }
         readings

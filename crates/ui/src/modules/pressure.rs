@@ -37,7 +37,7 @@ pub(super) fn line(pressure: &PressureView, theme: &ThemePalette) -> Line<'stati
     line
 }
 
-/// [`line`] without what its averages span, where there is no room for it.
+/// [`line()`] without what its averages span, where there is no room for it.
 pub(super) fn short_line(pressure: &PressureView, theme: &ThemePalette) -> Line<'static> {
     let mut spans = vec![named("pressure", theme), named("some", theme)];
     spans.extend(averages(&pressure.some, theme));

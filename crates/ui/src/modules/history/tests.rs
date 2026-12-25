@@ -11,11 +11,7 @@ use dgxtop_core::view::{
 };
 use ratatui::style::Color;
 
-use super::panels::Page;
-use super::{
-    bar_notes, draw, history_gpus, recorded_note, scroll_forms, scroll_keys, strip_shares,
-    why_partly,
-};
+use super::{ARROW_SCROLL_KEYS, draw, history_gpus, recorded_notes, scroll_tails};
 use crate::scene::Hit;
 use crate::stage::Screen;
 use crate::state::UiState;
@@ -86,19 +82,6 @@ fn assert_in_order(text: &str, labels: &[&str]) {
     let places: Vec<Option<usize>> = labels.iter().map(|label| text.find(label)).collect();
     assert!(places.iter().all(Option::is_some), "{places:?}: {text}");
     assert!(places.is_sorted(), "{places:?}: {text}");
-}
-
-/// A panel of fewer strips than its band's other panel shares the band's
-/// rows among them (D-106): no blank rows under it, the first strips a row
-/// taller while rows are left over.
-#[test]
-fn strips_share_the_rows_under_their_title() {
-    assert_eq!(strip_shares(9, 3), vec![3, 3, 3]);
-    assert_eq!(strip_shares(9, 1), vec![9]);
-    assert_eq!(strip_shares(10, 3), vec![4, 3, 3]);
-    assert_eq!(strip_shares(11, 3), vec![4, 4, 3]);
-    assert_eq!(strip_shares(0, 2), vec![0, 0]);
-    assert_eq!(strip_shares(4, 0), vec![4]);
 }
 
 /// Each GPU the History names is in its color (D-123): the picker's chips,
@@ -355,8 +338,9 @@ fn a_runs_gpu_panel_shows_each_gpu_it_used() {
     }
     // A run on more than four GPUs adds the sums over all of them.
     let mut wide = process_history_view();
+    wide.runs[0].gpus = (0..6).map(|gpu| format!("GPU {gpu}")).collect();
+    wide.runs[0].gpu_names = vec!["NVIDIA GB10".to_owned(); 6];
     let detail = wide.opened.as_mut().unwrap();
-    detail.info.gpus = (0..6).map(|gpu| format!("GPU {gpu}")).collect();
     for chart in &mut detail.charts {
         if chart.metric.gpu_slot().is_some() {
             chart.points.clone_from(&recorded);
@@ -364,6 +348,7 @@ fn a_runs_gpu_panel_shows_each_gpu_it_used() {
     }
     let text = run_page_of(&wide, 0, (213, 90)).text();
     assert_in_order(&text, &["│ mem 3┤", "│util Σ┤", "│ mem Σ┤"]);
+    assert!(text.contains(", GPU 3 · GB10, +2 ─"), "{text}");
 }
 
 /// The marked runs carry a mark and the warning color (D-108).
@@ -471,6 +456,44 @@ fn the_gpu_history_shows_the_gpu_picked_from_the_band_scrolled_to() {
     assert!(screen.scene.pages.below > 0, "{text}");
 }
 
+/// Until a GPU is picked, or once the picked one is gone, the page shows the
+/// first; a host of one GPU has nothing to pick, and one without a GPU says
+/// so.
+#[test]
+fn the_gpu_history_shows_the_first_gpu_until_another_is_picked() {
+    let history = history_view();
+    let gpus = history_gpus(&history);
+    let page = |history: &HistoryView, picked: Option<&str>| {
+        let mut ui = on(Tab::GpuHistory);
+        ui.gpu = picked.map(Into::into);
+        drawn(&model_of(Some(history.clone()), None), &ui, (120, 40), draw)
+    };
+    let lit = |screen: &Screen| {
+        let mut lights = screen.scene.lights.iter();
+        lights
+            .find(|light| light.of == "gpu")
+            .map(|light| light.area)
+    };
+    for picked in [None, Some("gpu:gone")] {
+        let screen = page(&history, picked);
+        assert_eq!(
+            lit(&screen),
+            screen.area_of(&Hit::Gpu(gpus[0].entity_id.clone()))
+        );
+        assert!(screen.contains("80G┤"), "GPU 0's memory");
+    }
+    let mut one = history;
+    one.charts
+        .retain(|chart| chart.series.entity != gpus[0].entity_id);
+    let screen = page(&one, None);
+    assert!(screen.contains("64G┤"), "GPU 1's memory");
+    assert_eq!(colors_of(&screen, " GPU 1 · GB10 "), Vec::<Color>::new());
+    assert!(!screen.row(0).contains("GPU ╮"), "{}", screen.row(0));
+    one.charts
+        .retain(|chart| chart.series.entity != gpus[1].entity_id);
+    assert!(page(&one, None).contains("no GPU to chart"));
+}
+
 /// The runs' filter shows in the list's title, and a filter no run holds
 /// says so and how to clear it (D-113).
 #[test]
@@ -566,23 +589,34 @@ fn the_run_page_is_the_opened_runs() {
     assert!(unknown.contains("nothing is recorded of this run yet"));
 }
 
+/// How much of the window is recorded, and why not all of it (D-51): in
+/// memory only the history starts with dgxtop, on disk only the times it was
+/// not running are missing, and a file that cannot be used is said so.
 #[test]
 fn a_partly_recorded_window_says_how_much_it_holds() {
     let mut history = history_view();
-    let note = |history: &HistoryView| recorded_note(history);
     for chart in &mut history.charts {
-        chart.covered_ns = Some(720 * SECOND);
+        chart.covered_ns = Some(312 * 60 * SECOND);
     }
-    assert_eq!(note(&history).as_deref(), Some("recorded 12m of 1h"));
-    // The 24 h window on a machine up five hours: the note is of the time
-    // recorded.
-    history.requested_span_ns = 24 * 3_600 * SECOND;
-    assert_eq!(note(&history).as_deref(), Some("recorded 12m of 24h"));
-    history.requested_span_ns = 3_600 * SECOND;
-    for chart in &mut history.charts {
-        chart.covered_ns = Some(3_600 * SECOND);
+    // 80 columns of 5 minutes each.
+    history.end_utc_ns = history.start_utc_ns + 400 * 60 * SECOND;
+    for (disk, why) in [
+        (DiskHistory::Off, "history starts with dgxtop"),
+        (DiskHistory::On, "only while dgxtop runs"),
+        (
+            DiskHistory::Failed("locked".to_owned()),
+            "disk history unavailable",
+        ),
+    ] {
+        history.disk = disk;
+        let recorded = "recorded 5h 12m of 6h 40m";
+        assert_eq!(
+            recorded_notes(&history),
+            [format!("{recorded} · {why}"), recorded.to_owned()]
+        );
     }
-    assert_eq!(note(&history), None);
+    history.charts[0].covered_ns = Some(400 * 60 * SECOND);
+    assert_eq!(recorded_notes(&history), [""; 0], "one chart is whole");
 }
 
 /// While a chart page's panels scroll its divider says what is above and
@@ -592,45 +626,29 @@ fn a_partly_recorded_window_says_how_much_it_holds() {
 /// show.
 #[test]
 fn the_scroll_divider_tells_both_ways() {
-    let gpu = scroll_keys(Page::Gpu(None));
-    assert_eq!(scroll_forms(0, 0, gpu).len(), 0);
-    let below = |text: &str, keys| (text.to_owned(), keys);
+    let tails = |above, below| scroll_tails(above, below, ARROW_SCROLL_KEYS);
+    let told = |text: &str, keys| (text.to_owned(), keys);
     assert_eq!(
-        scroll_forms(0, 1, gpu),
+        tails(0, 1),
         [
-            below("1 panel below", "PgUp/PgDn/^U/^D scroll"),
-            below("1 panel below", "^U/^D scroll"),
-            below("1 below", "^U/^D scroll"),
-            below("1 below", ""),
+            told("1 panel below", "j/k/↑/↓ scroll"),
+            told("1 panel below", "j/k scroll"),
+            told("1 below", "j/k scroll"),
+            told("1 below", ""),
         ]
     );
-    assert_eq!(scroll_forms(2, 0, gpu)[0].0, "2 panels above");
-    let both = scroll_forms(1, 2, gpu);
-    assert_eq!(both[0].0, "1 panel above · 2 panels below");
-    assert_eq!(both[3].0, "1 above · 2 below");
-    let machine = scroll_forms(0, 1, scroll_keys(Page::Overview));
-    assert_eq!(machine[0], below("1 panel below", "j/k/↑/↓ scroll"));
-    assert_eq!(machine[2], below("1 below", "j/k scroll"));
-}
-
-/// On disk, only the times dgxtop was not running are missing; a file that
-/// cannot be used is said so (D-51).
-#[test]
-fn a_window_kept_on_disk_says_it_is_recorded_while_dgxtop_runs() {
-    assert_eq!(why_partly(&DiskHistory::On), "only while dgxtop runs");
-    assert_eq!(
-        why_partly(&DiskHistory::Failed("locked".to_owned())),
-        "disk history unavailable"
-    );
-    let recorded = Some("recorded 5h 12m of 24h".to_owned());
-    assert_eq!(
-        bar_notes(recorded, why_partly(&DiskHistory::On)),
-        [
-            "recorded 5h 12m of 24h · only while dgxtop runs",
-            "recorded 5h 12m of 24h"
-        ]
-    );
-    assert_eq!(bar_notes(None, why_partly(&DiskHistory::On)).len(), 0);
+    assert_eq!(tails(2, 0)[0].0, "2 panels above");
+    assert_eq!(tails(1, 2)[0].0, "1 panel above · 2 panels below");
+    assert_eq!(tails(1, 2)[3].0, "1 above · 2 below");
+    // On the screen each page names its own keys.
+    let view = process_history_view();
+    for (tab, keys) in [
+        (Tab::OverviewHistory, "  j/k/↑/↓ scroll ┤"),
+        (Tab::GpuHistory, "  PgUp/PgDn/^U/^D scroll ┤"),
+    ] {
+        let divider = shown_runs(&view, &on(tab), (100, 10)).row(2);
+        assert!(divider.ends_with(keys), "{divider}");
+    }
 }
 
 /// A click on a bar size picks that one, on the charts' pages and on a

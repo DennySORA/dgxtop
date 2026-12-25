@@ -3,17 +3,18 @@
 
 pub(crate) mod cpu;
 pub(crate) mod disk;
-mod figures;
+mod entries;
+pub(crate) mod figures;
 pub(crate) mod folds;
 pub(crate) mod gpu;
 pub(crate) mod history;
 pub(crate) mod memory;
 pub(crate) mod network;
 mod pressure;
-mod process_memory;
 pub(crate) mod processes;
 mod rates;
 pub(crate) mod settings;
+pub(crate) mod system;
 
 use dgxtop_core::view::ViewModel;
 

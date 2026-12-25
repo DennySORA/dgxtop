@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use dgxtop_core::clock::ns_to_ms;
 use dgxtop_core::entity::{
     Entity, EntityKind, SCOPE_DEVICE, SCOPE_PARTITION, attributes, block_device, block_layer,
 };
@@ -13,7 +14,7 @@ use dgxtop_core::reading::{Catalog, Missing, ReadGroup, Readings, Sample, Source
 
 use crate::files::{KeptFile, Root};
 use crate::rows::{Rows, numbers};
-use crate::told::{fail, lacks, next_place, tell_row};
+use crate::told::{fail, lacks, next_place, tell_row, with_facts};
 
 const CLASS: &str = "/sys/class/block";
 /// Where the kernel keeps the devices no hardware is behind.
@@ -22,13 +23,17 @@ const VIRTUAL: &str = "/sys/devices/virtual/block";
 const SECTOR_BYTES: u64 = 512;
 /// The longest name of a device; the kernel's own limit is half of it.
 const MAX_NAME_BYTES: usize = 64;
-const SOURCES: [(&str, Metric); 5] = [
+const SOURCES: [(&str, Metric); 7] = [
     ("sectors_read", Metric::DiskReadBps),
     ("sectors_written", Metric::DiskWriteBps),
     ("reads_completed", Metric::DiskReadIops),
     ("writes_completed", Metric::DiskWriteIops),
     ("read_time_ms", Metric::DiskAwait),
+    ("busy_time_ms", Metric::DiskBusy),
+    ("weighted_time_ms", Metric::DiskQueue),
 ];
+/// The giga transfers per second of the `PCIe` generations, from the first.
+const PCIE_SPEEDS: [&str; 6] = ["2.5", "5", "8", "16", "32", "64"];
 
 #[derive(Debug)]
 pub(super) struct Disks {
@@ -90,8 +95,10 @@ impl Disks {
             Err(error) => return fail(readings, &self.places, &error),
         };
         let mut rows = Rows::new(text);
+        let now_ms = ns_to_ms(readings.at_ns);
         for device in &self.devices {
-            tell_row(readings, device.first, samples(rows.after(&device.head)));
+            let samples = samples(rows.after(&device.head), now_ms);
+            tell_row(readings, device.first, samples);
         }
     }
 }
@@ -105,9 +112,9 @@ fn split_head(row: &str) -> Option<(&str, &str)> {
     Some((row.strip_suffix(rest)?, rest))
 }
 
-/// The [`SOURCES`] of a device.
-fn samples(row: Option<&str>) -> Result<[Sample; SOURCES.len()], Missing> {
-    let counters = numbers::<8>(row.ok_or(Missing::Removed)?)?;
+/// The [`SOURCES`] of a device, `now_ms` after the boot.
+fn samples(row: Option<&str>, now_ms: u64) -> Result<[Sample; SOURCES.len()], Missing> {
+    let counters = numbers::<11>(row.ok_or(Missing::Removed)?)?;
     let [
         reads,
         _merged,
@@ -117,8 +124,15 @@ fn samples(row: Option<&str>) -> Result<[Sample; SOURCES.len()], Missing> {
         _merged_too,
         sectors_written,
         write_ms,
+        _at_once,
+        busy_ms,
+        weighted_ms,
     ] = counters;
     let bytes = |sectors: u64| Sample::Count(sectors.saturating_mul(SECTOR_BYTES));
+    let of_the_time = |part| Sample::Share {
+        part,
+        whole: now_ms,
+    };
     Ok([
         bytes(sectors_read),
         bytes(sectors_written),
@@ -128,6 +142,9 @@ fn samples(row: Option<&str>) -> Result<[Sample; SOURCES.len()], Missing> {
             part: read_ms.saturating_add(write_ms),
             whole: reads.saturating_add(writes),
         },
+        of_the_time(busy_ms),
+        // Two requests that are there for one millisecond count two.
+        of_the_time(weighted_ms),
     ])
 }
 
@@ -140,13 +157,20 @@ impl Device {
         if name.starts_with("ram") || name.starts_with("loop") {
             return None;
         }
-        let layer = Layer::of(root, &sysfs_name(name)?);
+        let folder = format!("{CLASS}/{}", sysfs_name(name)?);
+        let layer = Layer::of(root, &folder);
         let id = block_device(major.parse().ok()?, minor.parse().ok()?);
-        let mut entity = Entity::new(id, EntityKind::BlockDevice, name)
+        let entity = Entity::new(id, EntityKind::BlockDevice, name)
             .with(attributes::MAJOR_MINOR, format!("{major}:{minor}"))
             .with(attributes::DEVICE, name);
-        if let Some(name) = layer.name {
-            entity = entity.with(attributes::BLOCK_LAYER, name);
+        let mut entity = with_facts(entity, [(attributes::BLOCK_LAYER, layer.name)]);
+        if layer.name == Some(block_layer::DISK) {
+            let model = root.label(&format!("{folder}/device/model"));
+            let facts = [
+                (attributes::MODEL, model),
+                (attributes::PCIE_LINK, pcie_link(root, &folder)),
+            ];
+            entity = with_facts(entity, facts);
         }
         if let Some(below) = layer.below {
             entity = entity.within(below);
@@ -186,6 +210,18 @@ fn sysfs_name(name: &str) -> Option<String> {
     is_plain.then(|| name.replace('/', "!"))
 }
 
+/// `Gen5 x4`: how fast the link of the `NVMe` drive at `folder` runs now, by
+/// its generation and its lanes. No other drive has one of its own.
+fn pcie_link(root: &Root, folder: &str) -> Option<String> {
+    let link = |what: &str| root.word(&format!("{folder}/device/device/current_link_{what}"));
+    let speed = link("speed")?;
+    let (speed, _unit) = speed.split_once(' ')?;
+    let speed = speed.strip_suffix(".0").unwrap_or(speed);
+    let generation = PCIE_SPEEDS.iter().position(|known| *known == speed)? + 1;
+    let lanes: u8 = link("width")?.parse().ok()?;
+    Some(format!("Gen{generation} x{lanes}"))
+}
+
 /// Where a device sits in its stack.
 struct Layer {
     /// One of [`block_layer`]; `None` when sysfs cannot tell.
@@ -196,9 +232,9 @@ struct Layer {
 }
 
 impl Layer {
-    fn of(root: &Root, name: &str) -> Self {
-        let folder = format!("{CLASS}/{name}");
-        let place = root.real_path(&folder).ok();
+    /// Of the device at `folder`.
+    fn of(root: &Root, folder: &str) -> Self {
+        let place = root.real_path(folder).ok();
         if root.exists(&format!("{folder}/partition")) {
             let disk = place.as_deref().and_then(|place| place.parent()?.to_str());
             return Self {
@@ -240,10 +276,14 @@ fn device_at(root: &Root, folder: &str) -> Option<EntityId> {
 
 #[cfg(test)]
 mod tests {
+    use dgxtop_core::clock::ms_to_ns;
+
     use super::*;
     use crate::files::tests::Tree;
 
+    const PORT: &str = "/sys/devices/pci0000:00";
     const DISK: &str = "/sys/devices/pci0000:00/nvme/nvme0/nvme0n1";
+    const UPTIME_MS: u64 = 5_000;
 
     struct Rig {
         tree: Tree,
@@ -283,7 +323,7 @@ mod tests {
         }
 
         fn rows(&self, devices: &[&str]) {
-            let row = |device: &&str| format!(" {device} 10 0 80 1 20 0 160 2 0 3 3 0 0\n");
+            let row = |device: &&str| format!(" {device} 10 0 80 1 20 0 160 2 7 400 900 0 0\n");
             let rows: String = devices.iter().map(row).collect();
             self.tree.write("/proc/diskstats", &rows);
         }
@@ -296,7 +336,7 @@ mod tests {
         }
 
         fn samples(&mut self) -> Vec<Result<Sample, Missing>> {
-            let mut readings = Readings::new(ReadGroup::Disk, 0);
+            let mut readings = Readings::new(ReadGroup::Disk, ms_to_ns(UPTIME_MS));
             self.disks.read(&mut Vec::new(), &mut readings);
             readings.values.iter().map(|it| it.sample).collect()
         }
@@ -356,23 +396,63 @@ mod tests {
         let mut rig = Rig::new("went");
         assert_eq!(rig.discover().absent[0].what, "disk");
         rig.rows(&["259       0 nvme0n1", "  8       0 sda"]);
-        assert_eq!(rig.discover().sources.len(), 10);
+        assert_eq!(rig.discover().sources.len(), 14);
+        let of_the_time = |part| {
+            let whole = UPTIME_MS;
+            Ok(Sample::Share { part, whole })
+        };
         let there = [
             Ok(Sample::Count(80 * SECTOR_BYTES)),
             Ok(Sample::Count(160 * SECTOR_BYTES)),
             Ok(Sample::Count(10)),
             Ok(Sample::Count(20)),
             Ok(Sample::Share { part: 3, whole: 30 }),
+            of_the_time(400),
+            of_the_time(900),
         ];
-        assert_eq!(rig.samples()[5..], there);
+        assert_eq!(rig.samples()[7..], there);
         // Another disk got the number of the one that went.
         rig.rows(&["259       0 nvme0n1", "  8       0 sdb"]);
         let samples = rig.samples();
-        assert_eq!(samples[..5], there);
-        assert_eq!(samples[5..], [Err(Missing::Removed); 5]);
+        assert_eq!(samples[..7], there);
+        assert_eq!(samples[7..], [Err(Missing::Removed); 7]);
         rig.tree.spoil("/proc/diskstats");
-        assert_eq!(rig.discover().sources.len(), 10, "the last ones stay");
-        assert_eq!(rig.samples(), [Err(Missing::Invalid); 10]);
+        assert_eq!(rig.discover().sources.len(), 14, "the last ones stay");
+        assert_eq!(rig.samples(), [Err(Missing::Invalid); 14]);
+    }
+
+    #[test]
+    fn a_drive_says_what_it_is_and_how_it_is_connected() {
+        let mut rig = Rig::new("drive");
+        rig.rows(&["259       0 nvme0n1", "259       1 nvme0n1p1"]);
+        let controller = DISK.trim_end_matches("/nvme0n1");
+        rig.tree.link(&format!("{DISK}/device"), controller);
+        rig.tree.link(&format!("{controller}/device"), PORT);
+        let told = |rig: &mut Rig| {
+            let found = rig.discover();
+            let drive = &found.entities[0];
+            let told = [attributes::MODEL, attributes::PCIE_LINK].map(|key| drive.attribute(key));
+            told.map(|text| text.unwrap_or("-").to_owned())
+        };
+        assert_eq!(told(&mut rig), ["-", "-"]);
+        rig.tree
+            .write(&format!("{controller}/model"), "ACME S70 BLADE      \n");
+        let speed = format!("{PORT}/current_link_speed");
+        rig.tree.write(&speed, "32.0 GT/s PCIe\n");
+        assert_eq!(told(&mut rig), ["ACME S70 BLADE", "-"], "of how many lanes");
+        rig.tree.write(&format!("{PORT}/current_link_width"), "4\n");
+        assert_eq!(told(&mut rig), ["ACME S70 BLADE", "Gen5 x4"]);
+        for (text, link) in [
+            ("2.5 GT/s PCIe\n", "Gen1 x4"),
+            ("8 GT/s\n", "Gen3 x4"),
+            ("Unknown\n", "-"),
+        ] {
+            rig.tree.write(&speed, text);
+            assert_eq!(told(&mut rig)[1], link);
+        }
+        // A partition is no drive.
+        let partition = &rig.discover().entities[1];
+        assert_eq!(partition.attribute(attributes::MODEL), None);
     }
 
     #[test]

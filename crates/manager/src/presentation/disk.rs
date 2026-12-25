@@ -136,12 +136,13 @@ fn device_view(cells: &Cells<'_>, device: &Entity) -> DiskDeviceView {
         await_ms: cell(Metric::DiskAwait),
         temperature: cells
             .cell_or_nothing(Metric::DiskTemperature, drive_temperature(cells, device)),
+        busy: cell(Metric::DiskBusy),
     }
 }
 
 /// The temperature of the drive a device is on (D-92, D-124): its own, or
 /// that of the first device below it with a sensor.
-fn drive_temperature<'a>(cells: &Cells<'a>, device: &'a Entity) -> Option<&'a Entry> {
+pub(super) fn drive_temperature<'a>(cells: &Cells<'a>, device: &'a Entity) -> Option<&'a Entry> {
     let mut device = device;
     for _ in 0..MAX_STACK_DEPTH {
         let told = cells.entry(Metric::DiskTemperature, device.id.as_str());
@@ -195,7 +196,7 @@ mod tests {
 
     fn view(snapshot: &Snapshot) -> DiskView {
         let mut trends = Trends::default();
-        trends.record(snapshot);
+        trends.record(snapshot, 0);
         let cells = Cells {
             snapshot,
             trends: &trends,

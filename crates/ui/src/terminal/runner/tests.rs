@@ -156,7 +156,6 @@ struct SessionState {
     results: VecDeque<CommandResult>,
     shutdown_reasons: Vec<String>,
     manager_shutdown: bool,
-    viewports: Vec<(u16, u16)>,
     takes: usize,
 }
 
@@ -197,9 +196,7 @@ impl SessionPort for FakeSession {
         self.state.lock().unwrap().manager_shutdown
     }
 
-    fn set_viewport(&self, columns: u16, rows: u16) {
-        self.state.lock().unwrap().viewports.push((columns, rows));
-    }
+    fn set_columns(&self, _columns: u16) {}
 }
 
 struct Rig {

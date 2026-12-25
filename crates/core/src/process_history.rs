@@ -298,7 +298,7 @@ impl EndCause {
             Self::Exit(0) => "exited (code 0)".to_owned(),
             Self::Exit(code) => format!("exited with code {code}"),
             Self::OutOfMemory => "OOM killer (likely)".to_owned(),
-            Self::NotVisible => "ended (cause not visible)".to_owned(),
+            Self::NotVisible => "ended".to_owned(),
             Self::WhileAway => "ended while dgxtop was off".to_owned(),
             Self::HostRestarted => "host restarted".to_owned(),
         }

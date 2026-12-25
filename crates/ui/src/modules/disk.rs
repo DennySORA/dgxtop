@@ -30,7 +30,7 @@ const NOT_APPLICABLE: &str = "–";
 /// Columns the brackets and the gap around a mount point take.
 const MOUNT_MARKS: usize = 3;
 
-const COLUMNS: [Column; 11] = [
+const COLUMNS: [Column; 12] = [
     // Room for `[DennySORA_SSD] nvme0n1p3` (D-130): the optional columns
     // give way to it first.
     Column::left("Device", 8, 100).flexible().prefer(26),
@@ -41,6 +41,7 @@ const COLUMNS: [Column; 11] = [
     Column::right("Use%", 6, 80),
     Column::right("Read", 10, 90),
     Column::right("Write", 10, 90),
+    Column::right("Busy", 6, 45),
     Column::right("IOPS", 10, 40),
     Column::right("Await", 8, 35),
     Column::right("Temp", 5, 30),
@@ -49,6 +50,8 @@ const COLUMNS: [Column; 11] = [
 const DEVICE: usize = 0;
 const READ: usize = 6;
 const WRITE: usize = 7;
+#[cfg(test)]
+const TEMPERATURE: usize = 11;
 
 /// The rows it takes.
 pub(crate) fn rows(show: &Show<'_>) -> u16 {
@@ -98,6 +101,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         }),
         foot: pressure::telling(disk.pressure.as_ref())
             .map(|pressure| pressure::line(pressure, theme)),
+        filler: None,
     };
     panel.draw(canvas, area, show, |row, table| {
         let id = row.device.map(|device| &device.entity_id);
@@ -188,7 +192,7 @@ fn table_rows(disk: &DiskView) -> Vec<DiskRow<'_>> {
         .collect()
 }
 
-fn row_cells(row: &DiskRow<'_>, name_width: usize, theme: &ThemePalette) -> [TableCell; 11] {
+fn row_cells(row: &DiskRow<'_>, name_width: usize, theme: &ThemePalette) -> [TableCell; 12] {
     let absent = || TableCell::new(NOT_APPLICABLE, theme.muted_style());
     let capacity = |cell: fn(&FilesystemView) -> &MetricCell, width: usize| {
         row.filesystem
@@ -216,10 +220,13 @@ fn row_cells(row: &DiskRow<'_>, name_width: usize, theme: &ThemePalette) -> [Tab
         capacity(|filesystem| &filesystem.used, 8),
         capacity(|filesystem| &filesystem.free, 8),
         capacity(|filesystem| &filesystem.available, 8),
-        row.filesystem
-            .map_or_else(absent, |filesystem| use_percent_cell(filesystem, theme)),
+        row.filesystem.map_or_else(absent, |filesystem| {
+            share_cell(&filesystem.use_percent, theme)
+        }),
         rate(|device| &device.read_bps, 10),
         rate(|device| &device.write_bps, 10),
+        row.device
+            .map_or_else(absent, |device| share_cell(&device.busy, theme)),
         row.device.map_or_else(absent, |device| {
             TableCell::new(iops_text(device), theme.text_style())
         }),
@@ -229,11 +236,11 @@ fn row_cells(row: &DiskRow<'_>, name_width: usize, theme: &ThemePalette) -> [Tab
     ]
 }
 
-/// The filesystem's used share in the level color of a gauge that full
-/// (D-104, D-125), or the tone that says it was not read as it should be.
-fn use_percent_cell(filesystem: &FilesystemView, theme: &ThemePalette) -> TableCell {
-    let cell = &filesystem.use_percent;
-    TableCell::new(fitting_text(cell, 6), theme.percent_style(cell))
+/// How full a filesystem or how busy a device is, in the level color of a
+/// gauge that full (D-104, D-125), or the tone that says it was not read as
+/// it should be.
+fn share_cell(share: &MetricCell, theme: &ThemePalette) -> TableCell {
+    TableCell::new(fitting_text(share, 6), theme.percent_style(share))
 }
 
 /// The drive's temperature in its level color (D-104), or blank when it
@@ -291,12 +298,12 @@ mod tests {
     }
 
     /// A wide panel shows the filesystem type, its free and available
-    /// space, the device's await time and the drive's temperature beside
-    /// the I/O rates.
+    /// space, how busy the device is, its await time and the drive's
+    /// temperature beside the I/O rates.
     #[test]
     fn a_wide_panel_shows_type_free_space_await_and_temperature() {
         let (header, row) = header_and_root_row(130);
-        for title in ["Type", "Free", "Avail", "Await", "Temp"] {
+        for title in ["Type", "Free", "Avail", "Busy", "Await", "Temp"] {
             assert!(header.contains(title), "{header}");
         }
         for value in ["ext4", "988 GiB", "900 GiB", "0.4 ms", "59°C"] {
@@ -310,7 +317,7 @@ mod tests {
         let theme = ThemePalette::dark();
         let disk = disk_view();
         let rows = table_rows(&disk);
-        let cell = &row_cells(&rows[0], WIDE, theme)[10];
+        let cell = &row_cells(&rows[0], WIDE, theme)[TEMPERATURE];
         assert_eq!(cell.text, "59°C");
         assert_eq!(cell.style.fg, Some(test_fixtures::temperature_color(59.0)));
     }
@@ -378,8 +385,11 @@ mod tests {
         network.block_device = None;
         disk.filesystems.push(network);
         let rows = table_rows(&disk);
-        assert_eq!(row_cells(&rows[0], WIDE, theme)[10].text, "");
-        assert_eq!(row_cells(&rows[1], WIDE, theme)[10].text, NOT_APPLICABLE);
+        assert_eq!(row_cells(&rows[0], WIDE, theme)[TEMPERATURE].text, "");
+        assert_eq!(
+            row_cells(&rows[1], WIDE, theme)[TEMPERATURE].text,
+            NOT_APPLICABLE
+        );
     }
 
     /// A narrow panel gives up the type, the free space and the await time

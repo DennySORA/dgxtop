@@ -1,9 +1,9 @@
 //! The Network panel: the interfaces by what they did lately, without the
 //! loopback, and the rates of the first of them for the chart.
 
-use dgxtop_core::entity::{Entity, EntityKind, attributes};
+use dgxtop_core::entity::{Entity, EntityKind, HOST, attributes};
 use dgxtop_core::metric::Metric;
-use dgxtop_core::view::{InterfaceView, NetworkView, Trend};
+use dgxtop_core::view::{ConnectionsView, InterfaceView, NetworkView, Trend};
 
 use super::cells::Cells;
 use super::labels::label_text;
@@ -30,6 +30,17 @@ pub(crate) fn network_view(cells: &Cells<'_>, rows: u32, width: usize) -> Networ
             .map(|interface| interface_view(cells, interface))
             .collect(),
         max_visible: rows,
+        connections: connections(cells),
+    }
+}
+
+/// The connections of the whole host.
+pub(super) fn connections(cells: &Cells<'_>) -> ConnectionsView {
+    let host = |metric| cells.cell(metric, HOST);
+    ConnectionsView {
+        tcp: host(Metric::NetTcpConnections),
+        tcp_retransmits: host(Metric::NetTcpRetransmits),
+        sockets: host(Metric::NetSockets),
     }
 }
 
@@ -49,12 +60,13 @@ pub(crate) fn ranked_interfaces<'a>(cells: &Cells<'a>) -> Vec<&'a Entity> {
     ranked.into_iter().map(|(_, interface)| interface).collect()
 }
 
-fn interface_view(cells: &Cells<'_>, interface: &Entity) -> InterfaceView {
+pub(super) fn interface_view(cells: &Cells<'_>, interface: &Entity) -> InterfaceView {
     let cell = |metric| cells.cell(metric, interface.id.as_str());
     InterfaceView {
         entity_id: interface.id.clone(),
         name: label_text(&interface.name),
         state: interface.attribute(attributes::OPERSTATE).map(label_text),
+        link_speed: interface.number(attributes::LINK_SPEED),
         rx_bps: cell(Metric::NetRxBps),
         tx_bps: cell(Metric::NetTxBps),
         rx_packets: cell(Metric::NetRxPackets),
@@ -105,7 +117,7 @@ mod tests {
                     put(&mut snapshot, Metric::NetRxBps, &*id, SCOPE_INTERFACE, rate);
                 }
             }
-            trends.record(&snapshot);
+            trends.record(&snapshot, 0);
         }
         (snapshot, trends)
     }

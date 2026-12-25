@@ -17,7 +17,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use super::figures::{NOT_READ, gap, glance, named, power_icon, separator};
+use super::figures::{NOT_READ, flow, gap, glance, named, power_icon, separator, swatch};
 use super::{Show, pressure};
 use crate::format::{clean, fixed, pad_left, truncate_to_width, value_text};
 use crate::num::saturate_u16;
@@ -50,8 +50,6 @@ const OPEN: &str = " ▾";
 /// fullest form that fits beside the CPU's name.
 const OPENING_KEYS: &[&str] = &["c/click cores", "c cores"];
 const CLOSING_KEYS: &[&str] = &["c/click collapse", "c collapse"];
-/// Breakdown marker drawn in each part's color.
-const SWATCH: &str = "■ ";
 /// What a core does not tell now: an idle one has no frequency.
 const NOT_TOLD: &str = "–";
 /// A kilohertz, the step cpufreq counts in, in the megahertz of a cell.
@@ -115,11 +113,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     // the panel beside it is taller or the cores fill fewer (D-70).
     let under = saturate_u16(below.len()) + cores;
     let chart = rows.remaining().saturating_sub(1 + under);
-    for line in above {
-        if let Some(row) = rows.next_row() {
-            canvas.line(row, &line);
-        }
-    }
+    rows.write(canvas, &above);
     let least = if open {
         1 + LEAST_CHART_ROWS
     } else {
@@ -128,11 +122,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     if let Some(area) = rows.take(chart.max(least)) {
         draw_utilization(canvas, area, cpu, theme);
     }
-    for line in below {
-        if let Some(row) = rows.next_row() {
-            canvas.line(row, &line);
-        }
-    }
+    rows.write(canvas, &below);
     if let Some(area) = rows.take(cores) {
         draw_cores(canvas, area, &cpu.cores, theme);
     }
@@ -175,31 +165,13 @@ fn sensor_lines(cpu: &CpuView, width: u16, theme: &ThemePalette) -> Vec<Line<'st
 fn text_lines(cpu: &CpuView, width: u16, theme: &ThemePalette) -> Vec<Line<'static>> {
     let load = load_line(cpu, theme);
     let summary = fitting_summary(cpu, &load, width, theme);
-    let mut lines = join_if_fits(summary, load, width, theme);
-    let breakdown = breakdown_line(cpu, theme);
-    let below_chart = match pressure::telling(cpu.pressure.as_ref()) {
-        Some(stalls) => join_if_fits(breakdown, pressure::line(stalls, theme), width, theme),
-        None => vec![breakdown],
-    };
-    lines.splice(1..1, below_chart);
+    let joined = |lines: Vec<Line<'static>>| flow(Span::default(), lines, &separator(theme), width);
+    let mut lines = joined(vec![summary, load]);
+    let stalls = pressure::telling(cpu.pressure.as_ref());
+    let stalls = stalls.map(|stalls| pressure::line(stalls, theme));
+    let below_chart = std::iter::once(breakdown_line(cpu, theme)).chain(stalls);
+    lines.splice(1..1, joined(below_chart.collect()));
     lines
-}
-
-/// `first` and `second` on one line where both fit `width`, else each on
-/// its own.
-fn join_if_fits(
-    mut first: Line<'static>,
-    second: Line<'static>,
-    width: u16,
-    theme: &ThemePalette,
-) -> Vec<Line<'static>> {
-    let between = separator(theme);
-    if first.width() + between.width() + second.width() > usize::from(width) {
-        return vec![first, second];
-    }
-    first.push_span(between);
-    first.extend(second);
-    vec![first]
 }
 
 /// `util ▆▆▆▆▆▆▆▆▆ 45.3%` with the utilization history under it (D-43).
@@ -394,7 +366,7 @@ fn breakdown_line(cpu: &CpuView, theme: &ThemePalette) -> Line<'static> {
         if !spans.is_empty() {
             spans.push(gap(theme));
         }
-        spans.push(Span::styled(SWATCH, Style::new().fg(color)));
+        spans.push(swatch(color));
         spans.push(named(label, theme));
         spans.extend(glance(cell, theme.cell_style(cell), theme));
     }

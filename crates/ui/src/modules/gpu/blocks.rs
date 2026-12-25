@@ -1,262 +1,138 @@
-//! What the GPU view says about one GPU (D-50), in blocks of `key value`
-//! rows read top to bottom, so values compared sit one above the other
-//! (transmit over receive, the thresholds in rising order) and a value now
-//! sits beside its maximum:
-//!
-//! - State: the P-state, the throttle reasons now, how long each cause held
-//!   the clocks back since the driver loaded.
-//! - Utilization: the memory controller, the encoder and the decoder (the
-//!   graphics engine is the status bar above).
-//! - Clocks: graphics, SM, memory and video, now and at most.
-//! - Memory: total, used, free, reserved, the processes' share, BAR1, the
-//!   bus and its theoretical peak; on unified memory, what the processes
-//!   hold, the system RAM still available and the memory's stall pressure
-//!   (D-135).
-//! - `PCIe`: the link and its theoretical capacity now and at most, transmit
-//!   over receive, replays.
-//! - Thermal: temperature and fans, then the device's thresholds in rising
-//!   order.
-//! - Power: draw and the instantaneous reading, the limit (and the one
-//!   requested when another limiter enforces a lower one), default, the
-//!   range the limit may be set within, the energy since the driver loaded.
-//! - CUDA: the driver's CUDA version, compute capability, toolkit, nvcc,
-//!   other toolkits.
-//! - Driver: version, kernel module, the host's Linux kernel, NVML,
-//!   persistence, compute mode.
-//! - Device: architecture, brand, CUDA cores, board part, serial, UUID,
-//!   device node.
-//! - PCI & firmware: bus id, device id, subsystem, VBIOS, `InfoROM`, GSP.
-//! - Health: ECC, retired pages, `NVLink`, on the GPUs that keep them.
-//! - Topology (D-54): the NUMA node and CPUs nearest the GPU, and the path
-//!   and direct (P2P) access to each other GPU.
-//!
-//! A value the GPU does not report gets no row; a block without rows is
-//! left out.
+//! What the GPU view says about one GPU (D-50), in blocks read top to bottom:
+//! values compared stand one above the other (transmit over receive, the
+//! thresholds as they rise) and a value now beside its maximum. A value the
+//! GPU does not report gets no row, and a block without rows is left out.
 
 use dgxtop_core::entity::attributes;
-use dgxtop_core::gpu_state::{GpuLink, GpuPeer, PeerAccess, parse_peers};
+use dgxtop_core::gpu_state::{GpuPeer, PeerAccess, parse_peers};
 use dgxtop_core::view::{GpuCard, GpuDetails, MetricCell};
+use ratatui::style::Style;
 use ratatui::text::Span;
 
 use super::facts::{attribute, exact_count, throttle_color, throttle_text};
 use crate::format::{
     clean, fixed, format_duration_ms, format_energy, format_percent, format_si_rate, value_text,
 };
-use crate::modules::figures::glance;
+use crate::modules::entries::{dotted, fan, part_of, reading, reading_in, share, words};
 use crate::modules::pressure;
-use crate::num::saturate_u16;
 use crate::theme::ThemePalette;
+use crate::widgets::{Block, BlockRow, Value};
 
 /// Throttle causes listed even at zero: the common ones.
 const USUAL_THROTTLE_CAUSES: usize = 2;
 /// Watts two power limits may differ by and still be one limit.
 const SAME_LIMIT_WATTS: f64 = 0.0005;
-/// Value columns of a table block.
 const NOW_AND_MAX: [&str; 2] = ["now", "max"];
 
-/// A value: its styled spans.
-pub(super) type Value = Vec<Span<'static>>;
-
-/// One row of a block: a key and its value, or a table row's values now
-/// and at most.
-#[derive(Debug, Clone)]
-pub(super) struct BlockRow {
-    pub(super) key: &'static str,
-    pub(super) cells: Vec<Value>,
-}
-
-impl BlockRow {
-    fn new(key: &'static str, value: Value) -> Self {
-        Self {
-            key,
-            cells: vec![value],
-        }
-    }
-}
-
-/// A titled block of rows.
-#[derive(Debug, Clone)]
-pub(super) struct Block {
-    pub(super) title: &'static str,
-    /// Headings of a table's value columns.
-    pub(super) headings: Option<[&'static str; 2]>,
-    pub(super) rows: Vec<BlockRow>,
-}
-
-impl Block {
-    /// Rows the block takes: its title and its rows.
-    pub(super) fn height(&self) -> u16 {
-        saturate_u16(self.rows.len() + 1)
-    }
-}
-
-/// The blocks of `card`, in reading order; `kernel` is the host's kernel
-/// release from the header, which the driver's kernel module is built for.
-pub(super) fn blocks(card: &GpuCard, kernel: Option<&str>, theme: &ThemePalette) -> Vec<Block> {
-    let info = CardInfo {
-        card,
-        details: card.details.as_deref(),
-        kernel,
-        theme,
-    };
-    [
-        ("State", None, info.state()),
-        ("Utilization", None, info.utilization()),
-        ("Clocks", Some(NOW_AND_MAX), info.clocks()),
-        ("Memory", None, info.memory()),
-        ("PCIe", Some(NOW_AND_MAX), info.pcie()),
-        ("NVLink-C2C", None, info.c2c()),
-        ("Thermal", None, info.thermal()),
-        ("Power", None, info.power()),
-        ("CUDA", None, info.cuda()),
-        ("Driver", None, info.driver()),
-        ("Device", None, info.device()),
-        ("PCI & firmware", None, info.pci_and_firmware()),
-        ("Health", None, info.health()),
-        ("Topology", None, info.topology()),
-    ]
-    .into_iter()
-    .map(|(title, headings, rows)| Block {
-        title,
-        headings,
-        rows: rows.into_iter().flatten().collect(),
-    })
-    .filter(|block| !block.rows.is_empty())
-    .collect()
-}
-
-/// Rows of a block, each present when the GPU reports its value.
 type Rows = Vec<Option<BlockRow>>;
 
-/// What the blocks are built from.
-struct CardInfo<'a> {
+/// The blocks of `card`, in reading order; `kernel` is the host's, which the
+/// driver's module is built for.
+pub(super) fn blocks(card: &GpuCard, kernel: Option<&str>, theme: &ThemePalette) -> Vec<Block> {
+    let gpu = Gpu {
+        card,
+        details: card.details.as_deref(),
+        theme,
+    };
+    let blocks = [
+        Block::of("State", gpu.state()),
+        Block::of("Engines", gpu.engines()),
+        Block::of("Activity", gpu.activity()),
+        Block::of("Clocks", gpu.clocks()).map(|clocks| clocks.headed(NOW_AND_MAX)),
+        Block::of("Memory", gpu.memory()),
+        Block::of("PCIe", gpu.pcie()).map(|link| link.headed(NOW_AND_MAX)),
+        Block::of("NVLink-C2C", gpu.c2c()),
+        Block::of("Thermal", gpu.thermal()),
+        Block::of("Power", gpu.power()),
+        Block::of("CUDA", gpu.cuda()),
+        Block::of("Driver", gpu.driver(kernel)),
+        Block::of("Device", gpu.device()),
+        Block::of("PCI & firmware", gpu.pci_and_firmware()),
+        Block::of("Health", gpu.health()),
+        Block::of("Topology", gpu.topology()),
+    ];
+    blocks.into_iter().flatten().collect()
+}
+
+/// What the blocks are made from.
+#[derive(Debug, Clone, Copy)]
+struct Gpu<'a> {
     card: &'a GpuCard,
     details: Option<&'a GpuDetails>,
-    /// The host's kernel release (`HeaderView::kernel`).
-    kernel: Option<&'a str>,
     theme: &'a ThemePalette,
 }
 
-impl CardInfo<'_> {
-    /// A reported cell's value with its evidence (`warming up`, `stale`).
-    fn value(&self, cell: &MetricCell) -> Option<Value> {
-        let theme = self.theme;
-        cell.is_reported()
-            .then(|| glance(cell, theme.cell_style(cell), theme))
+impl Gpu<'_> {
+    fn reading(&self, key: &'static str, cell: &MetricCell) -> Option<BlockRow> {
+        reading(key, cell, self.theme)
     }
 
-    fn metric(&self, key: &'static str, cell: &MetricCell) -> Option<BlockRow> {
-        Some(BlockRow::new(key, self.value(cell)?))
+    fn detail(&self, key: &'static str, cell: fn(&GpuDetails) -> &MetricCell) -> Option<BlockRow> {
+        self.reading(key, cell(self.details?))
     }
 
-    /// A row of the GPU's temperature now, in its level color (D-104); its
-    /// fixed thresholds stay plain.
-    fn temperature(&self, key: &'static str, cell: &MetricCell) -> Option<BlockRow> {
-        let theme = self.theme;
-        cell.is_reported()
-            .then(|| BlockRow::new(key, glance(cell, theme.temperature_style(cell), theme)))
+    fn words(&self, key: &'static str, text: impl Into<String>) -> BlockRow {
+        words(key, text.into(), self.theme)
     }
 
-    /// A fan's speed in its level color (D-126), when the GPU reports it.
-    fn fan_speed(&self, cell: &MetricCell) -> Option<Value> {
-        let theme = self.theme;
-        cell.is_reported()
-            .then(|| glance(cell, theme.fan_style(cell), theme))
-    }
-
-    /// A row of the card's details.
-    fn detail(
-        &self,
-        key: &'static str,
-        pick: impl FnOnce(&GpuDetails) -> &MetricCell,
-    ) -> Option<BlockRow> {
-        self.metric(key, pick(self.details?))
-    }
-
-    /// A driver attribute, as text.
+    /// What the driver says of the GPU, or of itself.
     fn attribute(&self, key: &'static str, name: &str) -> Option<BlockRow> {
-        Some(BlockRow::new(
-            key,
-            vec![self.text(attribute(self.card, name)?)],
-        ))
+        Some(self.words(key, attribute(self.card, name)?))
     }
 
-    fn text(&self, value: impl Into<String>) -> Span<'static> {
-        Span::styled(value.into(), self.theme.text_style())
-    }
-
-    fn muted(&self, value: impl Into<String>) -> Span<'static> {
-        Span::styled(value.into(), self.theme.muted_style())
-    }
-
-    /// The P-state, the throttle reasons, the throttle time per cause.
+    /// The P-state (P0 is the fastest), why the clocks are held back now and
+    /// for how long they were.
     fn state(&self) -> Rows {
-        let mut rows = vec![self.performance_state(), self.throttle()];
+        let state = &self.card.performance_state;
+        let state = match state.value_f64() {
+            Some(_) => Some(self.words("P-state", format!("P{}", value_text(state)))),
+            None => self.reading("P-state", state),
+        };
+        let reasons = &self.card.throttle_reasons;
+        let throttle = exact_count(reasons).map_or_else(
+            || self.reading("throttle", reasons),
+            |bits| {
+                let style = throttle_color(self.card, self.theme);
+                let reasons = Span::styled(throttle_text(bits), style);
+                Some(BlockRow::new("throttle", vec![reasons]))
+            },
+        );
+        let mut rows = vec![state, throttle];
         rows.extend(self.throttle_time().into_iter().map(Some));
         rows
     }
 
-    /// `P8` (P0 is the fastest state).
-    fn performance_state(&self) -> Option<BlockRow> {
-        let cell = &self.card.performance_state;
-        if cell.value_f64().is_none() {
-            return self.metric("P-state", cell);
-        }
-        Some(BlockRow::new(
-            "P-state",
-            vec![self.text(format!("P{}", value_text(cell)))],
-        ))
-    }
-
-    /// The reasons the driver holds the clocks back now, in the color of
-    /// the worst.
-    fn throttle(&self) -> Option<BlockRow> {
-        let cell = &self.card.throttle_reasons;
-        let Some(bits) = exact_count(cell) else {
-            return self.metric("throttle", cell);
-        };
-        Some(BlockRow::new(
-            "throttle",
-            vec![Span::styled(
-                throttle_text(bits),
-                throttle_color(self.card, self.theme),
-            )],
-        ))
-    }
-
-    /// `throttled for  power 3.2 s` with each further cause under it:
-    /// power and thermal always, the rarer causes once they did.
+    /// `throttled for  power 3.2 s` with each further cause under it: power
+    /// and thermal always, the rarer ones once they did.
     fn throttle_time(&self) -> Vec<BlockRow> {
-        let Some(details) = self.details else {
-            return Vec::new();
-        };
-        details
-            .throttle_time
-            .iter()
-            .enumerate()
-            .filter_map(|(position, cause)| {
-                let time = cause.cell.value_f64()?;
-                (position < USUAL_THROTTLE_CAUSES || time > 0.0).then(|| {
-                    vec![
-                        self.muted(format!("{} ", cause.label)),
-                        self.text(format_duration_ms(time)),
-                    ]
-                })
+        let causes = self
+            .details
+            .map_or(&[][..], |details| &details.throttle_time);
+        let causes = causes.iter().enumerate().filter_map(|(position, cause)| {
+            let time = cause.cell.value_f64()?;
+            let is_told = position < USUAL_THROTTLE_CAUSES || time > 0.0;
+            is_told.then(|| {
+                let time = self.theme.value(format_duration_ms(time));
+                vec![self.theme.aside(format!("{} ", cause.label)), time]
             })
-            .enumerate()
-            .map(|(index, value)| {
-                BlockRow::new(if index == 0 { "throttled for" } else { "" }, value)
-            })
-            .collect()
+        });
+        let keys = std::iter::once("throttled for").chain(std::iter::repeat(""));
+        let rows = keys
+            .zip(causes)
+            .map(|(key, cause)| BlockRow::new(key, cause));
+        rows.collect()
     }
 
-    /// The memory controller's and the video engines' busy shares.
-    fn utilization(&self) -> Rows {
-        let card = self.card;
+    /// How busy the parts beside the graphics engine are, which has the bar
+    /// above.
+    fn engines(&self) -> Rows {
+        let share = |key: &'static str, cell| share(key, cell, self.theme);
         vec![
-            self.metric("memory busy", &card.memory_busy),
-            self.metric("encoder", &card.encoder),
-            self.metric("decoder", &card.decoder),
+            share("memory", &self.card.memory_busy),
+            share("encoder", &self.card.encoder),
+            share("decoder", &self.card.decoder),
+            share("JPEG", &self.card.jpeg),
+            share("optical flow", &self.card.optical_flow),
             self.encoder_sessions(),
         ]
     }
@@ -264,397 +140,338 @@ impl CardInfo<'_> {
     /// `1 · 60 fps · 2.5 ms` while the encoder has sessions.
     fn encoder_sessions(&self) -> Option<BlockRow> {
         let details = self.details?;
-        let sessions = details
-            .encoder_sessions
-            .value_f64()
-            .filter(|count| *count > 0.0)?;
-        let mut parts = vec![fixed(sessions, 0)];
-        if let Some(fps) = details.encoder_fps.value_f64() {
-            parts.push(format!("{} fps", fixed(fps, 0)));
-        }
-        if details.encoder_latency.value_f64().is_some() {
-            parts.push(value_text(&details.encoder_latency));
-        }
-        Some(BlockRow::new(
-            "encoder sessions",
-            vec![self.text(parts.join(" · "))],
-        ))
+        let sessions = details.encoder_sessions.value_f64();
+        let mut parts = vec![fixed(sessions.filter(|count| *count > 0.0)?, 0)];
+        let frames = details.encoder_fps.value_f64();
+        parts.extend(frames.map(|frames| format!("{} fps", fixed(frames, 0))));
+        let latency = details.encoder_latency.value_f64();
+        parts.extend(latency.map(|_| value_text(&details.encoder_latency)));
+        Some(self.words("encoder sessions", parts.join(" · ")))
+    }
+
+    /// What the chip's own counters say it computes (D-167).
+    fn activity(&self) -> Rows {
+        let Some(activity) = self.details.and_then(|details| details.activity.as_ref()) else {
+            return Vec::new();
+        };
+        let share = |key: &'static str, cell| share(key, cell, self.theme);
+        vec![
+            share("graphics", &activity.graphics),
+            share("SM", &activity.sm),
+            share("SM occupancy", &activity.sm_occupancy),
+            share("tensor", &activity.tensor),
+            share("FP64", &activity.fp64),
+            share("FP32", &activity.fp32),
+            share("FP16", &activity.fp16),
+            share("integer", &activity.integer),
+            share("memory bandwidth", &activity.memory),
+        ]
     }
 
     /// Each clock now and, when reported, at most.
     fn clocks(&self) -> Rows {
-        [
+        let clock = |label: &str| {
+            let mut clocks = self.card.clocks.iter();
+            Some(&clocks.find(|clock| clock.label == label)?.cell)
+        };
+        let domains = [
             ("graphics", "graphics"),
             ("SM", "sm"),
             ("memory", "memory"),
             ("video", "video"),
-        ]
-        .into_iter()
-        .map(|(key, domain)| self.clock(key, domain))
-        .collect()
+        ];
+        let rows = domains.map(|(key, domain)| {
+            let mut row = self.reading(key, clock(domain)?)?;
+            let most = clock(&format!("{domain} max")).filter(|cell| cell.value.is_some());
+            row.cells
+                .extend(most.map(|most| vec![self.theme.value(value_text(most))]));
+            Some(row)
+        });
+        rows.into()
     }
 
-    fn clock(&self, key: &'static str, domain: &str) -> Option<BlockRow> {
-        let clocks = &self.card.clocks;
-        let current = &clocks.iter().find(|clock| clock.label == domain)?.cell;
-        let maximum_label = format!("{domain} max");
-        let maximum = clocks
-            .iter()
-            .find(|clock| clock.label == maximum_label)
-            .map(|clock| &clock.cell)
-            .filter(|cell| cell.value_f64().is_some());
-        let mut cells = vec![self.value(current)?];
-        if let Some(maximum) = maximum {
-            cells.push(vec![self.text(value_text(maximum))]);
-        }
-        Some(BlockRow { key, cells })
-    }
-
-    /// The framebuffer's use, BAR1 and the bus; on unified memory, what
-    /// the processes hold, what the system can still hand out and the
-    /// memory's stall pressure (D-135): such a GPU has no memory of its
-    /// own to fill, so its room and its health are the system's.
+    /// The memory's use, BAR1 and the bus. A GPU on unified memory has none
+    /// of its own to fill: its room is what the system can still hand out,
+    /// its health the memory's stall pressure (D-135).
     fn memory(&self) -> Rows {
         let card = self.card;
         let mut rows = if card.unified_memory {
-            let mut rows = vec![
-                Some(BlockRow::new(
-                    "memory",
-                    vec![self.text("unified with system RAM")],
-                )),
-                self.metric("processes", &card.process_allocated),
-                self.available_ram(),
-            ];
-            rows.extend(self.memory_pressure().into_iter().map(Some));
-            rows
+            self.unified_memory()
         } else {
             vec![
-                self.metric("total", &card.framebuffer_total),
+                self.reading("total", &card.framebuffer_total),
                 self.used_memory(),
-                self.metric("free", &card.framebuffer_free),
-                self.metric("reserved", &card.framebuffer_reserved),
-                self.metric("processes", &card.process_allocated),
+                self.reading("free", &card.framebuffer_free),
+                self.reading("reserved", &card.framebuffer_reserved),
+                self.reading("processes", &card.process_allocated),
             ]
         };
-        rows.extend([self.bar1(), self.bus_width(), self.peak_bandwidth()]);
+        let details = self.details;
+        let width = details.map(|details| &details.memory_bus_width);
+        let width = width.filter(|width| width.value.is_some());
+        let peak = details.and_then(|details| details.memory_bandwidth_max.value_f64());
+        rows.extend([
+            details.and_then(|details| {
+                part_of("BAR1", &details.bar1_used, &details.bar1_total, self.theme)
+            }),
+            width.map(|width| self.words("bus width", format!("{}-bit", value_text(width)))),
+            peak.map(|peak| self.rate("peak bandwidth", peak, " theoretical")),
+        ]);
         rows
     }
 
-    /// `44.5 GiB of 122 GiB`: the system RAM a unified-memory GPU's next
-    /// allocation can still come from (D-135).
-    fn available_ram(&self) -> Option<BlockRow> {
-        let unified = self.details?.unified_memory.as_ref()?;
-        let total = &self.card.system_ram_total;
-        let mut row = self.metric("available", &unified.available)?;
-        if unified.available.value_f64().is_some()
-            && total.value_f64().is_some()
-            && let Some(value) = row.cells.first_mut()
-        {
-            value.push(self.muted(" of "));
-            value.push(self.text(value_text(total)));
-        }
-        Some(row)
-    }
-
-    /// `pressure some  0.0% 0.0% 0.0%  (10s 1m 5m)` over `pressure full`:
-    /// the time tasks lost waiting for the memory a unified-memory GPU
-    /// shares (D-135), each average in its level color.
-    fn memory_pressure(&self) -> Vec<BlockRow> {
-        let Some(stalls) = self
+    fn unified_memory(&self) -> Rows {
+        let mut rows = vec![
+            Some(self.words("memory", "unified with system RAM")),
+            self.reading("processes", &self.card.process_allocated),
+        ];
+        let system = self
             .details
-            .and_then(|details| details.unified_memory.as_ref())
-            .and_then(|unified| unified.pressure.as_ref())
-        else {
-            return Vec::new();
-        };
-        let mut some = pressure::averages(&stalls.some, self.theme);
-        some.push(self.muted(format!("  {}", pressure::SPANS)));
-        let mut rows = vec![BlockRow::new("pressure some", some)];
-        if let Some(full) = &stalls.full {
-            let averages = pressure::averages(full, self.theme);
-            rows.push(BlockRow::new("pressure full", averages));
+            .and_then(|details| details.unified_memory.as_ref());
+        rows.extend(system.map(|system| {
+            let total = &self.card.system_ram_total;
+            part_of("available", &system.available, total, self.theme)
+        }));
+        if let Some(stalls) = system.and_then(|system| system.pressure.as_ref()) {
+            let mut some = pressure::averages(&stalls.some, self.theme);
+            some.push(self.theme.aside(format!("  {}", pressure::SPANS)));
+            rows.push(Some(BlockRow::new("pressure some", some)));
+            let full = stalls.full.as_ref();
+            let full = full.map(|full| pressure::averages(full, self.theme));
+            rows.push(full.map(|full| BlockRow::new("pressure full", full)));
         }
         rows
     }
 
     /// `1.2 GiB · 7.5%`.
     fn used_memory(&self) -> Option<BlockRow> {
-        let card = self.card;
-        let mut row = self.metric("used", &card.framebuffer_used)?;
-        let used = card.framebuffer_used.value_f64();
-        let total = card.framebuffer_total.value_f64();
-        let total = total.filter(|total| *total > 0.0);
-        if let (Some(used), Some(total), Some(value)) = (used, total, row.cells.first_mut()) {
-            value.push(self.muted(" · "));
-            value.push(self.text(format_percent(used / total * 100.0)));
+        let (used, total) = (&self.card.framebuffer_used, &self.card.framebuffer_total);
+        let mut row = self.reading("used", used)?;
+        let total = total.value_f64().filter(|total| *total > 0.0);
+        if let Some((used, total)) = used.value_f64().zip(total) {
+            let percent = self.theme.value(format_percent(used / total * 100.0));
+            let share = [self.theme.aside(" · "), percent];
+            row.cells
+                .iter_mut()
+                .for_each(|value| value.extend(share.clone()));
         }
         Some(row)
     }
 
-    /// `6.1 MiB of 16.0 GiB`: the BAR1 aperture in use.
-    fn bar1(&self) -> Option<BlockRow> {
-        let details = self.details?;
-        let mut row = self.metric("BAR1", &details.bar1_used)?;
-        if details.bar1_used.value_f64().is_some()
-            && details.bar1_total.value_f64().is_some()
-            && let Some(value) = row.cells.first_mut()
-        {
-            value.push(self.muted(" of "));
-            value.push(self.text(value_text(&details.bar1_total)));
-        }
-        Some(row)
+    /// `960 GB/s theoretical`.
+    fn rate(&self, key: &'static str, rate: f64, note: &'static str) -> BlockRow {
+        let rate = self.theme.value(format_si_rate(rate));
+        BlockRow::new(key, vec![rate, self.theme.aside(note)])
     }
 
-    /// `256-bit`.
-    fn bus_width(&self) -> Option<BlockRow> {
-        let width = &self.details?.memory_bus_width;
-        width.value_f64().is_some().then(|| {
-            BlockRow::new(
-                "bus width",
-                vec![self.text(format!("{}-bit", value_text(width)))],
-            )
-        })
-    }
-
-    /// `960 GB/s theoretical`: twice the memory clock's maximum times the
-    /// bus width.
-    fn peak_bandwidth(&self) -> Option<BlockRow> {
-        let peak = &self.details?.memory_bandwidth_max;
-        let rate = peak.value_f64()?;
-        Some(BlockRow::new(
-            "peak bandwidth",
-            vec![self.text(format_si_rate(rate)), self.muted(" theoretical")],
-        ))
-    }
-
-    /// The link and its capacity now and at most, then the traffic and
-    /// the replays.
+    /// The link and what it can carry, now and at most, then the traffic.
     fn pcie(&self) -> Rows {
-        let card = self.card;
-        let details = self.details;
+        let (card, details) = (self.card, self.details);
         let link = |generation: &MetricCell, width: &MetricCell| {
-            (generation.value_f64().is_some() && width.value_f64().is_some()).then(|| {
-                vec![self.text(format!(
-                    "Gen{} x{}",
-                    value_text(generation),
-                    value_text(width)
-                ))]
+            let is_known = generation.value.is_some() && width.value.is_some();
+            is_known.then(|| format!("Gen{} x{}", value_text(generation), value_text(width)))
+        };
+        let capacity = |cell: fn(&GpuDetails) -> &MetricCell| {
+            Some(format_si_rate(cell(details?).value_f64()?))
+        };
+        let table = |key: &'static str, now: Option<String>, most: Option<String>| {
+            let mut row = self.words(key, now?);
+            row.cells
+                .extend(most.map(|most| vec![self.theme.value(most)]));
+            Some(row)
+        };
+        // In the driver's own unit while it is not known to be bytes.
+        let traffic = |key: &'static str, cell, driver: fn(&GpuDetails) -> Option<f64>| {
+            self.reading(key, cell).or_else(|| {
+                let kilobytes = fixed(driver(details?)?, 0);
+                Some(self.words(key, format!("{kilobytes} KB/s")))
             })
         };
-        let capacity = |cell: Option<&MetricCell>| {
-            let rate = cell.and_then(MetricCell::value_f64)?;
-            Some(vec![self.text(format_si_rate(rate))])
-        };
         vec![
-            table_row(
+            table(
                 "link",
                 link(&card.pcie_generation, &card.pcie_width),
                 link(&card.pcie_generation_max, &card.pcie_width_max),
             ),
-            table_row(
+            table(
                 "bandwidth",
-                capacity(details.map(|details| &details.pcie_bandwidth)),
-                capacity(details.map(|details| &details.pcie_bandwidth_max)),
+                capacity(|details| &details.pcie_bandwidth),
+                capacity(|details| &details.pcie_bandwidth_max),
             ),
-            self.traffic(
-                "transmit",
-                &card.pcie_tx,
-                details.and_then(|details| details.pcie_tx_driver_kb),
-            ),
-            self.traffic(
-                "receive",
-                &card.pcie_rx,
-                details.and_then(|details| details.pcie_rx_driver_kb),
-            ),
+            traffic("transmit", &card.pcie_tx, |details| {
+                details.pcie_tx_driver_kb
+            }),
+            traffic("receive", &card.pcie_rx, |details| {
+                details.pcie_rx_driver_kb
+            }),
             self.detail("replays", |details| &details.pcie_replays),
+            self.detail("recoveries", |details| &details.pcie_recoveries),
+            self.pcie_errors(),
         ]
     }
 
-    /// The traffic in bytes per second or, while that unit is unverified,
-    /// the driver's own `KB/s` (a note says why).
-    fn traffic(
-        &self,
-        key: &'static str,
-        cell: &MetricCell,
-        driver_kilobytes: Option<f64>,
-    ) -> Option<BlockRow> {
-        self.metric(key, cell).or_else(|| {
-            let kilobytes = driver_kilobytes?;
-            Some(BlockRow::new(
-                key,
-                vec![self.text(format!("{} KB/s", fixed(kilobytes, 0)))],
-            ))
+    /// `errors  0`, or `3 corrected · 1 fatal` once there were some.
+    fn pcie_errors(&self) -> Option<BlockRow> {
+        let told = self.details?.pcie_errors.iter();
+        let told = told.filter_map(|errors| Some((&errors.label, exact_count(&errors.cell)?)));
+        let mut told = told.peekable();
+        told.peek()?;
+        let some = told.filter(|(_, count)| *count > 0).map(|(label, count)| {
+            let bad = Style::new().fg(self.theme.warning);
+            Span::styled(format!("{count} {label}"), bad)
+        });
+        let some = dotted(some, self.theme);
+        Some(if some.is_empty() {
+            self.words("errors", "0")
+        } else {
+            BlockRow::new("errors", some)
         })
     }
 
-    /// Temperature and fan, then the thresholds in rising order.
+    /// The links to the CPU that carry the data of a GPU like GB10 (D-56).
+    fn c2c(&self) -> Rows {
+        let rate = attribute(self.card, attributes::C2C_LINK_BANDWIDTH);
+        let rate = rate.and_then(|rate| rate.parse::<f64>().ok());
+        let rate = rate.filter(|rate| rate.is_finite() && *rate > 0.0);
+        vec![
+            self.attribute("links", attributes::C2C_LINKS),
+            rate.map(|rate| self.rate("bandwidth", rate, " per link")),
+        ]
+    }
+
+    /// How warm it is (D-104), what its fans do, and its thresholds as they
+    /// rise.
     fn thermal(&self) -> Rows {
         let card = self.card;
-        let details = self.details;
-        let mut thresholds: Vec<(&'static str, &MetricCell)> = vec![
+        let now = self.theme.temperature_style(&card.temperature);
+        let mut rows = vec![reading_in(
+            "temperature",
+            &card.temperature,
+            now,
+            self.theme,
+        )];
+        rows.extend(self.fans());
+        let mut thresholds = vec![
             ("slowdown", &card.temperature_slowdown),
             ("shutdown", &card.temperature_shutdown),
         ];
-        if let Some(details) = details {
+        if let Some(details) = self.details {
             thresholds.push(("max operating", &details.temperature_max_operating));
             thresholds.push(("target", &details.temperature_target));
         }
-        thresholds.sort_by(|(_, left), (_, right)| {
-            let rank = |cell: &MetricCell| cell.value_f64().unwrap_or(f64::INFINITY);
-            rank(left).total_cmp(&rank(right))
-        });
-        let mut rows = vec![
-            self.temperature("temperature", &card.temperature),
-            self.fans(),
-        ];
-        rows.extend(
-            thresholds
-                .into_iter()
-                .map(|(key, cell)| self.metric(key, cell)),
-        );
+        let rank = |cell: &MetricCell| cell.value_f64().unwrap_or(f64::INFINITY);
+        thresholds.sort_by(|(_, left), (_, right)| rank(left).total_cmp(&rank(right)));
+        rows.extend(thresholds.iter().map(|(key, cell)| self.reading(key, cell)));
         rows
     }
 
-    /// `45.0% · 47.0%`: each fan of a GPU with several, else its one fan,
-    /// each in its level color (D-126).
-    fn fans(&self) -> Option<BlockRow> {
-        let fans = self
-            .details
-            .map_or(&[][..], |details| details.fans.as_slice());
-        let speeds: Vec<Value> = fans
-            .iter()
-            .filter_map(|fan| self.fan_speed(&fan.cell))
-            .collect();
-        if speeds.len() < 2 {
-            return self
-                .fan_speed(&self.card.fan)
-                .map(|speed| BlockRow::new("fan", speed));
-        }
-        let mut value = Vec::new();
-        for (position, speed) in speeds.into_iter().enumerate() {
-            if position > 0 {
-                value.push(self.muted(" · "));
+    /// `fan 0  45.0% · 1480 rpm`, each with a row.
+    fn fans(&self) -> Rows {
+        match self.details.map_or(&[][..], |details| &details.fans) {
+            [] => {
+                let style = self.theme.fan_style(&self.card.fan);
+                vec![reading_in("fan", &self.card.fan, style, self.theme)]
             }
-            value.extend(speed);
+            [only] => vec![fan("fan", only, self.theme)],
+            fans => {
+                let rows = fans
+                    .iter()
+                    .map(|one| fan(clean(&one.label), one, self.theme));
+                rows.collect()
+            }
         }
-        Some(BlockRow::new("fans", value))
     }
 
-    /// Draw and the instantaneous reading, the limit (and the requested
-    /// one when it differs), its default and range, the energy.
+    /// What it draws, the limit and what that can be set to, the energy.
     fn power(&self) -> Rows {
         let card = self.card;
+        let range = self.details.and_then(|details| {
+            let (least, most) = (&details.power_limit_minimum, &details.power_limit_maximum);
+            let is_known = least.value.is_some() && most.value.is_some();
+            is_known.then(|| format!("{}–{}", value_text(least), value_text(most)))
+        });
+        let energy = card.energy.value_f64().map(|joules| {
+            let energy = self.theme.value(format_energy(joules));
+            BlockRow::new(
+                "energy",
+                vec![energy, self.theme.aside(" since driver load")],
+            )
+        });
         vec![
-            self.metric("draw", &card.power_draw),
+            self.reading("draw", &card.power_draw),
             self.detail("instant", |details| &details.power_instant),
-            self.metric("limit", &card.power_limit),
+            self.reading("limit", &card.power_limit),
             self.requested_limit(),
             self.detail("default limit", |details| &details.power_limit_default),
-            self.power_range(),
-            self.energy(),
+            range.map(|range| self.words("limit range", range)),
+            energy.or_else(|| self.reading("energy", &card.energy)),
         ]
     }
 
-    /// The limit set for the GPU, when another limiter enforces a lower one
-    /// (or the enforced one is unknown).
+    /// The limit asked for, when another one holds the GPU below it or it is
+    /// not known what does.
     fn requested_limit(&self) -> Option<BlockRow> {
         let requested = &self.details?.power_limit_requested;
-        let enforced = &self.card.power_limit;
-        let both = requested.value_f64().zip(enforced.value_f64());
-        let same = both
+        let both = requested.value_f64().zip(self.card.power_limit.value_f64());
+        let is_enforced = both
             .is_some_and(|(requested, enforced)| (requested - enforced).abs() < SAME_LIMIT_WATTS);
-        if same {
+        if is_enforced {
             return None;
         }
-        self.metric("requested limit", requested)
+        self.reading("requested limit", requested)
     }
 
-    /// `300 W–390 W`: the range the power limit can be set within.
-    fn power_range(&self) -> Option<BlockRow> {
-        let details = self.details?;
-        let (minimum, maximum) = (&details.power_limit_minimum, &details.power_limit_maximum);
-        (minimum.value_f64().is_some() && maximum.value_f64().is_some()).then(|| {
-            BlockRow::new(
-                "limit range",
-                vec![self.text(format!("{}–{}", value_text(minimum), value_text(maximum)))],
-            )
-        })
-    }
-
-    /// `47.4 Wh since driver load`.
-    fn energy(&self) -> Option<BlockRow> {
-        let cell = &self.card.energy;
-        let Some(joules) = cell.value_f64() else {
-            return self.metric("energy", cell);
-        };
-        Some(BlockRow::new(
-            "energy",
-            vec![
-                self.text(format_energy(joules)),
-                self.muted(" since driver load"),
-            ],
-        ))
-    }
-
-    /// The CUDA stack.
+    /// What CUDA the driver has, and the toolkits installed beside it.
     fn cuda(&self) -> Rows {
         let toolkit = attribute(self.card, attributes::CUDA_TOOLKIT);
+        let path = attribute(self.card, attributes::CUDA_TOOLKIT_PATH);
+        let nvcc = self.attribute("nvcc", attributes::NVCC_VERSION);
+        let no_nvcc = toolkit.as_ref().map(|_| {
+            let missing = self.theme.aside("not installed");
+            BlockRow::new("nvcc", vec![missing])
+        });
+        let others = attribute(self.card, attributes::CUDA_TOOLKITS).map(|all| {
+            let others = all
+                .split(", ")
+                .filter(|one| Some(*one) != toolkit.as_deref());
+            others.collect::<Vec<_>>().join(", ")
+        });
+        let toolkit = toolkit.map(|toolkit| {
+            let mut value = vec![self.theme.value(toolkit)];
+            value.extend(path.map(|path| self.theme.aside(format!(" {path}"))));
+            BlockRow::new("toolkit", value)
+        });
         vec![
             self.attribute("version", attributes::CUDA_DRIVER_VERSION),
             self.compute_capability(),
-            self.toolkit(toolkit.as_deref()),
-            self.nvcc(toolkit.is_some()),
-            self.other_toolkits(toolkit.as_deref()),
+            toolkit,
+            nvcc.or(no_nvcc),
+            others
+                .filter(|others| !others.is_empty())
+                .map(|others| self.words("other toolkits", others)),
         ]
     }
 
-    /// `12.0 · sm_120`: the compute capability and the target nvcc builds
-    /// for it.
+    /// `12.0 · sm_120`: the compute capability and what nvcc calls it.
     fn compute_capability(&self) -> Option<BlockRow> {
         let capability = attribute(self.card, attributes::COMPUTE_CAPABILITY)?;
-        let mut value = vec![self.text(capability.clone())];
-        if let Some(target) = sm_target(&capability) {
-            value.push(self.muted(" · "));
-            value.push(self.text(target));
-        }
-        Some(BlockRow::new("compute capability", value))
+        let target = capability.split_once('.').and_then(|(major, minor)| {
+            let (major, minor): (u32, u32) = (major.parse().ok()?, minor.parse().ok()?);
+            Some(format!("sm_{major}{minor}"))
+        });
+        let parts = std::iter::once(capability).chain(target);
+        let parts = parts.map(|part| self.theme.value(part));
+        Some(BlockRow::new(
+            "compute capability",
+            dotted(parts, self.theme),
+        ))
     }
 
-    /// `13.4 /usr/local/cuda-13.4`: the default toolkit and where it is.
-    fn toolkit(&self, version: Option<&str>) -> Option<BlockRow> {
-        let mut value = vec![self.text(version?)];
-        if let Some(path) = attribute(self.card, attributes::CUDA_TOOLKIT_PATH) {
-            value.push(self.muted(format!(" {path}")));
-        }
-        Some(BlockRow::new("toolkit", value))
-    }
-
-    /// nvcc's version, or `not installed` beside a toolkit without one.
-    fn nvcc(&self, has_toolkit: bool) -> Option<BlockRow> {
-        attribute(self.card, attributes::NVCC_VERSION).map_or_else(
-            || has_toolkit.then(|| BlockRow::new("nvcc", vec![self.muted("not installed")])),
-            |version| Some(BlockRow::new("nvcc", vec![self.text(version)])),
-        )
-    }
-
-    /// Toolkits besides the default one.
-    fn other_toolkits(&self, default: Option<&str>) -> Option<BlockRow> {
-        let all = attribute(self.card, attributes::CUDA_TOOLKITS)?;
-        let others: Vec<&str> = all
-            .split(", ")
-            .filter(|version| Some(*version) != default)
-            .collect();
-        (!others.is_empty())
-            .then(|| BlockRow::new("other toolkits", vec![self.text(others.join(", "))]))
-    }
-
-    /// The driver and its modes.
-    fn driver(&self) -> Rows {
+    fn driver(&self, kernel: Option<&str>) -> Rows {
         vec![
             self.attribute("version", attributes::DRIVER_VERSION),
             self.attribute("kernel module", attributes::KERNEL_MODULE),
-            self.kernel
-                .map(|kernel| BlockRow::new("Linux kernel", vec![self.text(clean(kernel))])),
+            kernel.map(|kernel| self.words("Linux kernel", clean(kernel))),
             self.attribute("NVML", attributes::NVML_VERSION),
             self.attribute("persistence", attributes::PERSISTENCE_MODE),
             self.attribute("compute mode", attributes::COMPUTE_MODE),
@@ -663,29 +480,21 @@ impl CardInfo<'_> {
 
     /// What the GPU is and how the system names it.
     fn device(&self) -> Rows {
-        let uuid = self
-            .card
-            .uuid
-            .as_deref()
-            .map(clean)
-            .or_else(|| attribute(self.card, attributes::UUID));
+        let uuid = self.card.uuid.as_deref().map(clean);
+        let uuid = uuid.or_else(|| attribute(self.card, attributes::UUID));
+        let node = attribute(self.card, attributes::MINOR_NUMBER);
         vec![
             self.attribute("architecture", attributes::ARCHITECTURE),
             self.attribute("brand", attributes::BRAND),
             self.detail("CUDA cores", |details| &details.cores),
             self.attribute("board part", attributes::BOARD_PART_NUMBER),
             self.attribute("serial", attributes::SERIAL),
-            uuid.map(|uuid| BlockRow::new("UUID", vec![self.text(uuid)])),
-            attribute(self.card, attributes::MINOR_NUMBER).map(|minor| {
-                BlockRow::new(
-                    "device node",
-                    vec![self.text(format!("/dev/nvidia{minor}"))],
-                )
-            }),
+            uuid.map(|uuid| self.words("UUID", uuid)),
+            node.map(|node| self.words("device node", format!("/dev/nvidia{node}"))),
         ]
     }
 
-    /// Where the GPU sits on the bus and its firmware.
+    /// Where the GPU sits on the bus, and its firmware.
     fn pci_and_firmware(&self) -> Rows {
         vec![
             self.attribute("bus id", attributes::PCI_BUS_ID),
@@ -697,81 +506,50 @@ impl CardInfo<'_> {
         ]
     }
 
-    /// The NUMA node and CPUs nearest the GPU, then each other GPU.
-    /// The chip-to-chip links to the CPU that carry the data of a GPU like
-    /// GB10 (D-56); the bandwidth is the first link's.
-    fn c2c(&self) -> Rows {
-        let bandwidth = attribute(self.card, attributes::C2C_LINK_BANDWIDTH)
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|rate| rate.is_finite() && *rate > 0.0)
-            .map(|rate| {
-                BlockRow::new(
-                    "bandwidth",
-                    vec![self.text(format_si_rate(rate)), self.muted(" per link")],
-                )
-            });
-        vec![self.attribute("links", attributes::C2C_LINKS), bandwidth]
+    /// What a GPU that keeps count of its faults has counted.
+    fn health(&self) -> Rows {
+        let card = self.card;
+        vec![
+            self.reading("ECC corrected", &card.ecc_corrected),
+            self.reading("ECC uncorrected", &card.ecc_uncorrected),
+            self.reading("retired SBE", &card.retired_single),
+            self.reading("retired DBE", &card.retired_double),
+            self.reading("NVLink links", &card.nvlink_active),
+        ]
     }
 
+    /// The NUMA node and CPUs nearest the GPU (D-54), then the path to each
+    /// other GPU.
     fn topology(&self) -> Rows {
         let mut rows = vec![
             self.attribute("NUMA node", attributes::NUMA_NODES),
             self.attribute("CPU affinity", attributes::CPU_AFFINITY),
         ];
-        let peers =
-            attribute(self.card, attributes::GPU_PEERS).map_or_default(|peers| parse_peers(&peers));
-        rows.extend(peers.iter().enumerate().map(|(position, peer)| {
-            let key = if position == 0 { "peers" } else { "" };
-            Some(BlockRow::new(key, self.peer(*peer)))
-        }));
+        let peers = attribute(self.card, attributes::GPU_PEERS);
+        let peers = peers.map_or_default(|peers| parse_peers(&peers));
+        let keys = std::iter::once("peers").chain(std::iter::repeat(""));
+        let peers = keys.zip(&peers);
+        rows.extend(peers.map(|(key, peer)| Some(BlockRow::new(key, self.peer(*peer)))));
         rows
     }
 
     /// `GPU 1 · host bridge (PHB) · no P2P`, the peer in its GPU's color
-    /// (D-123); the selector above names each GPU's model (D-122).
+    /// (D-123).
     fn peer(&self, peer: GpuPeer) -> Value {
-        let path = peer.link.map_or_else(
-            || "path unknown".to_owned(),
-            |link: GpuLink| format!("{} ({})", link.label(), link.code()),
-        );
-        let access = peer.access.map_or("P2P unknown", PeerAccess::label);
         let theme = self.theme;
         let style = theme.text_style().fg(theme.gpu_color(peer.index));
-        vec![
+        let path = peer.link.map_or_else(
+            || "path unknown".to_owned(),
+            |link| format!("{} ({})", link.label(), link.code()),
+        );
+        let access = peer.access.map_or("P2P unknown", PeerAccess::label);
+        let parts = [
             Span::styled(format!("GPU {}", peer.index), style),
-            self.muted(" · "),
-            self.text(path),
-            self.muted(" · "),
-            self.text(access),
-        ]
+            theme.value(path),
+            theme.value(access),
+        ];
+        dotted(parts, theme)
     }
-
-    /// ECC errors, retired pages and `NVLink` links.
-    fn health(&self) -> Rows {
-        let card = self.card;
-        vec![
-            self.metric("ECC corrected", &card.ecc_corrected),
-            self.metric("ECC uncorrected", &card.ecc_uncorrected),
-            self.metric("retired SBE", &card.retired_single),
-            self.metric("retired DBE", &card.retired_double),
-            self.metric("NVLink links", &card.nvlink_active),
-        ]
-    }
-}
-
-/// A table row: the value now and the maximum, when the value now is known.
-fn table_row(key: &'static str, now: Option<Value>, max: Option<Value>) -> Option<BlockRow> {
-    let mut cells = vec![now?];
-    cells.extend(max);
-    Some(BlockRow { key, cells })
-}
-
-/// `sm_120` of compute capability `12.0`.
-fn sm_target(capability: &str) -> Option<String> {
-    let (major, minor) = capability.split_once('.')?;
-    let major: u32 = major.parse().ok()?;
-    let minor: u32 = minor.parse().ok()?;
-    Some(format!("sm_{major}{minor}"))
 }
 
 #[cfg(test)]
@@ -779,7 +557,7 @@ mod tests {
     use super::*;
     use crate::test_fixtures::{exact, gpu_view, missing, ok};
     use dgxtop_core::metric::Unit;
-    use dgxtop_core::view::{CellState, LabeledCell};
+    use dgxtop_core::view::{CellState, FanView};
     use ratatui::text::Line;
 
     /// A block in one line.
@@ -794,10 +572,10 @@ mod tests {
                     .map(|cell| Line::from(cell.clone()).to_string())
                     .collect();
                 let joined = cells.join(" / ");
-                if row.key.is_empty() {
+                if row.key.content.is_empty() {
                     joined
                 } else {
-                    format!("{} {joined}", row.key)
+                    format!("{} {joined}", row.key.content)
                 }
             })
             .collect();
@@ -830,7 +608,7 @@ mod tests {
             thermal
                 .rows
                 .iter()
-                .find(|row| row.key == key)
+                .find(|row| row.key.content == key)
                 .map(|row| row.cells[0][0].style)
                 .unwrap()
         };
@@ -884,7 +662,7 @@ mod tests {
         let some = memory
             .rows
             .iter()
-            .find(|row| row.key == "pressure some")
+            .find(|row| row.key.content == "pressure some")
             .unwrap();
         let color = |text: &str| {
             some.cells[0]
@@ -957,9 +735,10 @@ mod tests {
         details.fans = [45.0, 47.0]
             .into_iter()
             .enumerate()
-            .map(|(fan, speed)| LabeledCell {
+            .map(|(fan, speed)| FanView {
                 label: format!("fan {fan}"),
-                cell: ok(speed, Unit::Percent),
+                speed: ok(speed, Unit::Percent),
+                rpm: ok(1_480.0, Unit::Rpm),
             })
             .collect();
         details.attributes.retain(|(key, _)| key != "gpu_peers");
@@ -972,14 +751,16 @@ mod tests {
             "{shown:#?}"
         );
         assert!(
-            block(&shown, "Thermal").starts_with("Thermal: temperature 71°C, fans 45.0% · 47.0%"),
+            block(&shown, "Thermal").starts_with(
+                "Thermal: temperature 71°C, fan 0 45.0% · 1480 rpm, fan 1 47.0% · 1480 rpm"
+            ),
             "{shown:#?}"
         );
         // Each fan in its level color: green up to 50 % (D-126).
         let speeds: Vec<_> = blocks(&card, None, theme)
             .into_iter()
             .flat_map(|block| block.rows)
-            .filter(|row| row.key == "fans")
+            .filter(|row| row.key.content.starts_with("fan "))
             .flat_map(|row| row.cells)
             .flatten()
             .filter(|span| span.content.ends_with('%'))
@@ -1021,7 +802,7 @@ mod tests {
             "{shown:#?}"
         );
         assert!(
-            block(&shown, "Utilization").ends_with("encoder sessions 1 · 60 fps · 2.5 ms"),
+            block(&shown, "Engines").ends_with("encoder sessions 1 · 60 fps · 2.5 ms"),
             "{shown:#?}"
         );
         // The target joins the thresholds in its place.

@@ -3,14 +3,15 @@
 //! packet totals, then the rates of the busiest interface, the one the title
 //! names. A narrow panel gives up the packets, then the drops.
 
-use dgxtop_core::view::{InterfaceView, MetricCell, NetworkView};
+use dgxtop_core::view::{ConnectionsView, InterfaceView, MetricCell, NetworkView};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 
-use super::figures::NOT_READ;
+use super::figures::{NOT_READ, flow, glance, named, separator};
 use super::rates::{Rate, RatePanel, reading};
 use super::{Show, rates};
-use crate::format::{clean, format_compact_count, state_label_for_width};
+use crate::format::{clean, format_compact_count, format_link_speed, state_label_for_width};
 use crate::scene::Canvas;
 use crate::theme::ThemePalette;
 use crate::widgets::{Column, EMPTY_PANEL_ROWS, TableCell, draw_empty_panel};
@@ -54,10 +55,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         return;
     };
     let busiest = network.interfaces.first();
-    let title = busiest.map_or_else(
-        || "Network".to_owned(),
-        |busiest| format!("Network [{}]", clean(&busiest.name)),
-    );
+    let title = busiest.map_or_else(|| "Network".to_owned(), title_of);
     let panel = RatePanel {
         id: "network",
         title,
@@ -84,11 +82,38 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
             ]
         }),
         foot: None,
+        filler: connections_line(&network.connections, theme),
     };
     panel.draw(canvas, area, show, |interface, _| {
         let is_busiest = busiest.is_some_and(|busiest| busiest.entity_id == interface.entity_id);
         (interface_cells(interface, theme).into(), is_busiest)
     });
+}
+
+/// `Network [eno2 · 1 Gb/s]`: the interface the rates are of, and its link.
+fn title_of(busiest: &InterfaceView) -> String {
+    let speed = busiest.link_speed.map(format_link_speed);
+    let speed = speed.map_or_else(String::new, |speed| format!(" · {speed}"));
+    format!("Network [{}{speed}]", clean(&busiest.name))
+}
+
+/// `TCP 16 │ sent again 0/s │ sockets 883` of the whole host.
+fn connections_line(connections: &ConnectionsView, theme: &ThemePalette) -> Option<Line<'static>> {
+    let told = [
+        ("TCP", &connections.tcp),
+        ("sent again", &connections.tcp_retransmits),
+        ("sockets", &connections.sockets),
+    ];
+    let told = told.into_iter().filter(|(_, cell)| cell.value.is_some());
+    let parts: Vec<Vec<Span<'static>>> = told
+        .map(|(name, cell)| {
+            let mut part = vec![named(name, theme)];
+            part.extend(glance(cell, theme.cell_style(cell), theme));
+            part
+        })
+        .collect();
+    let mut lines = flow(Span::default(), parts, &separator(theme), u16::MAX).into_iter();
+    lines.next().filter(|line| line.width() > 0)
 }
 
 fn interface_cells(interface: &InterfaceView, theme: &ThemePalette) -> [TableCell; 6] {
@@ -182,7 +207,7 @@ mod tests {
             assert!(header.contains(title), "{header}");
         }
         // The fixture's receive drops are unavailable: shown, not counted.
-        assert!(row.contains("unavail."), "{row}");
+        assert!(row.contains(" –  "), "{row}");
         assert!(row.contains("123k/654k"), "{row}");
     }
 
@@ -200,6 +225,24 @@ mod tests {
             header.contains("Errors") && !header.contains("Drops"),
             "{header}"
         );
+    }
+
+    /// The panel asks for no row for the connections: they fill the one a
+    /// taller neighbor leaves it.
+    #[test]
+    fn the_connections_fill_a_row_that_would_stay_blank() {
+        let model = view_model(ViewKind::Overview, 1);
+        let ui = UiState::default();
+        let show = Show {
+            model: &model,
+            ui: &ui,
+            theme: ThemePalette::dark(),
+        };
+        let own = rows(&show);
+        let last = |rows: u16| drawn(&model, &ui, (80, rows), draw).row(rows - 2);
+        assert!(last(own).contains("↑"), "{}", last(own));
+        let told = "TCP 17 │ sent again 0/s │ sockets 207";
+        assert!(last(own + 1).contains(told), "{}", last(own + 1));
     }
 
     #[test]
@@ -222,7 +265,7 @@ mod tests {
             "412/12.3k"
         );
         let unknown = missing(Unit::Count, CellState::Unavailable);
-        assert_eq!(packets_cell(&unknown, &count(0), theme).text, "unavail./0");
+        assert_eq!(packets_cell(&unknown, &count(0), theme).text, "–/0");
     }
 
     #[test]
@@ -232,7 +275,7 @@ mod tests {
         assert_eq!(errors_cell(&count(0), &count(0), theme).text, "0");
         assert_eq!(errors_cell(&count(2), &count(3), theme).text, "5");
         let unknown = missing(Unit::Count, CellState::Unavailable);
-        assert_eq!(errors_cell(&count(2), &unknown, theme).text, "unavail.");
-        assert_eq!(errors_cell(&unknown, &count(2), theme).text, "unavail.");
+        assert_eq!(errors_cell(&count(2), &unknown, theme).text, "–");
+        assert_eq!(errors_cell(&unknown, &count(2), theme).text, "–");
     }
 }

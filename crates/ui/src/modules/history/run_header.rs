@@ -14,7 +14,7 @@ use dgxtop_core::view::{RunDetailView, RunRowView};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::runs::{gpu_parts, runtime_text, status_style, status_text};
+use super::runs::{gpu_names, runtime, status};
 use crate::format::{
     NOT_AVAILABLE, clean, display_width, format_local_datetime, pad_right, truncate_middle,
     truncate_to_width, wrap_words,
@@ -95,17 +95,10 @@ fn identity_line(
     }
     spans.push(separator(theme));
     // Each GPU in its color (D-123).
-    spans.extend(
-        gpu_parts(&run.gpus, &run.gpu_names)
-            .into_iter()
-            .map(|(text, gpu)| {
-                let style = theme.label_style();
-                let style = gpu.map_or(style, |gpu| theme.gpu_style(gpu, style));
-                Span::styled(text, style)
-            }),
-    );
+    let gpus = gpu_names(run, usize::MAX);
+    spans.extend(theme.gpu_spans(&gpus, theme.label_style()));
     spans.push(separator(theme));
-    spans.push(Span::styled(status_text(run), status_style(run, theme)));
+    spans.push(status(run, theme));
     Line::from(spans)
 }
 
@@ -126,12 +119,7 @@ fn time_fields(
     if let Some(end) = run.end {
         fields.push(Field::text("ended", &date(end.utc_ns), Fit::End, theme));
     }
-    fields.push(Field::text(
-        "runtime",
-        &runtime_text(run.runtime_ns),
-        Fit::End,
-        theme,
-    ));
+    fields.push(Field::text("runtime", &runtime(run), Fit::End, theme));
     fields.push(Field::text("parent", &parent_text(info), Fit::End, theme));
     fields
 }

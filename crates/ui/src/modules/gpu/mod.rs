@@ -5,7 +5,6 @@
 //! [`view`]).
 
 mod blocks;
-mod columns;
 mod facts;
 mod readings;
 mod view;
@@ -144,7 +143,7 @@ pub(crate) fn draw_view(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let picked = show.ui.gpu.as_ref();
     let picked = picked.and_then(|id| gpu.cards.iter().find(|card| card.entity_id == *id));
     if let Some(shown) = picked.or_else(|| gpu.cards.first()) {
-        view::render_gpu_view(canvas, area, (gpu, shown), show);
+        view::draw(canvas, area, (gpu, shown), show);
     }
 }
 
@@ -386,6 +385,12 @@ mod tests {
             let label = spans.position(|span| span.content == "fan ").unwrap();
             assert_eq!(headline.spans[label + 1].style.fg, Some(color), "{line}");
         }
+        // Of one that tells only how fast it turns, no level is known.
+        card.fan = ok(2_163.0, Unit::Rpm);
+        let headline = headline(&card, theme);
+        let fan = headline.spans.last().unwrap();
+        assert_eq!(fan.content, "2163 rpm");
+        assert_eq!(fan.style, theme.text_style());
     }
 
     /// The panel takes only rows it fills: the GPUs have the same number of

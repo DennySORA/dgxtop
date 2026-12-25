@@ -9,8 +9,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::entity::{self, Entity, EntityKind, SCOPE_SOC, SOC, attributes};
-use dgxtop_core::identity::{Pid, Series, SourceId};
+use dgxtop_core::entity::{self, Entity, EntityKind, SCOPE_DEVICE, SCOPE_SOC, SOC, attributes};
+use dgxtop_core::identity::{EntityId, Pid, Series, SourceId};
 use dgxtop_core::metric::Metric;
 use dgxtop_core::reading::{Adapter, Catalog, Missing, ReadGroup, Readings, Source};
 
@@ -29,8 +29,11 @@ const GB10_CLUSTERS: [(&str, &str); 4] = [
     (r"\_TZ_.TS1P", "cluster:1p"),
 ];
 const GB10_SOC: &str = r"\_TZ_.TSOC";
+/// The part of its chip that is neither a core nor the GPU.
+const GB10_UNCORE: &str = r"\_TZ_.TUNC";
 
-/// Reads the zones that are known to measure the CPU or the `SoC`.
+/// Reads the zones that are known to measure the CPU, the `SoC` or a part of
+/// it.
 pub struct Thermal {
     root: Root,
     clock: Arc<dyn TimeProvider>,
@@ -82,6 +85,14 @@ impl Zone {
         clusters.find(|(zone, _)| *zone == path).map(|(_, it)| *it)
     }
 
+    /// What a screen calls its sensor.
+    fn label(&self) -> &str {
+        match self.acpi_path.as_deref() {
+            Some(GB10_UNCORE) => "uncore",
+            _ => &self.kind,
+        }
+    }
+
     fn is_intel_package(&self) -> bool {
         self.kind == "x86_pkg_temp"
     }
@@ -111,10 +122,10 @@ impl Machine {
         }
     }
 
-    /// The source called `id` that `zone` is; `None` where nobody says what
-    /// the zone measures.
-    fn source(self, zone: &Zone, id: SourceId) -> Option<Source> {
-        let source = |series| Source::new(id, series, ReadGroup::Zones);
+    /// What `zone`, by its `key`, is the source of; `None` where nobody says
+    /// what it measures.
+    fn source(self, zone: &Zone, key: &str) -> Option<Source> {
+        let source = |series| Source::new(source_id(key), series, ReadGroup::Zones);
         let package = || {
             let (package, scope) = (entity::cpu_package(0), entity::scope_package(0));
             Series::new(Metric::CpuTemperaturePackage, package, scope)
@@ -138,6 +149,10 @@ impl Machine {
             if zone.acpi_path.as_deref() == Some(GB10_SOC) {
                 return Some(source(soc()).usable());
             }
+            if zone.acpi_path.as_deref() == Some(GB10_UNCORE) {
+                let part = Series::new(Metric::BoardTemperature, sensor_id(key), SCOPE_DEVICE);
+                return Some(source(part).usable());
+            }
         }
         let rank = match zone.kind.to_ascii_lowercase().as_str() {
             "soc_thermal" | "soc-thermal" | "soc" => 0,
@@ -150,6 +165,10 @@ impl Machine {
 
 fn source_id(key: &str) -> SourceId {
     format!("thermal:{key}:temp").into()
+}
+
+fn sensor_id(key: &str) -> EntityId {
+    entity::sensor("thermal", key, "temp")
 }
 
 /// Whether the first CPU shares its package with all the others.
@@ -177,8 +196,7 @@ impl Thermal {
     /// trip points.
     fn sensor(&self, zone: &Zone, key: &str) -> Entity {
         let folder = format!("{CLASS}/{}", zone.name);
-        let id = entity::sensor("thermal", key, "temp");
-        let mut sensor = Entity::new(id, EntityKind::Sensor, zone.kind.as_str())
+        let mut sensor = Entity::new(sensor_id(key), EntityKind::Sensor, zone.label())
             .with("type", zone.kind.as_str())
             .with("zone", zone.name.as_str());
         if let Ok(place) = self.root.real_path(&folder) {
@@ -225,17 +243,20 @@ impl Adapter for Thermal {
             if found.sources.iter().any(|told| told.id == source_id(&key)) {
                 key = format!("{key}#{}", zone.name);
             }
-            let Some(source) = machine.source(zone, source_id(&key)) else {
+            let Some(source) = machine.source(zone, &key) else {
                 continue;
             };
-            let measured = if source.series.entity.as_str() == SOC {
-                Entity::new(SOC, EntityKind::Soc, "SoC")
-            } else {
-                Entity::cpu_package(0)
-            };
-            let sensor = self.sensor(zone, &key).within(measured.id.clone());
-            if !found.entities.contains(&measured) {
-                found.entities.push(measured);
+            let mut sensor = self.sensor(zone, &key);
+            if source.series.entity != sensor.id {
+                let measured = if source.series.entity.as_str() == SOC {
+                    Entity::new(SOC, EntityKind::Soc, "SoC")
+                } else {
+                    Entity::cpu_package(0)
+                };
+                sensor = sensor.within(measured.id.clone());
+                if !found.entities.contains(&measured) {
+                    found.entities.push(measured);
+                }
             }
             found.entities.push(sensor);
             found.add(source);
@@ -360,8 +381,8 @@ mod tests {
         assert_eq!(told(&mut thermal(&tree)), [], "nobody knows how many");
     }
 
-    /// Its zones are all `acpitz`. Those of its GPU and of the rest of the
-    /// chip are left out: the driver tells the GPU's temperature.
+    /// Its zones are all `acpitz`. That of its GPU is left out: the driver
+    /// tells the same.
     #[test]
     fn the_zones_of_a_gb10_are_known_by_their_names_in_the_firmware() {
         let names = ["TSOC", "TS0E", "TS0P", "TS1E", "TS1P", "TGPU", "TUNC"];
@@ -378,6 +399,7 @@ mod tests {
                 "cpu.temperature.cluster cluster:0p 0",
                 "cpu.temperature.cluster cluster:1e 0",
                 "cpu.temperature.cluster cluster:1p 0",
+                "board.temperature device 0",
             ]
         );
         let catalog = gb10.told.unwrap();
@@ -387,7 +409,15 @@ mod tests {
             sources[1].id.as_str(),
             "thermal:acpitz@ACPI/LNXTHERM:01:temp"
         );
-        assert_eq!(catalog.entities.len(), 7, "the two they measure, once each");
+        assert_eq!(catalog.entities.len(), 8, "the two they measure, once each");
+        // Of the last nothing is known but its zone.
+        let uncore = catalog.entities.last().unwrap();
+        assert_eq!(uncore.id, sources[5].series.entity);
+        assert_eq!(
+            (uncore.name.as_str(), uncore.kind),
+            ("uncore", EntityKind::Sensor)
+        );
+        assert_eq!(uncore.parent, Some(entity::HOST.into()));
 
         let partial = Tree::new("thermal-gb10-partial");
         acpi_zones(&partial, &names[..3]);

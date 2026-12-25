@@ -1,9 +1,10 @@
 //! What the adapters tell: the catalog when it is another one, and readings
 //! by the places of its sources.
 
-use std::io;
 use std::ops::Range;
+use std::{fmt, io};
 
+use dgxtop_core::entity::Entity;
 use dgxtop_core::reading::{Absence, Catalog, Missing, Readings, Sample};
 
 use crate::files::missing;
@@ -20,6 +21,24 @@ impl Told {
         }
         self.0.insert(found).clone().into()
     }
+
+    #[cfg(test)]
+    pub(crate) const fn last(&self) -> Option<&Catalog> {
+        self.0.as_ref()
+    }
+}
+
+/// `entity` with those of `facts` that somebody tells, by their keys.
+pub(crate) fn with_facts<const N: usize>(
+    entity: Entity,
+    facts: [(&str, Option<impl fmt::Display>); N],
+) -> Entity {
+    let told = facts
+        .into_iter()
+        .filter_map(|(key, fact)| Some((key, fact?)));
+    told.fold(entity, |entity, (key, fact)| {
+        entity.with(key, fact.to_string())
+    })
 }
 
 /// The place the next source gets that is added to `found`.

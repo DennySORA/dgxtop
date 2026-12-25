@@ -80,9 +80,12 @@ of the whole machine.
   CPU's power can be read, the machine's power is the total of the CPU and the GPUs and the CPU's
   own, each with its energy.
 - **Full GPU details.** One GPU at a time:
-  - performance state, throttle reasons and how long it was throttled, clocks;
-  - memory and the memory bus, PCIe link and traffic, NVLink-C2C;
-  - thermal limits, fans, power limits and energy;
+  - performance state, throttle reasons and how long each of them held it back, clocks;
+  - its engines, and on a GPU whose driver counts it (an RTX 5080 does; an RTX 3060 and a GB10 do
+    not) what the shaders do: graphics, SM, occupancy, tensor, FP64, FP32, FP16, integer and memory
+    bandwidth, each as its share of what the chip can do;
+  - memory and the memory bus, PCIe link, traffic, recoveries and errors, NVLink-C2C;
+  - thermal limits, fans in percent and in rpm, power limits and energy;
   - CUDA, driver, NVML and Linux kernel versions;
   - device, PCI and firmware, NUMA and CPU affinity, P2P paths.
 
@@ -96,6 +99,13 @@ of the whole machine.
   read (powercap, or the GB10's power sensors), the header shows what the CPU and the GPUs draw
   together; that is not the power at the wall socket, and it is left out while a part cannot be
   read.
+- **What the machine itself does.** A view of its own for the rest of the host: who holds the RAM
+  (the kernel, the drivers, programs, shared memory, cache) now and over the last minutes; the
+  temperature of every part that has a sensor, down to the RAM modules, the chipset and the Wi-Fi
+  card; every fan, turning as fast as it does; interrupts, context switches and how long heat held
+  the CPU back; each drive with its model, its link, how busy it is and how long a request takes;
+  link speeds, TCP connections and retransmits; and what the machine is, with a word when an update
+  waits for a restart.
 - **Memory pressure, not a made-up VRAM figure.** The kernel's stall pressure (PSI) of memory,
   CPU and I/O over 10 s, 1 min and 5 min: the share of time work stood still waiting for that
   resource. With it, how many processes the kernel has killed for lack of memory since boot.
@@ -114,8 +124,8 @@ of the whole machine.
 - **Made for DGX Spark.** On the GB10's unified memory, the RAM bar splits into the system's share
   and each GPU job's share, and the GPU view shows what is still available and the memory
   pressure where other tools print a VRAM size the GPU does not have. dgxtop also reads the
-  GB10's CPU cluster temperatures, naming the hottest cluster, and its NVLink-C2C links, and
-  ships a native aarch64 build.
+  GB10's CPU cluster temperatures, naming the hottest cluster, its two fans, its NVLink-C2C links
+  and the DGX release it runs, and ships a native aarch64 build.
 - **Settings in the app.** One page with every setting, what it can be and what that does: theme,
   motion, how often it reads, which panels it shows, whether `K` / `F9` may end processes. Choose
   with the arrows or click a value; a change shows at once and is kept for the next start. Below
@@ -207,6 +217,13 @@ one, after a confirmation; a run still running is kept.
 <img src="docs/images/screenshots/workstation-process-run.png" alt="An opened run: PID, name, GPU, start, end, runtime and user, then charts of its CPU, memory, GPU utilization, GPU memory, threads and open files, disk and network" width="100%">
 
 <sub>The run's folder, program, cgroup and command line are masked.</sub>
+
+### System
+
+The machine itself. On top, who holds its RAM, as one bar and as a chart of the last minutes, and a
+bar for the temperature of each of its parts. Below, in blocks: its fans, the kernel's work, the
+memory in detail, the network, the drives, and what the machine is. What it does not tell gets no
+row.
 
 ## Capabilities
 
@@ -348,7 +365,7 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 
 | Key | Action |
 |---|---|
-| `1`–`6`, `Tab`, `Shift-Tab` | Overview, GPU, Overview History, GPU History, Process History, Settings (`F2` too) |
+| `1`–`7`, `Tab`, `Shift-Tab` | Overview, GPU, Overview History, GPU History, Process History, System, Settings (`F2` too) |
 | `0` | The live view: every GPU in large digits, to be read from across the room (`0`, `Esc` or a view's key leads back) |
 | `q`, `Ctrl-C` | Quit (`q` is text while typing a filter; `Ctrl-C` always quits) |
 | `+` / `-` | Faster / slower sampling |

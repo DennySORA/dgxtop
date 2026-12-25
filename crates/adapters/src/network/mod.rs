@@ -1,4 +1,7 @@
-//! What goes over the network interfaces (`/proc/net/dev`).
+//! What goes over the network interfaces (`/proc/net/dev`), and what the
+//! host's connections do.
+
+mod protocols;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -11,9 +14,10 @@ use dgxtop_core::identity::{Pid, Series};
 use dgxtop_core::metric::{Metric, Scalar};
 use dgxtop_core::reading::{Adapter, Catalog, Missing, ReadGroup, Readings, Sample, Source};
 
-use crate::files::{KeptFile, Root};
+use self::protocols::Protocols;
+use crate::files::{KeptFile, Root, missing};
 use crate::rows::{Rows, numbers};
-use crate::told::{Told, fail, lacks, next_place};
+use crate::told::{Told, fail, lacks, next_place, with_facts};
 
 const CLASS: &str = "/sys/class/net";
 /// Whether a host reaches only itself by it.
@@ -40,7 +44,9 @@ pub struct Network {
     namespace: String,
     table: KeptFile,
     interfaces: Vec<Interface>,
+    /// The places of what the interfaces tell.
     places: Range<u32>,
+    protocols: Protocols,
     told: Told,
     text: Vec<u8>,
     buffer: Vec<u8>,
@@ -53,8 +59,14 @@ struct Interface {
     /// Its number, which no other gets before the next boot, unlike its
     /// name.
     index: u32,
-    index_file: KeptFile,
+    /// What the kernel calls it, by both.
+    identity: String,
+    /// Says that now. An open file goes with its interface, whatever that
+    /// is called by then.
+    identity_file: KeptFile,
     entity: Entity,
+    /// Whether hardware is behind it.
+    has_device: bool,
     missed: Missed,
     /// The place of the first of its [`SOURCES`].
     first: u32,
@@ -88,6 +100,7 @@ impl Network {
             table: root.keep("/proc/net/dev"),
             interfaces: Vec::new(),
             places: 0..0,
+            protocols: Protocols::new(&root),
             told: Told::default(),
             text: Vec::new(),
             buffer: Vec::new(),
@@ -112,6 +125,20 @@ impl Network {
         }
         Ok(())
     }
+
+    fn read_interfaces(&mut self, readings: &mut Readings) {
+        let table = match self.table.text(&mut self.text) {
+            Ok(table) => table,
+            Err(error) => return fail(readings, &self.places, &error),
+        };
+        let mut rows = Rows::new(table);
+        for interface in &mut self.interfaces {
+            let samples = interface.samples(rows.after(&interface.head), &mut self.buffer);
+            for (source, sample) in (interface.first..).zip(samples) {
+                readings.tell(source, sample);
+            }
+        }
+    }
 }
 
 impl Adapter for Network {
@@ -126,27 +153,16 @@ impl Adapter for Network {
             interface.discover(&self.root, &mut found);
         }
         self.places = 0..next_place(&found);
+        self.protocols.discover(&mut found);
         self.told.news(found)
     }
 
     fn read(&mut self, group: ReadGroup, _processes: &[Pid]) -> Readings {
         let mut readings = Readings::new(group, self.clock.now_boot_ns());
-        if group != ReadGroup::Interfaces {
-            return readings;
-        }
-        let table = match self.table.text(&mut self.text) {
-            Ok(table) => table,
-            Err(error) => {
-                fail(&mut readings, &self.places, &error);
-                return readings;
-            }
-        };
-        let mut rows = Rows::new(table);
-        for interface in &mut self.interfaces {
-            let samples = interface.samples(rows.after(&interface.head), &mut self.buffer);
-            for (source, sample) in (interface.first..).zip(samples) {
-                readings.tell(source, sample);
-            }
+        match group {
+            ReadGroup::Interfaces => self.read_interfaces(&mut readings),
+            ReadGroup::Protocols => self.protocols.read(&mut self.buffer, &mut readings),
+            _ => {}
         }
         readings
     }
@@ -160,8 +176,9 @@ impl Interface {
             return None;
         }
         let file = |file: &str| format!("{CLASS}/{name}/{file}");
-        let mut index_file = root.keep(&file("ifindex"));
-        let index = index_file.number(buffer).ok()?;
+        let mut identity_file = root.keep(&file("uevent"));
+        let identity = identity_file.start(buffer).ok()?.to_owned();
+        let index = Rows::new(&identity).after("IFINDEX=")?.parse().ok()?;
         let is_loopback = root.word(&file("type")).as_deref() == Some(LOOPBACK_TYPE);
         let id = network_interface(namespace, index);
         let entity = Entity::new(id, EntityKind::NetworkInterface, name)
@@ -173,19 +190,21 @@ impl Interface {
             dropped: None,
         };
         Some(Self {
-            head,
             index,
-            index_file,
+            identity,
+            identity_file,
             entity,
+            has_device: root.exists(&file("device")),
             missed,
             first: 0,
+            head,
         })
     }
 
     /// Whether its name is still its own.
     fn is_there(&mut self, buffer: &mut Vec<u8>) -> Result<(), Missing> {
-        let index: u32 = self.index_file.number(buffer)?;
-        if index == self.index {
+        let identity = self.identity_file.start(buffer);
+        if identity.map_err(|error| missing(&error))? == self.identity {
             Ok(())
         } else {
             Err(Missing::Removed)
@@ -193,12 +212,17 @@ impl Interface {
     }
 
     fn discover(&mut self, root: &Root, found: &mut Catalog) {
-        let state = root.word(&format!("{CLASS}/{}/operstate", self.entity.name));
-        let state = state.unwrap_or_else(|| "unknown".to_owned());
-        self.entity
-            .attributes
-            .insert(attributes::OPERSTATE.to_owned(), state);
-        found.entities.push(self.entity.clone());
+        let word = |file: &str| root.word(&format!("{CLASS}/{}/{file}", self.entity.name));
+        let state = word("operstate").unwrap_or_else(|| "unknown".to_owned());
+        // A bridge or a tap tells a speed as well, which means nothing, and
+        // a link that went down may tell its last one.
+        let has_link = self.has_device && state == "up";
+        let speed = has_link.then(|| word("speed")).flatten();
+        let speed = speed.and_then(|speed| speed.parse().ok());
+        let speed = speed.filter(|megabits: &u32| *megabits > 0);
+        let entity = self.entity.clone().with(attributes::OPERSTATE, state);
+        let entity = with_facts(entity, [(attributes::LINK_SPEED, speed)]);
+        found.entities.push(entity);
         let series = Series::new(SOURCES[0].1, self.entity.id.clone(), SCOPE_INTERFACE);
         let places = SOURCES.map(|(channel, metric)| {
             let id = format!("network:netif.{}:{channel}", self.index);
@@ -283,7 +307,7 @@ mod tests {
 
         fn interface(&self, name: &str, index: u32, kind: &str, missed: u64) {
             for (file, text) in [
-                ("ifindex", index.to_string()),
+                ("uevent", format!("INTERFACE={name}\nIFINDEX={index}")),
                 ("type", kind.to_owned()),
                 ("operstate", "up".to_owned()),
                 ("statistics/rx_missed_errors", missed.to_string()),
@@ -291,6 +315,20 @@ mod tests {
                 let path = format!("{CLASS}/{name}/{file}");
                 self.tree.write(&path, &format!("{text}\n"));
             }
+        }
+
+        /// What an interface says of the speed of its link.
+        fn speed(&self, name: &str, speed: &str) {
+            let path = format!("{CLASS}/{name}/speed");
+            self.tree.write(&path, &format!("{speed}\n"));
+        }
+
+        /// The interfaces with the speed of their links.
+        fn links(&mut self) -> Vec<(String, Option<u64>)> {
+            self.network.discover();
+            let interfaces = self.network.told.last().unwrap().entities.iter();
+            let links = interfaces.map(|it| (it.name.clone(), it.number(attributes::LINK_SPEED)));
+            links.collect()
         }
 
         fn samples(&mut self) -> Vec<Result<Sample, Missing>> {
@@ -374,12 +412,89 @@ mod tests {
     }
 
     #[test]
+    fn only_the_link_of_a_device_that_is_up_has_a_speed() {
+        let mut rig = Rig::new("speed");
+        let link = |name: &str, speed| (name.to_owned(), speed);
+        rig.interface("eno1", 2, "1", 0);
+        rig.table(&[ENO1]);
+        assert_eq!(rig.links(), [link("eno1", None)]);
+        // A bridge or a tap says this of a link that is not there.
+        rig.speed("eno1", "10000");
+        assert_eq!(rig.links(), [link("eno1", None)], "nothing is behind it");
+        let device = format!("{CLASS}/eno1/device/vendor");
+        rig.tree.write(&device, "0x8086\n");
+        rig.interface("eno1", 3, "1", 0);
+        rig.speed("eno1", "1000");
+        assert_eq!(rig.links(), [link("eno1", Some(1_000))]);
+        for no_speed in ["-1", "0", ""] {
+            rig.speed("eno1", no_speed);
+            assert_eq!(rig.links(), [link("eno1", None)], "{no_speed}");
+        }
+        rig.speed("eno1", "2500");
+        assert_eq!(rig.links(), [link("eno1", Some(2_500))]);
+        let state = format!("{CLASS}/eno1/operstate");
+        rig.tree.write(&state, "down\n");
+        assert_eq!(rig.links(), [link("eno1", None)], "its last speed");
+    }
+
+    /// The files of an interface that are open stay the same one's when its
+    /// name goes to another.
+    #[test]
+    fn a_renamed_interface_leaves_nothing_to_the_next_with_its_name() {
+        let mut rig = Rig::new("renamed");
+        rig.interface("eno1", 2, "1", 0);
+        rig.speed("eno1", "1000");
+        let device = format!("{CLASS}/eno1/device/vendor");
+        rig.tree.write(&device, "0x8086\n");
+        rig.table(&[ENO1]);
+        assert_eq!(rig.links(), [("eno1".to_owned(), Some(1_000))]);
+        assert_eq!(rig.samples()[0], Ok(Sample::Count(5_000_000)));
+
+        let uevent = format!("{CLASS}/eno1/uevent");
+        rig.tree.write(&uevent, "INTERFACE=lan0\nIFINDEX=2\n");
+        rig.tree
+            .rename(&format!("{CLASS}/eno1"), &format!("{CLASS}/lan0"));
+        // A tap that comes later gets the name.
+        rig.interface("eno1", 7, "1", 0);
+        rig.speed("eno1", "10000");
+        rig.table(&[&ENO1.replace("eno1", "lan0"), ENO1]);
+        assert_eq!(rig.samples(), [Err(Missing::Removed); 8], "not the tap's");
+        let expected = [("lan0".to_owned(), Some(1_000)), ("eno1".to_owned(), None)];
+        assert_eq!(rig.links(), expected);
+        let entities = rig.network.told.last().unwrap().entities.iter();
+        let ids: Vec<&str> = entities.map(|it| it.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["netif:net:[4026531840]:2", "netif:net:[4026531840]:7"]
+        );
+    }
+
+    #[test]
+    fn each_group_is_read_by_itself() {
+        let mut rig = Rig::new("groups");
+        rig.interface("eno1", 2, "1", 0);
+        rig.table(&[ENO1]);
+        let found = rig.network.discover().unwrap();
+        let mut told = 0;
+        for group in [ReadGroup::Interfaces, ReadGroup::Protocols] {
+            // What the interfaces cannot tell says nothing of the rest.
+            rig.tree.spoil("/proc/net/dev");
+            let readings = rig.network.read(group, &[]);
+            for reading in &readings.values {
+                assert_eq!(found.sources[reading.source as usize].group, group);
+            }
+            told += readings.values.len();
+        }
+        assert_eq!((told, found.sources.len()), (11, 11));
+    }
+
+    #[test]
     fn a_table_that_cannot_be_read_takes_no_interface_away() {
         let mut rig = Rig::new("unreadable");
         assert_eq!(rig.network.discover().unwrap().absent.len(), 1);
         rig.interface("eno1", 2, "1", 0);
         rig.table(&[ENO1]);
-        assert_eq!(rig.network.discover().unwrap().sources.len(), 8);
+        assert_eq!(rig.network.discover().unwrap().entities.len(), 1);
         rig.tree.spoil("/proc/net/dev");
         assert_eq!(rig.network.discover(), None);
         assert_eq!(rig.samples(), [Err(Missing::Invalid); 8]);

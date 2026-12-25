@@ -1,6 +1,5 @@
-//! The short trends (D-79, D-99): the latest points of the series the
-//! overview draws, one point for each new reading. A reading without a
-//! value is a gap.
+//! The short trends (D-79, D-99): the latest points of the series the views
+//! draw, one point for each new reading. A reading without a value is a gap.
 //!
 //! Beside each point of the RAM in use stands what each GPU's processes
 //! hold and what each process of the table holds on each GPU (D-64), so the
@@ -11,10 +10,12 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::entity::SCOPE_HOST;
 use dgxtop_core::identity::{EntityId, ProcessKey, Series};
 use dgxtop_core::metric::{Metric, Scalar};
 use dgxtop_core::num::ToF64Lossy;
+use dgxtop_core::reading::ReadGroup;
 use dgxtop_core::snapshot::{Entry, Snapshot};
 use dgxtop_core::view::Trend;
 
@@ -23,8 +24,8 @@ pub const TREND_POINTS: usize = 240;
 /// Uses of a GPU by a process kept beside the RAM; of more the largest.
 const MAX_PROCESS_SERIES: usize = 256;
 
-/// The series kept: those the overview draws.
-const DRAWN: [Metric; 11] = [
+/// The series kept: those the Overview and the System view draw.
+const DRAWN: [Metric; 22] = [
     Metric::CpuUtilizationTotal,
     Metric::MemoryUsed,
     Metric::DiskReadBps,
@@ -36,14 +37,28 @@ const DRAWN: [Metric; 11] = [
     Metric::GpuPowerDraw,
     Metric::GpuMemoryFbUsed,
     Metric::GpuMemoryProcessAllocated,
+    Metric::MemoryPrograms,
+    Metric::MemoryDevices,
+    Metric::MemoryShared,
+    Metric::MemoryKernel,
+    Metric::MemoryFiles,
+    Metric::MemoryFree,
+    Metric::CpuTemperaturePackage,
+    Metric::CpuTemperatureCluster,
+    Metric::SocTemperature,
+    Metric::DiskTemperature,
+    SLOW,
 ];
+/// Read more seldom than the other temperatures it stands beside, so it has
+/// a point whenever they do: the value that is still current.
+const SLOW: Metric = Metric::BoardTemperature;
 
 type Points = VecDeque<Option<f64>>;
 
 #[derive(Debug, Default)]
 struct Line {
     points: Points,
-    /// Reading of the newest point.
+    /// Reading of the newest point, or when a slow series got it.
     read_ns: u64,
     /// Beat the series was last seen in.
     seen: u64,
@@ -101,15 +116,20 @@ impl Trends {
         })
     }
 
-    /// Takes the readings of `snapshot` that are new.
-    pub fn record(&mut self, snapshot: &Snapshot) {
+    /// Takes the readings of `snapshot` that are new at `now_ns`.
+    pub fn record(&mut self, snapshot: &Snapshot, now_ns: u64) {
         self.beat += 1;
         let mut is_ram_new = false;
         for metric in DRAWN {
             for entry in snapshot.values.of(metric) {
                 let of_a_core = metric == Metric::CpuUtilizationTotal
                     && entry.series.scope.as_str() != SCOPE_HOST;
-                if !of_a_core && self.draw(entry) {
+                let point = if metric == SLOW {
+                    (now_ns, entry.level(now_ns))
+                } else {
+                    (entry.read_ns, level(entry))
+                };
+                if !of_a_core && self.draw(&entry.series, point, snapshot.interval_ms) {
                     is_ram_new |= metric == Metric::MemoryUsed;
                 }
             }
@@ -121,21 +141,32 @@ impl Trends {
         }
     }
 
-    /// Whether `entry` is a new reading, which is a new point.
-    fn draw(&mut self, entry: &Entry) -> bool {
-        if !self.lines.contains_key(&entry.series) {
-            self.lines.insert(entry.series.clone(), Line::default());
+    /// Whether `value`, read at `read_ns`, is a new point of `series`.
+    fn draw(
+        &mut self,
+        series: &Series,
+        (read_ns, value): (u64, Option<f64>),
+        interval_ms: u32,
+    ) -> bool {
+        if !self.lines.contains_key(series) {
+            self.lines.insert(series.clone(), Line::default());
         }
-        let Some(line) = self.lines.get_mut(&entry.series) else {
+        let Some(line) = self.lines.get_mut(series) else {
             return false;
         };
         line.seen = self.beat;
-        if line.read_ns == entry.read_ns {
-            return false;
+        let is_new = if series.metric == SLOW {
+            // Beats come a little early or late.
+            let period = ReadGroup::Sensors.period_ms(interval_ms) - interval_ms / 2;
+            read_ns.saturating_sub(line.read_ns) >= ms_to_ns(u64::from(period))
+        } else {
+            read_ns != line.read_ns
+        };
+        if is_new {
+            line.read_ns = read_ns;
+            push(&mut line.points, value);
         }
-        line.read_ns = entry.read_ns;
-        push(&mut line.points, level(entry));
-        true
+        is_new
     }
 
     fn draw_beside(&mut self, snapshot: &Snapshot) {
@@ -215,6 +246,7 @@ mod tests {
     use super::*;
     use dgxtop_core::entity::{CPU, MEMORY, SCOPE_GPU, SCOPE_SYSTEM};
     use dgxtop_core::reading::Missing;
+    use dgxtop_core::snapshot::Value;
     use dgxtop_core::testing::{
         counted, gpu_process, measured, missing, process_table, put, snapshot, test_process_key,
     };
@@ -242,7 +274,7 @@ mod tests {
         put(&mut snapshot, metric, A, SCOPE_GPU, allocated);
         put(&mut snapshot, metric, B, SCOPE_GPU, counted(1, at));
         snapshot.processes = process_table(at, vec![gpu_process(5, "train", held)]);
-        trends.record(&snapshot);
+        trends.record(&snapshot, at);
     }
 
     #[test]
@@ -258,8 +290,8 @@ mod tests {
             "core:0",
             measured(90.0, 1),
         );
-        trends.record(&snapshot);
-        trends.record(&snapshot);
+        trends.record(&snapshot, 3);
+        trends.record(&snapshot, 3);
         put(
             &mut snapshot,
             metric,
@@ -267,9 +299,9 @@ mod tests {
             SCOPE_HOST,
             missing(Missing::Failed, 2),
         );
-        trends.record(&snapshot);
+        trends.record(&snapshot, 3);
         put(&mut snapshot, metric, CPU, SCOPE_HOST, measured(30.0, 3));
-        trends.record(&snapshot);
+        trends.record(&snapshot, 3);
         let series = Series::new(metric, CPU, SCOPE_HOST);
         let drawn = trends.trend(&series, 10).points;
         assert_eq!(drawn, [Some(10.0), None, Some(30.0)]);
@@ -277,8 +309,35 @@ mod tests {
         let core = Series::new(metric, "cpu.core.0", "core:0");
         assert_eq!(trends.trend(&core, 10).points, []);
         snapshot.values.retain(|_| false);
-        trends.record(&snapshot);
+        trends.record(&snapshot, 3);
         assert_eq!(trends.trend(&series, 10).points, [], "it is gone");
+    }
+
+    /// The board is read every five seconds, and only while its view shows:
+    /// its line has a point a second, the value that still holds.
+    #[test]
+    fn a_slow_series_keeps_time_with_the_others() {
+        const SECOND: u64 = 1_000_000_000;
+        let mut trends = Trends::default();
+        let mut snapshot = snapshot();
+        let chipset = "sensor:chipset";
+        put(
+            &mut snapshot,
+            SLOW,
+            chipset,
+            SCOPE_SYSTEM,
+            Value {
+                stale_ns: 3 * SECOND + 1,
+                ..measured(45.0, SECOND)
+            },
+        );
+        for tenth in 0..40 {
+            snapshot.interval_ms = 100;
+            trends.record(&snapshot, SECOND + tenth * SECOND / 10);
+        }
+        let series = Series::new(SLOW, chipset, SCOPE_SYSTEM);
+        let points = trends.trend(&series, 9).points;
+        assert_eq!(points, [Some(45.0), Some(45.0), Some(45.0), None]);
     }
 
     #[test]

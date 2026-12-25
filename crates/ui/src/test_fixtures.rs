@@ -7,17 +7,19 @@ use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::{HeldByCommandLine, Settings};
 use dgxtop_core::identity::{ProcessKey, Series};
 use dgxtop_core::metric::{Metric, Scalar, Unit};
+use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::process_history::{EndCause, RunEnd};
 use dgxtop_core::process_table::GpuUsageKind;
 use dgxtop_core::reading::AdapterId;
 use dgxtop_core::testing::test_process_key;
 use dgxtop_core::view::{
-    CellState, CoreView, CpuView, DiskDeviceView, DiskHistory, DiskView, FilesystemView,
-    FinishedRun, FrequencyGroup, GpuCard, GpuDetails, GpuView, HeaderView, HistoryChartKind,
-    HistoryChartView, HistoryPointView, HistoryView, InterfaceView, LabeledCell, LastGoodView,
-    MemoryView, MetricCell, ModuleViews, NetworkView, PressureView, ProcessGpuView, ProcessRowView,
-    ProcessesView, ReaderState, ReaderStatus, SessionState, SettingsView, Trend, UnifiedMemoryView,
-    ViewModel,
+    CellState, ConnectionsView, CoreView, CpuView, DiskDeviceView, DiskHistory, DiskView,
+    DriveView, FanView, FilesystemView, FinishedRun, FrequencyGroup, GpuCard, GpuDetails, GpuView,
+    HeaderView, HistoryChartKind, HistoryChartView, HistoryPointView, HistoryView, InterfaceView,
+    KernelView, LabeledCell, LastGoodView, MemoryCounters, MemoryHolder, MemoryPart, MemoryView,
+    MetricCell, ModuleViews, NetworkView, PartTemperature, PressureView, ProcessGpuView,
+    ProcessRowView, ProcessesView, ReaderState, ReaderStatus, SessionState, SettingsView,
+    SystemView, Trend, UnifiedMemoryView, ViewModel,
 };
 
 use ratatui::layout::Rect;
@@ -233,6 +235,8 @@ fn gpu_card(index: u32) -> GpuCard {
         retired_double: missing(Unit::Count, CellState::ReadFailed),
         encoder: ok(0.0, Unit::Percent),
         decoder: ok(0.0, Unit::Percent),
+        jpeg: ok(0.0, Unit::Percent),
+        optical_flow: ok(0.0, Unit::Percent),
         nvlink_active: exact(0, Unit::Count),
         performance_state: exact(2, Unit::Count),
         // Power cap: the clocks are held back by the power budget.
@@ -264,7 +268,6 @@ fn gpu_card(index: u32) -> GpuCard {
 /// report.
 fn gpu_details(unified: bool) -> GpuDetails {
     let exact_count = |value: u64| exact(value, Unit::Count);
-    let unsupported = |unit| missing(unit, CellState::Unsupported);
     let bandwidth = |value: f64| ok(value, Unit::BytesPerSecond);
     let attributes: Vec<(String, String)> = [
         ("architecture", "Blackwell"),
@@ -297,6 +300,13 @@ fn gpu_details(unified: bool) -> GpuDetails {
         pcie_tx_driver_kb: unified.then_some(2243.0),
         pcie_rx_driver_kb: unified.then_some(1767.0),
         pcie_replays: exact_count(0),
+        pcie_recoveries: exact_count(43),
+        pcie_errors: ["corrected", "not corrected", "fatal"]
+            .map(|label| LabeledCell {
+                label: label.into(),
+                cell: exact_count(0),
+            })
+            .into(),
         cores: exact_count(if unified { 6144 } else { 10_752 }),
         memory_bus_width: if unified {
             unsupported(Unit::Count)
@@ -317,6 +327,7 @@ fn gpu_details(unified: bool) -> GpuDetails {
         power_instant: ok(123.0, Unit::Watts),
         // Like the card's fan: none reported.
         fans: Vec::new(),
+        activity: None,
         temperature_max_operating: ok(88.0, Unit::DegC),
         temperature_target: unsupported(Unit::DegC),
         encoder_sessions: exact_count(0),
@@ -384,6 +395,7 @@ pub(crate) fn disk_view() -> DiskView {
         write_iops: missing(Unit::CountPerSecond, CellState::Warmup),
         await_ms: ok(0.4, Unit::Milliseconds),
         temperature: ok(58.85, Unit::DegC),
+        busy: ok(1.8, Unit::Percent),
     };
     DiskView {
         devices: vec![nvme.clone()],
@@ -418,6 +430,7 @@ pub(crate) fn network_view() -> NetworkView {
         entity_id: format!("net:{name}").into(),
         name: name.into(),
         state: state.map(str::to_owned),
+        link_speed: state.map(|_| 1_000),
         rx_bps: ok(2.5 * 1024.0 * 1024.0, Unit::BytesPerSecond),
         tx_bps: ok(512.0, Unit::BytesPerSecond),
         rx_packets: exact(123_456, Unit::Count),
@@ -432,6 +445,96 @@ pub(crate) fn network_view() -> NetworkView {
         max_visible: 3,
         rx_trend: trend(vec![Some(1024.0), Some(2.5 * 1024.0 * 1024.0)]),
         tx_trend: trend(vec![Some(256.0), Some(512.0)]),
+        connections: ConnectionsView {
+            tcp: exact(17, Unit::Count),
+            tcp_retransmits: ok(0.0, Unit::CountPerSecond),
+            sockets: exact(207, Unit::Count),
+        },
+    }
+}
+
+fn unsupported(unit: Unit) -> MetricCell {
+    missing(unit, CellState::Unsupported)
+}
+
+/// A DGX Spark: its GPU holds most of the RAM.
+pub(crate) fn system_view() -> SystemView {
+    let part = |label: &str, celsius| PartTemperature {
+        label: label.into(),
+        cell: ok(celsius, Unit::DegC),
+        trend: Trend {
+            points: (0..240)
+                .map(|at| Some(celsius - f64::from(at % 7)))
+                .collect(),
+        },
+    };
+    let fan = |label: &str, rpm| FanView {
+        label: label.into(),
+        speed: unsupported(Unit::Percent),
+        rpm: ok(rpm, Unit::Rpm),
+    };
+    SystemView {
+        memory_total: ok(128.0 * GIB, Unit::Bytes),
+        memory_parts: [
+            (MemoryHolder::Kernel, 1 << 30),
+            (MemoryHolder::Devices, 90 << 30),
+            (MemoryHolder::Programs, 4 << 30),
+            (MemoryHolder::Shared, 1 << 30),
+            (MemoryHolder::Cache, 28 << 30),
+            (MemoryHolder::Free, 4 << 30),
+        ]
+        .map(|(holder, bytes)| MemoryPart {
+            holder,
+            bytes,
+            trend: Trend {
+                points: vec![Some(ToF64Lossy::to_f64_lossy(bytes)); 240],
+            },
+        })
+        .into(),
+        unified_memory: true,
+        memory: MemoryCounters {
+            huge_pages: exact(2 << 30, Unit::Bytes),
+            dirty: exact(7 << 20, Unit::Bytes),
+            writeback: exact(0, Unit::Bytes),
+            committed: exact(6 << 30, Unit::Bytes),
+            commit_limit: exact(161 << 30, Unit::Bytes),
+            major_faults: ok(0.0, Unit::CountPerSecond),
+        },
+        temperatures: vec![
+            part("CPU 0p", 45.0),
+            part("SoC", 44.8),
+            part("GPU 0 · GB10", 44.0),
+            part("nvme0n1", 39.85),
+        ],
+        fans: vec![fan("fan 1", 2_142.0), fan("fan 2", 2_192.0)],
+        drives: vec![DriveView {
+            entity_id: "disk:nvme0n1".into(),
+            name: "nvme0n1".into(),
+            model: Some("ACME 4T".into()),
+            link: Some("Gen5 x4".into()),
+            read_bps: ok(1.25 * 1024.0 * 1024.0, Unit::BytesPerSecond),
+            write_bps: ok(0.0, Unit::BytesPerSecond),
+            busy: ok(1.8, Unit::Percent),
+            queue: ok(0.1, Unit::Count),
+            await_ms: ok(0.4, Unit::Milliseconds),
+            temperature: ok(39.85, Unit::DegC),
+        }],
+        links: network_view().interfaces.into_iter().take(1).collect(),
+        connections: network_view().connections,
+        kernel: KernelView {
+            context_switches: ok(4_350.0, Unit::CountPerSecond),
+            interrupts: ok(3_810.0, Unit::CountPerSecond),
+            tasks_started: ok(12.0, Unit::CountPerSecond),
+            tasks_running: exact(2, Unit::Count),
+            tasks_blocked: exact(0, Unit::Count),
+            tasks_total: exact(912, Unit::Count),
+            throttle_time: Vec::new(),
+            cpus_held_back: exact(0, Unit::Count),
+        },
+        attributes: vec![
+            ("product".into(), "NVIDIA DGX Spark".into()),
+            ("operating_system".into(), "Ubuntu 24.04.5 LTS".into()),
+        ],
     }
 }
 
@@ -568,7 +671,6 @@ pub(crate) fn history_view() -> HistoryView {
         )
     };
     HistoryView {
-        requested_span_ns: 60 * MINUTE,
         start_utc_ns: HISTORY_END - 60 * MINUTE,
         end_utc_ns: HISTORY_END,
         utc_offset_s: 0,
@@ -740,6 +842,7 @@ pub(crate) fn full_modules() -> ModuleViews {
         processes: Some(Arc::new(processes_view(12))),
         history: Some(Arc::new(history_view())),
         process_history: Some(Arc::new(process_history_view())),
+        system: Some(Arc::new(system_view())),
         settings: Some(Arc::new(SettingsView {
             readers: reader_statuses(),
         })),

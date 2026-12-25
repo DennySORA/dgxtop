@@ -17,6 +17,7 @@ mod sweep;
 #[cfg(test)]
 mod testing;
 mod touches;
+mod wheels;
 
 use std::time::Duration;
 
@@ -39,6 +40,7 @@ use sweep::Sweep;
 #[cfg(test)]
 pub(crate) use testing::{Screen, at_rest};
 use touches::Touches;
+use wheels::Wheels;
 
 /// How long a part takes to its new reading.
 const SETTLE: Duration = Duration::from_millis(520);
@@ -85,6 +87,7 @@ pub(crate) struct Stage {
     layers: Layers,
     touches: Touches,
     drift: Drift,
+    wheels: Wheels,
     shower: Shower,
     sweep: Option<Sweep>,
     place: Option<Place>,
@@ -112,6 +115,7 @@ impl Stage {
             layers: Layers::default(),
             touches: Touches::default(),
             drift: Drift::default(),
+            wheels: Wheels::default(),
             shower: Shower::default(),
             sweep: None,
             place: None,
@@ -340,7 +344,11 @@ impl Stage {
         if let Some(brand) = &self.scene.brand {
             self.drift.paint_brand(&mut self.frame, brand);
         }
-        if drifts && (self.scene.sky.is_some() || self.scene.brand.is_some()) {
+        let wheels = &self.scene.wheels;
+        self.wheels
+            .paint(&mut self.frame, wheels, self.drift.seconds());
+        let turns = !wheels.is_empty();
+        if drifts && (turns || self.scene.sky.is_some() || self.scene.brand.is_some()) {
             need = need.max(Need::Drift);
         }
         if let Some(area) = self.scene.pulse

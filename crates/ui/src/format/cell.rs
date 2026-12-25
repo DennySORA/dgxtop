@@ -78,11 +78,11 @@ pub fn state_label_for_width(state: CellState, width: usize) -> &'static str {
         return full;
     }
     match state {
-        CellState::Unsupported => "unsupp.",
+        CellState::Unsupported => "n/a",
         CellState::ReadFailed => "read fail",
         CellState::PermissionDenied => "no perm",
         CellState::Warmup => "warmup",
-        CellState::Unavailable => "unavail.",
+        CellState::Unavailable => "–",
         CellState::Ok | CellState::Degraded | CellState::Stale => full,
     }
 }

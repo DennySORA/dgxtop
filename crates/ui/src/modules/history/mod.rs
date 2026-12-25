@@ -5,7 +5,7 @@
 //! GPU is looked at is on the first, so switching the GPU changes every
 //! chart of the second.
 //!
-//! - the bar-size row: the bar sizes `←`/`→` (and `w`/`W`) step through
+//! - the bar row: the sizes of a bar `←`/`→` (and `w`/`W`) step through
 //!   (D-78), on the GPU History of a host of several GPUs the GPU its
 //!   panels show, `↑`/`↓` (D-107), and how much of the charts' span is
 //!   recorded (history starts with dgxtop);
@@ -35,23 +35,20 @@ mod strip;
 
 pub(crate) use self::panels::history_gpus;
 
-use dgxtop_core::config::Settings;
-use dgxtop_core::identity::EntityId;
 use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{DiskHistory, HISTORY_GUTTER_COLUMNS, HistoryView};
 use ratatui::layout::Rect;
-use ratatui::text::Span;
 
-use self::axis::{Tick, clock_ticks, render_axis};
+use self::axis::{Window, clock_ticks, draw_axis};
 use self::layout::{AXIS_ROWS, HistoryLayout, plan};
-use self::panels::{HistoryGpu, Page, Panel, Strip, panels, shown_gpu};
-use self::runs::render_runs;
-use self::strip::{Window, plot_width, render_strip, tallest_column};
+use self::panels::{Panel, gpu_panels, machine_panels};
+use self::runs::draw_runs;
+use self::strip::{draw_strips, plot_width};
 use super::Show;
 use super::figures::NOT_READ;
 use super::folds::{draw_folded, fold_keys};
 use crate::color::Rgb;
-use crate::format::{clean, counted, display_width, format_span_ns};
+use crate::format::{counted, display_width, format_span_ns};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
@@ -59,335 +56,11 @@ use crate::views::Tab;
 use crate::widgets::{
     Choice, RowCursor, Tail, draw_choices, draw_divider, draw_panel, draw_rule, say,
 };
-use dgxtop_core::num::ToF64Lossy;
 
-/// Rows of the bar-size row over the bands.
-const BAR_ROWS: u16 = 1;
-/// Share of the window below which the bar says how much is recorded.
-const FULL_COVERAGE: f64 = 0.99;
-
-pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
-    let theme = show.theme;
-    let modules = &show.model.modules;
-    let tab = show.ui.shown.tab;
-    let opened = show.ui.history.opened_from.is_some();
-    let history = modules.history.as_deref();
-    let several_gpus = history.is_some_and(|history| history_gpus(history).len() > 1);
-    // The runs' filter shows in the list's title (D-113).
-    let filter = clean(show.ui.history.filter.text().trim());
-    let list_title = if filter.is_empty() {
-        "Process History".to_owned()
-    } else {
-        format!("Process History · /{filter}")
-    };
-    let (title, keys): (&str, &[&str]) = match tab {
-        // The keys turning a run's pages are on its divider (D-116).
-        Tab::ProcessHistory if opened => ("Process History · run", PROCESS_DETAIL_KEYS),
-        Tab::ProcessHistory => (&list_title, PROCESS_LIST_KEYS),
-        Tab::GpuHistory if several_gpus => (tab.title(), BAR_SIZE_AND_GPU_KEYS),
-        _ => (tab.title(), BAR_SIZE_KEYS),
-    };
-    let inner = draw_panel(canvas, area, title, keys, theme);
-    if tab == Tab::ProcessHistory {
-        if let Some(runs) = modules.process_history.as_deref() {
-            render_runs(canvas, inner, runs, show);
-        } else {
-            say(canvas, inner, NOT_READ, theme);
-        }
-        return;
-    }
-    let Some(history) = history else {
-        say(canvas, inner, NOT_READ, theme);
-        return;
-    };
-    let gpu = shown_gpu(history, show.ui.gpu.as_ref());
-    let page = if tab == Tab::GpuHistory {
-        Page::Gpu(gpu.as_ref())
-    } else {
-        Page::Overview
-    };
-    render_history(canvas, inner, (history, page), show);
-}
-
-/// The bar-size row, a divider while the panels scroll, the panels of
-/// `page` from the band scrolled to, and the axis (module docs).
-fn render_history(
-    canvas: &mut Canvas<'_>,
-    inner: Rect,
-    (history, page): (&HistoryView, Page<'_>),
-    show: &Show<'_>,
-) {
-    let settings = &*show.ui.settings;
-    // Folded panels keep their title row, first, and give the others
-    // their rows; the others pair up as if they were not there (D-114).
-    let mut panels: Vec<Panel<'_>> = panels(history, page)
-        .into_iter()
-        .map(|panel| panel.with_strips_folded(settings))
-        .collect();
-    panels.sort_by_key(|panel| !is_folded(panel, settings));
-    let strips_shown = |panel: &Panel<'_>| match panel.strips.len() {
-        _ if is_folded(panel, settings) => 0,
-        strips => saturate_u16(strips),
-    };
-    let strips: Vec<u16> = panels.iter().map(strips_shown).collect();
-    let band_rows = inner.height.saturating_sub(BAR_ROWS + AXIS_ROWS);
-    let first = show.ui.page();
-    let mut layout = plan(inner.width, band_rows, &strips, first);
-    // Panels that do not all fit scroll under a divider (D-116), which
-    // takes a row from them.
-    let scrolls = layout.above.bands + layout.below.bands > 0;
-    if scrolls {
-        layout = plan(inner.width, band_rows.saturating_sub(1), &strips, first);
-    }
-    let mut rows = RowCursor::new(inner);
-    if let Some(row) = rows.next_row() {
-        // Only the GPU History has a GPU to pick (D-148).
-        let picker = match page {
-            Page::Gpu(shown) => GpuPicker {
-                gpus: history_gpus(history),
-                shown,
-            },
-            Page::Overview => GpuPicker {
-                gpus: Vec::new(),
-                shown: None,
-            },
-        };
-        render_bar_size_row(canvas, row, (history, &picker), show);
-    }
-    if panels.is_empty() {
-        if let Some(body) = rows.rest() {
-            let nothing = match page {
-                Page::Overview => "no series to chart yet",
-                Page::Gpu(_) => "no GPU to chart",
-            };
-            say(canvas, body, nothing, show.theme);
-        }
-        return;
-    }
-    if scrolls && let Some(row) = rows.next_row() {
-        let forms = scroll_forms(layout.above.panels, layout.below.panels, scroll_keys(page));
-        draw_divider(canvas, row, &forms, show.theme);
-    }
-    let window = Window {
-        start_ns: history.start_utc_ns,
-        end_ns: history.end_utc_ns,
-    };
-    render_bands(canvas, &mut rows, (&layout, &panels), window, show);
-    if let Some(axis) = rows.next_row() {
-        // The bars follow the local clock (D-82), so the axis reads it.
-        let span = (utc_i64(window.start_ns), utc_i64(window.end_ns));
-        render_axes(
-            canvas,
-            axis,
-            &layout,
-            |width| clock_ticks(span, history.utc_offset_s, width),
-            show.theme,
-        );
-    }
-    canvas.pages(layout.above.bands, layout.below.bands);
-}
-
-/// The GPUs of the bar-size row's picker and the one shown (D-107).
-struct GpuPicker<'a> {
-    gpus: Vec<HistoryGpu>,
-    shown: Option<&'a EntityId>,
-}
-
-impl GpuPicker<'_> {
-    /// `GPU 0 · RTX 5080`: each GPU in its color (D-123), in the order of
-    /// `gpus`, the shown one marked; none on a host of one GPU.
-    fn choices(&self, theme: &ThemePalette) -> Vec<Choice> {
-        if self.gpus.len() < 2 {
-            return Vec::new();
-        }
-        self.gpus
-            .iter()
-            .map(|gpu| Choice {
-                text: gpu.chip.clone(),
-                chosen: self.shown == Some(&gpu.entity_id),
-                color: theme.gpu_label_color(&gpu.label),
-            })
-            .collect()
-    }
-}
-
-/// The bands of `layout`, each its panels side by side, from the rows'
-/// next row on.
-fn render_bands(
-    canvas: &mut Canvas<'_>,
-    rows: &mut RowCursor,
-    (layout, panels): (&HistoryLayout, &[Panel<'_>]),
-    window: Window,
-    show: &Show<'_>,
-) {
-    for band in &layout.bands {
-        let Some(area) = rows.take(band.rows) else {
-            break;
-        };
-        for (column, panel) in (0..).zip(&panels[band.panels.clone()]) {
-            let x = area.x + layout.panel_offset(column);
-            let panel_area = Rect::new(x, area.y, layout.panel_width, area.height);
-            match panel.fold {
-                Some(fold) if show.ui.settings.folds(fold) => {
-                    draw_folded(canvas, panel_area, &panel.title, fold, show.theme);
-                }
-                _ => render_panel(canvas, panel_area, panel, window, show.theme),
-            }
-        }
-    }
-}
-
-/// A panel's title rule, then its strips sharing the rows under it: the
-/// band's strip height each, and more for a panel of fewer strips than the
-/// other panel of its band (the power panel leads with the host's power,
-/// D-106), so no rows stay blank under it.
-fn render_panel(
-    canvas: &mut Canvas<'_>,
-    area: Rect,
-    panel: &Panel<'_>,
-    window: Window,
-    theme: &ThemePalette,
-) {
-    let mut rows = RowCursor::new(area);
-    if let Some(row) = rows.next_row() {
-        draw_title(canvas, row, panel, theme);
-    }
-    let alone = panel.strips.len() == 1;
-    let rate_scale = panel
-        .is_rate()
-        .then(|| tallest_column(&panel.strips, window, plot_width(area.width)))
-        .flatten();
-    let shares = strip_shares(rows.remaining(), panel.strips.len());
-    for (strip, strip_rows) in panel.strips.iter().zip(shares) {
-        let Some(strip_area) = rows.take(strip_rows) else {
-            break;
-        };
-        let strip = Strip {
-            scale: rate_scale.or(strip.scale),
-            ..strip.clone()
-        };
-        render_strip(canvas, strip_area, (&strip, alone), window, theme);
-    }
-}
-
-/// `rows` shared by `strips` strips, the first ones a row taller while
-/// some are left over.
-fn strip_shares(rows: u16, strips: usize) -> Vec<u16> {
-    let count = saturate_u16(strips).max(1);
-    let (each, extra) = (rows / count, rows % count);
-    (0..count)
-        .map(|index| each + u16::from(index < extra))
-        .collect()
-}
-
-/// `GPU power ────── p fold`: the title, a rule to the panel's edge and the
-/// key folding the panel away (D-114), with the key that folds some of its
-/// strips away (D-144, `m fold · s pressure`).
-fn draw_title(canvas: &mut Canvas<'_>, row: Rect, panel: &Panel<'_>, theme: &ThemePalette) {
-    let lead = title_spans(panel, theme);
-    let title = theme.section_title_style(&panel.title);
-    let hue = title.fg.map_or_else(Rgb::default, Rgb::from);
-    draw_rule(
-        canvas,
-        row,
-        (&lead, hue),
-        &[("", &panel_keys(panel))],
-        theme,
-    );
-}
-
-/// The panel's title in its resource's color (D-74), each GPU it names in
-/// that GPU's (D-123).
-fn title_spans(panel: &Panel<'_>, theme: &ThemePalette) -> Vec<Span<'static>> {
-    let style = theme.section_title_style(&panel.title);
-    if panel.title_parts.is_empty() {
-        return vec![Span::styled(clean(&panel.title), style)];
-    }
-    panel
-        .title_parts
-        .iter()
-        .map(|(text, gpu)| {
-            let style = gpu
-                .as_deref()
-                .map_or(style, |gpu| theme.gpu_style(gpu, style));
-            Span::styled(clean(text), style)
-        })
-        .collect()
-}
-
-/// `m fold · s pressure`: the keys a panel names on its title, the one
-/// that folds it away (D-114) and the one that folds some of its strips
-/// away (D-144).
-fn panel_keys(panel: &Panel<'_>) -> String {
-    let strips = panel.strips_fold.as_ref().map(|fold| fold.id);
-    let keys: Vec<String> = [panel.fold, strips]
-        .into_iter()
-        .flatten()
-        .map(fold_keys)
-        .filter(|keys| !keys.is_empty())
-        .collect();
-    keys.join(" · ")
-}
-
-/// Whether the user folded `panel` (D-114).
-fn is_folded(panel: &Panel<'_>, settings: &Settings) -> bool {
-    panel.fold.is_some_and(|fold| settings.folds(fold))
-}
-
-/// The time axis under each column of panels, `ticks` of a plot's width.
-fn render_axes(
-    canvas: &mut Canvas<'_>,
-    row: Rect,
-    layout: &HistoryLayout,
-    ticks: impl Fn(u16) -> Vec<Tick>,
-    theme: &ThemePalette,
-) {
-    let columns = layout.bands.iter().map(|band| band.panels.len());
-    let columns = columns.max().unwrap_or(1);
-    for column in 0..saturate_u16(columns) {
-        let x = row.x + layout.panel_offset(column) + HISTORY_GUTTER_COLUMNS;
-        let width = plot_width(layout.panel_width);
-        render_axis(canvas, row, (x, width), ticks(width), theme);
-    }
-}
-
-/// The keys scrolling the GPU History's panels (D-107; `^U`/`^D` stand in
-/// for PgUp/PgDn, D-111), the fullest first: its `↑`/`↓` pick the GPU.
-const PAGE_SCROLL_KEYS: [&str; 2] = ["PgUp/PgDn/^U/^D scroll", "^U/^D scroll"];
-/// The keys scrolling the Overview History's panels (D-148): with no GPU
-/// to pick its `↑`/`↓` scroll too, as PgUp/PgDn still do.
-const ARROW_SCROLL_KEYS: [&str; 2] = ["j/k/↑/↓ scroll", "j/k scroll"];
-
-/// The keys the divider of `page` names for scrolling its panels.
-const fn scroll_keys(page: Page<'_>) -> [&'static str; 2] {
-    match page {
-        Page::Overview => ARROW_SCROLL_KEYS,
-        Page::Gpu(_) => PAGE_SCROLL_KEYS,
-    }
-}
-
-/// What a chart page's divider says while its panels scroll (D-116): the
-/// panels above and below the ones shown, both ways told even in the short
-/// form, with the `keys` scrolling to them; nothing while every panel
-/// shows.
-fn scroll_forms(above: usize, below: usize, keys: [&'static str; 2]) -> Vec<Tail> {
-    let panels = |count: usize| counted(count, "panel");
-    let (long, short) = match (above, below) {
-        (0, 0) => return Vec::new(),
-        (above, 0) => (format!("{} above", panels(above)), format!("{above} above")),
-        (0, below) => (format!("{} below", panels(below)), format!("{below} below")),
-        (above, below) => (
-            format!("{} above · {} below", panels(above), panels(below)),
-            format!("{above} above · {below} below"),
-        ),
-    };
-    vec![
-        (long.clone(), keys[0]),
-        (long, keys[1]),
-        (short.clone(), keys[1]),
-        (short, ""),
-    ]
-}
+/// Percent of the window from which on it counts as all recorded.
+const ALL_RECORDED: u64 = 99;
+/// Between the bar sizes, the GPUs and the note.
+const CHOICES_GAP: u16 = 4;
 
 /// The keys acting on a chart page, at the right of its title (D-70), the
 /// fullest that fits first: the letters stand in for the arrows on a
@@ -400,153 +73,245 @@ const BAR_SIZE_AND_GPU_KEYS: &[&str] = &[
     "h/l bar size · j/k GPU",
     "h/l bar size",
 ];
-/// The keys of the process history's pages (D-72, D-75, D-108), the
-/// fullest that fits first.
-const PROCESS_LIST_KEYS: &[&str] = &[
-    "j/k/↑/↓ select · g/G top/end · Space mark · a all · d delete · / filter · Enter open",
-    "g top · Space mark · a all · d delete · / filter · Enter open",
-    "Space mark · d delete · / filter · Enter open",
-    "Space mark · d delete · Enter open",
-];
-/// An opened run's: the keys turning its pages are on its divider (D-116).
-const PROCESS_DETAIL_KEYS: &[&str] = &[
-    "h/l/←/→ bar · Enter back · e command · y copy · d delete",
-    "h/l bar · Enter back · e command · y copy · d delete",
-    "h/l bar · Enter back · y copy · d delete",
-    "Enter back · d delete",
-];
+/// The keys scrolling the Overview History's panels (D-148), the fullest
+/// first: with no GPU to pick its `↑`/`↓` scroll too, as PgUp/PgDn still do.
+const ARROW_SCROLL_KEYS: [&str; 2] = ["j/k/↑/↓ scroll", "j/k scroll"];
+/// The GPU History's (D-107), whose `↑`/`↓` pick the GPU; `^U`/`^D` stand in
+/// for PgUp/PgDn (D-111).
+const PAGE_SCROLL_KEYS: [&str; 2] = ["PgUp/PgDn/^U/^D scroll", "^U/^D scroll"];
 
-/// ` 1m  5m  10m … 24h ` with the current size marked, the GPU picker on
-/// a host of several, then at the right how much of the charts' span is
-/// recorded, as much as fits.
-fn render_bar_size_row(
-    canvas: &mut Canvas<'_>,
-    row: Rect,
-    (history, picker): (&HistoryView, &GpuPicker<'_>),
-    show: &Show<'_>,
-) {
+pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
+    match show.ui.shown.tab {
+        Tab::ProcessHistory => draw_runs(canvas, area, show),
+        tab => draw_charts(canvas, area, tab, show),
+    }
+}
+
+/// A chart page: the bar row, a divider while the panels scroll, then the
+/// panels from the band scrolled to and the axis (module docs).
+fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
     let theme = show.theme;
-    // The chart pages' bar sizes (D-78): every size but `auto`.
-    let rest = draw_bar_sizes(
-        canvas,
-        row,
-        &BarSize::fixed().collect::<Vec<_>>(),
-        show.ui.history.charts_bar,
-        theme,
-    );
-    let places = draw_choices(canvas, rest, "gpu", &picker.choices(theme), theme);
-    for (place, gpu) in places.iter().zip(&picker.gpus) {
-        canvas.hit(*place, Hit::Gpu(gpu.entity_id.clone()));
-    }
-    let notes = bar_notes(recorded_note(history), why_partly(&history.disk));
-    draw_note(canvas, right_of(&places, rest), &notes, theme);
-}
-
-/// What is left of `row` beside the choices at `places`.
-fn right_of(places: &[Rect], row: Rect) -> Rect {
-    let start = places
-        .last()
-        .map_or(row.x, |place| place.right() + PICKER_GAP);
-    Rect::new(start, row.y, row.right().saturating_sub(start), 1)
-}
-
-/// Between the bar sizes, the GPUs and the note.
-const PICKER_GAP: u16 = 4;
-
-/// The sizes a bar may have, `current` lit; what is left of the row.
-fn draw_bar_sizes(
-    canvas: &mut Canvas<'_>,
-    row: Rect,
-    sizes: &[BarSize],
-    current: BarSize,
-    theme: &ThemePalette,
-) -> Rect {
-    let choices: Vec<Choice> = sizes
+    let settings = &show.ui.settings;
+    let of_gpu = tab == Tab::GpuHistory;
+    let history = show.model.modules.history.as_deref();
+    let gpus = history.filter(|_| of_gpu).map_or_default(history_gpus);
+    let picked = gpus
         .iter()
-        .map(|size| Choice {
-            text: size.token().to_owned(),
-            chosen: *size == current,
-            color: None,
-        })
-        .collect();
-    let places = draw_choices(canvas, row, "bar", &choices, theme);
-    for (place, size) in places.iter().zip(sizes) {
-        canvas.hit(*place, Hit::Bar(*size));
-    }
-    right_of(&places, row)
-}
-
-/// The first of `notes` that fits, at the right end of `area`.
-fn draw_note(canvas: &mut Canvas<'_>, area: Rect, notes: &[String], theme: &ThemePalette) {
-    let width = |note: &String| saturate_u16(display_width(note));
-    let Some(note) = notes.iter().find(|note| width(note) < area.width) else {
+        .find(|gpu| Some(&gpu.entity_id) == show.ui.gpu.as_ref())
+        .or_else(|| gpus.first());
+    let keys = if gpus.len() > 1 {
+        BAR_SIZE_AND_GPU_KEYS
+    } else {
+        BAR_SIZE_KEYS
+    };
+    let inner = draw_panel(canvas, area, tab.title(), keys, theme);
+    let Some(history) = history else {
+        say(canvas, inner, NOT_READ, theme);
         return;
     };
-    let x = area.right() - width(note) - 1;
-    canvas
-        .buffer_mut()
-        .set_string(x, area.y, note, theme.muted_style());
+    let mut rows = RowCursor::new(inner);
+    if let Some(row) = rows.next_row() {
+        let gpus = gpus.iter().filter(|_| gpus.len() > 1).map(|gpu| Choice {
+            text: gpu.name.clone(),
+            chosen: Some(gpu) == picked,
+            color: theme.gpu_label_color(&gpu.name),
+            hit: Hit::Gpu(gpu.entity_id.clone()),
+        });
+        // Every size but `auto` (D-78).
+        let sizes: Vec<BarSize> = BarSize::fixed().collect();
+        let sizes = (sizes.as_slice(), show.ui.history.charts_bar);
+        draw_bar_row(canvas, row, sizes, gpus, &recorded_notes(history), theme);
+    }
+    let panels = match picked {
+        Some(gpu) => gpu_panels(history, &gpu.entity_id, settings, theme),
+        None if of_gpu => Vec::new(),
+        None => machine_panels(history, settings, theme),
+    };
+    if panels.is_empty() {
+        let nothing = if of_gpu {
+            "no GPU to chart"
+        } else {
+            "no series to chart yet"
+        };
+        say(canvas, rows.rest().unwrap_or_default(), nothing, theme);
+        return;
+    }
+    let (strips, first) = (strip_counts(&panels), show.ui.page());
+    let band_rows = rows.remaining().saturating_sub(AXIS_ROWS);
+    let mut layout = plan(inner.width, band_rows, &strips, first);
+    // Panels that do not all fit scroll under a divider (D-116), which
+    // takes a row from them.
+    if layout.above.bands + layout.below.bands > 0
+        && let Some(row) = rows.next_row()
+    {
+        layout = plan(inner.width, band_rows.saturating_sub(1), &strips, first);
+        let keys = if of_gpu {
+            PAGE_SCROLL_KEYS
+        } else {
+            ARROW_SCROLL_KEYS
+        };
+        let tails = scroll_tails(layout.above.panels, layout.below.panels, keys);
+        draw_divider(canvas, row, &tails, theme);
+    }
+    let window = Window {
+        start_ns: history.start_utc_ns,
+        end_ns: history.end_utc_ns,
+        utc_offset_s: history.utc_offset_s,
+    };
+    draw_bands(canvas, &mut rows, (&layout, &panels), &window, theme);
+    canvas.pages(layout.above.bands, layout.below.bands);
 }
 
-/// Why a window is only partly recorded (D-51): kept in memory only, the
-/// history starts with dgxtop; kept on disk, it lacks the times dgxtop did
-/// not run.
-const fn why_partly(disk: &DiskHistory) -> &'static str {
-    match disk {
+/// The strips of each panel, as the layout counts them.
+fn strip_counts(panels: &[Panel<'_>]) -> Vec<u16> {
+    let counts = panels.iter().map(|panel| panel.strips.len());
+    counts.map(saturate_u16).collect()
+}
+
+/// The bands of `layout`, each its panels side by side, then the time axis
+/// under each column of them.
+fn draw_bands(
+    canvas: &mut Canvas<'_>,
+    rows: &mut RowCursor,
+    (layout, panels): (&HistoryLayout, &[Panel<'_>]),
+    window: &Window,
+    theme: &ThemePalette,
+) {
+    let mut columns = 1;
+    for band in &layout.bands {
+        let Some(area) = rows.take(band.rows) else {
+            break;
+        };
+        for (column, panel) in (0..).zip(&panels[band.panels.clone()]) {
+            draw_history_panel(canvas, layout.column(area, column), panel, window, theme);
+            columns = columns.max(column + 1);
+        }
+    }
+    let Some(axis) = rows.next_row() else { return };
+    let width = plot_width(layout.panel_width);
+    let ticks = clock_ticks(window, width);
+    for column in 0..columns {
+        let under = layout.column(axis, column);
+        let plot = Rect {
+            x: under.x + HISTORY_GUTTER_COLUMNS,
+            width,
+            ..under
+        };
+        draw_axis(canvas, plot, &ticks, theme);
+    }
+}
+
+/// `Memory used ────── m fold · s pressure`: the title, each GPU it lists in
+/// its color (D-123), a rule to the panel's edge and the keys that fold the
+/// panel (D-114) or some of its strips away (D-144); under it the strips.
+fn draw_history_panel(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    panel: &Panel<'_>,
+    window: &Window,
+    theme: &ThemePalette,
+) {
+    if let Some(fold) = panel.fold.filter(|_| panel.strips.is_empty()) {
+        draw_folded(canvas, area, &panel.title, fold, theme);
+        return;
+    }
+    let mut rows = RowCursor::new(area);
+    if let Some(row) = rows.next_row() {
+        let style = theme.section_title_style(&panel.title);
+        let title = theme.gpu_spans(&panel.title, style);
+        let hue = style.fg.map_or_else(Rgb::default, Rgb::from);
+        let folds = [panel.fold, panel.strips_fold].into_iter().flatten();
+        let keys: Vec<String> = folds.map(fold_keys).collect();
+        draw_rule(
+            canvas,
+            row,
+            (&title, hue),
+            &[("", &keys.join(" · "))],
+            theme,
+        );
+    }
+    if let Some(area) = rows.rest() {
+        draw_strips(canvas, area, &panel.strips, window, theme);
+    }
+}
+
+/// What a chart page's divider says while its panels scroll (D-116): the
+/// panels above and below the ones shown, both ways told even in the short
+/// form, with the keys scrolling to them.
+fn scroll_tails(above: usize, below: usize, [full, short]: [&'static str; 2]) -> Vec<Tail> {
+    let told = |name: fn(usize) -> String| {
+        let sides = [(above, "above"), (below, "below")].into_iter();
+        let sides = sides.filter(|(count, _)| *count > 0);
+        let sides: Vec<String> = sides
+            .map(|(count, side)| format!("{} {side}", name(count)))
+            .collect();
+        sides.join(" · ")
+    };
+    let long = told(|count| counted(count, "panel"));
+    let brief = told(|count| count.to_string());
+    vec![
+        (long.clone(), full),
+        (long, short),
+        (brief.clone(), short),
+        (brief, ""),
+    ]
+}
+
+/// ` 1m  5m  10m … 24h `, the size a bar has lit, then the GPUs to pick
+/// from, and at the right end the first of `notes` that fits.
+fn draw_bar_row(
+    canvas: &mut Canvas<'_>,
+    row: Rect,
+    (sizes, chosen): (&[BarSize], BarSize),
+    gpus: impl Iterator<Item = Choice>,
+    notes: &[String],
+    theme: &ThemePalette,
+) {
+    let sizes = sizes.iter().map(|size| Choice {
+        text: size.token().to_owned(),
+        chosen: *size == chosen,
+        color: None,
+        hit: Hit::Bar(*size),
+    });
+    let beside = |rest: Rect| Rect {
+        x: rest.right().min(rest.x + CHOICES_GAP),
+        width: rest.width.saturating_sub(CHOICES_GAP),
+        ..rest
+    };
+    let mut rest = beside(draw_choices(canvas, row, "bar", sizes, theme));
+    let mut gpus = gpus.peekable();
+    if gpus.peek().is_some() {
+        rest = beside(draw_choices(canvas, rest, "gpu", gpus, theme));
+    }
+    let width = |note: &str| saturate_u16(display_width(note));
+    if let Some(note) = notes.iter().find(|note| width(note) < rest.width) {
+        let x = rest.right() - width(note) - 1;
+        let cells = canvas.buffer_mut();
+        cells.set_string(x, rest.y, note, theme.muted_style());
+    }
+}
+
+/// `recorded 1h 12m of 6h · history starts with dgxtop`, then without the
+/// why, while the window is only partly recorded (D-51): kept in memory
+/// only, the history starts with dgxtop; kept on disk, it lacks the times
+/// dgxtop did not run.
+fn recorded_notes(history: &HistoryView) -> Vec<String> {
+    let span = history.end_utc_ns.saturating_sub(history.start_utc_ns);
+    let recorded = history.charts.iter().filter_map(|chart| chart.covered_ns);
+    let recorded = recorded
+        .max()
+        .filter(|recorded| recorded.saturating_mul(100) < span.saturating_mul(ALL_RECORDED));
+    let Some(recorded) = recorded else {
+        return Vec::new();
+    };
+    let why = match history.disk {
         DiskHistory::Off => "history starts with dgxtop",
         DiskHistory::On => "only while dgxtop runs",
         DiskHistory::Failed(_) => "disk history unavailable",
-    }
-}
-
-/// The bar-size row's notes in the order tried: how much of the window is
-/// recorded and why, then the record alone; none while all of it is.
-fn bar_notes(recorded: Option<String>, why: &str) -> Vec<String> {
-    recorded.map_or_else(Vec::new, |recorded| {
-        vec![format!("{recorded} · {why}"), recorded]
-    })
-}
-
-/// `recorded 1h 12m of 6h` while the window is only partly recorded.
-fn recorded_note(history: &HistoryView) -> Option<String> {
-    let recorded = history
-        .charts
-        .iter()
-        .filter_map(|chart| chart.covered_ns)
-        .max()?;
-    if nanos_to_seconds(recorded) >= nanos_to_seconds(history.requested_span_ns) * FULL_COVERAGE {
-        return None;
-    }
-    Some(format!(
-        "recorded {} of {}",
-        recorded_text(recorded / 1_000_000_000),
-        format_span_ns(history.requested_span_ns)
-    ))
-}
-
-/// A wall-clock time of the view as the axis takes it.
-fn utc_i64(utc_ns: u64) -> i64 {
-    i64::try_from(utc_ns).unwrap_or(i64::MAX)
-}
-
-/// Seconds of `nanos`.
-pub(super) fn nanos_to_seconds(nanos: u64) -> f64 {
-    let nanos = nanos.to_f64_lossy();
-    nanos / 1e9
-}
-
-/// `1h 12m`, `45m`, `2h`, `30s`: recorded time, in whole minutes past the
-/// first.
-fn recorded_text(seconds: u64) -> String {
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    let minutes = seconds / 60;
-    match (minutes / 60, minutes % 60) {
-        (0, minutes) => format!("{minutes}m"),
-        (hours, 0) => format!("{hours}h"),
-        (hours, minutes) => format!("{hours}h {minutes}m"),
-    }
+    };
+    let (recorded, span) = (format_span_ns(recorded), format_span_ns(span));
+    let note = format!("recorded {recorded} of {span}");
+    vec![format!("{note} · {why}"), note]
 }
 
 #[cfg(test)]

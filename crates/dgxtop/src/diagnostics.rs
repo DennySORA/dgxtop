@@ -93,6 +93,7 @@ fn find(
         interval_ms: 1_000,
         gpus,
         gpu_details: false,
+        system_details: false,
         processes: Vec::new(),
     }));
     let adapters = sources.adapters();

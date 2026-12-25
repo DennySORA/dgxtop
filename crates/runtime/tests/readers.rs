@@ -160,6 +160,7 @@ impl Rig {
             interval_ms: 1_000,
             gpus: true,
             gpu_details: false,
+            system_details: true,
             processes: Vec::new(),
         }));
         let (sender, deliveries) = unbounded();
@@ -266,9 +267,10 @@ fn silent() {
     assert_eq!(broken.detail.as_deref(), Some("3 answers missed in a row"));
     assert!(!is_there(first.unwrap()), "nothing is left of it");
     // It begins anew: with what there is, and then its values.
-    assert_eq!(rig.catalog().sources.len(), 2);
+    assert_eq!(rig.catalog().sources.len(), 3);
     let healthy = rig.status(ReaderState::Healthy);
     assert_ne!(healthy.pid, first);
+    // Nothing waits for the slow one.
     assert_eq!(rig.beat().readings.len(), 2);
     let hanging = healthy.pid.unwrap();
     let started = Instant::now();

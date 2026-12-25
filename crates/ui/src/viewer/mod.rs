@@ -16,7 +16,7 @@ mod overview;
 use dgxtop_core::view::{CellState, MetricCell, ViewModel};
 use ratatui::layout::Rect;
 
-use crate::modules::{Show, gpu, history, settings};
+use crate::modules::{Show, gpu, history, settings, system};
 use crate::scene::Canvas;
 use crate::stage::Place;
 use crate::state::{Mode, UiState};
@@ -112,6 +112,7 @@ fn draw_view(canvas: &mut Canvas<'_>, age_ms: u64, show: &Show<'_>) -> Place {
         Tab::Overview => overview::draw,
         Tab::Gpu => gpu::draw_view,
         Tab::OverviewHistory | Tab::GpuHistory | Tab::ProcessHistory => history::draw,
+        Tab::System => system::draw,
         Tab::Settings => settings::draw,
     };
     isolation::draw(canvas, body, tab.title(), theme, |canvas| {
