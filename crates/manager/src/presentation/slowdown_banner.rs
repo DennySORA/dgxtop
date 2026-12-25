@@ -1,10 +1,9 @@
 //! The words of a slowed GPU's banner (D-146, D-147): what holds it back,
-//! in plain words, the clock it runs at, whether that is expected and what
-//! the owner can do.
+//! the clock it runs at, whether that is normal and what the owner can do,
+//! in one row of a 136-column terminal (D-162).
 //!
-//! `GPU 0 slowed down: at its power limit of 360 W · clock 2715 MHz (boost
-//! max 3090) · expected under heavy load; raising the power limit (up to
-//! 390 W) lifts it`
+//! `GPU 0 slowed down: power limit 360 W · 2715 of 3090 MHz · normal under
+//! load, a limit up to 390 W lifts it`
 
 use dgxtop_core::gpu_state::{ThrottleSeverity, throttle_reasons, throttle_severity};
 use dgxtop_core::view::{Banner, BannerLevel, BannerTopic};
@@ -32,7 +31,7 @@ pub(crate) fn slowdown_banner(label: &str, slowdown: &GpuSlowdown) -> Banner {
     };
     let mut parts = vec![causes_text(slowdown)];
     if let Some((now, maximum)) = slowdown.clock_mhz {
-        parts.push(format!("clock {now:.0} MHz (boost max {maximum:.0})"));
+        parts.push(format!("{now:.0} of {maximum:.0} MHz"));
     }
     parts.extend(advice(slowdown));
     Banner {
@@ -45,32 +44,26 @@ pub(crate) fn slowdown_banner(label: &str, slowdown: &GpuSlowdown) -> Banner {
     }
 }
 
-/// Every reason in words, joined: `at its power limit of 360 W; too hot
-/// (88 °C), the driver lowers the clock`.
+/// Every reason in words, joined: `power limit 360 W, too hot (88 °C)`.
 fn causes_text(slowdown: &GpuSlowdown) -> String {
     let causes: Vec<String> = throttle_reasons(slowdown.reasons)
         .map(|reason| cause_text(reason.bit, reason.label, slowdown))
         .collect();
-    causes.join("; ")
+    causes.join(", ")
 }
 
 fn cause_text(bit: u64, label: &str, slowdown: &GpuSlowdown) -> String {
     match bit {
         POWER_CAP => slowdown.power_limit_w.map_or_else(
-            || "at its power limit".to_owned(),
-            |limit| format!("at its power limit of {limit:.0} W"),
+            || "power limit".to_owned(),
+            |limit| format!("power limit {limit:.0} W"),
         ),
-        THERMAL_SLOWDOWN => format!("too hot{}, the driver lowers the clock", degrees(slowdown)),
-        HARDWARE_THERMAL_SLOWDOWN => format!(
-            "too hot{}, the hardware's protection lowers the clock",
-            degrees(slowdown)
-        ),
-        HARDWARE_SLOWDOWN => {
-            "a hardware signal (heat or the power supply) lowers the clock".to_owned()
-        }
-        POWER_BRAKE => "the power brake is on (the system asks it to draw less)".to_owned(),
-        VOLTAGE_LIMIT => "at its voltage limit, the top of its boost".to_owned(),
-        BOARD_LIMIT => "held by the board's limit policy".to_owned(),
+        THERMAL_SLOWDOWN => format!("too hot{}", degrees(slowdown)),
+        HARDWARE_THERMAL_SLOWDOWN => "hardware heat protection".to_owned(),
+        HARDWARE_SLOWDOWN => "hardware signal (heat or power supply)".to_owned(),
+        POWER_BRAKE => "power brake (the system asks it to draw less)".to_owned(),
+        VOLTAGE_LIMIT => "voltage limit".to_owned(),
+        BOARD_LIMIT => "board limit".to_owned(),
         _ => label.to_owned(),
     }
 }
@@ -83,14 +76,14 @@ fn degrees(slowdown: &GpuSlowdown) -> String {
 }
 
 /// What the owner can make of the reasons, each said once: a power cap
-/// or the voltage limit is expected under load, and a power cap can be
+/// or the voltage limit is normal under load, and a power cap can be
 /// raised while the board allows more; heat and hardware signals point at
 /// the cooling or the power supply.
 fn advice(slowdown: &GpuSlowdown) -> Vec<String> {
     let reasons = slowdown.reasons;
     let mut advice = Vec::new();
     if reasons & (POWER_CAP | VOLTAGE_LIMIT | BOARD_LIMIT) != 0 {
-        advice.push(format!("expected under heavy load{}", raise_hint(slowdown)));
+        advice.push(format!("normal under load{}", raise_hint(slowdown)));
     }
     if reasons & (THERMAL_SLOWDOWN | HARDWARE_THERMAL_SLOWDOWN) != 0 {
         advice.push("check the fans and airflow".to_owned());
@@ -109,9 +102,9 @@ fn raise_hint(slowdown: &GpuSlowdown) -> String {
     }
     match (slowdown.power_limit_w, slowdown.power_limit_maximum_w) {
         (Some(limit), Some(maximum)) if maximum > limit + 0.5 => {
-            format!("; raising the power limit (up to {maximum:.0} W) lifts it")
+            format!(", a limit up to {maximum:.0} W lifts it")
         }
-        (_, Some(_)) => "; the limit is already the board's highest".to_owned(),
+        (_, Some(_)) => ", the board allows no higher limit".to_owned(),
         _ => String::new(),
     }
 }
@@ -140,8 +133,8 @@ mod tests {
         assert_eq!(banner.level, BannerLevel::Warning);
         assert_eq!(
             banner.text,
-            "GPU 0 slowed down: at its power limit of 360 W · clock 2715 MHz (boost max 3090) \
-             · expected under heavy load; raising the power limit (up to 390 W) lifts it"
+            "GPU 0 slowed down: power limit 360 W · 2715 of 3090 MHz \
+             · normal under load, a limit up to 390 W lifts it"
         );
         assert_eq!(
             banner.topic,
@@ -152,22 +145,29 @@ mod tests {
         );
     }
 
-    /// The voltage limit, which an RTX 5080 under load reports, is named
-    /// as the top of the boost and expected; no power limit is offered.
+    /// The voltage limit, which an RTX 5080 under load reports, is normal;
+    /// no power limit is offered.
     #[test]
-    fn the_voltage_limit_is_named_as_the_top_of_the_boost() {
+    fn the_voltage_limit_is_normal_under_load() {
         let banner = slowdown_banner("GPU 0", &slowed(VOLTAGE_LIMIT));
         assert_eq!(banner.level, BannerLevel::Warning);
         assert_eq!(
             banner.text,
-            "GPU 0 slowed down: at its voltage limit, the top of its boost \
-             · clock 2715 MHz (boost max 3090) · expected under heavy load"
+            "GPU 0 slowed down: voltage limit · 2715 of 3090 MHz · normal under load"
         );
         assert!(
             slowdown_banner("GPU 0", &slowed(BOARD_LIMIT))
                 .text
-                .contains("held by the board's limit policy")
+                .contains(": board limit · ")
         );
+    }
+
+    /// Both limits at once still leave room for the key at the right of a
+    /// 136-column row.
+    #[test]
+    fn a_banner_of_two_limits_takes_one_row() {
+        let banner = slowdown_banner("GPU 1", &slowed(POWER_CAP | VOLTAGE_LIMIT));
+        assert!(banner.text.chars().count() <= 121, "{}", banner.text);
     }
 
     /// At the board's highest limit nothing can be raised; without the
@@ -179,7 +179,7 @@ mod tests {
         assert!(
             slowdown_banner("GPU 0", &highest)
                 .text
-                .contains("expected under heavy load; the limit is already the board's highest")
+                .ends_with("normal under load, the board allows no higher limit")
         );
         let bare = GpuSlowdown {
             clock_mhz: None,
@@ -190,7 +190,7 @@ mod tests {
         };
         assert_eq!(
             slowdown_banner("GPU 0", &bare).text,
-            "GPU 0 slowed down: at its power limit · expected under heavy load"
+            "GPU 0 slowed down: power limit · normal under load"
         );
     }
 
@@ -205,16 +205,15 @@ mod tests {
         assert_eq!(banner.level, BannerLevel::Error);
         assert_eq!(
             banner.text,
-            "GPU 1 slowed down: too hot (88 °C), the driver lowers the clock; \
-             too hot (88 °C), the hardware's protection lowers the clock; \
-             the power brake is on (the system asks it to draw less) \
-             · clock 2715 MHz (boost max 3090) · check the fans and airflow \
+            "GPU 1 slowed down: too hot (88 °C), hardware heat protection, \
+             power brake (the system asks it to draw less) \
+             · 2715 of 3090 MHz · check the fans and airflow \
              · check the cooling, power supply and power cables"
         );
         assert!(
             slowdown_banner("GPU 1", &slowed(HARDWARE_SLOWDOWN))
                 .text
-                .contains("a hardware signal (heat or the power supply) lowers the clock")
+                .contains("hardware signal (heat or power supply)")
         );
     }
 }

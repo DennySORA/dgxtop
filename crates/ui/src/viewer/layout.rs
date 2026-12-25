@@ -36,6 +36,9 @@ const SINGLE_COLUMN_WIDTH: u16 = 80;
 const FULL_HEIGHT: u16 = 24;
 /// Width of the summary sidebar next to a detail module in the wide tier.
 const DETAIL_SIDEBAR_WIDTH: u16 = 36;
+/// The most rows a filling row takes in its turn: the first six processes
+/// come before the disks and interfaces below their busiest (D-162).
+const FILLING_TURN: u16 = 10;
 /// Total width from which a detail view gets the summary sidebar.
 const DETAIL_SIDEBAR_MIN_TOTAL: u16 = 156;
 
@@ -401,8 +404,8 @@ fn member_widths(members: &[Candidate], width: u16) -> Vec<u16> {
 }
 
 /// Row heights out of `available`: minimums first, then growth toward the
-/// preferred heights by priority (filling rows wait), then the rest to the
-/// filling rows, or to the last row when none fills.
+/// preferred heights by priority (a filling row up to [`FILLING_TURN`]), then
+/// the rest to the filling rows, or to the last row when none fills.
 fn row_heights(
     rows: &[GridRow],
     widths: &[Vec<u16>],
@@ -419,11 +422,16 @@ fn row_heights(
             .then(a.cmp(b))
     });
     for position in by_rank {
-        if rows[position].fills() {
-            continue;
-        }
         if let Some(wanted) = rows[position].preferred_rows(&widths[position], request) {
-            let grow = wanted.saturating_sub(heights[position]).min(spare);
+            let most = if rows[position].fills() {
+                FILLING_TURN
+            } else {
+                u16::MAX
+            };
+            let grow = wanted
+                .min(most)
+                .saturating_sub(heights[position])
+                .min(spare);
             heights[position] += grow;
             spare -= grow;
         }

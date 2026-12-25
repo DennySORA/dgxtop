@@ -358,14 +358,14 @@ mod tests {
         assert!(
             banners[0]
                 .text
-                .contains(" slowed down: at its power limit; too hot, the driver lowers the clock"),
+                .contains(" slowed down: power limit, too hot · "),
             "{}",
             banners[0].text
         );
         assert_eq!(banners[1].level, BannerLevel::Warning);
         assert!(banners[1].text.starts_with("GPU"), "{}", banners[1].text);
         assert!(
-            banners[1].text.ends_with("expected under heavy load"),
+            banners[1].text.ends_with("normal under load"),
             "{}",
             banners[1].text
         );

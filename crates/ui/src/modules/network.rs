@@ -20,8 +20,9 @@ use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
 };
 use crate::scene::Canvas;
+use crate::widgets::note_hidden_rows;
 
-/// Table rows asked for before the rest scrolls into "+N more".
+/// Table rows asked for before the rest is only counted on the border.
 const PREFERRED_TABLE_ROWS: u16 = 4;
 /// Operational state of an interface that carries traffic.
 const UP: &str = "up";
@@ -132,7 +133,8 @@ impl DisplayModule for NetworkModule {
         let history_rows = rate_rows(inner.height);
         let mut cursor = RowCursor::new(inner);
         if let Some(table) = cursor.take(inner.height - history_rows) {
-            render_table(canvas, table, network, context);
+            let hidden = render_table(canvas, table, network, context);
+            note_hidden_rows(canvas, area, hidden, context.theme);
         }
         if let (Some(history), Some(busiest)) = (cursor.rest(), network.interfaces.first()) {
             let theme = &context.theme;
@@ -175,12 +177,13 @@ fn visible_count(network: &NetworkView) -> usize {
     network.interfaces.len().min(configured)
 }
 
+/// The table of as many interfaces as `area` holds; how many it leaves out.
 fn render_table(
     canvas: &mut Canvas<'_>,
     area: Rect,
     network: &NetworkView,
     context: &DisplayContext,
-) {
+) -> usize {
     let palette = &context.theme;
     let columns = fit_columns(&COLUMNS, area.width);
     let mut cursor = RowCursor::new(area);
@@ -197,15 +200,7 @@ fn render_table(
             },
         );
     }
-    let capacity = usize::from(cursor.remaining()).min(visible_count(network));
-    let total = network.interfaces.len();
-    // With a single free row an interface is more useful than "+N more".
-    let overflow = total > capacity && capacity > 1;
-    let shown = if overflow {
-        capacity - 1
-    } else {
-        total.min(capacity)
-    };
+    let shown = usize::from(cursor.remaining()).min(visible_count(network));
     for (position, interface) in network.interfaces.iter().take(shown).enumerate() {
         let Some(row) = cursor.next_row() else { break };
         // The first interface is the one the chart draws.
@@ -218,15 +213,7 @@ fn render_table(
             highlight,
         );
     }
-    if overflow && let Some(row) = cursor.next_row() {
-        canvas.buffer_mut().set_stringn(
-            row.x,
-            row.y,
-            format!("+{} more", total - shown),
-            usize::from(row.width),
-            palette.muted_style(),
-        );
-    }
+    network.interfaces.len() - shown
 }
 
 fn interface_cells(interface: &InterfaceView, context: &DisplayContext) -> [TableCell; 6] {

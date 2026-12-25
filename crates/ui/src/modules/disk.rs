@@ -30,8 +30,9 @@ use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
 };
 use crate::scene::Canvas;
+use crate::widgets::note_hidden_rows;
 
-/// Table rows asked for before the rest scrolls into "+N more".
+/// Table rows asked for before the rest is only counted on the border.
 const PREFERRED_TABLE_ROWS: u16 = 4;
 /// Text of a cell that does not apply to the row (no filesystem, no device).
 const NOT_APPLICABLE: &str = "–";
@@ -157,7 +158,8 @@ impl DisplayModule for DiskModule {
         let mut cursor = RowCursor::new(inner);
         if let Some(table) = cursor.take(body_rows - history_rows) {
             let charted_id = charted.map(|device| &device.entity_id);
-            render_table(canvas, table, &rows, charted_id, context);
+            let hidden = render_table(canvas, table, &rows, charted_id, context);
+            note_hidden_rows(canvas, area, hidden, context.theme);
         }
         let histories = cursor.take(history_rows);
         if let (Some(pressure), Some(row)) = (pressure, cursor.next_row()) {
@@ -268,13 +270,14 @@ fn table_rows(disk: &DiskView) -> Vec<DiskRow<'_>> {
         .collect()
 }
 
+/// The table of as many of `rows` as `area` holds; how many it leaves out.
 fn render_table(
     canvas: &mut Canvas<'_>,
     area: Rect,
     rows: &[DiskRow<'_>],
     charted: Option<&EntityId>,
     context: &DisplayContext,
-) {
+) -> usize {
     let palette = &context.theme;
     let columns = fit_columns(&COLUMNS, area.width);
     let mut cursor = RowCursor::new(area);
@@ -295,13 +298,7 @@ fn render_table(
         .iter()
         .find(|column| column.spec == DEVICE_COLUMN)
         .map_or(0, |column| usize::from(column.width));
-    let capacity = usize::from(cursor.remaining());
-    let overflow = rows.len() > capacity && capacity > 1;
-    let shown = if overflow {
-        capacity - 1
-    } else {
-        rows.len().min(capacity)
-    };
+    let shown = rows.len().min(usize::from(cursor.remaining()));
     for disk_row in rows.iter().take(shown) {
         let Some(row) = cursor.next_row() else { break };
         let highlight = disk_row
@@ -316,15 +313,7 @@ fn render_table(
             highlight,
         );
     }
-    if overflow && let Some(row) = cursor.next_row() {
-        canvas.buffer_mut().set_stringn(
-            row.x,
-            row.y,
-            format!("+{} more", rows.len() - shown),
-            usize::from(row.width),
-            palette.muted_style(),
-        );
-    }
+    rows.len() - shown
 }
 
 fn row_cells(row: &DiskRow<'_>, name_width: usize, context: &DisplayContext) -> [TableCell; 11] {

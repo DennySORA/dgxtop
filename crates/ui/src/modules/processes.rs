@@ -32,7 +32,7 @@ use crate::registry::{
     controls,
 };
 use crate::scene::{Canvas, Sky};
-use crate::widgets::light_row;
+use crate::widgets::{light_row, note_on_border};
 use std::fmt::Write as _;
 
 /// Its id; expanded, it takes the whole Overview (`z`, D-121).
@@ -169,8 +169,11 @@ impl DisplayModule for ProcessesModule {
                 message(canvas, row, &empty_text(view), context.theme.muted_style());
             }
             output.label(empty_text(view));
-        } else {
-            self.draw_table(canvas, &mut rows, (model, view), context, &mut output);
+        } else if let Some(window) =
+            self.draw_table(canvas, &mut rows, (model, view), context, &mut output)
+            && let Some(text) = status_text(view, &window)
+        {
+            note_on_border(canvas, area, &text, context.theme);
         }
         if let Some(blank) = rows.rest() {
             canvas.sky(Sky {
@@ -187,8 +190,8 @@ impl DisplayModule for ProcessesModule {
 }
 
 impl ProcessesModule {
-    /// The table in the first of `rows`: its header, as many processes as
-    /// fit, and what the list leaves out or lost.
+    /// The table in the first of `rows`: its header and as many processes
+    /// as fit; the ones it shows.
     fn draw_table(
         &self,
         canvas: &mut Canvas<'_>,
@@ -196,19 +199,13 @@ impl ProcessesModule {
         (model, view): (&ViewModel, &ProcessesView),
         context: &DisplayContext,
         output: &mut Output,
-    ) {
+    ) -> Option<DisplayWindow> {
         let theme = context.theme;
-        let Some(header) = rows.next_row() else {
-            return;
-        };
+        let header = rows.next_row()?;
         // The rule needs a row besides the header and two processes.
         let rule = (rows.remaining() >= 3).then(|| rows.next_row()).flatten();
-        let status = status_text(view, usize::from(rows.remaining()));
-        let told = u16::from(status.is_some() && rows.remaining() >= 2);
-        let window = DisplayWindow::new(view, rows.remaining() - told);
-        let Some(body) = rows.take(saturate_u16(window.count)) else {
-            return;
-        };
+        let window = DisplayWindow::new(view, rows.remaining());
+        let body = rows.take(saturate_u16(window.count))?;
         let filter = view.gpu_filter.as_ref().map(|(id, _)| id);
         let drawn: Vec<(&ProcessRowView, bool, [TableCell; COLUMN_COUNT])> = view
             .rows
@@ -250,9 +247,7 @@ impl ProcessesModule {
             output.label(row_label(row, selected, filter, video));
         }
         draw_scrollbar(canvas, body, view, &window, context);
-        if let (Some(text), Some(row)) = (status, rows.take(told)) {
-            message(canvas, row, &text, theme.label_style());
-        }
+        Some(window)
     }
 }
 
@@ -551,16 +546,15 @@ fn row_label(
     )
 }
 
-/// What the table's `rows` lines cannot show: that the list goes on or was
-/// cut, and that the selected process is gone; none while it shows all.
-fn status_text(view: &ProcessesView, rows: usize) -> Option<String> {
+/// What the table's `window` cannot show: that the list goes on or was cut,
+/// and that the selected process is gone; none while it shows all.
+fn status_text(view: &ProcessesView, window: &DisplayWindow) -> Option<String> {
     let mut parts = Vec::new();
-    let total = usize::try_from(view.total_rows).unwrap_or(usize::MAX);
-    if total > rows {
-        // The line itself takes one row.
-        let window = DisplayWindow::new(view, saturate_u16(rows.saturating_sub(1)));
+    let total = u64::from(view.total_rows);
+    let shown = u64::try_from(window.count).unwrap_or(u64::MAX);
+    if total > shown {
         let first = window.first_absolute(view);
-        let last = first.saturating_add(u64::try_from(window.count).unwrap_or(u64::MAX));
+        let last = first.saturating_add(shown);
         parts.push(format!(
             "rows {}–{last} of {total}",
             first.saturating_add(1)
@@ -621,15 +615,17 @@ mod tests {
     fn the_status_tells_only_what_the_table_leaves_out() {
         let mut view = test_fixtures::processes_view(10, 40, 412);
         view.selected = Some(view.rows[2].key.clone());
-        let shown = |view: &ProcessesView, rows| status_text(view, rows).unwrap_or_default();
-        assert_eq!(shown(&view, 9), "rows 41–48 of 412");
+        let shown = |view: &ProcessesView, rows| {
+            status_text(view, &DisplayWindow::new(view, rows)).unwrap_or_default()
+        };
+        assert_eq!(shown(&view, 8), "rows 41–48 of 412");
         view.truncated = true;
         assert_eq!(
-            shown(&view, 9),
+            shown(&view, 8),
             "rows 41–48 of 412 · list truncated at the process limit"
         );
         let mut whole = test_fixtures::processes_view(3, 0, 3);
-        assert_eq!(status_text(&whole, 3), None);
+        assert_eq!(shown(&whole, 3), "");
         whole.selected = None;
         whole.selected_missing = Some(whole.rows[1].key.clone());
         let gone = &whole.rows[1].key;
@@ -947,13 +943,16 @@ mod tests {
         let few = draw(3, 10);
         assert!(few[2].contains("─┼─"), "{}", few.join("\n"));
         assert_eq!(rows_of(&few), vec![3, 4, 5], "{}", few.join("\n"));
-        // Six processes fill the same body, seven leave one row to tell of
-        // the rest.
+        // Six processes fill the same body; the border tells of a seventh.
         let packed = draw(6, 10);
         assert_eq!(rows_of(&packed), vec![3, 4, 5, 6, 7, 8]);
         let more = draw(7, 10);
-        assert_eq!(rows_of(&more), vec![3, 4, 5, 6, 7]);
-        assert!(more[8].contains("rows 1–5 of 7"), "{}", more.join("\n"));
+        assert_eq!(rows_of(&more), vec![3, 4, 5, 6, 7, 8]);
+        assert!(
+            more[9].ends_with(" rows 1–6 of 7 ─╯"),
+            "{}",
+            more.join("\n")
+        );
     }
 
     #[test]

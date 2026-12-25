@@ -54,6 +54,37 @@ pub(crate) fn draw_panel(
     Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2)
 }
 
+/// Writes `text` into the right end of the lower border of the panel over
+/// `area`, so a word about its rows costs none of them.
+pub(crate) fn note_on_border(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    text: &str,
+    theme: &ThemePalette,
+) {
+    let area = area.intersection(canvas.area());
+    if area.width < 6 || area.height < 2 {
+        return;
+    }
+    let label = truncate_to_width(&format!(" {text} "), usize::from(area.width - 4));
+    let x = area.right() - 2 - saturate_u16(display_width(&label));
+    canvas
+        .buffer_mut()
+        .set_string(x, area.bottom() - 1, &label, theme.label_style());
+}
+
+/// Says on the border of a panel how many rows its table leaves out.
+pub(crate) fn note_hidden_rows(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    hidden: usize,
+    theme: &ThemePalette,
+) {
+    if hidden > 0 {
+        note_on_border(canvas, area, &format!("+{hidden} more"), theme);
+    }
+}
+
 /// The surface inside its rounded border, which is tinted with `hue` at the
 /// first corner.
 fn draw_surface(cells: &mut Buffer, area: Rect, hue: Rgb, theme: &ThemePalette) {

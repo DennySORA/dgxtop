@@ -17,5 +17,5 @@ pub(crate) use bar::{Gauge, Segment, draw_shares};
 pub(crate) use chart::{Chart, Part};
 pub(crate) use choices::{Choice, draw_choices, light_row};
 pub(crate) use keys::{Caps, key_name};
-pub(crate) use panel::{EDGE, draw_panel, keys_fit, paint_card};
+pub(crate) use panel::{EDGE, draw_panel, keys_fit, note_hidden_rows, note_on_border, paint_card};
 pub(crate) use rule::{Tail, draw_divider, draw_rule};

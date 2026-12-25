@@ -21,15 +21,18 @@ const LOWEST: u16 = 3;
 /// full load.
 const CALM: f32 = 0.20;
 const BUSY: f32 = 0.52;
+/// The speed of the lights, idle and under full load.
+const SLOW: f32 = 0.7;
+const QUICK: f32 = 1.6;
 /// Steps of brightness: fewer steps change fewer cells from frame to frame.
-const STEPS: f32 = 28.0;
+const STEPS: f32 = 22.0;
 /// Neighboring columns that share a shade.
 const COLUMNS: u16 = 2;
 /// One blank cell in this many holds a star.
 const STAR_FIELD: u32 = 61;
 /// Steps of a color's channels: a hue that wanders on repaints a cell only
 /// when the step is seen.
-const HUE_STEP: u8 = 4;
+const HUE_STEP: u8 = 6;
 /// How often a meteor falls, and how long one is seen, in seconds.
 const METEOR_EVERY: f32 = 19.0;
 const METEOR_LASTS: f32 = 0.9;
@@ -41,6 +44,9 @@ const METEOR_LIGHT: f32 = 0.85;
 #[derive(Debug)]
 pub(super) struct Drift {
     seconds: f32,
+    /// How far the waves of the lights have come: they quicken with the
+    /// load, so their way is counted, not computed from the time.
+    waves: f32,
     seen: Option<Duration>,
     load: Spring,
 }
@@ -49,6 +55,7 @@ impl Default for Drift {
     fn default() -> Self {
         Self {
             seconds: 0.0,
+            waves: 0.0,
             seen: None,
             load: Spring::fine(0.0, TURN, Duration::ZERO),
         }
@@ -64,7 +71,9 @@ impl Drift {
         self.seen = watched.then_some(now);
         if watched {
             // A long sleep between two frames is no leap of the light.
-            self.seconds += since.as_secs_f32().min(0.5);
+            let seconds = since.as_secs_f32().min(0.5);
+            self.seconds += seconds;
+            self.waves += seconds * (SLOW + (QUICK - SLOW) * self.load.value());
         }
     }
 
@@ -91,51 +100,36 @@ impl Drift {
         }
         let strength = CALM + (BUSY - CALM) * load;
         let height = (f32::from(sky.area.height) * 0.92).min(f32::from(sky.reach));
-        let time = self.seconds * (0.7 + 0.9 * load);
         for x in (sky.area.left()..sky.area.right()).step_by(usize::from(COLUMNS)) {
             let at = f32::from(x - sky.area.left()) / f32::from(sky.area.width);
-            let wander = (at * 0.8 + time * 0.021).fract();
+            let wander = (at * 0.8 + self.waves * 0.021).fract();
             let hue = blend(
                 &sky.hues,
                 0.55 * (1.0 - (2.0 * wander - 1.0).abs()) + 0.45 * load,
             );
-            let curtain = Curtain::new(at, time, height, strength);
+            let curtain = Curtain::new(at, self.waves, height, strength);
             for y in sky.area.top()..sky.area.bottom() {
                 let below = f32::from(sky.area.bottom() - 1 - y);
                 for x in x..(x + COLUMNS).min(sky.area.right()) {
-                    let (first, second) = grain(x, y);
-                    let upper = curtain.shade(below + 0.5, first);
-                    let lower = curtain.shade(below, second);
-                    self.paint_cell(frame, sky, (x, y), hue, (upper, lower));
+                    let shade = curtain.shade(below + 0.5, grain(x, y));
+                    self.paint_cell(frame, sky, (x, y), hue, shade);
                 }
             }
         }
         sky.meteors && self.paint_meteor(frame, sky)
     }
 
-    fn paint_cell(
-        &self,
-        frame: &mut Frame,
-        sky: &Sky,
-        (x, y): (u16, u16),
-        hue: Rgb,
-        (upper, lower): (f32, f32),
-    ) {
-        if upper <= 0.0 && lower <= 0.0 {
+    fn paint_cell(&self, frame: &mut Frame, sky: &Sky, (x, y): (u16, u16), hue: Rgb, shade: f32) {
+        if shade <= 0.0 {
             self.paint_star(frame, sky, (x, y));
             return;
         }
         let Some(cell) = frame.cell_mut((x, y)) else {
             return;
         };
-        let light = |shade: f32| sky.ground.mix(hue, shade).stepped(HUE_STEP);
-        if cell.symbol() == " " {
-            cell.set_symbol(HALF)
-                .set_fg(light(upper).into())
-                .set_bg(light(lower).into());
-        } else if cell.bg == Color::from(sky.ground) {
-            // Text and columns stand before the lights.
-            cell.set_bg(light(f32::midpoint(upper, lower)).into());
+        // Text and columns stand before the lights.
+        if cell.symbol() == " " || cell.bg == Color::from(sky.ground) {
+            cell.set_bg(sky.ground.mix(hue, shade).stepped(HUE_STEP).into());
         }
     }
 
@@ -274,10 +268,10 @@ fn chance(x: u16, y: u16) -> u32 {
     mixed ^ (mixed >> 13)
 }
 
-/// The grain of both halves of a cell, 0 to 1.
-fn grain(x: u16, y: u16) -> (f32, f32) {
-    let [first, second, ..] = chance(x, y).to_le_bytes();
-    (f32::from(first) / 256.0, f32::from(second) / 256.0)
+/// The grain of a cell, 0 to 1.
+fn grain(x: u16, y: u16) -> f32 {
+    let [grain, ..] = chance(x, y).to_le_bytes();
+    f32::from(grain) / 256.0
 }
 
 /// When the star of a cell shines, 0 to 1; most cells have none. The same
@@ -288,4 +282,62 @@ fn star(x: u16, y: u16) -> Option<f32> {
     mixed
         .is_multiple_of(STAR_FIELD)
         .then(|| f32::from(phase) / 4096.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    const SCREEN: Rect = Rect::new(0, 0, 60, 20);
+
+    const fn sky(load: f32) -> Sky {
+        Sky {
+            area: SCREEN,
+            reach: 16,
+            load,
+            ground: Rgb(4, 6, 14),
+            hues: [Rgb(60, 200, 90), Rgb(20, 190, 220), Rgb(170, 110, 240)],
+            meteors: false,
+        }
+    }
+
+    fn painted(drift: &mut Drift, load: f32, now: Duration) -> Buffer {
+        let mut frame = Frame::of(&Buffer::empty(SCREEN));
+        drift.advance(now, true);
+        drift.paint_sky(&mut frame, &sky(load), now);
+        frame.cells().clone()
+    }
+
+    /// The share of the cells that look different.
+    fn changed(before: &Buffer, after: &Buffer) -> f64 {
+        let pairs = before.content.iter().zip(&after.content);
+        let different = pairs.filter(|(one, other)| one != other).count();
+        f64::from(u32::try_from(different).unwrap()) / f64::from(SCREEN.area())
+    }
+
+    /// The lights quicken with the load, they never leap: not even after
+    /// hours, when a small change of their speed is a long way.
+    #[test]
+    fn a_new_load_does_not_make_the_lights_leap() {
+        let mut drift = Drift::default();
+        let frame = Duration::from_millis(100);
+        let mut now = Duration::ZERO;
+        let mut before = painted(&mut drift, 0.5, now);
+        for _ in 0..36_000 {
+            now += frame;
+            drift.advance(now, true);
+        }
+        let mut most: f64 = 0.0;
+        for step in 0..60 {
+            now += frame;
+            let after = painted(&mut drift, if step < 10 { 0.5 } else { 0.6 }, now);
+            if step > 0 {
+                most = most.max(changed(&before, &after));
+            }
+            before = after;
+        }
+        assert!(most < 0.25, "{most:.2} of the cells changed in one frame");
+    }
 }

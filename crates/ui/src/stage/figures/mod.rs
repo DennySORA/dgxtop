@@ -19,8 +19,8 @@ use strokes::{ASPECT, Point, Stroke};
 
 /// How long a digit takes to turn into another, and the number to make room
 /// for one more.
-const TURN: Duration = Duration::from_millis(460);
-const SHIFT: Duration = Duration::from_millis(380);
+const TURN: Duration = Duration::from_millis(380);
+const SHIFT: Duration = Duration::from_millis(320);
 /// Shares of a digit's height: the room between two digits and the width of
 /// the pen.
 const GAP: f32 = 0.17;
@@ -40,6 +40,12 @@ const FOOT: f32 = 0.1;
 const HEAD: f32 = 0.48;
 /// Less of a color than this is not seen.
 const FAINT: f32 = 0.02;
+/// Steps of the ink and of the glow: a smaller change repaints no cell.
+const INK_STEPS: f32 = 6.0;
+const GLOW_STEPS: f32 = 16.0;
+/// A new color comes in one step, and in one more for each such difference
+/// of a channel: each step repaints the whole number.
+const COLOR_STEP: u8 = 40;
 
 /// Every large number on the screen.
 #[derive(Debug, Default)]
@@ -205,8 +211,10 @@ impl Turning {
     }
 
     fn color_at(&self, now: Duration) -> Rgb {
+        let steps = f32::from(1 + self.color.distance(self.figure.color) / COLOR_STEP);
+        let at = progress(self.colored_at, TURN, now);
         self.color
-            .mix(self.figure.color, progress(self.colored_at, TURN, now))
+            .mix(self.figure.color, (at * steps).ceil() / steps)
     }
 
     fn paint(&mut self, frame: &mut Frame, now: Duration) -> bool {
@@ -337,8 +345,10 @@ impl Shades {
                 for (shade, y) in cell.iter_mut().zip([middle - 0.5, middle + 0.5]) {
                     let away = distance((x, y), &line) - half;
                     let far = away.max(0.0) / GLOW;
-                    shade.ink = shade.ink.max((0.5 - away).clamp(0.0, 1.0));
-                    shade.glow = shade.glow.max(GLOW_SHARE * (-far * far).exp());
+                    let ink = (0.5 - away).clamp(0.0, 1.0);
+                    let glow = GLOW_SHARE * (-far * far).exp();
+                    shade.ink = shade.ink.max((ink * INK_STEPS).round() / INK_STEPS);
+                    shade.glow = shade.glow.max((glow * GLOW_STEPS).round() / GLOW_STEPS);
                 }
             }
         }

@@ -27,6 +27,14 @@ impl Rgb {
         )
     }
 
+    /// The largest difference of a channel to `other`.
+    pub(crate) fn distance(self, other: Self) -> u8 {
+        self.0
+            .abs_diff(other.0)
+            .max(self.1.abs_diff(other.1))
+            .max(self.2.abs_diff(other.2))
+    }
+
     /// The nearest color whose channels are whole `steps`.
     pub(crate) fn stepped(self, steps: u8) -> Self {
         let channel = |value: u8| {
