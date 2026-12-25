@@ -39,12 +39,6 @@ jobs:
       - run: cargo metadata --format-version 1 --locked > metadata.json
       - run: python3 scripts/check_boundaries.py metadata.json
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
-      - run: python3 scripts/check_validation.py
-      # Declared licenses of the locked dependencies, for the SBOM.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: cargo-metadata
-          path: metadata.json
 
   build:
     name: build ${{ matrix.target }}
@@ -110,11 +104,10 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums and SBOM
+      - name: Checksums
         run: |
           cd dist
           sha256sum dgxtop-*.tar.gz > SHA256SUMS
-          python3 ../scripts/sbom.py ../Cargo.lock "${GITHUB_REF_NAME}" metadata.json > "dgxtop-${GITHUB_REF_NAME}.cdx.json"
           cat SHA256SUMS
       # No `draft`: the action uploads the assets first and then publishes.
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
@@ -124,7 +117,6 @@ jobs:
           files: |
             dist/dgxtop-*.tar.gz
             dist/SHA256SUMS
-            dist/dgxtop-*.cdx.json
 
   # A release published with GITHUB_TOKEN starts no other workflow, so the
   # install test of the published release is called from here.

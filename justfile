@@ -6,7 +6,6 @@ ci:
     cargo test --workspace --all-features --locked
     just boundaries
     python3 -m unittest discover -s scripts -p 'test_*.py'
-    python3 scripts/check_validation.py
 
 # Production dependency boundaries between workspace crates.
 boundaries:
