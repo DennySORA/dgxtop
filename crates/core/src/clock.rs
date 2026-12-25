@@ -72,58 +72,6 @@ pub fn stable_phase(label: &str, period_ns: u64) -> u64 {
     hash % period_ns
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` for a wall-clock instant.
-///
-/// The instant is in nanoseconds since the Unix epoch, clamped to years
-/// 0000..=9999 so the text keeps a fixed width and its lexical order
-/// (the archive's `*_utc` columns and retention cutoffs). UTC is
-/// display/index only; it never yields a duration inside a boot.
-#[must_use]
-pub fn format_utc_rfc3339(unix_ns: i128) -> String {
-    const SECONDS_PER_DAY: i64 = 86_400;
-    const MIN_UNIX_SECONDS: i64 = -62_167_219_200;
-    const MAX_UNIX_SECONDS: i64 = 253_402_300_799;
-    let seconds = unix_ns.div_euclid(i128::from(NANOS_PER_SECOND));
-    let clamped = i64::try_from(seconds)
-        .unwrap_or(if seconds < 0 {
-            MIN_UNIX_SECONDS
-        } else {
-            MAX_UNIX_SECONDS
-        })
-        .clamp(MIN_UNIX_SECONDS, MAX_UNIX_SECONDS);
-    let days = clamped.div_euclid(SECONDS_PER_DAY);
-    let second_of_day = clamped.rem_euclid(SECONDS_PER_DAY);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        second_of_day / 3600,
-        (second_of_day / 60) % 60,
-        second_of_day % 60
-    )
-}
-
-/// RFC 3339 UTC text with nanoseconds, as the archive stores boot-time rows.
-///
-/// For example `2026-10-04T12:00:00.000000000Z`; `None` past the
-/// representable range (no clamping, so a stored instant always reads back
-/// as itself).
-#[must_use]
-pub fn format_utc_ns(utc_ns: i128) -> Option<String> {
-    let seconds = utc_ns.div_euclid(i128::from(NANOS_PER_SECOND));
-    let nanos = utc_ns.rem_euclid(i128::from(NANOS_PER_SECOND));
-    let days = i64::try_from(seconds.div_euclid(86_400)).ok()?;
-    // civil_from_days shifts the day count; refuse what would overflow it.
-    days.checked_add(719_468)?;
-    let second_of_day = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = second_of_day / 3600;
-    let minute = second_of_day % 3600 / 60;
-    let second = second_of_day % 60;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z"
-    ))
-}
-
 /// Gregorian date of a day count since 1970-01-01 (Howard Hinnant's
 /// `civil_from_days`).
 #[must_use]
@@ -168,30 +116,14 @@ mod tests {
     }
 
     #[test]
-    fn utc_formatting_is_fixed_width_and_ordered() {
-        assert_eq!(format_utc_rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(
-            format_utc_rfc3339(1_790_000_000 * 1_000_000_000),
-            "2026-09-21T14:13:20Z"
-        );
-        assert_eq!(format_utc_rfc3339(-1), "1969-12-31T23:59:59Z");
-        assert_eq!(format_utc_rfc3339(i128::MAX), "9999-12-31T23:59:59Z");
-        assert_eq!(format_utc_rfc3339(i128::MIN), "0000-01-01T00:00:00Z");
-        assert!(format_utc_rfc3339(1_000_000_000) < format_utc_rfc3339(2_000_000_000));
-    }
-
-    #[test]
-    fn utc_formatting_matches_known_instants() {
-        assert_eq!(format_utc_ns(0).unwrap(), "1970-01-01T00:00:00.000000000Z");
-        assert_eq!(
-            format_utc_ns(1_790_000_000_123_456_789).unwrap(),
-            "2026-09-21T14:13:20.123456789Z"
-        );
-        assert_eq!(format_utc_ns(-1).unwrap(), "1969-12-31T23:59:59.999999999Z");
-        assert_eq!(
-            format_utc_ns(951_782_400_000_000_000).unwrap(),
-            "2000-02-29T00:00:00.000000000Z"
-        );
-        assert_eq!(format_utc_ns(i128::MAX), None);
+    fn a_day_count_has_its_date() {
+        for (days, date) in [
+            (0, (1970, 1, 1)),
+            (-1, (1969, 12, 31)),
+            (11_016, (2000, 2, 29)),
+            (20_717, (2026, 9, 21)),
+        ] {
+            assert_eq!(civil_from_days(days), date);
+        }
     }
 }

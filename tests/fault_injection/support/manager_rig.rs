@@ -7,19 +7,21 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use dgxtop::worker_queues::{INGRESS_BATCHES, INGRESS_BYTES};
 use dgxtop_core::action::Actor;
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::commands::{About, Command, CommandResult, ViewKind};
-use dgxtop_core::config::Config;
+use dgxtop_core::config::Settings;
 use dgxtop_core::identity::{AdapterId, BootId, HostId, PidNamespace};
-use dgxtop_core::ports::{LoadOrigin, SessionPort};
+use dgxtop_core::ports::SessionPort;
 use dgxtop_core::quality::Namespace;
+use dgxtop_core::sampling::SLOW_INTERVAL_MS;
 use dgxtop_core::view::{SessionState, ViewModel};
 use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::{
     Manager, ManagerChannels, ManagerPorts, ManagerSetup, SessionHandle, ShutdownSummary,
-    ShutdownTrigger,
+    ShutdownTrigger, StartSettings,
 };
 
 use super::probes::wait_until;
@@ -53,16 +55,20 @@ impl Identity {
 }
 
 pub fn manager_setup(
-    config: &Config,
+    interval_ms: u32,
     identity: &Identity,
     adapters: Vec<AdapterId>,
     namespace: Namespace,
 ) -> ManagerSetup {
     ManagerSetup {
-        saved_config: config.clone(),
-        effective_config: config.clone(),
-        value_origins: dgxtop::startup::value_origins(config, &LoadOrigin::Defaults, &[]),
-        config_file: dgxtop_core::action::PersistenceStatus::healthy(),
+        settings: StartSettings {
+            saved: Settings {
+                interval_ms,
+                ..Settings::default()
+            },
+            ..StartSettings::default()
+        },
+        slow_interval_ms: SLOW_INTERVAL_MS,
         host_id: identity.host_id.clone(),
         boot_id: identity.boot_id.clone(),
         actor: Actor {
@@ -84,18 +90,18 @@ pub fn manager_setup(
 }
 
 /// Ingress gate sized like the composition root's.
-pub fn ingress_gate(config: &Config, ledger: &ByteLedger) -> QueueGate {
+pub fn ingress_gate(ledger: &ByteLedger) -> QueueGate {
     QueueGate::new(
         "ingress",
-        usize::try_from(config.queues.collection_batches).unwrap_or(32),
-        u64::from(config.queues.ingress_bytes),
+        INGRESS_BATCHES,
+        INGRESS_BYTES,
         ledger.clone(),
         Partition::Ingress,
     )
 }
 
-/// Ports where nothing happens: no adapters, collectors, state, history,
-/// config or stop traffic reaches a real worker.
+/// Ports where nothing happens: no adapters, collectors, state, history or
+/// stop traffic reaches a real worker.
 pub use dgxtop_manager::testing::inert_ports;
 
 /// The Manager running `Manager::run` on its own thread.

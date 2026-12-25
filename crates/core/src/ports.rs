@@ -15,9 +15,9 @@
 //!   `ProcessHistoryReader` (the GPU process runs) and
 //!   `ProcessMemoryReader` (their parts of the memory charts), all read by
 //!   the Manager; its process actor takes `ProcessHistoryInput`s.
-//! * Store (SQLite and files only): `ConfigRepository`, `OverviewStore`
-//!   (D-82) and `ProcessHistoryStore` (D-76); each executes what its owner
-//!   decided (D-94, D-95).
+//! * Store (SQLite and files only): `OverviewStore` (D-82) and
+//!   `ProcessHistoryStore` (D-76); each executes what its owner decided
+//!   (D-94, D-95).
 //! * Runtime: `Dispatch<J>` submits jobs to fixed workers without blocking;
 //!   results come back as `IngestionCompletion` / `ControlCompletion`;
 //!   `Logger` is the bounded file log.
@@ -33,14 +33,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::action::{PersistenceStatus, Signal, StopReport};
+use crate::action::{Signal, StopReport};
 use crate::budget::CapacityError;
 use crate::canonical::{
     CatalogSnapshot, CollectionBatch, CollectionPlan, CommitGuard, GapRecord, ImmutableSnapshot,
     StoreAck,
 };
 use crate::commands::{Command, CommandResult};
-use crate::config::{Config, ConfigError, SamplingConfig, ValidationIssue};
 use crate::errors::InfraError;
 use crate::identity::{AdapterId, CollectorId, EntityId, MetricKey, ProcessKey};
 use crate::observation::{CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan};
@@ -168,88 +167,6 @@ pub trait OverviewStore: Send {
     ///
     /// Returns an `InfraError` when nothing was deleted.
     fn prune(&mut self) -> Result<(), InfraError>;
-}
-
-/// Where the effective configuration came from at load.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum LoadOrigin {
-    /// No file existed; built-in defaults (not written until a commit).
-    Defaults,
-    File {
-        path: String,
-        sha256: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct LoadedConfig {
-    pub config: Config,
-    pub origin: LoadOrigin,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum ConfigLoadError {
-    #[error("{path}: {error}")]
-    Invalid { path: String, error: ConfigError },
-    #[error("{path}: schema_version {found} is newer than supported; not rewritten")]
-    FutureSchema { path: String, found: u64 },
-    #[error("unsafe config path: {0}")]
-    UnsafePath(String),
-    #[error(transparent)]
-    Io(#[from] InfraError),
-}
-
-/// Successful durable configuration commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PersistReceipt {
-    pub revision: u32,
-    pub sha256: String,
-    pub path: String,
-    /// Size of the committed file (the Settings view shows it beside the
-    /// limit).
-    pub file_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Error)]
-pub enum PersistError {
-    #[error("revision conflict: current revision is {current}")]
-    Conflict { current: u32 },
-    #[error("candidate invalid")]
-    Invalid(Vec<ValidationIssue>),
-    /// Failed before the rename: the previous file is intact.
-    #[error(transparent)]
-    Io(InfraError),
-    /// The rename happened but durability is unknown (e.g. directory fsync
-    /// failed); the repository reloaded what is on disk.
-    #[error("commit outcome uncertain: {message}")]
-    Uncertain {
-        message: String,
-        on_disk: Option<Box<Config>>,
-    },
-}
-
-/// Versioned atomic JSON configuration store.
-pub trait ConfigRepository: Send {
-    /// # Errors
-    ///
-    /// Returns a `ConfigLoadError` when the file is invalid, of a newer schema,
-    /// at an unsafe path or cannot be read.
-    fn load(&mut self) -> Result<LoadedConfig, ConfigLoadError>;
-    /// CAS on `revision`: stage -> temp 0600 -> fsync -> rename -> dir fsync.
-    /// The candidate's revision must equal `expected_revision`; the stored
-    /// document gets `expected_revision + 1`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `PersistError` when the revision conflicts, the document is
-    /// invalid or the write fails or is left uncertain.
-    fn compare_and_swap(
-        &mut self,
-        expected_revision: u32,
-        candidate: &Config,
-    ) -> Result<PersistReceipt, PersistError>;
-    fn status(&self) -> PersistenceStatus;
 }
 
 /// Reads what the process history follows of a few GPU processes (D-76):
@@ -434,19 +351,8 @@ pub enum StateJob {
     },
     Gap(GapRecord),
     Maintain,
-    /// A durable sampling change: future samples use its periods (stored
-    /// deadlines never change).
-    ApplySampling(SamplingConfig),
-}
-
-/// Config worker work.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ConfigJob {
-    Persist {
-        request_id: Uuid,
-        expected_revision: u32,
-        candidate: Box<Config>,
-    },
+    /// Another interval, in milliseconds, for the samples from now on.
+    SetInterval(u32),
 }
 
 /// Why an adapter gave no answer.
@@ -488,10 +394,8 @@ pub enum IngestionCompletion {
 /// Control-path completions delivered to the Manager (never droppable).
 #[derive(Debug)]
 pub enum ControlCompletion {
-    Config {
-        request_id: Uuid,
-        result: Result<PersistReceipt, PersistError>,
-    },
+    /// The settings were written, or not: why, in words.
+    SettingsSaved(Result<(), String>),
     /// A step of ending a process.
     Stop(StopReport),
 }

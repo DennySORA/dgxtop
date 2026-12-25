@@ -2,7 +2,7 @@
 //!
 //! Each scenario assembles the real concretes the composition root wires
 //! together — the Manager on its own control thread, the state actor, the
-//! file configuration repository, the collector pool and the readers — and
+//! collector pool and the readers — and
 //! fakes only the fault itself: a replay fixture whose reads hang, or
 //! budgets that run full. What a broken child process does is shown in
 //! `crates/runtime/tests/readers.rs` and with the whole program in

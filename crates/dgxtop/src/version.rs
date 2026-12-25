@@ -47,12 +47,7 @@ pub fn verbose(build: &BuildInfo, sqlite_version: &str) -> String {
         "sqlite: {sqlite_version} (runtime gate >= 3.51.3: ok)"
     )
     .unwrap_or_default();
-    writeln!(
-        text,
-        "config schema: {}",
-        dgxtop_core::config::CONFIG_SCHEMA_VERSION
-    )
-    .unwrap_or_default();
+    text.push_str("config schema: 2\n");
     text
 }
 

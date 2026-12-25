@@ -1,5 +1,5 @@
 //! Manager-level tests: the real control loop with every port faked.
-//! AT05 (ingestion handshake), AT08 (configuration), AT22
+//! AT05 (ingestion handshake), AT08 (settings), AT22
 //! (scheduling/epochs), AT23 (fairness, flood), AT39 (bounded shutdown) and
 //! projection pacing.
 
@@ -15,22 +15,22 @@ use dgxtop_core::canonical::{
     AckStatus, CollectionBatch, CollectionPlan, CollectorState, StoreAck,
 };
 use dgxtop_core::commands::{About, Command, CommandResult, Setting, ViewKind};
-use dgxtop_core::identity::ProcessKey;
+use dgxtop_core::config::Theme;
+use dgxtop_core::identity::{ModuleId, ProcessKey};
 use dgxtop_core::naming::groups;
 use dgxtop_core::observation::{
     BatchStatus, Observation, ObservationBatch, PAGE_CONTINUES, ReadPlan, split_page,
 };
 use dgxtop_core::overview_history::OverviewBucket;
 use dgxtop_core::ports::{
-    AdapterJob, ConfigJob, ControlCompletion, DispatchError, IngestionCompletion, PersistError,
-    PersistReceipt, SessionPort, StateJob,
+    AdapterJob, ControlCompletion, DispatchError, IngestionCompletion, SessionPort, StateJob,
 };
 use dgxtop_core::testing::{adapter_id, boot_id, metric_key};
 use dgxtop_core::view::{BannerLevel, DiskHistory, SessionState};
-use uuid::Uuid;
 
 use crate::error::ManagerError;
 use crate::manager::Manager;
+use crate::settings::StartSettings;
 use crate::test_support::{
     Harness, HarnessOptions, committed_snapshot, harness_ports, harness_setup, sample_entry,
 };
@@ -153,7 +153,6 @@ fn collected(plan: &CollectionPlan) -> Box<CollectionBatch> {
         collector_id: plan.collector_id.clone(),
         cycle_id: plan.cycle_id,
         epoch: plan.epoch,
-        config_revision: plan.config_revision,
         catalog_revision: plan.catalog.revision,
         policy_revision: plan.policy.revision,
         state_base_revision: plan.state_revision,
@@ -166,36 +165,9 @@ fn collected(plan: &CollectionPlan) -> Box<CollectionBatch> {
     })
 }
 
-/// Answers the one save that waits as durable; returns what it saved.
-fn save(harness: &mut Harness) -> dgxtop_core::config::Config {
-    let mut jobs = harness.ports.config.take();
-    let Some(ConfigJob::Persist {
-        request_id,
-        expected_revision,
-        candidate,
-    }) = jobs.pop()
-    else {
-        panic!("nothing to save");
-    };
-    assert_eq!(jobs.len(), 0, "one save at a time");
-    harness.control(ControlCompletion::Config {
-        request_id,
-        result: Ok(PersistReceipt {
-            revision: expected_revision + 1,
-            sha256: "0".repeat(64),
-            path: "/x".into(),
-            file_bytes: 1,
-        }),
-    });
+fn change(harness: &mut Harness, setting: Setting) {
+    harness.submit(Command::Set(setting));
     harness.settle();
-    *candidate
-}
-
-/// Changes the interval and saves it.
-fn apply_interval(harness: &mut Harness, interval_ms: u32) {
-    harness.submit(Command::Set(Setting::Interval(interval_ms)));
-    harness.settle();
-    assert_eq!(save(harness).sampling.interval_ms, interval_ms);
 }
 
 // ----- AT22 -----------------------------------------------------------------
@@ -204,7 +176,7 @@ fn apply_interval(harness: &mut Harness, interval_ms: u32) {
 fn a_late_reply_of_the_old_epoch_is_dropped_after_an_interval_change() {
     let mut harness = ready_harness(&HarnessOptions::default());
     let stale_plan = next_read_of(&mut harness, "memory");
-    apply_interval(&mut harness, 2000);
+    change(&mut harness, Setting::Interval(2000));
     assert_eq!(
         harness.results(),
         [CommandResult {
@@ -231,46 +203,37 @@ fn a_late_reply_of_the_old_epoch_is_dropped_after_an_interval_change() {
     assert_eq!((memory.configured_ms, memory.effective_ms), (2000, 2000));
 }
 
-/// The sampling configurations the state was told to apply.
-fn applied_samplings(harness: &Harness) -> Vec<u32> {
+/// The intervals the state was told.
+fn told_intervals(harness: &Harness) -> Vec<u32> {
     harness
         .ports
         .state
         .take()
         .into_iter()
         .filter_map(|job| match job {
-            StateJob::ApplySampling(sampling) => Some(sampling.interval_ms),
+            StateJob::SetInterval(interval_ms) => Some(interval_ms),
             _ => None,
         })
         .collect()
 }
 
-/// The state keeps its own sampling timing (stale windows, the history's
-/// finalize grace), so a durable interval change must reach it.
+/// The state keeps its own timing (how long a value is current), so another
+/// interval must reach it, also when its queue is full at that moment.
 #[test]
-fn a_sampling_change_is_sent_to_the_state() {
+fn another_interval_reaches_the_state_once_it_takes_jobs() {
     let mut harness = ready_harness(&HarnessOptions::default());
     harness.ports.state.take();
-    apply_interval(&mut harness, 2000);
-    assert_eq!(applied_samplings(&harness), vec![2000]);
-}
-
-/// A busy state queue must not lose the change: the state would keep the old
-/// timing for the rest of the run.
-#[test]
-fn a_sampling_change_refused_by_a_busy_store_is_sent_again() {
-    let mut harness = ready_harness(&HarnessOptions::default());
-    harness.ports.state.take();
+    change(&mut harness, Setting::Interval(2000));
+    assert_eq!(told_intervals(&harness), [2000]);
     harness.ports.state.set_busy(true);
-    apply_interval(&mut harness, 2000);
-    assert_eq!(applied_samplings(&harness).len(), 0);
+    change(&mut harness, Setting::Interval(500));
+    assert_eq!(told_intervals(&harness), [0; 0]);
     harness.ports.state.set_busy(false);
-    harness.ports.clock.advance_ms(1_100);
-    harness.settle();
-    assert_eq!(applied_samplings(&harness), vec![2000]);
-    harness.ports.clock.advance_ms(1_100);
-    harness.settle();
-    assert!(applied_samplings(&harness).is_empty(), "sent once");
+    for expected in [vec![500], vec![]] {
+        harness.ports.clock.advance_ms(1_100);
+        harness.settle();
+        assert_eq!(told_intervals(&harness), expected, "told once");
+    }
 }
 
 #[test]
@@ -435,10 +398,7 @@ fn at05_pages_accumulate_into_one_job_and_state_advances_only_after_the_ack() {
 fn at23_iteration_is_fair_8_control_8_commands_4_ingestion() {
     let mut harness = ready_harness(&HarnessOptions::default());
     for _ in 0..20 {
-        harness.control(ControlCompletion::Config {
-            request_id: Uuid::new_v4(),
-            result: Err(PersistError::Conflict { current: 1 }),
-        });
+        harness.control(ControlCompletion::SettingsSaved(Ok(())));
         harness.show(|_| {});
         harness.ingest(IngestionCompletion::HostStatus(
             dgxtop_core::view::HostStatus {
@@ -505,32 +465,23 @@ fn at23_a_command_flood_starves_neither_the_timers_nor_a_quit() {
 
 // ----- AT08 -----------------------------------------------------------------
 
-/// Changes asked for one after the other are saved one after the other, and
-/// each says what became of it; panels folded away need no words.
+/// A change counts at once and is given out to be saved; what the screen
+/// shows of it needs no words.
 #[test]
-fn at08_settings_are_saved_in_the_order_they_were_changed() {
+fn at08_a_changed_setting_counts_at_once_and_is_saved() {
     let mut harness = ready_harness(&HarnessOptions::default());
-    let disk = dgxtop_core::identity::ModuleId::new("disk").unwrap();
-    harness.submit(Command::Set(Setting::Interval(500)));
-    harness.submit(Command::Set(Setting::Folded(vec![
-        "network".into(),
-        "disk".into(),
-    ])));
-    harness.submit(Command::Set(Setting::Module {
-        id: disk,
-        shown: false,
-    }));
+    for setting in [
+        Setting::Interval(500),
+        Setting::Folded(vec!["network".into(), "disk".into()]),
+        Setting::Module {
+            id: ModuleId::new("disk").unwrap(),
+            shown: false,
+        },
+        Setting::Theme(Theme::Green),
+    ] {
+        harness.submit(Command::Set(setting));
+    }
     harness.settle();
-    assert_eq!(save(&mut harness).sampling.interval_ms, 500);
-    let folded = save(&mut harness);
-    assert_eq!(folded.sampling.interval_ms, 500);
-    assert_eq!(folded.viewer.folded, ["disk", "network"]);
-    assert!(
-        !save(&mut harness)
-            .viewer
-            .enabled_modules
-            .contains(&"disk".to_owned())
-    );
     assert_eq!(
         harness.told(),
         [
@@ -538,48 +489,93 @@ fn at08_settings_are_saved_in_the_order_they_were_changed() {
             "module disk disabled"
         ]
     );
-    harness.show(|_| {});
     harness.ports.clock.advance_ms(100);
     harness.settle();
     let projection = harness.session.take_projection().expect("a projection");
-    assert_eq!(projection.folded, ["disk", "network"]);
+    assert_eq!(projection.header.configured_interval_ms, 500);
+    assert_eq!(projection.header.theme, Theme::Green);
+    assert_eq!(projection.settings.folded, ["disk", "network"]);
+    assert!(!projection.settings.shows("disk"));
+    let saved: Vec<_> = harness.ports.saved.try_iter().collect();
+    assert_eq!(saved.len(), 4, "one for each change");
+    assert_eq!(saved[3], projection.settings);
 }
 
+/// Switched off, the GPUs are not asked any more; switched on again, they
+/// are.
 #[test]
-fn at08_persist_failure_keeps_the_running_configuration() {
-    let mut harness = ready_harness(&HarnessOptions::default());
-    harness.submit(Command::Set(Setting::Interval(3000)));
-    harness.settle();
-    let mut jobs = harness.ports.config.take();
-    let Some(ConfigJob::Persist { request_id, .. }) = jobs.pop() else {
-        panic!("nothing to save");
+fn at08_the_gpus_are_read_as_set() {
+    let options = HarnessOptions {
+        adapters: vec![adapter_id("nvml")],
+        ..HarnessOptions::default()
     };
-    harness.control(ControlCompletion::Config {
-        request_id,
-        result: Err(PersistError::Io(
-            dgxtop_core::errors::InfraError::DiskFull {
-                operation: "config.write",
-            },
-        )),
-    });
+    let mut harness = Harness::new(&options);
+    harness.host_up("nvml", 1, None);
+    harness.answer_discovery(&[]);
+    let read = |harness: &mut Harness| {
+        harness.ports.clock.advance_ms(1_100);
+        harness.settle();
+        let jobs = harness.ports.adapters.take();
+        for job in &jobs {
+            if let AdapterJob::Read(plan) = job {
+                harness.ingest(batch_reply(plan, Vec::new(), false, harness.now_ns()));
+            }
+        }
+        harness.settle();
+        !jobs.is_empty()
+    };
+    assert!(read(&mut harness));
+    change(&mut harness, Setting::GpuEnabled(false));
+    harness.ports.adapters.take();
+    assert!(!read(&mut harness) && !read(&mut harness));
+    change(&mut harness, Setting::GpuEnabled(true));
+    assert!(read(&mut harness));
+}
+
+/// A setting that cannot be saved still counts in this run; the user is
+/// told once, and the Settings view as long as it lasts.
+#[test]
+fn at08_a_failed_save_is_told_and_the_change_stays() {
+    let mut harness = ready_harness(&HarnessOptions::default());
+    change(&mut harness, Setting::NetworkRows(5));
+    harness.control(ControlCompletion::SettingsSaved(Err("disk full".into())));
     harness.settle();
-    let results = harness.results();
-    assert_eq!(results[0].level, BannerLevel::Error);
-    assert!(
-        results[0].text.starts_with("interval not changed: "),
-        "{results:?}"
-    );
-    assert_eq!(harness.manager.core().scheduler.epoch(), 1, "no new epoch");
+    let trouble = "settings not saved: disk full";
     assert_eq!(
-        harness
-            .manager
-            .core()
-            .config
-            .effective()
-            .sampling
-            .interval_ms,
-        1000
+        harness.results(),
+        [CommandResult {
+            about: About::Setting,
+            level: BannerLevel::Error,
+            text: trouble.into(),
+        }]
     );
+    harness.ports.clock.advance_ms(100);
+    harness.settle();
+    let projection = harness.session.take_projection().expect("a projection");
+    assert_eq!(projection.settings_trouble.as_deref(), Some(trouble));
+    assert_eq!(projection.settings.network_max_visible, 5);
+}
+
+/// What is wrong with the file is the first thing the screen is told.
+#[test]
+fn at08_a_trouble_with_the_file_is_told_at_the_start() {
+    let trouble = "viewer.theme: \"neon\" is not dark, cyan, green or amber, so dark holds";
+    let options = HarnessOptions {
+        settings: StartSettings {
+            trouble: Some(trouble.into()),
+            ..StartSettings::default()
+        },
+        ..HarnessOptions::default()
+    };
+    let harness = Harness::new(&options);
+    let results = harness.results();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        (results[0].level, results[0].text.as_str()),
+        (BannerLevel::Warning, trouble)
+    );
+    let projection = harness.session.take_projection().expect("a projection");
+    assert_eq!(projection.settings_trouble.as_deref(), Some(trouble));
 }
 
 // ----- AT39 -----------------------------------------------------------------
@@ -591,29 +587,8 @@ fn at39_clean_shutdown_finishes_at_once() {
     harness.step();
     let summary = harness.manager.summary().expect("finished");
     assert!(!summary.timed_out);
-    assert_eq!(summary.unfinished.len(), 0);
     assert_eq!(summary.reason, "test");
     assert!(harness.session.shutdown_requested());
-}
-
-#[test]
-fn at39_shutdown_waits_at_most_three_seconds_and_reports_unfinished_work() {
-    let mut harness = ready_harness(&HarnessOptions::default());
-    harness.submit(Command::Set(Setting::Interval(2000)));
-    harness.settle();
-    assert_eq!(harness.ports.config.len(), 1);
-    harness.manager.shutdown_trigger().trigger("bounded");
-    harness.step();
-    assert!(harness.manager.summary().is_none(), "waits for the receipt");
-    harness.ports.clock.advance_ms(1_000);
-    harness.step();
-    assert!(harness.manager.summary().is_none());
-    harness.ports.clock.advance_ms(2_000);
-    harness.step();
-    let summary = harness.manager.summary().expect("bounded wait ended");
-    assert!(summary.timed_out);
-    assert_eq!(summary.unfinished, ["a changed setting may not be saved"]);
-    assert!(summary.finished_boot_ns - summary.started_boot_ns <= 3_000 * MS);
 }
 
 // ----- presentation ------------------------------------------------------------
@@ -773,10 +748,6 @@ fn invalid_setups_are_rejected() {
         Manager::new(setup, ports),
         Err(ManagerError::InvalidSetup(_))
     ));
-    let mut restart = HarnessOptions::default();
-    restart.effective.store.max_series = 100;
-    let (ports, _) = harness_ports(&restart);
-    assert!(Manager::new(harness_setup(&restart), ports).is_err());
 }
 
 mod process_history;

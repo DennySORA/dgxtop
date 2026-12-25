@@ -1,9 +1,9 @@
 //! AT30 (bounded overload state machine) on the real Manager control loop
 //! with a fake clock, so 90 s of recovery take well under a second of real
 //! time. The overload controller only sees what the composition root hands
-//! it — the shared `ByteLedger` and ingress `QueueGate` — and control work
-//! goes through the real config actor while the system is throttled and
-//! its telemetry inbox is flooded.
+//! it — the shared `ByteLedger` and ingress `QueueGate` — and a command is
+//! answered while the system is throttled and its telemetry inbox is
+//! flooded.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,33 +11,31 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Sender, TrySendError};
-use dgxtop_core::budget::{ByteLedger, BytePermit, MIB, Partition, QueueGate, QueueTicket};
+use dgxtop::worker_queues::INGRESS_BYTES;
+use dgxtop_core::budget::{
+    ByteLedger, BytePermit, MEMORY_LIMIT_MIB, MIB, Partition, QueueGate, QueueTicket,
+};
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::commands::{About, Command, Setting};
-use dgxtop_core::config::Config;
 use dgxtop_core::identity::AdapterId;
 use dgxtop_core::naming::adapters;
-use dgxtop_core::ports::{
-    ConfigRepository, ControlCompletion, IngestionCompletion, Logger, PersistError,
-};
+use dgxtop_core::ports::{ControlCompletion, IngestionCompletion, Logger};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::testing::FakeClock;
 use dgxtop_core::testing::MemoryLogger;
 use dgxtop_core::view::{BannerLevel, HostState, HostStatus, OverloadState, ViewModel};
 use dgxtop_manager::{INGESTION_INBOX_CAPACITY, ManagerChannels, ManagerInboxes, ManagerPorts};
 use dgxtop_state::LiveState;
-use dgxtop_store::config::FileConfigRepository;
-use dgxtop_store::fs::RealFileSystem;
-use uuid::Uuid;
 
 use crate::support::manager_rig::{
     Identity, RunningManager, inert_ports, ingress_gate, manager_setup,
 };
-use crate::support::probes::{TempDir, serial, wait_until};
-use crate::support::workers::{Completions, WorkerSet, spawn_config_worker, spawn_state_worker};
+use crate::support::probes::{serial, wait_until};
+use crate::support::workers::{Completions, WorkerSet, spawn_state_worker};
 
 const SECOND_NS: u64 = 1_000_000_000;
 const START_NS: u64 = 10_000 * SECOND_NS;
+const INTERVAL_MS: u32 = 1_000;
 /// Real time allowed for the control loop to publish the next frame.
 const FRAME_WAIT: Duration = Duration::from_secs(2);
 
@@ -49,44 +47,30 @@ struct OverloadRig {
     clock: Arc<FakeClock>,
     ledger: ByteLedger,
     ingress: QueueGate,
-    ingress_budget: u64,
     inboxes: ManagerInboxes,
     logger: Arc<MemoryLogger>,
     _workers: WorkerSet,
-    _dir: TempDir,
 }
 
 impl OverloadRig {
     fn start() -> Self {
-        let dir = TempDir::new("overload");
-        let mut repository =
-            FileConfigRepository::new(dir.join("config.json"), Arc::new(RealFileSystem));
-        let config: Config = repository.load().expect("defaults").config;
         let clock = FakeClock::new(START_NS);
         let time: Arc<dyn TimeProvider> = clock.clone();
         let identity = Identity::fault_host(time.as_ref());
-        let ledger = ByteLedger::for_memory_limit_mib(u64::from(config.store.memory_limit_mib));
-        let ingress = ingress_gate(&config, &ledger);
+        let ledger = ByteLedger::for_memory_limit_mib(MEMORY_LIMIT_MIB);
+        let ingress = ingress_gate(&ledger);
         let logger = Arc::new(MemoryLogger::default());
         let channels = ManagerChannels::create();
         let inboxes = channels.inboxes();
-        let completions = Completions::from_inboxes(&inboxes);
-        let (writer, snapshots) = LiveState::new(
-            &config.store,
-            &config.sampling,
-            ledger.clone(),
-            Namespace::Live,
-        )
-        .into_parts();
+        let completions = Completions(inboxes.ingestion.clone());
+        let (writer, snapshots) =
+            LiveState::new(INTERVAL_MS, ledger.clone(), Namespace::Live).into_parts();
         let trends = Arc::new(writer.trends());
         let mut workers = WorkerSet::default();
-        let state = spawn_state_worker(writer, Arc::clone(&time), completions.clone());
+        let state = spawn_state_worker(writer, Arc::clone(&time), completions);
         workers.track(&state);
-        let config_worker = spawn_config_worker(repository, completions);
-        workers.track(&config_worker);
         let ports = ManagerPorts {
             state: Box::new(state),
-            config: Box::new(config_worker),
             logger: Arc::clone(&logger) as Arc<dyn Logger>,
             trends,
             ..inert_ports(time, Arc::new(snapshots), &ledger, ingress.clone())
@@ -95,18 +79,16 @@ impl OverloadRig {
         // header projects their effective period); behind the inert adapter
         // port it never becomes dispatchable, so nothing is read.
         let procfs = AdapterId::new(adapters::PROCFS).expect("adapter id");
-        let setup = manager_setup(&config, &identity, vec![procfs], Namespace::Live);
+        let setup = manager_setup(INTERVAL_MS, &identity, vec![procfs], Namespace::Live);
         let manager = RunningManager::start(setup, ports, channels);
         Self {
             manager,
             clock,
             ledger,
             ingress,
-            ingress_budget: u64::from(config.queues.ingress_bytes),
             inboxes,
             logger,
             _workers: workers,
-            _dir: dir,
         }
     }
 
@@ -127,15 +109,11 @@ impl OverloadRig {
             })
     }
 
-    /// The answer to a request nobody sent wakes the loop at once instead
-    /// of after its idle poll, and is dropped.
+    /// A completion wakes the loop at once instead of after its idle poll.
     fn wake_control_loop(&self) {
         self.inboxes
             .control
-            .try_send(ControlCompletion::Config {
-                request_id: Uuid::new_v4(),
-                result: Err(PersistError::Conflict { current: 0 }),
-            })
+            .try_send(ControlCompletion::SettingsSaved(Ok(())))
             .unwrap_or_default();
     }
 
@@ -144,7 +122,7 @@ impl OverloadRig {
     fn hold_ingress(&self, percent: u64) -> QueueTicket {
         assert_eq!(self.ingress.queued_bytes(), 0, "nothing else holds ingress");
         self.ingress
-            .try_admit(self.ingress_budget * percent / 100)
+            .try_admit(INGRESS_BYTES * percent / 100)
             .expect("the ingress gate admits up to its budget")
     }
 
@@ -262,8 +240,8 @@ fn at30_overload_escalates_recovers_one_level_per_30s_and_keeps_control_flowing(
         .expect("escalated to x4");
     assert!(escalated_after >= 3, "x4 after {escalated_after} s");
 
-    // 3. While throttled and with the telemetry inbox saturated, a control
-    //    command still completes through the real config actor.
+    // 3. While throttled and with the telemetry inbox saturated, a command
+    //    is still answered.
     let flood = Flood::start(rig.inboxes.ingestion.clone());
     wait_until("the ingestion inbox to saturate", FRAME_WAIT, || {
         rig.inboxes.ingestion.len() * 4 >= INGESTION_INBOX_CAPACITY * 3

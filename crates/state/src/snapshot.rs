@@ -106,14 +106,13 @@ fn refreshed_last_good(value: &CanonicalValue) -> Option<LastGood> {
     })
 }
 
-/// Stale windows of the sources of one commit: a value is
-/// current until `sample time + stale_factor x source period`.
+/// How often the sources of one commit are read, in milliseconds, which
+/// decides until when their values are current ([`stale_deadline`]).
 pub(crate) struct StaleWindows<'a> {
-    pub(crate) periods: &'a BTreeMap<SourceId, u64>,
-    pub(crate) stale_factor: u32,
-    /// Period of sources whose read group is unknown (the fast period, which
+    pub(crate) periods: &'a BTreeMap<SourceId, u32>,
+    /// Period of sources whose read group is unknown (the interval, which
     /// can only shorten a window, never stretch it).
-    pub(crate) default_period_ns: u64,
+    pub(crate) default_period_ms: u32,
 }
 
 impl StaleWindows<'_> {
@@ -126,12 +125,8 @@ impl StaleWindows<'_> {
             .as_ref()
             .and_then(|source| self.periods.get(source))
             .copied()
-            .unwrap_or(self.default_period_ns);
-        Some(stale_deadline(
-            value.sample_time_boot_ns(),
-            self.stale_factor,
-            period,
-        ))
+            .unwrap_or(self.default_period_ms);
+        Some(stale_deadline(value.sample_time_boot_ns(), period))
     }
 }
 
@@ -317,11 +312,10 @@ mod tests {
     #[test]
     fn committed_values_carry_the_stale_deadline_of_their_source() {
         let key = metric_key("gpu:0", "gpu.temperature", "gpu");
-        let periods = BTreeMap::from([(source_id("nvml:0:temp"), 2_000)]);
+        let periods = BTreeMap::from([(source_id("nvml:0:temp"), 2)]);
         let windows = StaleWindows {
             periods: &periods,
-            stale_factor: 3,
-            default_period_ns: 1_000,
+            default_period_ms: 1,
         };
         let domain = build_domain(
             None,
@@ -330,8 +324,8 @@ mod tests {
             &windows,
             (1, 1, 11),
         );
-        // sample time 10 + 3 x period 2000.
-        assert_eq!(domain.samples[&key].stale_after_boot_ns, Some(6_010));
+        // Sample time 10 and three periods of 2 ms.
+        assert_eq!(domain.samples[&key].stale_after_boot_ns, Some(6_000_010));
         let missing = build_domain(
             Some(&domain),
             vec![value(None, 20)],
@@ -342,8 +336,7 @@ mod tests {
         assert_eq!(missing.samples[&key].stale_after_boot_ns, None);
         let unknown_source = StaleWindows {
             periods: &BTreeMap::new(),
-            stale_factor: 3,
-            default_period_ns: 1_000,
+            default_period_ms: 1,
         };
         let fallback = build_domain(
             None,
@@ -352,7 +345,7 @@ mod tests {
             &unknown_source,
             (1, 1, 11),
         );
-        assert_eq!(fallback.samples[&key].stale_after_boot_ns, Some(3_010));
+        assert_eq!(fallback.samples[&key].stale_after_boot_ns, Some(3_000_010));
     }
 
     fn keyed_value(entity: &str, selected: f64) -> CanonicalValue {
@@ -377,11 +370,10 @@ mod tests {
         }
     }
 
-    fn windows(periods: &BTreeMap<SourceId, u64>) -> StaleWindows<'_> {
+    fn windows(periods: &BTreeMap<SourceId, u32>) -> StaleWindows<'_> {
         StaleWindows {
             periods,
-            stale_factor: 3,
-            default_period_ns: 1_000,
+            default_period_ms: 1,
         }
     }
 

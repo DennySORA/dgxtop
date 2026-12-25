@@ -25,8 +25,8 @@ pub fn run_state_job(
             writer.maintain(clock.now_boot_ns());
             None
         }
-        StateJob::ApplySampling(sampling) => {
-            writer.set_sampling(&sampling);
+        StateJob::SetInterval(interval_ms) => {
+            writer.set_interval(interval_ms);
             None
         }
     }
@@ -36,12 +36,11 @@ pub fn run_state_job(
 mod tests {
     use dgxtop_core::budget::ByteLedger;
     use dgxtop_core::canonical::{CanonicalValue, CollectionBatch, CollectorState, CommitGuard};
-    use dgxtop_core::config::Config;
     use dgxtop_core::identity::CollectorId;
     use dgxtop_core::metric::{CanonicalUnit, Scalar, ids};
     use dgxtop_core::ports::SnapshotReader;
     use dgxtop_core::quality::{Freshness, Namespace, Quality, SampleKind, SelectionState};
-    use dgxtop_core::sampling::SamplingTiming;
+    use dgxtop_core::sampling::stale_deadline;
     use dgxtop_core::testing::{FakeClock, metric_key, source_id};
     use dgxtop_state::LiveState;
     use uuid::Uuid;
@@ -76,7 +75,6 @@ mod tests {
             collector_id: collector.clone(),
             cycle_id: 1,
             epoch: 1,
-            config_revision: 1,
             catalog_revision: 1,
             policy_revision: 1,
             state_base_revision: 0,
@@ -97,31 +95,19 @@ mod tests {
         }
     }
 
-    /// A new sampling interval reaches the time the state's readings hold
-    /// for, through the job the Manager sends.
+    /// Another interval reaches the time the state's readings hold for,
+    /// through the job the Manager sends.
     #[test]
-    fn an_applied_sampling_change_retimes_the_state() {
-        let config = Config::defaults().unwrap();
-        let (mut writer, snapshots) = LiveState::new(
-            &config.store,
-            &config.sampling,
-            ByteLedger::for_memory_limit_mib(64),
-            Namespace::Live,
-        )
-        .into_parts();
+    fn another_interval_retimes_the_state() {
+        let ledger = ByteLedger::for_memory_limit_mib(64);
+        let (mut writer, snapshots) = LiveState::new(1_000, ledger, Namespace::Live).into_parts();
         let clock = FakeClock::new(10 * SECOND);
-        let mut slower = config.sampling;
-        slower.interval_ms = 5_000;
-        let expected = SamplingTiming::from_sampling(&slower);
-
-        assert!(
-            run_state_job(&mut writer, StateJob::ApplySampling(slower), clock.as_ref()).is_none()
-        );
+        let slower = StateJob::SetInterval(5_000);
+        assert!(run_state_job(&mut writer, slower, clock.as_ref()).is_none());
         let commit = temperature_commit(9 * SECOND);
         let ack = run_state_job(&mut writer, commit, clock.as_ref()).unwrap();
         assert!(ack.status.is_committed());
 
-        let holds_ns = u64::from(expected.stale_factor) * expected.fast_period_ns;
         let snapshot = snapshots.latest();
         let deadlines: Vec<Option<u64>> = snapshot
             .domains
@@ -129,6 +115,6 @@ mod tests {
             .flat_map(|domain| domain.samples.values())
             .map(|entry| entry.stale_after_boot_ns)
             .collect();
-        assert_eq!(deadlines, vec![Some(9 * SECOND + holds_ns)]);
+        assert_eq!(deadlines, vec![Some(stale_deadline(9 * SECOND, 5_000))]);
     }
 }

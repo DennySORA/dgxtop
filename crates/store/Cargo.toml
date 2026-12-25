@@ -1,16 +1,12 @@
 [package]
 name = "dgxtop-store"
-description = "dgxtop storage: SQLite and file I/O only (overview history, process history, config file, instance lock, state paths)"
+description = "dgxtop storage: SQLite and file I/O only (overview history, process history, settings file, instance lock, state paths)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-
-[features]
-# Test aids: the fail-point file system.
-testing = []
 
 [dependencies]
 dgxtop-core.workspace = true
@@ -24,8 +20,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 dgxtop-core = { workspace = true, features = ["testing"] }
-# The crate's own integration tests use its test aids.
-dgxtop-store = { path = ".", features = ["testing"] }
 
 [lints]
 workspace = true

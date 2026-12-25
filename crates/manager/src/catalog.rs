@@ -5,7 +5,7 @@
 //!   by a page with `complete == true` (a partial round never deletes sources
 //!   it did not report).
 //! * The total number of sources (and entities) is bounded by
-//!   `store.max_sources`; removed sources leave a compact tombstone (bounded by
+//!   `max_sources`; removed sources leave a compact tombstone (bounded by
 //!   the same number) so late records referencing them are recognised instead
 //!   of triggering rediscovery.
 //! * Every change rebuilds the snapshot once (with `regroup()`) and bumps the
@@ -66,7 +66,7 @@ pub(crate) struct MergeOutcome {
     pub(crate) complete: bool,
     pub(crate) next_page: Option<u32>,
     pub(crate) availability: Option<Availability>,
-    /// New sources/entities refused because `store.max_sources` was reached.
+    /// New sources/entities refused because `max_sources` was reached.
     pub(crate) dropped_over_capacity: u32,
 }
 

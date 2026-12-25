@@ -4,10 +4,9 @@
 
 use std::sync::Arc;
 
-use dgxtop_core::action::PersistenceStatus;
 use dgxtop_core::canonical::GpuUsageKind;
 use dgxtop_core::commands::ViewKind;
-use dgxtop_core::config::{Theme, ValueOrigin};
+use dgxtop_core::config::{HeldByCommandLine, Settings, Theme};
 use dgxtop_core::identity::{ModuleId, ProcessKey};
 use dgxtop_core::metric::{CanonicalUnit, Scalar};
 use dgxtop_core::quality::{Quality, SampleKind};
@@ -19,8 +18,8 @@ use dgxtop_core::view::{
     FilesystemView, FrequencyGroup, GpuCard, GpuDetails, GpuView, HeaderView, HistoryChartKind,
     HistoryChartView, HistoryPointView, HistoryView, HostState, HostStatus, InterfaceView,
     LabeledCell, LastGoodView, MemoryView, MetricCell, ModuleViews, NetworkView, OverloadState,
-    PressureView, ProcessGpuView, ProcessRowView, ProcessesView, SessionState, SettingField,
-    SettingsView, Trend, UnifiedMemoryView, ViewModel,
+    PressureView, ProcessGpuView, ProcessRowView, ProcessesView, SessionState, SettingsView, Trend,
+    UnifiedMemoryView, ViewModel,
 };
 
 use ratatui::layout::Rect;
@@ -783,40 +782,10 @@ pub(crate) fn host_statuses() -> Vec<HostStatus> {
 
 pub(crate) fn settings_view() -> SettingsView {
     SettingsView {
-        revision: 7,
-        pending: Some("SetSamplingInterval 500 ms".into()),
-        last_result: Some("interval applied: configured 1 s, effective 1 s".into()),
-        fields: vec![
-            SettingField {
-                path: "sampling.interval_ms".into(),
-                saved: "1000".into(),
-                effective: "2000".into(),
-                origin: ValueOrigin::Saved,
-                restart_required: false,
-                overload_note: Some("overload multiplier x2".into()),
-            },
-            SettingField {
-                path: "store.memory_limit_mib".into(),
-                saved: "256".into(),
-                effective: "256".into(),
-                origin: ValueOrigin::Default,
-                restart_required: true,
-                overload_note: None,
-            },
-            SettingField {
-                path: "viewer.theme".into(),
-                saved: "dark".into(),
-                effective: "amber".into(),
-                origin: ValueOrigin::CliOverride,
-                restart_required: false,
-                overload_note: None,
-            },
-        ],
         modules: dgxtop_core::config::BUILTIN_MODULES
             .iter()
             .map(|id| (ModuleId::new(*id).unwrap(), *id != "history"))
             .collect(),
-        config_status: PersistenceStatus::healthy(),
         hosts: host_statuses(),
     }
 }
@@ -866,6 +835,9 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
         },
         modules: full_modules(),
         banners: Vec::new(),
+        settings: Settings::default(),
+        held: HeldByCommandLine::default(),
+        settings_trouble: None,
         enabled_modules: Vec::new(),
         folded: Vec::new(),
         permit: None,

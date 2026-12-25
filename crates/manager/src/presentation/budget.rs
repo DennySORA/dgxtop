@@ -1,4 +1,4 @@
-//! Keeps a projection within `runtime.max_projection_bytes`. When the first
+//! Keeps a projection within its largest size. When the first
 //! measurement is over budget, detail is shed in order of least information
 //! loss, and a banner always says so (never silent).
 
@@ -57,14 +57,11 @@ pub(crate) fn fit_projection(model: &mut ViewModel, max_bytes: usize) -> usize {
     }
     let kib = max_bytes / 1024;
     let (level, text) = if model.accounted_bytes(target) <= target {
-        (
-            BannerLevel::Info,
-            format!("view reduced to fit runtime.max_projection_bytes ({kib} KiB)"),
-        )
+        (BannerLevel::Info, format!("view reduced to fit {kib} KiB"))
     } else {
         (
             BannerLevel::Warning,
-            format!("view exceeds runtime.max_projection_bytes ({kib} KiB) after reduction"),
+            format!("view exceeds {kib} KiB after reduction"),
         )
     };
     let mut banners = std::mem::take(&mut model.banners);

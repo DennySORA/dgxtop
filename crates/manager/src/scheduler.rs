@@ -1,11 +1,10 @@
 //! `SamplingScheduler`: multi-rate, absolute-deadline scheduling of adapter
 //! reads and discovery.
 //!
-//! * Every read group follows its period class (`fast` → `sampling.interval_ms`,
-//!   `capacity` → `capacity_interval_ms`, `slow_health` →
-//!   `slow_health_interval_ms`). `effective = max(configured, the
-//!   adapter's minimum) × overload multiplier` where the multiplier only applies to
-//!   throttleable fast groups and is capped at 60 s.
+//! * Every read group follows its period class ([`SchedulerSettings`]).
+//!   `effective = max(configured, the adapter's minimum) × overload multiplier`
+//!   where the multiplier only applies to throttleable fast groups and is
+//!   capped at 60 s.
 //! * One beat (D-152): slots are absolute on the boot clock, `k × period`, for
 //!   every group of every adapter. All adapters read at the same moment, so
 //!   the values of one beat reach the screen in one frame and the machine is
@@ -26,10 +25,10 @@
 //!   process dgxtop signaled exits, the process groups are read again so the
 //!   table drops it at once (D-109). The slots stay as they were; a read in
 //!   flight is followed by the early one.
-//! * Discovery runs at start, every `discovery_interval_ms`, paged, and early
+//! * Discovery runs at start, every [`DISCOVERY_INTERVAL_MS`], paged, and early
 //!   (rate limited) after host recovery or when unknown sources appear. An
 //!   adapter whose discovery reports `unavailable`/`permission_denied` is not
-//!   read and is re-probed every `unsupported_probe_ms`.
+//!   read and is re-probed every [`UNSUPPORTED_PROBE_MS`].
 //! * An adapter is read as soon as it has a first catalog, without waiting
 //!   for the beat, and one that is cheap to read soon once more, for the
 //!   first rates. Until it has a catalog, a discovery that failed is
@@ -47,12 +46,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use dgxtop_core::clock::{
     NANOS_PER_MILLI, NANOS_PER_SECOND, ms_to_ns, next_due_after, stable_phase,
 };
-use dgxtop_core::config::Config;
 use dgxtop_core::identity::{AdapterId, ReadGroup};
 use dgxtop_core::naming::{self, Demand, PeriodClass, adapters, groups};
 use dgxtop_core::observation::{DiscoverRequest, ReadPlan, paged_group};
 use dgxtop_core::ports::{AdapterJob, Dispatch, DispatchError};
 use dgxtop_core::quality::Availability;
+use dgxtop_core::sampling::READ_DEADLINE_MS;
 use dgxtop_core::view::IntervalView;
 use uuid::Uuid;
 
@@ -72,42 +71,30 @@ pub(crate) const MAX_PAGES_PER_CYCLE: u32 = 64;
 const MAX_EFFECTIVE_MS: u32 = 60_000;
 /// Cadence floor for adapters whose hardware cadence is unknown.
 const UNKNOWN_CADENCE_FLOOR_MS: u32 = 1_000;
+/// How often an adapter is asked what it reads.
+const DISCOVERY_INTERVAL_MS: u32 = 10_000;
+/// How often an adapter that cannot read anything is asked again.
+const UNSUPPORTED_PROBE_MS: u32 = 60_000;
 /// Discovery may take longer than one read.
-const MIN_DISCOVERY_DEADLINE_MS: u32 = 1_000;
+const DISCOVERY_DEADLINE_MS: u32 = 1_000;
 /// `IntervalView::read_group` of the discovery entry.
 const DISCOVERY_GROUP: &str = "discovery";
 
-/// The scheduling-relevant part of the effective configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SchedulerSettings {
-    interval_ms: u32,
-    capacity_interval_ms: u32,
-    slow_health_interval_ms: u32,
-    discovery_interval_ms: u32,
-    unsupported_probe_ms: u32,
-    read_deadline_ms: u32,
-    gpu_enabled: bool,
+/// What is read how often.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SchedulerSettings {
+    /// Period of the fast groups.
+    pub(crate) interval_ms: u32,
+    /// Period of the groups that read what changes slowly.
+    pub(crate) slow_ms: u32,
+    pub(crate) gpu_enabled: bool,
 }
 
 impl SchedulerSettings {
-    const fn from_config(config: &Config) -> Self {
-        let sampling = &config.sampling;
-        Self {
-            interval_ms: sampling.interval_ms,
-            capacity_interval_ms: sampling.capacity_interval_ms,
-            slow_health_interval_ms: sampling.slow_health_interval_ms,
-            discovery_interval_ms: sampling.discovery_interval_ms,
-            unsupported_probe_ms: sampling.unsupported_probe_ms,
-            read_deadline_ms: sampling.read_deadline_ms,
-            gpu_enabled: sampling.gpu_enabled,
-        }
-    }
-
     const fn configured_ms(&self, class: PeriodClass) -> u32 {
         match class {
             PeriodClass::Fast => self.interval_ms,
-            PeriodClass::Capacity => self.capacity_interval_ms,
-            PeriodClass::SlowHealth => self.slow_health_interval_ms,
+            PeriodClass::Slow => self.slow_ms,
         }
     }
 }
@@ -256,8 +243,7 @@ impl GroupSchedule {
 
 #[derive(Debug, Clone)]
 struct DiscoverySchedule {
-    configured_ms: u32,
-    effective_ms: u32,
+    period_ms: u32,
     phase_ns: u64,
     next_due_ns: u64,
     pending_since_ns: Option<u64>,
@@ -265,34 +251,26 @@ struct DiscoverySchedule {
 }
 
 impl DiscoverySchedule {
-    fn new(adapter: &str, settings: &SchedulerSettings, unsupported: bool, now_ns: u64) -> Self {
+    fn new(adapter: &str, now_ns: u64) -> Self {
         let mut discovery = Self {
-            configured_ms: 0,
-            effective_ms: 0,
+            period_ms: 0,
             phase_ns: 0,
             next_due_ns: 0,
             // Discovery runs at start: the first round is due immediately.
             pending_since_ns: Some(now_ns),
             last_request_ns: None,
         };
-        discovery.replan(adapter, settings, unsupported, now_ns);
+        discovery.replan(adapter, false, now_ns);
         discovery
     }
 
-    fn replan(
-        &mut self,
-        adapter: &str,
-        settings: &SchedulerSettings,
-        unsupported: bool,
-        now_ns: u64,
-    ) {
-        self.configured_ms = settings.discovery_interval_ms;
-        self.effective_ms = if unsupported {
-            settings.unsupported_probe_ms
+    fn replan(&mut self, adapter: &str, unsupported: bool, now_ns: u64) {
+        self.period_ms = if unsupported {
+            UNSUPPORTED_PROBE_MS
         } else {
-            settings.discovery_interval_ms
+            DISCOVERY_INTERVAL_MS
         };
-        let period_ns = ms_to_ns(u64::from(self.effective_ms));
+        let period_ns = ms_to_ns(u64::from(self.period_ms));
         self.phase_ns = stable_phase(&naming::static_period_key(adapter), period_ns);
         self.next_due_ns = next_due_after(self.phase_ns, period_ns, now_ns);
     }
@@ -330,7 +308,6 @@ enum Work {
 #[derive(Debug, Clone, Copy)]
 struct RequestContext<'a> {
     epoch: u64,
-    settings: &'a SchedulerSettings,
     processes: &'a [i32],
 }
 
@@ -408,7 +385,7 @@ impl HostSchedule {
             minimum_ms: minimum_ms(adapter),
             enabled: true,
             groups: Vec::new(),
-            discovery: DiscoverySchedule::new(adapter, settings, false, now_ns),
+            discovery: DiscoverySchedule::new(adapter, now_ns),
             inflight: None,
             retry_at_ns: None,
             next_cycle_id: 1,
@@ -504,12 +481,8 @@ impl HostSchedule {
             }
         }
         let pending = self.discovery.pending_since_ns;
-        self.discovery.replan(
-            &adapter,
-            settings,
-            self.support == Support::Unsupported,
-            now_ns,
-        );
+        self.discovery
+            .replan(&adapter, self.support == Support::Unsupported, now_ns);
         self.discovery.pending_since_ns = pending;
     }
 
@@ -600,7 +573,7 @@ impl HostSchedule {
         }
         if now_ns >= self.discovery.next_due_ns {
             let slot_ns = self.discovery.next_due_ns;
-            let period_ns = ms_to_ns(u64::from(self.discovery.effective_ms));
+            let period_ns = ms_to_ns(u64::from(self.discovery.period_ms));
             self.discovery.next_due_ns = next_due_after(self.discovery.phase_ns, period_ns, now_ns);
             let discovering = matches!(
                 self.inflight,
@@ -730,15 +703,11 @@ impl HostSchedule {
         request: RequestContext<'_>,
         port: &dyn Dispatch<AdapterJob>,
     ) -> Result<(), DispatchError> {
-        let deadline_ms = request
-            .settings
-            .read_deadline_ms
-            .max(MIN_DISCOVERY_DEADLINE_MS);
         let discover = DiscoverRequest {
             request_id: Uuid::new_v4(),
             adapter_id: self.adapter_id.clone(),
             host_generation: generation,
-            deadline_boot_ns: now_ns.saturating_add(ms_to_ns(u64::from(deadline_ms))),
+            deadline_boot_ns: now_ns.saturating_add(ms_to_ns(u64::from(DISCOVERY_DEADLINE_MS))),
             previous_generation: self.catalog_generation,
             page,
         };
@@ -766,8 +735,7 @@ impl HostSchedule {
         request: RequestContext<'_>,
     ) -> Option<ReadPlan> {
         let read_group = ReadGroup::new(paged_group(group, page)).ok()?;
-        let deadline_ns =
-            now_ns.saturating_add(ms_to_ns(u64::from(request.settings.read_deadline_ms)));
+        let deadline_ns = now_ns.saturating_add(ms_to_ns(u64::from(READ_DEADLINE_MS)));
         Some(ReadPlan {
             request_id: Uuid::new_v4(),
             adapter_id: self.adapter_id.clone(),
@@ -981,10 +949,9 @@ impl SamplingScheduler {
     pub(crate) fn new(
         port: Box<dyn Dispatch<AdapterJob>>,
         adapters: &[AdapterId],
-        config: &Config,
+        settings: SchedulerSettings,
         now_ns: u64,
     ) -> Self {
-        let settings = SchedulerSettings::from_config(config);
         let hosts = adapters
             .iter()
             .map(|adapter_id| HostSchedule::new(adapter_id, &settings, now_ns))
@@ -1009,15 +976,15 @@ impl SamplingScheduler {
         self.epoch
     }
 
-    /// Applies new sampling settings under a new epoch; replies to requests of
-    /// the previous epoch become stale. Returns the new epoch.
-    pub(crate) fn reconfigure(&mut self, config: &Config, now_ns: u64) -> u64 {
-        self.settings = SchedulerSettings::from_config(config);
+    /// Reads at another interval, with or without the GPUs, under a new
+    /// epoch; replies to requests of the previous epoch become stale.
+    pub(crate) fn reconfigure(&mut self, interval_ms: u32, gpu_enabled: bool, now_ns: u64) {
+        self.settings.interval_ms = interval_ms;
+        self.settings.gpu_enabled = gpu_enabled;
         self.epoch = self.epoch.saturating_add(1);
         for host in &mut self.hosts {
             host.replan(&self.settings, self.multiplier, now_ns, true);
         }
-        self.epoch
     }
 
     /// Applies an overload multiplier to throttleable fast groups.
@@ -1126,7 +1093,6 @@ impl SamplingScheduler {
         }
         let request = RequestContext {
             epoch: self.epoch,
-            settings: &self.settings,
             processes: &self.processes,
         };
         let host = self
@@ -1188,7 +1154,6 @@ impl SamplingScheduler {
         }
         let request = RequestContext {
             epoch: self.epoch,
-            settings: &self.settings,
             processes: &self.processes,
         };
         let host = self
@@ -1213,7 +1178,7 @@ impl SamplingScheduler {
         catalog_generation: u32,
         now_ns: u64,
     ) {
-        let settings = self.settings.clone();
+        let settings = self.settings;
         let multiplier = self.multiplier;
         let Some(host) = self.host_mut(adapter_id) else {
             return;
@@ -1235,7 +1200,7 @@ impl SamplingScheduler {
         if was_unsupported != unsupported {
             let pending = host.discovery.pending_since_ns;
             host.discovery
-                .replan(adapter_id.as_str(), &settings, unsupported, now_ns);
+                .replan(adapter_id.as_str(), unsupported, now_ns);
             host.discovery.pending_since_ns = pending;
         }
         if groups_changed && host.kind != AdapterKind::Live {
@@ -1282,7 +1247,6 @@ impl SamplingScheduler {
         }
         let request = RequestContext {
             epoch: self.epoch,
-            settings: &self.settings,
             processes: &self.processes,
         };
         for host in self.hosts.iter_mut().filter(|host| host.enabled) {
@@ -1331,12 +1295,12 @@ impl SamplingScheduler {
             views.push(IntervalView {
                 adapter_id: adapter,
                 read_group: DISCOVERY_GROUP.to_owned(),
-                configured_ms: host.discovery.configured_ms,
-                effective_ms: host.discovery.effective_ms,
+                configured_ms: DISCOVERY_INTERVAL_MS,
+                effective_ms: host.discovery.period_ms,
                 reason: if host.support == Support::Unsupported {
                     format!(
                         "adapter unavailable; probing every {} ms",
-                        host.discovery.effective_ms
+                        host.discovery.period_ms
                     )
                 } else {
                     "metadata refresh".to_owned()
@@ -1354,10 +1318,7 @@ impl SamplingScheduler {
             for group in &host.groups {
                 periods.insert(naming::period_key(adapter, &group.name), group.effective_ms);
             }
-            periods.insert(
-                naming::static_period_key(adapter),
-                host.discovery.effective_ms,
-            );
+            periods.insert(naming::static_period_key(adapter), host.discovery.period_ms);
         }
         periods
     }
@@ -1432,10 +1393,21 @@ mod tests {
         now: u64,
     }
 
-    fn bench(names: &[&str], config: &Config) -> Bench {
+    const SETTINGS: SchedulerSettings = SchedulerSettings {
+        interval_ms: 1000,
+        slow_ms: 5000,
+        gpu_enabled: true,
+    };
+
+    fn bench(names: &[&str]) -> Bench {
+        bench_with(names, SETTINGS)
+    }
+
+    fn bench_with(names: &[&str], settings: SchedulerSettings) -> Bench {
         let port = CapturingDispatch::new();
         let adapters: Vec<_> = names.iter().map(|name| adapter_id(name)).collect();
-        let scheduler = SamplingScheduler::new(Box::new(port.clone()), &adapters, config, START_NS);
+        let scheduler =
+            SamplingScheduler::new(Box::new(port.clone()), &adapters, settings, START_NS);
         Bench {
             scheduler,
             port,
@@ -1521,8 +1493,7 @@ mod tests {
 
     #[test]
     fn cadences_follow_period_classes_and_discovery_interval() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["procfs", "filesystem", "nvml"], &config);
+        let mut bench = bench(&["procfs", "filesystem", "nvml"]);
         for adapter in ["procfs", "filesystem", "nvml"] {
             bench.host_up(adapter);
         }
@@ -1551,8 +1522,7 @@ mod tests {
 
     #[test]
     fn unsupported_adapter_is_never_read_and_probed_every_60_s() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["nvml"], &config);
+        let mut bench = bench(&["nvml"]);
         bench.host_up("nvml");
         let nvml = adapter_id("nvml");
         let mut discoveries = 0;
@@ -1589,8 +1559,7 @@ mod tests {
 
     #[test]
     fn clock_jump_schedules_only_the_next_future_slot() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["procfs"], &config);
+        let mut bench = bench(&["procfs"]);
         bench.host_up("procfs");
         bench.drive(2_000, 10, true);
         // Jump one hour ahead: each group fires at most once, not 3600 times.
@@ -1607,25 +1576,23 @@ mod tests {
 
     #[test]
     fn busy_host_records_skipped_due_and_never_sends_a_second_request() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["network"], &config);
+        let settings = SchedulerSettings {
+            interval_ms: 100,
+            ..SETTINGS
+        };
+        let mut bench = bench_with(&["network"], settings);
         bench.host_up("network");
         bench.drive(1, 1, true); // discovery round
-        // Never reply to reads: the first read stays in flight.
-        let mut config_long_deadline = config;
-        config_long_deadline.sampling.read_deadline_ms = 10_000;
-        bench
-            .scheduler
-            .reconfigure(&config_long_deadline, bench.now);
-        let counts = bench.drive(5_000, 10, false);
+        // Never reply to reads: the first read stays in flight until its
+        // deadline.
+        let counts = bench.drive(u64::from(READ_DEADLINE_MS), 10, false);
         assert_eq!(reads(&counts, "network", "fast"), 1);
         assert!(bench.scheduler.skipped_due_total() >= 3);
     }
 
     #[test]
     fn paged_group_requests_the_next_page_of_the_same_cycle_immediately() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["network"], &config);
+        let mut bench = bench(&["network"]);
         bench.host_up("network");
         bench.drive(1, 1, true);
         let network = adapter_id("network");
@@ -1673,8 +1640,7 @@ mod tests {
 
     #[test]
     fn replies_of_old_epochs_and_generations_are_stale() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["procfs"], &config);
+        let mut bench = bench(&["procfs"]);
         bench.host_up("procfs");
         bench.drive(1, 1, true);
         let procfs = adapter_id("procfs");
@@ -1688,9 +1654,8 @@ mod tests {
             bench.now += 10 * MS;
         }
         let plan = plan.unwrap();
-        let mut faster = config;
-        faster.sampling.interval_ms = 500;
-        assert_eq!(bench.scheduler.reconfigure(&faster, bench.now), 2);
+        bench.scheduler.reconfigure(500, true, bench.now);
+        assert_eq!(bench.scheduler.epoch(), 2);
         assert_eq!(
             bench.scheduler.match_reply(&procfs, plan.request_id, 1),
             ReplyMatch::Stale(StaleReason::OldEpoch)
@@ -1730,9 +1695,10 @@ mod tests {
 
     #[test]
     fn effective_period_respects_minimum_multiplier_and_cap() {
-        let mut config = Config::defaults().unwrap();
-        config.sampling.interval_ms = 200;
-        let settings = SchedulerSettings::from_config(&config);
+        let settings = SchedulerSettings {
+            interval_ms: 200,
+            ..SETTINGS
+        };
         let inputs = PeriodInputs {
             settings: &settings,
             minimum_ms: 1000,
@@ -1748,9 +1714,11 @@ mod tests {
         };
         assert_eq!(compute_period(PeriodClass::Fast, throttled).1, 4000);
         // Slow health is critical: never multiplied.
-        assert_eq!(compute_period(PeriodClass::SlowHealth, throttled).1, 5000);
-        config.sampling.interval_ms = 30_000;
-        let slow = SchedulerSettings::from_config(&config);
+        assert_eq!(compute_period(PeriodClass::Slow, throttled).1, 5000);
+        let slow = SchedulerSettings {
+            interval_ms: 30_000,
+            ..SETTINGS
+        };
         let capped = PeriodInputs {
             settings: &slow,
             minimum_ms: 100,
@@ -1771,10 +1739,12 @@ mod tests {
 
     #[test]
     fn gpu_disabled_skips_nvml_and_replay_mirrors_live_groups() {
-        let mut config = Config::defaults().unwrap();
-        config.sampling.gpu_enabled = false;
-        config.sampling.interval_ms = 500;
-        let mut bench = bench(&["nvml", "replay-1"], &config);
+        let settings = SchedulerSettings {
+            gpu_enabled: false,
+            interval_ms: 500,
+            ..SETTINGS
+        };
+        let mut bench = bench_with(&["nvml", "replay-1"], settings);
         bench.host_up("nvml");
         bench.host_up("replay-1");
         let replay = adapter_id("replay-1");
@@ -1829,8 +1799,7 @@ mod tests {
 
     #[test]
     fn a_slow_host_still_serves_every_group() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["procfs"], &config);
+        let mut bench = bench(&["procfs"]);
         bench.host_up("procfs");
         bench.drive(1, 1, true);
         // Replies arrive slowly (host busy 300 ms per request): all four fast
@@ -1882,8 +1851,7 @@ mod tests {
 
     #[test]
     fn every_adapter_reads_on_one_beat() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["procfs", "nvml"], &config);
+        let mut bench = bench(&["procfs", "nvml"]);
         for adapter in ["procfs", "nvml"] {
             bench.host_up(adapter);
         }
@@ -1914,9 +1882,8 @@ mod tests {
     /// follows closely is left out.
     #[test]
     fn an_adapter_is_read_as_soon_as_its_catalog_is_known() {
-        let config = Config::defaults().unwrap();
         for (up_ms, next_ms) in [(300, 1_000), (900, 2_000)] {
-            let mut bench = bench(&["nvml"], &config);
+            let mut bench = bench(&["nvml"]);
             bench.now += up_ms * MS;
             bench.host_up("nvml");
             let asked: Vec<_> = asked(&mut bench, 1_500)
@@ -1938,13 +1905,12 @@ mod tests {
     /// or with the beat that follows closely on that.
     #[test]
     fn what_is_cheap_to_read_is_soon_read_again_for_the_first_rates() {
-        let config = Config::defaults().unwrap();
         for (up_ms, reads_ms) in [
             (100, [101, 350, 1_000]),
             (600, [601, 1_000, 2_000]),
             (900, [901, 1_150, 2_000]),
         ] {
-            let mut bench = bench(&["network"], &config);
+            let mut bench = bench(&["network"]);
             bench.now += up_ms * MS;
             bench.host_up("network");
             let asked: Vec<_> = asked(&mut bench, 2_200)
@@ -1959,8 +1925,7 @@ mod tests {
     /// or was never answered is repeated at once.
     #[test]
     fn the_first_discovery_is_repeated_until_there_is_a_catalog() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["nvml"], &config);
+        let mut bench = bench(&["nvml"]);
         let nvml = adapter_id("nvml");
         bench.host_up("nvml");
         let unanswered = bench.drive(1, 1, false);
@@ -1978,8 +1943,7 @@ mod tests {
     /// are read at once when that starts (D-152).
     #[test]
     fn gpu_details_are_read_only_while_shown() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["nvml"], &config);
+        let mut bench = bench(&["nvml"]);
         bench.host_up("nvml");
         let details = |asked: &[(u64, String)]| {
             asked
@@ -2010,8 +1974,7 @@ mod tests {
 
     #[test]
     fn early_discovery_is_rate_limited_and_recovery_triggers_it() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["hwmon"], &config);
+        let mut bench = bench(&["hwmon"]);
         bench.host_up("hwmon");
         bench.drive(1, 1, true);
         let hwmon = adapter_id("hwmon");
@@ -2049,8 +2012,7 @@ mod tests {
     #[test]
     fn an_early_read_goes_out_at_once_and_is_rate_limited() {
         let process = groups::PROCESS;
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["procfs"], &config);
+        let mut bench = bench(&["procfs"]);
         let procfs = adapter_id("procfs");
         assert!(
             !bench
@@ -2121,8 +2083,7 @@ mod tests {
 
     #[test]
     fn a_busy_worker_defers_the_due_read_until_the_retry_instant() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["network"], &config);
+        let mut bench = bench(&["network"]);
         bench.host_up("network");
         bench.drive(1, 1, true);
         bench.port.set_busy(true);
@@ -2141,8 +2102,7 @@ mod tests {
 
     #[test]
     fn unavailable_host_reports_missed_slots_and_expired_requests() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&["thermal"], &config);
+        let mut bench = bench(&["thermal"]);
         bench.host_up("thermal");
         bench.drive(1, 1, true);
         let thermal = adapter_id("thermal");

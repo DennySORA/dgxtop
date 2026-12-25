@@ -9,11 +9,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::PersistenceStatus;
 use crate::budget::BytePermit;
 use crate::canonical::GpuUsageKind;
 use crate::commands::ViewKind;
-use crate::config::{Theme, ValueOrigin};
+use crate::config::{HeldByCommandLine, Settings, Theme};
 use crate::identity::{EntityId, MetricKey, ModuleId, ProcessKey};
 use crate::metric::{CanonicalUnit, Scalar};
 use crate::process_history::{RunEnd, RunInfo, RunMetric};
@@ -698,28 +697,6 @@ pub const FOLDABLE_PANELS: [&str; 13] = [
     "history.gpu_power",
 ];
 
-/// Folds of panels that are gone (D-148): the temperature and the power
-/// panel that held the host's strips over the shown GPU's.
-///
-/// Each became a panel of the Overview History and one of the GPU
-/// History, so a saved configuration may still name them; they are read
-/// and dropped, folding nothing.
-pub const RETIRED_FOLDS: [&str; 2] = ["history.gpu_temperature", "history.power"];
-
-/// The panels folded until the user says otherwise (D-146, D-148): the
-/// memory panel's stall pressure strips, flat lines on a host with memory
-/// to spare, a key away.
-pub const DEFAULT_FOLDED_PANELS: [&str; 1] = ["history.memory_pressure"];
-
-/// Whether `panels` are distinct foldable panels (D-114).
-#[must_use]
-pub fn are_foldable(panels: &[String]) -> bool {
-    let mut seen = std::collections::BTreeSet::new();
-    panels
-        .iter()
-        .all(|panel| FOLDABLE_PANELS.contains(&panel.as_str()) && seen.insert(panel.as_str()))
-}
-
 /// Rows of runs a Process History projection carries at most: the newest
 /// its session's filter keeps (D-113).
 pub const MAX_RUN_ROWS: usize = 200;
@@ -881,25 +858,12 @@ pub struct IntervalView {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettingField {
-    pub path: String,
-    pub saved: String,
-    pub effective: String,
-    pub origin: ValueOrigin,
-    pub restart_required: bool,
-    /// Overload multiplier note for sampling fields, if any.
-    pub overload_note: Option<String>,
-}
-
+/// What the Settings view shows beside the settings themselves, which are in
+/// every projection ([`ViewModel::settings`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsView {
-    pub revision: u32,
-    pub pending: Option<String>,
-    pub last_result: Option<String>,
-    pub fields: Vec<SettingField>,
+    /// Every module, and whether it shows.
     pub modules: Vec<(ModuleId, bool)>,
-    pub config_status: PersistenceStatus,
     /// Each adapter's health, last success and backoff, for the
     /// Settings tab's data sources block (D-91).
     pub hosts: Vec<HostStatus>,
@@ -967,7 +931,7 @@ pub struct BannerTopic {
     pub causes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HeaderView {
     pub host_name: String,
     pub kernel: Option<String>,
@@ -1043,9 +1007,15 @@ pub struct ViewModel {
     pub session: SessionState,
     pub modules: ModuleViews,
     pub banners: Vec<Banner>,
+    /// What somebody can set, as it stands now. A change the user asked for
+    /// is here at once; what needs a restart is what the next start takes.
+    pub settings: Settings,
+    pub held: HeldByCommandLine,
+    /// Why the settings' file could not be read or written, in one line,
+    /// while that is so.
+    pub settings_trouble: Option<String>,
     pub enabled_modules: Vec<ModuleId>,
-    /// The panels folded away, as saved (`viewer.folded`, D-114).
-    #[serde(default)]
+    /// The panels folded away (`settings.folded`).
     pub folded: Vec<String>,
     /// Bytes accounted in the presentation partition while this projection lives.
     #[serde(skip)]
@@ -1153,6 +1123,9 @@ mod tests {
             session: SessionState::default(),
             modules: ModuleViews::default(),
             banners: Vec::new(),
+            settings: Settings::default(),
+            held: HeldByCommandLine::default(),
+            settings_trouble: None,
             enabled_modules: Vec::new(),
             folded: Vec::new(),
             permit,

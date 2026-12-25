@@ -2,18 +2,17 @@
 //!
 //! `normal → pressured → throttled → recovering → normal`:
 //! * pressured: any controlled queue ≥ 75 % (or collection service time above
-//!   the effective period) for `runtime.pressure_samples` consecutive samples
-//!   and at least 3 s;
+//!   the effective period) for [`PRESSURE_SAMPLES`] consecutive samples and at
+//!   least 3 s;
 //! * throttled: managed memory ≥ 90 % or the ingress gate persistently full;
 //!   while it persists the fast-group multiplier escalates ×2 → ×4;
-//! * recovery: all queues < 50 %, memory < 75 % and service time normal for
-//!   `runtime.recovery_ms`, stepping down at most one level per 30 s.
+//! * recovery: all queues < 50 %, memory < 75 % and service time normal,
+//!   stepping down at most one level per 30 s.
 //!
 //! Upward moves need sustained evidence and downward moves need a full quiet
 //! window per level, so a noisy signal cannot flap the state every tick.
 
-use dgxtop_core::clock::{NANOS_PER_SECOND, ms_to_ns};
-use dgxtop_core::config::RuntimeConfig;
+use dgxtop_core::clock::NANOS_PER_SECOND;
 use dgxtop_core::view::OverloadState;
 
 /// Sampling cadence of the controller.
@@ -24,6 +23,7 @@ const MEMORY_CRITICAL_RATIO: f64 = 0.90;
 const INGRESS_FULL_RATIO: f64 = 0.95;
 const HEALTHY_QUEUE_RATIO: f64 = 0.50;
 const HEALTHY_MEMORY_RATIO: f64 = 0.75;
+const PRESSURE_SAMPLES: u32 = 3;
 const MIN_PRESSURE_NS: u64 = 3 * NANOS_PER_SECOND;
 const MIN_LEVEL_STEP_NS: u64 = 30 * NANOS_PER_SECOND;
 const PRESSURED_MAX_FPS: u32 = 2;
@@ -82,8 +82,6 @@ impl Streak {
 pub(crate) struct OverloadController {
     state: OverloadState,
     multiplier: u32,
-    pressure_samples: u32,
-    recovery_ns: u64,
     pressure: Streak,
     ingress_full: Streak,
     escalation: Streak,
@@ -92,12 +90,10 @@ pub(crate) struct OverloadController {
 }
 
 impl OverloadController {
-    pub(crate) fn new(runtime: &RuntimeConfig, now_ns: u64) -> Self {
+    pub(crate) fn new(now_ns: u64) -> Self {
         Self {
             state: OverloadState::Normal,
             multiplier: 1,
-            pressure_samples: runtime.pressure_samples.max(1),
-            recovery_ns: ms_to_ns(u64::from(runtime.recovery_ms)),
             pressure: Streak::default(),
             ingress_full: Streak::default(),
             escalation: Streak::default(),
@@ -146,7 +142,7 @@ impl OverloadController {
         self.pressure.observe(pressure_now, now_ns);
         self.ingress_full
             .observe(signals.ingress_utilization >= INGRESS_FULL_RATIO, now_ns);
-        let throttle_now = memory_critical || self.ingress_full.count >= self.pressure_samples;
+        let throttle_now = memory_critical || self.ingress_full.count >= PRESSURE_SAMPLES;
         if healthy {
             self.healthy_since_ns.get_or_insert(now_ns);
         } else {
@@ -159,7 +155,7 @@ impl OverloadController {
             self.escalation.reset();
             if self
                 .pressure
-                .sustained(self.pressure_samples, MIN_PRESSURE_NS, now_ns)
+                .sustained(PRESSURE_SAMPLES, MIN_PRESSURE_NS, now_ns)
             {
                 if matches!(
                     self.state,
@@ -188,7 +184,7 @@ impl OverloadController {
         if self.multiplier < MAX_MULTIPLIER
             && self
                 .escalation
-                .sustained(self.pressure_samples, MIN_PRESSURE_NS, now_ns)
+                .sustained(PRESSURE_SAMPLES, MIN_PRESSURE_NS, now_ns)
         {
             self.enter(OverloadState::Throttled, MAX_MULTIPLIER, now_ns);
         }
@@ -198,9 +194,9 @@ impl OverloadController {
         if self.state == OverloadState::Normal {
             return false;
         }
-        let window = self.recovery_ns.max(MIN_LEVEL_STEP_NS);
-        self.healthy_since_ns
-            .is_some_and(|since| now_ns.saturating_sub(since.max(self.last_change_ns)) >= window)
+        self.healthy_since_ns.is_some_and(|since| {
+            now_ns.saturating_sub(since.max(self.last_change_ns)) >= MIN_LEVEL_STEP_NS
+        })
     }
 
     fn step_down(&mut self, now_ns: u64) {
@@ -227,12 +223,11 @@ impl OverloadController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dgxtop_core::config::Config;
 
     const SECOND: u64 = NANOS_PER_SECOND;
 
     fn controller() -> OverloadController {
-        OverloadController::new(&Config::defaults().unwrap().runtime, 0)
+        OverloadController::new(0)
     }
 
     fn queue(ratio: f64) -> OverloadSignals {

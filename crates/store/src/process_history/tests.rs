@@ -383,10 +383,10 @@ fn the_load_reads_what_its_request_asks() {
     );
 }
 
-/// The short-term file round-trips, is private, and a missing or broken
+/// The short-term file comes back as it was saved, and a missing or broken
 /// one is no load failure.
 #[test]
-fn the_short_term_file_is_replaced_atomically_and_read_back() {
+fn the_short_term_file_is_read_back() {
     let scratch = Scratch::new();
     let clock = clock();
     let mut store = open(&scratch);
@@ -406,15 +406,6 @@ fn the_short_term_file_is_replaced_atomically_and_read_back() {
     store.save_recent(&recent).unwrap();
     store.save_recent(&recent).unwrap();
     let path = scratch.path("process_recent.json");
-    let mode =
-        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions());
-    assert_eq!(mode & 0o777, 0o600);
-    let leftovers = std::fs::read_dir(&scratch)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
-        .count();
-    assert_eq!(leftovers, 0, "no temporary file stays behind");
     assert_eq!(store.load(&startup()).unwrap().recent, Some(recent));
     std::fs::write(&path, b"{not json").unwrap();
     assert!(store.load(&startup()).unwrap().recent.is_none());
@@ -457,7 +448,6 @@ fn a_short_term_file_of_another_format_is_replaced() {
     let clock = clock();
     let path = scratch.path("process_recent.json");
     std::fs::write(&path, br#"{"version":1,"runs":[["an","older","layout"]]}"#).unwrap();
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let mut store = open(&scratch);
     assert!(store.load(&startup()).unwrap().recent.is_none());
     let recent = RecentHistory {
@@ -467,12 +457,8 @@ fn a_short_term_file_of_another_format_is_replaced() {
     };
     store.save_recent(&recent).unwrap();
     assert_eq!(store.load(&startup()).unwrap().recent, Some(recent));
-    let names: Vec<String> = std::fs::read_dir(&scratch)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains("process_recent"))
-        .collect();
+    let mut names = scratch.names();
+    names.retain(|name| name.contains("process_recent"));
     assert_eq!(
         names,
         vec!["process_recent.json".to_owned()],

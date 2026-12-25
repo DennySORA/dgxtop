@@ -26,7 +26,6 @@ use dgxtop_core::canonical::{
     CommittedSamples, GapRecord, PolicySnapshot, StoreAck,
 };
 use dgxtop_core::clock::{NANOS_PER_MILLI, NANOS_PER_SECOND};
-use dgxtop_core::config::{Config, SamplingConfig};
 use dgxtop_core::identity::{AdapterId, BootId, CollectorId, HostId};
 use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::observation::ObservationBatch;
@@ -43,6 +42,9 @@ const MIN_JOB_TIMEOUT_NS: u64 = 10 * NANOS_PER_SECOND;
 const SERVICE_SAMPLES: usize = 32;
 /// Longest wait of an input for the rest of its beat.
 pub(crate) const COALESCE_HOLD_NS: u64 = 25 * NANOS_PER_MILLI;
+/// Cycles waiting for one collector at most.
+pub(crate) const MAX_PENDING: usize = 32;
+
 /// One completed read cycle (every page) of one adapter group.
 #[derive(Debug, Clone)]
 pub(crate) struct CycleInput {
@@ -171,7 +173,6 @@ pub(crate) struct PumpContext {
     /// The read groups of this beat that have not arrived yet.
     pub(crate) awaited: Vec<(AdapterId, String)>,
     pub(crate) epoch: u64,
-    pub(crate) config_revision: u32,
     pub(crate) catalog: Arc<CatalogSnapshot>,
     pub(crate) policy: Arc<PolicySnapshot>,
 }
@@ -227,7 +228,6 @@ pub(crate) struct IngestionPorts {
 pub(crate) struct IngestionSettings {
     pub(crate) host_id: HostId,
     pub(crate) boot_id: BootId,
-    pub(crate) limits: CollectionLimits,
     pub(crate) max_pending_per_collector: usize,
     pub(crate) job_timeout_ns: u64,
 }
@@ -241,8 +241,8 @@ pub(crate) struct IngestionService {
     pages: pages::PageAccumulator,
     service_ns: VecDeque<u64>,
     retry_at_ns: Option<u64>,
-    /// A sampling change the state has not accepted yet.
-    pending_sampling: Option<SamplingConfig>,
+    /// An interval the state has not been told yet.
+    untold_interval_ms: Option<u32>,
     stopped: bool,
 }
 
@@ -271,7 +271,7 @@ impl IngestionService {
             pages: pages::PageAccumulator::default(),
             service_ns: VecDeque::new(),
             retry_at_ns: None,
-            pending_sampling: None,
+            untold_interval_ms: None,
             stopped: false,
         }
     }
@@ -336,7 +336,6 @@ impl IngestionService {
                 batch_id: Uuid::new_v4(),
                 cycle_id: inputs.iter().map(|input| input.cycle_id).max().unwrap_or(0),
                 epoch: context.epoch,
-                config_revision: context.config_revision,
                 host_id: self.settings.host_id.clone(),
                 boot_id: self.settings.boot_id.clone(),
                 catalog: Arc::clone(&context.catalog),
@@ -348,7 +347,7 @@ impl IngestionService {
                     .flat_map(|input| input.batches.iter().cloned())
                     .collect(),
                 now_boot_ns: now_ns,
-                limits: self.settings.limits,
+                limits: CollectionLimits::default(),
                 committed: Arc::new(CommittedSamples::of(
                     &snapshot,
                     slot.collector.committed_metrics(),
@@ -540,22 +539,21 @@ impl IngestionService {
         self.state.try_dispatch(StateJob::Maintain)
     }
 
-    /// Tells the state about a durable sampling change. A busy state keeps
-    /// the change pending for [`Self::retry_sampling`]; dropping it would
-    /// leave the state on the old timing for the rest of the run.
-    pub(crate) fn apply_sampling(&mut self, sampling: SamplingConfig) -> Result<(), DispatchError> {
-        self.pending_sampling = Some(sampling);
-        self.retry_sampling()
+    /// Tells the state how often everything is read. A busy state is told by
+    /// [`Self::retry_interval`]; without that it would keep the old timing
+    /// for the rest of the run.
+    pub(crate) fn set_interval(&mut self, interval_ms: u32) {
+        self.untold_interval_ms = Some(interval_ms);
+        self.retry_interval();
     }
 
-    /// Sends the pending sampling change, if any.
-    pub(crate) fn retry_sampling(&mut self) -> Result<(), DispatchError> {
-        let Some(sampling) = self.pending_sampling.take() else {
-            return Ok(());
-        };
-        self.state
-            .try_dispatch(StateJob::ApplySampling(sampling.clone()))
-            .inspect_err(|_| self.pending_sampling = Some(sampling))
+    /// Tells the state the interval it has not been told yet, if any.
+    pub(crate) fn retry_interval(&mut self) {
+        self.untold_interval_ms.take_if(|interval_ms| {
+            self.state
+                .try_dispatch(StateJob::SetInterval(*interval_ms))
+                .is_ok()
+        });
     }
 
     /// Stops routing and dispatching (shutdown); backlogs are released.
@@ -606,17 +604,6 @@ impl IngestionService {
 
     fn has_backlog(&self) -> bool {
         self.slots.iter().any(|slot| !slot.pending.is_empty())
-    }
-}
-
-/// Collector bounds taken from `config.store`.
-pub(crate) const fn collection_limits(config: &Config) -> CollectionLimits {
-    CollectionLimits {
-        max_series: config.store.max_series,
-        max_sources: config.store.max_sources,
-        max_candidates_per_series: config.store.max_candidates_per_series,
-        max_processes: config.store.max_processes,
-        max_process_gpu_links: config.store.max_process_gpu_links,
     }
 }
 
@@ -691,7 +678,6 @@ mod tests {
         let plans = CapturingDispatch::new();
         let state = CapturingDispatch::new();
         let snapshots = Arc::new(FakeSnapshots::default());
-        let config = Config::defaults().unwrap();
         let service = IngestionService::new(
             IngestionPorts {
                 collectors: Box::new(plans.clone()),
@@ -708,7 +694,6 @@ mod tests {
             IngestionSettings {
                 host_id: host_id("test-host"),
                 boot_id: boot_id("fake-boot"),
-                limits: collection_limits(&config),
                 max_pending_per_collector: max_pending,
                 job_timeout_ns: 10 * SECOND,
             },
@@ -726,21 +711,15 @@ mod tests {
     }
 
     fn context_awaiting(epoch: u64, awaited: &[(&str, &str)]) -> PumpContext {
-        let config = Config::defaults().unwrap();
         PumpContext {
             awaited: awaited
                 .iter()
                 .map(|(adapter, group)| (adapter_id(adapter), (*group).to_owned()))
                 .collect(),
             epoch,
-            config_revision: 1,
             catalog: Arc::new(CatalogSnapshot::default()),
-            policy: crate::policy::QualityPolicyService::new(
-                &config,
-                BTreeMap::new(),
-                Namespace::Live,
-            )
-            .snapshot(),
+            policy: crate::policy::QualityPolicyService::new(BTreeMap::new(), Namespace::Live)
+                .snapshot(),
         }
     }
 
@@ -764,7 +743,6 @@ mod tests {
             collector_id: plan.collector_id.clone(),
             cycle_id: plan.cycle_id,
             epoch: plan.epoch,
-            config_revision: plan.config_revision,
             catalog_revision: plan.catalog.revision,
             policy_revision: plan.policy.revision,
             state_base_revision: plan.state_revision,

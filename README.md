@@ -116,8 +116,7 @@ of the whole machine.
   GB10's CPU cluster temperatures, naming the hottest cluster, and its NVLink-C2C links, and
   ships a native aarch64 build.
 - **Settings in the app.** Change the sampling interval and the display modules, and see each data
-  source's state. Every setting shows its saved and effective value, where it came from, and
-  whether it applies now or after a restart.
+  source's state. A change counts at once and is saved for the next start.
 
 ## Screens
 
@@ -296,7 +295,7 @@ dgxtop --no-gpu              # leave the GPUs out
 dgxtop --read-only           # no process actions
 sudo -H dgxtop --any-user    # K / F9 reach every user's processes, as htop does as root
 dgxtop --replay fixture.json # simulated data only, read-only, separate temporary state
-dgxtop --check-config        # validate the configuration and print its saved and effective values
+dgxtop --check-config        # list every setting, and what in the file does not fit
 dgxtop --diagnostics-json    # versions, SQLite, capabilities and health as JSON
 dgxtop --snapshot-json       # every current metric and the GPU processes as JSON, then exit
 dgxtop --snapshot-json --redact   # the same, fit to share: no host, hardware or user names
@@ -385,9 +384,14 @@ first: in Process History, the ended runs seen longest ago. dgxtop deletes none 
 database it cannot use, damaged or of another format, is set aside as `<name>.unusable` (the latest
 one is kept) and a new one is started. `history.sqlite3`, the recent minutes of versions up to 2.7,
 goes into the bars once and is then called `history.sqlite3.before-3`; an `audit.sqlite3`, the log of
-process actions up to 2.7.0, is no longer used and stays where it is. Upgrading from v1 never
-modifies `~/.config/dgxtop/config.json`: review the mapping with `--import-legacy <path> --dry-run`,
-then write the v2 file with `--apply`.
+process actions up to 2.7.0, is no longer used and stays where it is.
+
+`config.json` needs to name only what differs from the defaults; `dgxtop --check-config` lists every
+setting. A name dgxtop does not know is skipped, and a value that does not fit is told, with the
+default that holds instead. What an earlier version saved still counts; its file is kept as
+`config.json.before-3` when the first change is saved, and one that cannot be read as
+`config.json.unusable`. Upgrading from v1 never modifies `~/.config/dgxtop/config.json`: review the
+mapping with `--import-legacy <path> --dry-run`, then write the v2 file with `--apply`.
 
 ## License
 

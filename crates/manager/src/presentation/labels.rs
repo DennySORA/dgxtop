@@ -41,17 +41,6 @@ pub(crate) const fn age_ms(now_boot_ns: u64, instant_boot_ns: u64) -> u64 {
     now_boot_ns.saturating_sub(instant_boot_ns) / NANOS_PER_MILLI
 }
 
-/// Joins at most `limit` items and says how many were left out.
-pub(crate) fn bounded_list<S: AsRef<str>>(items: &[S], limit: usize) -> String {
-    let shown: Vec<&str> = items.iter().take(limit).map(AsRef::as_ref).collect();
-    let hidden = items.len().saturating_sub(limit);
-    if hidden == 0 {
-        shown.join(", ")
-    } else {
-        format!("{} (+{hidden} more)", shown.join(", "))
-    }
-}
-
 /// "adapter nvml quarantined (requires intervention): <detail>".
 pub(crate) fn host_state_text(subject: &str, status: &HostStatus) -> String {
     let text = status.detail.as_ref().map_or_else(
@@ -75,12 +64,5 @@ mod tests {
     fn age_saturates_for_future_instants() {
         assert_eq!(age_ms(5_000_000_000, 4_000_000_000), 1000);
         assert_eq!(age_ms(1, 2), 0);
-    }
-
-    #[test]
-    fn bounded_list_reports_hidden_items() {
-        assert_eq!(bounded_list(&["a", "b"], 5), "a, b");
-        assert_eq!(bounded_list(&["a", "b", "c"], 2), "a, b (+1 more)");
-        assert_eq!(bounded_list::<&str>(&[], 2), "");
     }
 }

@@ -13,7 +13,7 @@ use dgxtop_core::ports::Collector;
 use dgxtop_core::testing::{boot_id, metric_key, source_id};
 
 use crate::shared::reasons;
-use crate::testkit::{PlanBuilder, SECOND, collect, limits, reading, value_of};
+use crate::testkit::{PlanBuilder, SECOND, collect, reading, value_of};
 use crate::{NetworkCollector, collector_for, default_collectors};
 
 fn seeded_state() -> CollectorState {
@@ -106,7 +106,6 @@ fn every_collector_leaves_the_plan_state_untouched_and_carries_plan_identity() {
         assert_eq!(batch.collector_id, plan.collector_id);
         assert_eq!(batch.cycle_id, plan.cycle_id);
         assert_eq!(batch.epoch, plan.epoch);
-        assert_eq!(batch.config_revision, plan.config_revision);
         assert_eq!(batch.catalog_revision, plan.catalog.revision);
         assert_eq!(batch.policy_revision, plan.policy.revision);
         assert_eq!(batch.next_state.revision, plan.state_revision + 1);
@@ -221,7 +220,7 @@ fn small_limits() -> CollectionLimits {
     CollectionLimits {
         max_series: 32,
         max_sources: 64,
-        ..limits()
+        ..CollectionLimits::default()
     }
 }
 

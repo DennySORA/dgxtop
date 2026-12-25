@@ -7,7 +7,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use dgxtop::{cli, diagnostics, modes, monitor, sources};
+use dgxtop::{cli, diagnostics, legacy, modes, monitor, sources};
 
 fn main() -> ExitCode {
     let cli = cli::Cli::parse();
@@ -20,8 +20,8 @@ fn main() -> ExitCode {
     if cli.check_config {
         return modes::check_config(&cli);
     }
-    if cli.import_legacy.is_some() {
-        return modes::import_legacy(&cli);
+    if let Some(file) = &cli.import_legacy {
+        return legacy::import(&cli, file);
     }
     if cli.diagnostics_json {
         return diagnostics::run(&cli);

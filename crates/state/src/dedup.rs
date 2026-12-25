@@ -124,7 +124,6 @@ mod tests {
             collector_id: CollectorId::new("cpu").unwrap(),
             cycle_id: content,
             epoch: 1,
-            config_revision: 1,
             catalog_revision: 1,
             policy_revision: 1,
             state_base_revision: 0,

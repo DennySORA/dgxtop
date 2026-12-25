@@ -1,7 +1,7 @@
 //! The workers beside the Manager: the live state's actor, which records
 //! the Overview History too, the thread that keeps that history in its
-//! file, the collector pool and the configuration actor. Each is spawned
-//! through [`Workers`], which keeps it for the bounded stop at shutdown.
+//! file and the collector pool. Each is spawned through [`Workers`], which
+//! keeps it for the bounded stop at shutdown.
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -9,24 +9,20 @@ use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use dgxtop_core::canonical::CollectionPlan;
-use dgxtop_core::config::Config;
 use dgxtop_core::ports::{
-    Collector, ConfigJob, ControlCompletion, IngestionCompletion, LogLevel, Logger, SnapshotReader,
-    StateJob,
+    Collector, IngestionCompletion, LogLevel, Logger, SnapshotReader, StateJob,
 };
 use dgxtop_history::{OverviewHistory, OverviewKeeper};
 use dgxtop_runtime::queues::{PoolHandle, spawn_actor, spawn_pool};
 use dgxtop_state::{SharedSnapshot, StateWriter};
-use dgxtop_store::config::FileConfigRepository;
 use dgxtop_store::overview_history::OverviewDatabase;
 use dgxtop_store::paths::StatePaths;
 
 use super::StartError;
 use super::assemble::Wiring;
 use crate::collection_ops::run_collection;
-use crate::control_ops::run_config_job;
 use crate::state_actor::run_state_job;
-use crate::worker_queues::{CONFIG_QUEUE, STATE_QUEUE};
+use crate::worker_queues::{COLLECTOR_QUEUE, COLLECTOR_THREADS, STATE_QUEUE};
 
 /// Bounded wait for a worker to hand a completion to the Manager.
 pub(super) const COMPLETION_SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -101,22 +97,17 @@ impl Workers {
     pub(super) fn pool<J: Send + 'static>(
         &mut self,
         name: &str,
-        (threads, capacity): (u32, u32),
+        (threads, capacity): (usize, usize),
         handler: impl Fn(J) + Send + Sync + 'static,
     ) -> Result<PoolHandle<J>, StartError> {
-        let handle = spawn_pool(
-            name,
-            usize::try_from(threads).unwrap_or(1),
-            usize::try_from(capacity).unwrap_or(1),
-            handler,
-        )?;
+        let handle = spawn_pool(name, threads, capacity, handler)?;
         self.spawned.push(Box::new(handle.clone()));
         Ok(handle)
     }
 
     /// Spawns a thread that runs `work` until the receiver it gets says
     /// stop, and tracks it.
-    fn looping(
+    pub(super) fn looping(
         &mut self,
         name: &'static str,
         work: impl FnOnce(&mpsc::Receiver<()>) + Send + 'static,
@@ -148,16 +139,16 @@ impl Workers {
     }
 }
 
-/// Completion senders shared by every worker; sends are bounded in time.
+/// Where the state's actor and the collectors tell the Manager what they
+/// did; a send is bounded in time.
 #[derive(Clone)]
 pub(super) struct Completions {
     pub(super) ingestion: Sender<IngestionCompletion>,
-    pub(super) control: Sender<ControlCompletion>,
     pub(super) logger: Arc<dyn Logger>,
 }
 
 impl Completions {
-    fn ingestion(&self, completion: IngestionCompletion) {
+    fn send(&self, completion: IngestionCompletion) {
         if self
             .ingestion
             .send_timeout(completion, COMPLETION_SEND_TIMEOUT)
@@ -167,20 +158,6 @@ impl Completions {
                 LogLevel::Warn,
                 "composition",
                 "manager ingestion inbox full or closed; completion dropped",
-            );
-        }
-    }
-
-    fn control(&self, completion: ControlCompletion) {
-        if self
-            .control
-            .send_timeout(completion, COMPLETION_SEND_TIMEOUT)
-            .is_err()
-        {
-            self.logger.log(
-                LogLevel::Error,
-                "composition",
-                "manager control inbox full or closed; completion dropped",
             );
         }
     }
@@ -210,7 +187,7 @@ impl Wiring {
                 fail_stop.guard("state", || {
                     if let Some(ack) = run_state_job(writer, job, clock.as_ref()) {
                         history.record(&snapshots.latest());
-                        completions.ingestion(IngestionCompletion::Committed(ack));
+                        completions.send(IngestionCompletion::Committed(ack));
                     }
                 });
             },
@@ -234,34 +211,15 @@ impl Wiring {
     }
 
     pub(super) fn spawn_collectors(
-        effective: &Config,
         registry: Vec<Arc<dyn Collector>>,
         completions: Completions,
         workers: &mut Workers,
     ) -> Result<PoolHandle<CollectionPlan>, StartError> {
         workers.pool(
             "collector",
-            (
-                effective.runtime.compute_workers,
-                effective.queues.collector_jobs,
-            ),
+            (COLLECTOR_THREADS, COLLECTOR_QUEUE),
             move |plan: CollectionPlan| {
-                completions.ingestion(run_collection(&registry, &plan));
-            },
-        )
-    }
-
-    pub(super) fn spawn_config(
-        repository: FileConfigRepository,
-        completions: Completions,
-        workers: &mut Workers,
-    ) -> Result<PoolHandle<ConfigJob>, StartError> {
-        workers.actor(
-            "config",
-            CONFIG_QUEUE,
-            repository,
-            move |repository: &mut FileConfigRepository, job: ConfigJob| {
-                completions.control(run_config_job(repository, job));
+                completions.send(run_collection(&registry, &plan));
             },
         )
     }

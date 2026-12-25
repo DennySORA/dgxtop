@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::action::Signal;
+use crate::config::{Motion, Theme};
 use crate::identity::{ModuleId, ProcessKey};
 use crate::view::{BannerLevel, SessionState};
 
@@ -52,7 +53,7 @@ pub enum Command {
     Show(SessionState),
     /// End a process: the user answered the question for it.
     StopProcess { target: ProcessKey, signal: Signal },
-    /// Change a setting, from now on.
+    /// Change a setting, from now on and for the next runs.
     Set(Setting),
     /// Delete these runs from the Process History, its list and its stores.
     /// One that is still running stays.
@@ -63,15 +64,28 @@ pub enum Command {
     DeleteAllRuns { filter: String },
 }
 
-/// One setting and its new value.
+/// One of the [`Settings`](crate::config::Settings) and its new value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setting {
-    /// The sampling interval in milliseconds.
+    /// Milliseconds between two readings.
     Interval(u32),
-    /// Whether a panel shows.
-    Module { id: ModuleId, shown: bool },
+    GpuEnabled(bool),
+    ArchiveEnabled(bool),
+    ActionsEnabled(bool),
+    ReadOnly(bool),
+    /// Whether SIGKILL may be sent.
+    AllowForce(bool),
+    Theme(Theme),
+    Motion(Motion),
+    /// Whether a module shows.
+    Module {
+        id: ModuleId,
+        shown: bool,
+    },
     /// The panels folded away, all of them.
     Folded(Vec<String>),
+    /// Network interfaces shown at most.
+    NetworkRows(u32),
 }
 
 /// What became of a command, in words for the user. At `Info` it happened;

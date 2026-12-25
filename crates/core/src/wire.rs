@@ -2,13 +2,9 @@
 //!
 //! The JSON documents dgxtop reads and writes carry a `u64` as a string
 //! (`^(0|[1-9][0-9]{0,19})$`), so that a counter never passes through a
-//! reader's `f64`. SQLite stores the same values as 20 digits with leading
-//! zeros, so that the order of the text is the order of the numbers.
+//! reader's `f64`.
 
 use thiserror::Error;
-
-/// Width of the zero padded decimal used as a SQLite sort key.
-pub const FIXED_DECIMAL_WIDTH: usize = 20;
 
 /// Rejection reasons for decimal `u64` text.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -21,8 +17,6 @@ pub enum DecimalError {
     NonDigit,
     #[error("decimal value exceeds u64::MAX")]
     Overflow,
-    #[error("fixed-width decimal must be exactly {FIXED_DECIMAL_WIDTH} digits")]
-    WrongWidth,
 }
 
 /// Parses canonical decimal text: no sign, no leading zero, value <= `u64::MAX`.
@@ -40,28 +34,6 @@ pub fn parse_decimal_u64(text: &str) -> Result<u64, DecimalError> {
     }
     if text.len() > 1 && text.starts_with('0') {
         return Err(DecimalError::LeadingZero);
-    }
-    text.parse::<u64>().map_err(|_cause| DecimalError::Overflow)
-}
-
-/// Formats a value as the 20-digit zero padded SQLite sort key.
-#[must_use]
-pub fn format_fixed_width(value: u64) -> String {
-    format!("{value:0FIXED_DECIMAL_WIDTH$}")
-}
-
-/// Parses a 20-digit zero padded SQLite sort key back into a `u64`.
-///
-/// # Errors
-///
-/// Returns a `DecimalError` when the text is not a canonical decimal `u64`:
-/// empty, with a leading zero or a non-digit, or too large.
-pub fn parse_fixed_width(text: &str) -> Result<u64, DecimalError> {
-    if text.len() != FIXED_DECIMAL_WIDTH {
-        return Err(DecimalError::WrongWidth);
-    }
-    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(DecimalError::NonDigit);
     }
     text.parse::<u64>().map_err(|_cause| DecimalError::Overflow)
 }
@@ -175,29 +147,10 @@ mod tests {
         assert_eq!(parse_decimal_u64("0"), Ok(0));
     }
 
-    #[test]
-    fn fixed_width_orders_lexically_like_numbers() {
-        let mut keys = [
-            format_fixed_width(100),
-            format_fixed_width(2),
-            format_fixed_width(10),
-        ];
-        keys.sort();
-        assert_eq!(
-            keys.iter()
-                .map(|key| parse_fixed_width(key))
-                .collect::<Result<Vec<_>, _>>(),
-            Ok(vec![2, 10, 100])
-        );
-        assert_eq!(format_fixed_width(u64::MAX), "18446744073709551615");
-        assert_eq!(parse_fixed_width("42"), Err(DecimalError::WrongWidth));
-    }
-
     proptest! {
         #[test]
         fn decimal_round_trip(value in any::<u64>()) {
             prop_assert_eq!(parse_decimal_u64(&value.to_string()), Ok(value));
-            prop_assert_eq!(parse_fixed_width(&format_fixed_width(value)), Ok(value));
         }
     }
 }

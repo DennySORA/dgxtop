@@ -1,36 +1,17 @@
-//! Settings module: saved / effective / origin per field, restart-required
-//! and overload notes, pending change and last result, persistence status,
-//! the adapter hosts (the data sources block, D-91) and the module list
-//! (toggled with `SetModuleEnabled` through the controller).
+//! The Settings view: every setting with its value, the adapters behind the
+//! data and the modules, which `Space` shows or hides.
 
-use dgxtop_core::action::{PersistenceState, PersistenceStatus};
-use dgxtop_core::config::ValueOrigin;
-use dgxtop_core::view::{SettingField, SettingsView};
+use dgxtop_core::view::SettingsView;
 use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
 
 use super::Show;
 use super::figures::NOT_READ;
 use super::host_status::{host_status_rows, render_host_status};
-use crate::format::{clean, format_bytes};
-use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
-use crate::theme::ThemePalette;
-use crate::widgets::{
-    Column, RowCursor, Table, TableCell, draw_empty_panel, draw_panel, light_row, split_columns,
-};
-use std::fmt::Write as _;
+use crate::widgets::{RowCursor, draw_empty_panel, draw_panel, light_row, split_columns};
 
 const MODULE_LIST_WIDTH: u16 = 26;
-const SIDE_BY_SIDE: u16 = 140;
-
-const FIELD_COLUMNS: [Column; 6] = [
-    Column::left("SETTING", 16, 100).flexible().prefer(26),
-    Column::left("SAVED", 9, 80).prefer(12),
-    Column::left("EFFECTIVE", 9, 95).prefer(12),
-    Column::left("ORIGIN", 12, 70),
-    Column::left("RESTART", 16, 60),
-    Column::left("NOTE", 10, 50).flexible().prefer(24),
-];
 
 /// The keys acting on the view, at the right of its title (D-70).
 const SETTINGS_KEYS: &str = "j/k/↑/↓ select · Space enable / disable";
@@ -41,15 +22,15 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         draw_empty_panel(canvas, area, "Settings", NOT_READ, theme);
         return;
     };
-    let title = format!("Settings · revision {}", settings.revision);
-    let inner = draw_panel(canvas, area, &title, &[SETTINGS_KEYS], theme);
+    let inner = draw_panel(canvas, area, "Settings", &[SETTINGS_KEYS], theme);
     let mut rows = RowCursor::new(inner);
-    for line in status_lines(settings) {
-        let Some(row) = rows.next_row() else { break };
-        canvas.write(row, &line, theme.text_style());
+    if let Some(trouble) = &show.model.settings_trouble
+        && let Some(row) = rows.next_row()
+    {
+        canvas.write(row, trouble, theme.text_style());
     }
     // The data sources block takes at most a third of what is left, so the
-    // fields keep most of a short terminal.
+    // settings keep most of a short terminal.
     let host_rows = host_status_rows(&settings.hosts).min((rows.remaining() / 3).max(3));
     if let Some(hosts) = rows.take(host_rows) {
         let now_boot_ns = show.model.generated_boot_ns;
@@ -58,117 +39,18 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let Some(body) = rows.rest() else {
         return;
     };
-    if body.width >= SIDE_BY_SIDE {
-        let left = body.width.saturating_sub(MODULE_LIST_WIDTH + 1);
-        let (fields, modules) = split_columns(body, left);
-        render_fields(canvas, fields, &settings.fields, theme);
-        render_modules(canvas, modules, settings, show);
-    } else {
-        let module_rows = saturate_u16(settings.modules.len() + 1).min(body.height / 2);
-        let mut stacked = RowCursor::new(body);
-        let field_rows = body.height.saturating_sub(module_rows);
-        let fields = stacked.take(field_rows).unwrap_or_default();
-        render_fields(canvas, fields, &settings.fields, theme);
-        if let Some(modules) = stacked.rest() {
-            render_modules(canvas, modules, settings, show);
-        }
-    }
-}
-
-const fn persistence_word(state: PersistenceState) -> &'static str {
-    match state {
-        PersistenceState::Disabled => "disabled",
-        PersistenceState::Healthy => "healthy",
-        PersistenceState::Degraded => "degraded",
-        PersistenceState::Failed => "failed (writes refused)",
-        PersistenceState::ReadOnlyDiagnostic => "read-only diagnostic (newer schema)",
-    }
-}
-
-/// `config healthy · 12 KiB of 1.0 MiB` plus the optional detail.
-fn persistence_text(label: &str, status: &PersistenceStatus) -> String {
-    let mut text = format!("{label} {}", persistence_word(status.state));
-    if status.bytes_limit > 0 {
-        write!(
-            text,
-            " · {} of {}",
-            format_bytes(status.bytes_used),
-            format_bytes(status.bytes_limit)
-        )
-        .unwrap_or_default();
-    }
-    if status.wal_bytes > 0 {
-        write!(text, " · WAL {}", format_bytes(status.wal_bytes)).unwrap_or_default();
-    }
-    if let Some(detail) = status.detail.as_deref() {
-        write!(text, " · {}", clean(detail)).unwrap_or_default();
-    }
-    text
-}
-
-fn status_lines(settings: &SettingsView) -> Vec<String> {
-    let mut lines = vec![persistence_text("config", &settings.config_status)];
-    lines.push(settings.pending.as_deref().map_or_else(
-        || "pending: none".to_owned(),
-        |pending| format!("pending: {}", clean(pending)),
-    ));
-    if let Some(result) = settings.last_result.as_deref() {
-        lines.push(format!("last result: {}", clean(result)));
-    }
-    lines
-}
-
-const fn origin_word(origin: ValueOrigin) -> &'static str {
-    match origin {
-        ValueOrigin::Default => "default",
-        ValueOrigin::Saved => "saved",
-        ValueOrigin::CliOverride => "CLI override",
-    }
-}
-
-fn render_fields(
-    canvas: &mut Canvas<'_>,
-    area: Rect,
-    fields: &[SettingField],
-    theme: &ThemePalette,
-) {
-    if area.is_empty() {
-        return;
-    }
-    let table = Table::new(&FIELD_COLUMNS, area.width, theme);
-    let mut rows = RowCursor::new(area);
-    if let Some(header) = rows.next_row() {
-        table.draw_header(canvas, header, &[]);
-    }
-    for field in fields {
+    let left = body.width.saturating_sub(MODULE_LIST_WIDTH + 1);
+    let (values, modules) = split_columns(body, left);
+    let mut rows = RowCursor::new(values);
+    for (name, value) in show.model.settings.entries() {
         let Some(row) = rows.next_row() else { break };
-        let differs = field.saved != field.effective;
-        let effective_style = if differs {
-            theme.tone_style(crate::format::CellTone::Fallback)
-        } else {
-            theme.text_style()
-        };
-        let restart = if field.restart_required {
-            "restart required"
-        } else {
-            "live"
-        };
-        let cells = [
-            TableCell::new(clean(&field.path), theme.text_style()),
-            TableCell::new(clean(&field.saved), theme.label_style()),
-            TableCell::new(clean(&field.effective), effective_style),
-            TableCell::new(origin_word(field.origin), theme.label_style()),
-            TableCell::new(restart, theme.label_style()),
-            TableCell::new(
-                field
-                    .overload_note
-                    .as_deref()
-                    .map_or_else(String::new, clean),
-                theme.label_style(),
-            ),
-        ];
-        table.draw_row(canvas, row, &cells, None);
+        let line = Line::from(vec![
+            Span::styled(format!("{name:<28}"), theme.label_style()),
+            Span::styled(value, theme.text_style()),
+        ]);
+        canvas.line(row, &line);
     }
+    render_modules(canvas, modules, settings, show);
 }
 
 fn render_modules(canvas: &mut Canvas<'_>, area: Rect, settings: &SettingsView, show: &Show<'_>) {
@@ -206,14 +88,6 @@ mod tests {
     use crate::state::UiState;
     use crate::test_fixtures::{drawn, settings_view, view_model};
 
-    #[test]
-    fn status_lines_show_pending_and_result() {
-        let settings = settings_view();
-        let lines = status_lines(&settings);
-        assert!(lines[1].starts_with("pending: "));
-        assert!(lines.iter().any(|line| line.starts_with("last result:")));
-    }
-
     fn shown(settings: SettingsView, size: (u16, u16)) -> Screen {
         let mut model = view_model(ViewKind::Settings, 1);
         model.modules.settings = Some(Arc::new(settings));
@@ -247,8 +121,9 @@ mod tests {
             procfs.contains("healthy") && procfs.contains("3s ago"),
             "{procfs}"
         );
-        // The fields and the module list still follow the block.
-        assert!(wide.contains("SETTING") && wide.contains("modules"));
+        // The settings and the module list still follow the block.
+        assert!(line_with(&wide, "viewer.theme").contains("dark"));
+        assert!(wide.contains("[ ] history · disabled"));
     }
 
     /// A narrow terminal keeps each host and its state and gives up the
@@ -271,5 +146,14 @@ mod tests {
         settings.hosts.clear();
         let screen = shown(settings, (120, 30));
         assert!(screen.contains("no adapter hosts reported"));
+    }
+    #[test]
+    fn what_is_wrong_with_the_file_comes_first() {
+        let mut model = view_model(ViewKind::Settings, 1);
+        model.settings_trouble = Some("settings not saved: disk full".into());
+        for size in [(160, 40), (40, 10)] {
+            let screen = drawn(&model, &UiState::default(), size, draw);
+            assert_eq!(screen.row_of("settings not saved: disk"), Some(1));
+        }
     }
 }

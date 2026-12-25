@@ -4,25 +4,28 @@
 use crate::manager::{Iteration, Manager};
 use crate::presentation::HostFacts;
 use crate::session::SessionHandle;
+use crate::settings::StartSettings;
 use crate::setup::{ManagerInboxes, ManagerPorts, ManagerSetup, ProcessHistoryHandles};
 use crate::testing::inert_ports;
-use dgxtop_core::action::{Actor, PersistenceStatus, StopRequest};
+use crossbeam_channel::{Receiver, unbounded};
+use dgxtop_core::action::{Actor, StopRequest};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, CollectorState, ImmutableSnapshot};
 use dgxtop_core::commands::{Command, CommandResult};
-use dgxtop_core::config::{Config, Theme, ValueOrigin};
+use dgxtop_core::config::{HeldByCommandLine, Settings, Theme};
 use dgxtop_core::identity::PidNamespace;
 use dgxtop_core::identity::{AdapterId, CollectorId};
 use dgxtop_core::identity::{MetricKey, OriginIdentity};
 use dgxtop_core::metric::{CanonicalUnit, NativeUnit};
 use dgxtop_core::observation::{CatalogDelta, ObservationBatch, SourceDescriptor};
 use dgxtop_core::ports::{
-    AdapterJob, ConfigJob, ControlCompletion, IngestionCompletion, ProcessHistoryInput,
-    ProcessHistoryReader, SessionPort, StateJob,
+    AdapterJob, ControlCompletion, IngestionCompletion, ProcessHistoryInput, ProcessHistoryReader,
+    SessionPort, StateJob,
 };
 use dgxtop_core::ports::{Collector, SnapshotReader};
 use dgxtop_core::quality::Availability;
 use dgxtop_core::quality::{Namespace, RawKind, SampleKind};
+use dgxtop_core::sampling::SLOW_INTERVAL_MS;
 pub(crate) use dgxtop_core::testing::entity_id;
 use dgxtop_core::testing::{
     CapturingDispatch, FakeClock, MemoryLogger, StaticOverview, StaticProcessHistory, boot_id,
@@ -34,7 +37,6 @@ use dgxtop_core::view::{
     CellState, HeaderView, HostState, HostStatus, MetricCell, ModuleViews, OverloadState,
     SessionState, ViewModel,
 };
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A source descriptor of `adapter` in read group `group`.
@@ -142,7 +144,6 @@ impl Collector for FakeCollector {
             collector_id: plan.collector_id.clone(),
             cycle_id: plan.cycle_id,
             epoch: plan.epoch,
-            config_revision: plan.config_revision,
             catalog_revision: plan.catalog.revision,
             policy_revision: plan.policy.revision,
             state_base_revision: plan.state_revision,
@@ -208,6 +209,9 @@ pub(crate) fn empty_model(frame_revision: u64) -> ViewModel {
         session: SessionState::default(),
         modules: ModuleViews::default(),
         banners: Vec::new(),
+        settings: Settings::default(),
+        held: HeldByCommandLine::default(),
+        settings_trouble: None,
         enabled_modules: Vec::new(),
         folded: Vec::new(),
         permit: None,
@@ -224,7 +228,8 @@ pub(crate) struct Ports {
     pub(crate) collectors: CapturingDispatch<CollectionPlan>,
     pub(crate) state: CapturingDispatch<StateJob>,
     pub(crate) overview: Arc<StaticOverview>,
-    pub(crate) config: CapturingDispatch<ConfigJob>,
+    /// What the Manager gave out to be saved.
+    pub(crate) saved: Receiver<Settings>,
     pub(crate) stops: CapturingDispatch<StopRequest>,
     /// The history's process actor, wired with
     /// [`HarnessOptions::process_history`].
@@ -236,11 +241,9 @@ pub(crate) struct Ports {
     pub(crate) ingress: QueueGate,
 }
 
-/// Harness configuration.
+/// What a harness starts with.
 pub(crate) struct HarnessOptions {
-    pub(crate) saved: Config,
-    pub(crate) effective: Config,
-    pub(crate) origins: BTreeMap<String, ValueOrigin>,
+    pub(crate) settings: StartSettings,
     pub(crate) adapters: Vec<AdapterId>,
     pub(crate) collectors: Vec<Arc<dyn Collector>>,
     /// Wires a fake process actor (D-79); off, the Manager has none.
@@ -249,11 +252,8 @@ pub(crate) struct HarnessOptions {
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        let config = Config::defaults().unwrap();
         Self {
-            saved: config.clone(),
-            effective: config,
-            origins: BTreeMap::new(),
+            settings: StartSettings::default(),
             adapters: vec![adapter_id("procfs")],
             collectors: vec![
                 Arc::new(FakeCollector::new("cpu", &[("procfs", "cpu")])),
@@ -279,10 +279,8 @@ pub(crate) fn harness_actor() -> Actor {
 
 pub(crate) fn harness_setup(options: &HarnessOptions) -> ManagerSetup {
     ManagerSetup {
-        saved_config: options.saved.clone(),
-        effective_config: options.effective.clone(),
-        value_origins: options.origins.clone(),
-        config_file: PersistenceStatus::healthy(),
+        settings: options.settings.clone(),
+        slow_interval_ms: SLOW_INTERVAL_MS,
         host_id: host_id("test-host"),
         boot_id: boot_id("fake-boot"),
         actor: harness_actor(),
@@ -297,15 +295,15 @@ pub(crate) fn harness_setup(options: &HarnessOptions) -> ManagerSetup {
 }
 
 pub(crate) fn harness_ports(options: &HarnessOptions) -> (ManagerPorts, Ports) {
-    let ledger =
-        ByteLedger::for_memory_limit_mib(u64::from(options.effective.store.memory_limit_mib));
+    let ledger = ByteLedger::for_memory_limit_mib(256);
+    let (settings, saved) = unbounded();
     let ports = Ports {
         clock: FakeClock::new(HARNESS_START_NS),
         adapters: CapturingDispatch::new(),
         collectors: CapturingDispatch::new(),
         state: CapturingDispatch::new(),
         overview: Arc::default(),
-        config: CapturingDispatch::new(),
+        saved,
         stops: CapturingDispatch::new(),
         process_inputs: CapturingDispatch::new(),
         process_history: StaticProcessHistory::new(
@@ -313,13 +311,7 @@ pub(crate) fn harness_ports(options: &HarnessOptions) -> (ManagerPorts, Ports) {
         ),
         snapshots: Arc::new(FakeSnapshots::default()),
         logger: Arc::new(MemoryLogger::default()),
-        ingress: QueueGate::new(
-            "ingress",
-            32,
-            u64::from(options.effective.queues.ingress_bytes),
-            ledger.clone(),
-            Partition::Ingress,
-        ),
+        ingress: QueueGate::new("ingress", 32, 8 << 20, ledger.clone(), Partition::Ingress),
         ledger,
     };
     let manager_ports = ManagerPorts {
@@ -328,7 +320,7 @@ pub(crate) fn harness_ports(options: &HarnessOptions) -> (ManagerPorts, Ports) {
         collector_registry: options.collectors.clone(),
         state: Box::new(ports.state.clone()),
         overview: ports.overview.clone(),
-        config: Box::new(ports.config.clone()),
+        settings: Some(settings),
         stops: Box::new(ports.stops.clone()),
         process_history: options.process_history.then(|| ProcessHistoryHandles {
             inputs: Box::new(ports.process_inputs.clone()),

@@ -1,7 +1,6 @@
 //! CLI suite: one-shot modes of the real binary in isolated HOME/XDG
-//! directories (AT08 CLI precedence, AT18 legacy migration, AT20 version
-//! metadata) and the installer (`installer`: AT18
-//! rollback, AT20 integrity checks).
+//! directories (AT08 settings, AT18 legacy migration, AT20 version metadata)
+//! and the installer (`installer`: AT18 rollback, AT20 integrity checks).
 
 // A test-only crate: its helpers may unwrap and panic, so a broken fixture
 // fails loudly (`allow-*-in-tests` reaches the whole crate).
@@ -45,6 +44,12 @@ impl Home {
 
     fn config_path(&self) -> PathBuf {
         self.root.join(".config/dgxtop/v2/config.json")
+    }
+
+    fn write_config(&self, text: &str) {
+        let path = self.config_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -105,26 +110,70 @@ fn version_verbose_lists_build_metadata_and_sqlite_gate() {
     );
 }
 
+/// Whether `text` has a line for the setting `name` that says `value`.
+fn says(text: &str, name: &str, value: &str) -> bool {
+    text.lines()
+        .filter_map(|line| line.strip_prefix(name))
+        .any(|rest| rest.starts_with(' ') && rest.trim_start() == value)
+}
+
 #[test]
-fn check_config_writes_nothing_and_shows_explicit_overrides_only() {
+fn check_config_prints_the_settings_of_the_file_and_of_the_run() {
     let home = Home::new("check");
-    let output = home.run(&["--check-config"]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(stdout(&output).contains("effective: identical to the saved configuration"));
-    let output = home.run(&["--check-config", "--interval", "0.5", "--no-gpu"]);
+    let none = home.run(&["--check-config"]);
+    assert!(none.status.success(), "{}", stderr(&none));
+    assert!(stdout(&none).contains("none yet: the defaults hold"));
+    assert!(says(&stdout(&none), "sampling.interval_ms", "1000"));
+    assert!(home.files().is_empty(), "wrote {:?}", home.files());
+
+    // The kind of file an earlier dgxtop left: known values, and names that
+    // are gone, which are nobody's mistake.
+    let earlier = r#"{"schema_version": 2, "revision": 41,
+        "sampling": {"interval_ms": 5000, "stale_factor": 3},
+        "actions": {"allow_force": false, "confirmation_ttl_ms": 10000},
+        "viewer": {"folded": ["history.host_temperature"], "fps": 4}}"#;
+    home.write_config(earlier);
+    let output = home.run(&["--check-config", "-i", "0.5", "--no-gpu"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let text = stdout(&output);
-    assert!(
-        text.contains("sampling.interval_ms: saved 1000 -> effective 500"),
-        "{text}"
+    for (name, value) in [
+        ("sampling.interval_ms", "500 (for this run; saved: 5000)"),
+        ("sampling.gpu_enabled", "false (for this run; saved: true)"),
+        ("actions.allow_force", "false"),
+        ("viewer.folded", "history.host_temperature"),
+        ("viewer.theme", "dark"),
+    ] {
+        assert!(says(&text, name, value), "{name} is {value}: {text}");
+    }
+    assert!(!text.contains("ignored"), "{text}");
+    assert_eq!(home.files(), [home.config_path()]);
+    assert_eq!(
+        std::fs::read_to_string(home.config_path()).unwrap(),
+        earlier
     );
+}
+
+#[test]
+fn check_config_tells_what_does_not_fit() {
+    let home = Home::new("badconfig");
+    home.write_config(r#"{"sampling": {"interval_ms": 5}, "viewer": {"theme": "green"}}"#);
+    let output = home.run(&["--check-config"]);
+    assert_eq!(output.status.code(), Some(2));
+    let text = stdout(&output);
+    let told = "sampling.interval_ms: 5 is not a number from 100 to 60000, so 1000 holds";
+    assert!(text.contains(told), "{text}");
+    assert!(says(&text, "sampling.interval_ms", "1000"), "{text}");
+    assert!(says(&text, "viewer.theme", "green"), "{text}");
+
+    home.write_config("{\n  oops\n}");
+    let output = home.run(&["--check-config"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stdout(&output), "");
+    let message = stderr(&output);
+    let path = home.config_path().display().to_string();
     assert!(
-        text.contains("sampling.gpu_enabled: saved true -> effective false"),
-        "{text}"
-    );
-    assert!(
-        home.files().is_empty(),
-        "--check-config wrote {:?}",
-        home.files()
+        message.contains(&path) && message.contains("line 2 column 3"),
+        "{message}"
     );
 }
 
@@ -147,94 +196,6 @@ fn invalid_command_line_values_exit_with_status_two() {
 }
 
 #[test]
-fn saved_value_survives_absent_cli_flags() {
-    let home = Home::new("precedence");
-    let directory = home.root.join(".config/dgxtop/v2");
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut document: serde_json::Value = serde_json::from_str(include_str!(
-        "../../contracts/examples/config.reference.json"
-    ))
-    .unwrap();
-    document["sampling"]["interval_ms"] = serde_json::json!(5000);
-    std::fs::write(
-        home.config_path(),
-        serde_json::to_vec_pretty(&document).unwrap(),
-    )
-    .unwrap();
-    std::fs::set_permissions(home.config_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
-    let text = stdout(&home.run(&["--check-config"]));
-    assert!(
-        text.contains("fast 5000 ms"),
-        "absent --interval overwrote the saved value: {text}"
-    );
-    // D-88, D-90: the REF document still holds retired keys: loaded,
-    // each noted.
-    for retired in [
-        "store.raw_candidate_seconds is retired and ignored (D-88)",
-        "store.max_query_scan_records is retired and ignored (D-90)",
-        "runtime.max_history_result_bytes is retired and ignored (D-90)",
-    ] {
-        assert!(text.contains(&format!("note: {retired}")), "{text}");
-    }
-    let text = stdout(&home.run(&["--check-config", "-i", "2"]));
-    assert!(
-        text.contains("sampling.interval_ms: saved 5000 -> effective 2000"),
-        "{text}"
-    );
-}
-
-#[test]
-fn invalid_saved_config_is_reported_with_location() {
-    let home = Home::new("badconfig");
-    let directory = home.root.join(".config/dgxtop/v2");
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut document: serde_json::Value = serde_json::from_str(include_str!(
-        "../../contracts/examples/config.reference.json"
-    ))
-    .unwrap();
-    document["sampling"]["turbo"] = serde_json::json!(true);
-    std::fs::write(
-        home.config_path(),
-        serde_json::to_vec_pretty(&document).unwrap(),
-    )
-    .unwrap();
-    std::fs::set_permissions(home.config_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
-    let output = home.run(&["--check-config"]);
-    assert_eq!(output.status.code(), Some(2));
-    let message = stderr(&output);
-    assert!(
-        message.contains("line") && message.contains("column"),
-        "{message}"
-    );
-}
-
-#[test]
-fn future_schema_is_refused_and_never_rewritten() {
-    let home = Home::new("future");
-    let directory = home.root.join(".config/dgxtop/v2");
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut document: serde_json::Value = serde_json::from_str(include_str!(
-        "../../contracts/examples/config.reference.json"
-    ))
-    .unwrap();
-    document["schema_version"] = serde_json::json!(3);
-    let bytes = serde_json::to_vec_pretty(&document).unwrap();
-    std::fs::write(home.config_path(), &bytes).unwrap();
-    std::fs::set_permissions(home.config_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
-    let output = home.run(&["--check-config"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stderr(&output).contains("schema_version 3"),
-        "{}",
-        stderr(&output)
-    );
-    assert_eq!(std::fs::read(home.config_path()).unwrap(), bytes);
-}
-
-#[test]
 fn legacy_import_dry_run_writes_nothing_and_apply_writes_private_v2_once() {
     let home = Home::new("legacy");
     let legacy = home.root.join("legacy.json");
@@ -247,22 +208,13 @@ fn legacy_import_dry_run_writes_nothing_and_apply_writes_private_v2_once() {
     assert!(output.status.success(), "{}", stderr(&output));
     let report = stdout(&output);
     for line in [
-        "sampling.interval_ms = 500",
-        "viewer.theme = green",
-        "sampling.gpu_enabled = false",
-        "store.raw_history_seconds = 150",
-        "viewer.network_max_visible = 4",
-        // The redline is retired (D-105): reported, never imported.
-        "retired (D-105)",
-        "unsupported",
+        "update_interval_secs = 0.5 -> sampling.interval_ms = 500",
+        "gpu_enabled = false -> sampling.gpu_enabled = false",
+        "redline_threshold = 85.0 -> no such setting any more",
         "dry run: nothing was written",
     ] {
         assert!(report.contains(line), "missing {line:?} in {report}");
     }
-    assert!(
-        !report.contains("viewer.redline_threshold_percent"),
-        "{report}"
-    );
     assert!(!home.config_path().exists(), "dry run wrote a config");
 
     let output = home.run(&["--import-legacy", &legacy_arg, "--apply"]);
@@ -283,7 +235,7 @@ fn legacy_import_dry_run_writes_nothing_and_apply_writes_private_v2_once() {
         serde_json::from_slice(&std::fs::read(home.config_path()).unwrap()).unwrap();
     assert_eq!(written["sampling"]["interval_ms"], 500);
     assert_eq!(written["viewer"]["theme"], "green");
-    assert!(written["viewer"].get("redline_threshold_percent").is_none());
+    assert_eq!(written["viewer"]["network_max_visible"], 4);
 
     let again = home.run(&["--import-legacy", &legacy_arg, "--apply"]);
     assert!(
@@ -481,45 +433,31 @@ fn snapshot_json_refuses_the_flags_of_a_kept_state() {
     assert_eq!(home.files(), [] as [PathBuf; 0]);
 }
 
-/// A snapshot reads the saved configuration under the rules the monitor
-/// trusts it by: a file others can write and an invalid one end the run
-/// with status two before anything is read, told with the saved file's own
-/// path; no document is printed and no temporary state is left behind.
+/// A snapshot reads the saved settings and never writes them: a file that
+/// cannot be read ends the run with status two before anything is read, told
+/// with its path, and no temporary state is left behind.
 #[test]
-fn snapshot_json_refuses_an_untrusted_or_invalid_saved_configuration() {
+fn snapshot_json_refuses_a_configuration_it_cannot_read() {
     let home = Home::new("snapshot-config");
     let temporary = home.root.join("tmp");
     std::fs::create_dir_all(&temporary).unwrap();
-    let config = home.config_path();
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    let run = || {
-        Command::new(BINARY)
-            .arg("--snapshot-json")
-            .env_clear()
-            .env("HOME", &home.root)
-            .env("TMPDIR", &temporary)
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .output()
-            .unwrap()
-    };
-    let refused = |output: &Output, reason: &str| {
-        assert_eq!(output.status.code(), Some(2), "{}", stderr(output));
-        assert_eq!(stdout(output), "");
-        let message = stderr(output);
-        assert!(message.contains(reason), "{message}");
-        assert!(
-            message.contains(config.to_str().unwrap()),
-            "names the saved file: {message}"
-        );
-        assert_eq!(std::fs::read_dir(&temporary).unwrap().count(), 0);
-    };
-
-    std::fs::write(&config, "{\n  oops\n}").unwrap();
-    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
-    refused(&run(), "line 2");
-
-    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o666)).unwrap();
-    refused(&run(), "writable");
-    // The saved file is only read.
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), "{\n  oops\n}");
+    home.write_config("{\n  oops\n}");
+    let output = Command::new(BINARY)
+        .arg("--snapshot-json")
+        .env_clear()
+        .env("HOME", &home.root)
+        .env("TMPDIR", &temporary)
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+    let message = stderr(&output);
+    let path = home.config_path().display().to_string();
+    assert!(
+        message.contains(&path) && message.contains("line 2"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read_dir(&temporary).unwrap().count(), 0);
+    assert_eq!(home.files(), [home.config_path()]);
 }

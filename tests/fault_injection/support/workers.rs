@@ -1,53 +1,33 @@
 //! Real worker wiring for the scenarios, mirroring the private assembly in
-//! `crates/dgxtop/src/monitor/`: the config, collector and state workers on
-//! the runtime's fixed pools and actors. Every worker runs the production
-//! job functions (`dgxtop::control_ops`, `dgxtop::collection_ops`,
-//! `dgxtop::state_actor`) on the program's queue sizes
-//! (`dgxtop::worker_queues`).
+//! `crates/dgxtop/src/monitor/`: the collector and state workers on the
+//! runtime's fixed pools and actors. Every worker runs the production job
+//! functions (`dgxtop::collection_ops`, `dgxtop::state_actor`) on the
+//! program's queue sizes (`dgxtop::worker_queues`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use dgxtop::collection_ops::run_collection;
-use dgxtop::control_ops::run_config_job;
 use dgxtop::state_actor::run_state_job;
-use dgxtop::worker_queues::{CONFIG_QUEUE, STATE_QUEUE};
+use dgxtop::worker_queues::{COLLECTOR_QUEUE, COLLECTOR_THREADS, STATE_QUEUE};
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::config::Config;
-use dgxtop_core::ports::{Collector, ConfigJob, ControlCompletion, IngestionCompletion, StateJob};
-use dgxtop_manager::ManagerInboxes;
+use dgxtop_core::ports::{Collector, IngestionCompletion, StateJob};
 use dgxtop_runtime::queues::{PoolHandle, spawn_actor, spawn_pool};
 use dgxtop_state::StateWriter;
-use dgxtop_store::config::FileConfigRepository;
 
 /// Bounded wait for a worker to hand a completion over (as in the monitor).
 const COMPLETION_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Completion senders shared by every worker; sends are bounded in time.
+/// Where the workers tell the Manager what they did; a send is bounded in
+/// time.
 #[derive(Clone)]
-pub struct Completions {
-    ingestion: Sender<IngestionCompletion>,
-    control: Sender<ControlCompletion>,
-}
+pub struct Completions(pub Sender<IngestionCompletion>);
 
 impl Completions {
-    pub fn from_inboxes(inboxes: &ManagerInboxes) -> Self {
-        Self {
-            ingestion: inboxes.ingestion.clone(),
-            control: inboxes.control.clone(),
-        }
-    }
-
-    fn ingestion(&self, completion: IngestionCompletion) {
-        self.ingestion
-            .send_timeout(completion, COMPLETION_SEND_TIMEOUT)
-            .unwrap_or_default();
-    }
-
-    fn control(&self, completion: ControlCompletion) {
-        self.control
+    fn send(&self, completion: IngestionCompletion) {
+        self.0
             .send_timeout(completion, COMPLETION_SEND_TIMEOUT)
             .unwrap_or_default();
     }
@@ -86,32 +66,16 @@ impl Drop for WorkerSet {
     }
 }
 
-pub fn spawn_config_worker(
-    repository: FileConfigRepository,
-    completions: Completions,
-) -> PoolHandle<ConfigJob> {
-    spawn_actor(
-        "config",
-        CONFIG_QUEUE,
-        repository,
-        move |repository: &mut FileConfigRepository, job: ConfigJob| {
-            completions.control(run_config_job(repository, job));
-        },
-    )
-    .expect("spawn config worker")
-}
-
 pub fn spawn_collector_pool(
-    config: &Config,
     registry: Vec<Arc<dyn Collector>>,
     completions: Completions,
 ) -> PoolHandle<CollectionPlan> {
     spawn_pool(
         "collector",
-        usize::try_from(config.runtime.compute_workers).unwrap_or(2),
-        usize::try_from(config.queues.collector_jobs).unwrap_or(8),
+        COLLECTOR_THREADS,
+        COLLECTOR_QUEUE,
         move |plan: CollectionPlan| {
-            completions.ingestion(run_collection(&registry, &plan));
+            completions.send(run_collection(&registry, &plan));
         },
     )
     .expect("spawn collector pool")
@@ -128,7 +92,7 @@ pub fn spawn_state_worker(
         writer,
         move |writer: &mut StateWriter, job: StateJob| {
             if let Some(ack) = run_state_job(writer, job, clock.as_ref()) {
-                completions.ingestion(IngestionCompletion::Committed(ack));
+                completions.send(IngestionCompletion::Committed(ack));
             }
         },
     )

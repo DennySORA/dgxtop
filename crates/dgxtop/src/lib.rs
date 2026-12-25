@@ -7,12 +7,11 @@
 
 pub mod cli;
 pub mod collection_ops;
-pub mod control_ops;
 pub mod diagnostics;
 pub mod fail_stop;
+pub mod legacy;
 pub mod modes;
 pub mod monitor;
-pub mod output;
 #[cfg(test)]
 mod provenance;
 pub mod sources;

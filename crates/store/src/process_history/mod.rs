@@ -3,7 +3,7 @@
 //! A long-term SQLite database of runs with the latest buckets of each
 //! size, 1 minute to 24 hours ([`database`]), and a short-term JSON file
 //! of the live runs' 5 s buckets and the buckets being filled, replaced
-//! atomically every 30 s ([`recent`]).
+//! whole every 30 s ([`recent`]).
 //!
 //! The database is opened like the other partitions (0600, no symlinks,
 //! format, schema and integrity checked before any write, a file of
@@ -34,7 +34,6 @@ use dgxtop_core::process_history::{
     RecentHistory, RunBucketRow, StoreUsage,
 };
 
-use crate::fs::{FileSystemOps, RealFileSystem};
 use crate::sqlite::{Database, Format};
 
 const FORMAT: Format = Format {
@@ -44,21 +43,11 @@ const FORMAT: Format = Format {
 };
 
 /// The process history's stores in dgxtop's state directory.
+#[derive(Debug)]
 pub struct ProcessHistoryFiles {
     database: Database,
     /// The short-term file.
     recent_path: PathBuf,
-    fs: Box<dyn FileSystemOps>,
-}
-
-impl std::fmt::Debug for ProcessHistoryFiles {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProcessHistoryFiles")
-            .field("database", &self.database)
-            .field("recent_path", &self.recent_path)
-            .finish_non_exhaustive()
-    }
 }
 
 impl ProcessHistoryFiles {
@@ -69,7 +58,6 @@ impl ProcessHistoryFiles {
         Self {
             recent_path: path.with_file_name("process_recent.json"),
             database: Database::new(path, FORMAT, logger),
-            fs: Box::new(RealFileSystem),
         }
     }
 }
@@ -80,12 +68,10 @@ impl ProcessHistoryStore for ProcessHistoryFiles {
         request: &ProcessHistoryLoadRequest,
     ) -> Result<ProcessHistoryLoad, InfraError> {
         let (runs, buckets) = database::load(self.database.connection()?, request)?;
-        // A short-term file that cannot be read only loses the last minutes.
-        let recent = recent::read(self.fs.as_ref(), &self.recent_path).ok();
         Ok(ProcessHistoryLoad {
             runs,
             buckets,
-            recent,
+            recent: recent::read(&self.recent_path),
         })
     }
 
@@ -94,7 +80,7 @@ impl ProcessHistoryStore for ProcessHistoryFiles {
     }
 
     fn save_recent(&mut self, recent: &RecentHistory) -> Result<(), InfraError> {
-        recent::write(self.fs.as_ref(), &self.recent_path, recent)
+        recent::write(&self.recent_path, recent)
     }
 
     fn read_run(

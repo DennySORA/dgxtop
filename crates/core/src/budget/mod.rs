@@ -1,6 +1,6 @@
 //! Global managed-memory ledger and dual item/byte admission.
 //!
-//! `store.memory_limit_mib` is ONE budget for all managed dynamic data, split
+//! [`MEMORY_LIMIT_MIB`] is ONE budget for all managed dynamic data, split
 //! into fixed partitions. Every buffer, queue
 //! entry, retained snapshot and payload holds a [`BytePermit`] taken
 //! *before* allocation; dropping the permit returns the bytes. Moving a permit
@@ -19,7 +19,10 @@ pub mod accounted;
 /// Bytes per MiB.
 pub const MIB: u64 = 1024 * 1024;
 
-/// Budget partitions with their share (MiB per 256 MiB of `memory_limit_mib`).
+/// What dgxtop's own data may take in memory.
+pub const MEMORY_LIMIT_MIB: u64 = 256;
+
+/// Budget partitions with their share (MiB per 256 MiB of the limit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Partition {

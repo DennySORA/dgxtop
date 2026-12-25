@@ -13,7 +13,7 @@ impl ControlCore {
         let request = StopRequest {
             target: target.clone(),
             signal,
-            rules: self.config.effective().actions.rules(),
+            rules: self.settings.current().actions,
             actor: self.actor.clone(),
         };
         if self.stops.try_dispatch(request).is_err() {

@@ -1,9 +1,9 @@
 //! # dgxtop-manager
 //!
 //! Application layer: sampling scheduler, device catalog, quality policy,
-//! ingestion (single logical writer), history, configuration, ending a
-//! process and what the screen shows — all driven by one control thread that
-//! never blocks on I/O. Depends only on `dgxtop-core` ports; the composition
+//! ingestion (single logical writer), history, settings, ending a process
+//! and what the screen shows — all driven by one control thread that never
+//! blocks on I/O. Depends only on `dgxtop-core` ports; the composition
 //! root supplies the implementations.
 //!
 //! Entry points: [`Manager::new`] (with [`ManagerSetup`] and
@@ -12,7 +12,6 @@
 //! [`Manager::shutdown_trigger`] and [`Manager::run`].
 
 mod catalog;
-mod config;
 mod control;
 mod error;
 mod followed;
@@ -29,6 +28,7 @@ mod projection;
 mod scheduler;
 mod screen;
 mod session;
+mod settings;
 mod setup;
 mod shutdown;
 mod slowdown;
@@ -40,6 +40,7 @@ pub mod testing;
 pub use error::ManagerError;
 pub use manager::{Manager, ManagerChannels};
 pub use session::SessionHandle;
+pub use settings::StartSettings;
 pub use setup::{
     CONTROL_INBOX_CAPACITY, INGESTION_INBOX_CAPACITY, ManagerInboxes, ManagerPorts, ManagerSetup,
     ProcessHistoryHandles,

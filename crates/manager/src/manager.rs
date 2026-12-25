@@ -1,10 +1,10 @@
 //! The public Manager: construction, the screen's session, the shutdown
 //! trigger and the single control thread.
 //!
-//! One iteration, within `runtime.control_slice_ms`:
+//! One iteration, within [`CONTROL_SLICE`]:
 //! 1. the out-of-band shutdown flag, and with it every command sent
 //!    before it;
-//! 2. ≤ 8 control completions (config, stops);
+//! 2. ≤ 8 control completions (saved settings, stops);
 //! 3. ≤ 8 commands;
 //! 4. ≤ 4 ingestion completions;
 //! 5. due timers.
@@ -33,6 +33,8 @@ use crate::setup::{
 use crate::shutdown::{ShutdownSignal, ShutdownSummary, ShutdownTrigger};
 use dgxtop_core::num::ToF64Lossy;
 
+/// Time one iteration takes at most, when each step takes its share.
+const CONTROL_SLICE: Duration = Duration::from_millis(2);
 /// Control completions per iteration.
 const CONTROL_BATCH: usize = 8;
 /// Commands per iteration.
@@ -210,7 +212,7 @@ impl Manager {
                 next_deadline_ns: None,
             };
         }
-        let budget = Slice::start(self.core.slice());
+        let budget = Slice::start(CONTROL_SLICE);
         if self.core.must_begin_shutdown() {
             // What was asked before the quit still happens: `F9`, `y`, `q`
             // pressed at once ends the process.

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
+use dgxtop_core::budget::MEMORY_LIMIT_MIB;
 use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider};
 use dgxtop_core::identity::{AdapterId, HostId};
 use dgxtop_core::observation::{CatalogDelta, DiscoverRequest};
@@ -23,7 +24,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::cli::Cli;
-use crate::modes::{EXIT_FAILURE, fail};
+use crate::modes::{EXIT_FAILURE, fail, print_stdout};
 use crate::sources;
 use crate::startup;
 use crate::version::BuildInfo;
@@ -48,7 +49,7 @@ struct DiagnosticsReport {
     config_valid: bool,
     config_error: Option<String>,
     adapters: Vec<AdapterReport>,
-    managed_budget_mib: u32,
+    managed_budget_mib: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,10 +69,7 @@ struct AdapterReport {
 pub fn run(cli: &Cli) -> ExitCode {
     match collect(cli) {
         Ok(report) => match serde_json::to_string_pretty(&report) {
-            Ok(text) => {
-                crate::output::line(&text);
-                ExitCode::SUCCESS
-            }
+            Ok(text) => print_stdout(&format!("{text}\n")),
             Err(error) => fail(EXIT_FAILURE, &error.to_string()),
         },
         Err(message) => fail(EXIT_FAILURE, &message),
@@ -80,19 +78,13 @@ pub fn run(cli: &Cli) -> ExitCode {
 
 fn collect(cli: &Cli) -> Result<DiagnosticsReport, String> {
     let build = BuildInfo::current();
-    let paths = startup::resolve_paths(cli).map_err(|error| error.to_string())?;
-    let loaded = startup::load_configuration(cli, &paths, startup::real_filesystem());
-    let (effective, config_error) = match &loaded {
-        Ok((loaded, _)) => (loaded.effective.clone(), None),
-        Err(error) => (
-            dgxtop_core::config::Config::defaults().map_err(|defaults| defaults.to_string())?,
-            Some(error.to_string()),
-        ),
-    };
+    let paths = startup::resolve_paths(cli, None).map_err(|error| error.to_string())?;
+    let (start, _file) =
+        startup::load_settings(cli, &paths.config_file).map_err(|error| error.to_string())?;
     let clock: Arc<dyn TimeProvider> =
         Arc::new(BootClock::new().map_err(|error| error.to_string())?);
     let host_id = host_identity(std::path::Path::new("/")).map_err(|error| error.to_string())?;
-    let reports = discover_adapters(effective.sampling.gpu_enabled, &clock, &host_id)
+    let reports = discover_adapters(start.in_force().gpu_enabled, &clock, &host_id)
         .map_err(|error| error.to_string())?;
     Ok(DiagnosticsReport {
         version: build.version.to_owned(),
@@ -108,10 +100,10 @@ fn collect(cli: &Cli) -> Result<DiagnosticsReport, String> {
         kernel: kernel_release().ok(),
         config_file: paths.config_file.display().to_string(),
         state_dir: paths.state_dir.display().to_string(),
-        config_valid: config_error.is_none(),
-        config_error,
+        config_valid: start.trouble.is_none(),
+        config_error: start.trouble,
         adapters: reports,
-        managed_budget_mib: effective.store.memory_limit_mib,
+        managed_budget_mib: MEMORY_LIMIT_MIB,
     })
 }
 

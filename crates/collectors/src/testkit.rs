@@ -48,16 +48,6 @@ pub(crate) fn replay_policy() -> PolicySnapshot {
     }
 }
 
-pub(crate) fn limits() -> CollectionLimits {
-    CollectionLimits {
-        max_series: 512,
-        max_sources: 2048,
-        max_candidates_per_series: 4,
-        max_processes: 256,
-        max_process_gpu_links: 1024,
-    }
-}
-
 /// Observation builder preset for `key` from `adapter`/`source`, read at `at`.
 pub(crate) fn reading(key: &MetricKey, adapter: &str, source: &str, at: u64) -> ObservationBuilder {
     ObservationBuilder::new(key.clone(), adapter, source).read_at(at)
@@ -97,7 +87,7 @@ impl PlanBuilder {
             state: CollectorState::default(),
             state_revision: 0,
             inputs: Vec::new(),
-            limits: limits(),
+            limits: CollectionLimits::default(),
             committed: CommittedSamples::default(),
         }
     }
@@ -173,7 +163,6 @@ impl PlanBuilder {
             batch_id: Uuid::new_v4(),
             cycle_id: self.cycle,
             epoch: 1,
-            config_revision: 1,
             host_id: host_id("test-host"),
             boot_id: boot_id("fake-boot"),
             catalog: Arc::new(self.catalog),

@@ -67,11 +67,15 @@ struct PtySession {
     child: Child,
     master: std::fs::File,
     output: Vec<u8>,
-    _sandbox: Sandbox,
+    sandbox: Sandbox,
 }
 
 impl PtySession {
     fn spawn(label: &str, columns: u16, rows: u16, arguments: &[&str]) -> Self {
+        Self::spawn_in(Sandbox::new(label), (columns, rows), arguments)
+    }
+
+    fn spawn_in(sandbox: Sandbox, (columns, rows): (u16, u16), arguments: &[&str]) -> Self {
         let size = Winsize {
             ws_row: rows,
             ws_col: columns,
@@ -86,7 +90,6 @@ impl PtySession {
         }
         let flags = OFlag::from_bits_truncate(fcntl(&master, FcntlArg::F_GETFL).unwrap());
         fcntl(&master, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
-        let sandbox = Sandbox::new(label);
         // `setsid --ctty` makes the child a session leader with the PTY as
         // its controlling terminal and then becomes the binary itself: the
         // child leads no process group, so it does not fork and `child` is
@@ -103,7 +106,7 @@ impl PtySession {
             child,
             master: std::fs::File::from(master),
             output: Vec::new(),
-            _sandbox: sandbox,
+            sandbox,
         }
     }
 
@@ -282,6 +285,41 @@ fn live_mode_without_gpu_starts_and_quits() {
         .expect("q did not exit within 5 s");
     assert!(status.success(), "exit status {status:?}");
     assert!(String::from_utf8_lossy(&session.output).contains("\u{1b}[?1049l"));
+}
+
+/// What is changed right before the quit is what the next start finds, and
+/// the file an earlier dgxtop left stays beside it. A run that changes
+/// nothing leaves the file as it is.
+#[test]
+#[ignore = "end-to-end PTY run (opt-in): cargo test --test pty -- --ignored"]
+fn a_changed_setting_is_saved_beside_the_earlier_file() {
+    const EARLIER: &str = r#"{"schema_version": 2, "revision": 41,
+        "sampling": {"interval_ms": 2000, "stale_factor": 3}, "viewer": {"theme": "amber"}}"#;
+    let mut sandbox = Sandbox::new("settings");
+    let folder = sandbox.root.join("config/dgxtop/v2");
+    let file = folder.join("config.json");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&file, EARLIER).unwrap();
+    for keys in [b"q".as_slice(), b"+q"] {
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), EARLIER);
+        let mut session = PtySession::spawn_in(sandbox, (160, 50), &["--no-gpu"]);
+        assert!(session.wait_for_text("Overview", STARTUP));
+        session.send(keys);
+        let status = session.wait_exit(Duration::from_secs(5));
+        assert!(status.expect("q did not end it").success());
+        sandbox = std::mem::replace(&mut session.sandbox, Sandbox::new("settings-done"));
+    }
+    let saved = std::fs::read_to_string(&file).unwrap();
+    for expected in [
+        "\"interval_ms\": 1000",
+        "\"theme\": \"amber\"",
+        "\"gpu_enabled\": true",
+    ] {
+        assert!(saved.contains(expected), "{expected} is not in {saved}");
+    }
+    assert!(!saved.contains("revision"), "{saved}");
+    let kept = std::fs::read_to_string(folder.join("config.json.before-3")).unwrap();
+    assert_eq!(kept, EARLIER);
 }
 
 #[test]

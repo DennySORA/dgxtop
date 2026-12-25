@@ -1,20 +1,22 @@
 //! Monitor mode: wires every component and runs the terminal frontend.
 //!
-//! Startup order: CLI → safe paths and the
-//! instance lock → configuration and admission → adapters' readers →
-//! workers → Manager → frontend (published before slow sources warm up).
+//! Startup order: CLI → settings → the state's folder and its lock →
+//! adapters' readers → workers → Manager → frontend (published before slow
+//! sources warm up).
 //! Shutdown is bounded: frontend, readers, Manager, workers.
 //!
 //! * [`assemble`]: the shared pieces and the order everything is built in.
-//! * [`workers`]: the state, history and control workers, tracked for the
-//!   bounded stop.
+//! * [`workers`]: the state's actor, the overview's keeper and the
+//!   collectors, tracked for the bounded stop.
 //! * [`process`]: the history's process actor with its probe and stores.
+//! * [`settings`]: the thread that writes the settings' file.
 //! * [`signals`]: termination signals and the bounded frontend wait.
 //! * [`snapshot`]: the headless frontend of `--snapshot-json`.
 //! * [`stops`]: the threads that end processes.
 
 mod assemble;
 mod process;
+mod settings;
 mod signals;
 mod snapshot;
 mod stops;
@@ -41,15 +43,13 @@ use dgxtop_runtime::clock::BootClock;
 use dgxtop_runtime::logger::FileLogger;
 use dgxtop_runtime::readers::Readers;
 use dgxtop_runtime::terminal::{NonBlockingTerminal, TtyInputGate};
-use dgxtop_store::config::copy_trusted_document;
-use dgxtop_store::fs::RealFileSystem;
 use dgxtop_store::lock::InstanceLock;
-use dgxtop_store::paths::StatePaths;
+use dgxtop_store::paths::ensure_private_dir;
 
 use crate::cli::Cli;
 use crate::fail_stop::FailStop;
 use crate::modes::{EXIT_FAILURE, EXIT_INVALID, fail, print_stdout};
-use crate::startup;
+use crate::startup::{self, StartupError};
 
 use self::assemble::{AssembleInputs, Wiring};
 use self::snapshot::{Reporting, WaitError, Waiting};
@@ -65,6 +65,12 @@ const LOG_FLUSH_RESERVE: Duration = Duration::from_millis(250);
 const SIGNAL_SEND_CAP: Duration = Duration::from_millis(500);
 /// Longest wait for one idle worker pool.
 const WORKER_STOP_CAP: Duration = Duration::from_millis(500);
+/// Bytes of log lines waiting for the disk; what comes beyond is dropped and
+/// counted.
+const LOG_QUEUE_BYTES: usize = 1 << 20;
+/// The log's size when it starts anew, and how many earlier ones stay.
+const LOG_FILE_BYTES: u64 = 10 << 20;
+const EARLIER_LOGS: u32 = 3;
 
 /// Runs the monitor until the user quits, a signal arrives or the terminal hangs up.
 pub fn run(cli: &Cli) -> ExitCode {
@@ -114,8 +120,6 @@ struct LiveReaders {
     facts: HostFacts,
     namespace: Namespace,
     interval_ms: u32,
-    /// The longest period of a read group in this run.
-    slow_period_ms: u32,
 }
 
 /// A startup failure with its exit status.
@@ -171,40 +175,37 @@ struct Application {
 
 impl Application {
     fn start(cli: &Cli) -> Result<Self, StartError> {
-        let namespace = startup::namespace_of(cli);
+        let invalid = |error: StartupError| StartError::invalid(error.to_string());
         let private_root = PrivateRoot::of(cli)?;
-        let paths = resolve_paths(cli, private_root.path())?;
-        let filesystem = startup::real_filesystem();
-        paths.ensure_directories(filesystem.as_ref())?;
-        if cli.snapshot_json && cli.replay.is_none() {
-            copy_saved_configuration(cli, &paths)?;
-        }
+        let paths = startup::resolve_paths(cli, private_root.path()).map_err(invalid)?;
+        let (settings, settings_file) =
+            startup::load_settings(cli, &paths.config_file).map_err(invalid)?;
+        ensure_private_dir(&paths.state_dir)?;
         let lock = InstanceLock::acquire(&paths.state_dir)?;
-        let (mut loaded, config_repository) =
-            startup::load_configuration(cli, &paths, Arc::clone(&filesystem))
-                .map_err(|error| StartError::invalid(error.to_string()))?;
-        if cli.snapshot_json {
-            snapshot::read_slow_groups_soon(&mut loaded.effective.sampling);
-        }
         let clock: Arc<dyn TimeProvider> = Arc::new(BootClock::new()?);
         let logger = Arc::new(FileLogger::start(
             &paths.log_file,
-            usize::try_from(loaded.effective.queues.log_bytes).unwrap_or(1 << 20),
-            10 * 1024 * 1024,
-            3,
+            LOG_QUEUE_BYTES,
+            LOG_FILE_BYTES,
+            EARLIER_LOGS,
             Arc::clone(&clock),
         )?);
-        startup::log_retired_keys(&loaded.saved, logger.as_ref());
+        if let Some(trouble) = &settings.trouble {
+            logger.log(LogLevel::Warn, "settings", trouble);
+            if cli.snapshot_json {
+                warn(trouble);
+            }
+        }
         let wiring = Wiring::new(
-            &loaded,
-            (clock, Arc::clone(&logger) as Arc<dyn Logger>),
-            namespace,
+            clock,
+            Arc::clone(&logger) as Arc<dyn Logger>,
+            startup::namespace_of(cli),
         );
         wiring.assemble(AssembleInputs {
             cli,
             paths: &paths,
-            loaded: &loaded,
-            config_repository,
+            settings,
+            settings_file,
             lock,
             logger,
             private_root,
@@ -227,7 +228,6 @@ impl Application {
             snapshots: readers.snapshots.as_ref(),
             clock: readers.clock.as_ref(),
             interval_ms: readers.interval_ms,
-            slow_period_ms: readers.slow_period_ms,
             starting: &starting,
             stopped: &stopped,
             pause: &mut std::thread::sleep,
@@ -250,16 +250,8 @@ impl Application {
     /// Stops everything within the shutdown budget and tells what was
     /// left behind; the failure's exit status where the run fail-stopped.
     fn finish(&mut self) -> Option<ExitCode> {
-        let summary = self.shutdown();
-        // The terminal may be gone (hang-up), so stderr failures are ignored.
-        let mut stderr = std::io::stderr();
-        for warning in summary {
-            writeln!(
-                stderr,
-                "dgxtop: {}",
-                dgxtop_core::text::sanitize_message(&warning)
-            )
-            .unwrap_or_default();
+        for warning in self.shutdown() {
+            warn(&warning);
         }
         self.fail_stop
             .reason()
@@ -304,16 +296,10 @@ impl Application {
                 Some(Some(summary)) => {
                     if summary.timed_out {
                         warnings.push(
-                            "manager shutdown ended before every control completion arrived"
+                            "the last minutes of the Process History were not saved in time"
                                 .to_owned(),
                         );
                     }
-                    warnings.extend(
-                        summary
-                            .unfinished
-                            .into_iter()
-                            .map(|item| format!("unfinished at shutdown: {item}")),
-                    );
                 }
                 Some(None) => warnings.push("manager stopped by a fail-stop".to_owned()),
                 None => {
@@ -331,6 +317,12 @@ impl Application {
         self.private_root.remove();
         warnings
     }
+}
+
+/// Tells the user on standard error; the terminal may be gone by then.
+fn warn(message: &str) {
+    let message = dgxtop_core::text::sanitize_message(message);
+    writeln!(std::io::stderr(), "dgxtop: {message}").unwrap_or_default();
 }
 
 /// Every panic reaches the log, also one that only ended a job and that
@@ -428,32 +420,6 @@ fn private_state_root(cli: &Cli) -> Result<PathBuf, StartError> {
     std::fs::create_dir(&root).map_err(failed)?;
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
     Ok(root)
-}
-
-/// A snapshot samples as the saved configuration says (a host whose GPU
-/// adapter is turned off stays unread), from a copy in its private root:
-/// the owner's file is only ever read, under the rules a load trusts it
-/// by. Without a saved file the defaults stand.
-fn copy_saved_configuration(cli: &Cli, private: &StatePaths) -> Result<(), StartError> {
-    let saved = startup::resolve_paths(cli)
-        .map_err(|error| StartError::invalid(error.to_string()))?
-        .config_file;
-    copy_trusted_document(&RealFileSystem, &saved, &private.config_file)
-        .map(|_copied| ())
-        .map_err(|error| StartError::invalid(format!("configuration error: {error}")))
-}
-
-fn resolve_paths(cli: &Cli, private_root: Option<&Path>) -> Result<StatePaths, StartError> {
-    private_root.map_or_else(
-        || startup::resolve_paths(cli).map_err(|error| StartError::invalid(error.to_string())),
-        |root| {
-            let mut private_cli = cli.clone();
-            private_cli.config = Some(root.join("config/config.json"));
-            private_cli.state_dir = Some(root.join("state"));
-            startup::resolve_paths(&private_cli)
-                .map_err(|error| StartError::invalid(error.to_string()))
-        },
-    )
 }
 
 #[cfg(test)]

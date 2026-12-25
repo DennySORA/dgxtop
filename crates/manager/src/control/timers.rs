@@ -1,10 +1,11 @@
-//! Due timers of one control iteration: config deadlines, scheduling,
-//! collector jobs, overload sampling, state maintenance and the next frame.
+//! Due timers of one control iteration: scheduling, collector jobs, overload
+//! sampling, state maintenance and the next frame.
 
 use dgxtop_core::canonical::GapRecord;
 use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::ports::LogLevel;
+use dgxtop_core::sampling::READ_DEADLINE_MS;
 use dgxtop_core::view::ViewModel;
 
 use super::{ControlCore, MAINTAIN_NS, QueueLevels};
@@ -13,16 +14,12 @@ use crate::overload::{OVERLOAD_SAMPLE_MS, OverloadSignals};
 use crate::presentation::{
     PresentationContext, SettingsInputs, build_view_model_measured, history_charts, run_request,
 };
-use crate::projection::PublishOutcome;
+use crate::projection::{MAX_PROJECTION_BYTES, PublishOutcome};
 use crate::scheduler::{RequestKind, TickReport};
 
 impl ControlCore {
     pub(crate) fn run_timers(&mut self, levels: QueueLevels) {
         let now_ns = self.clock.now_boot_ns();
-        if let Some(result) = self.config.expire(now_ns) {
-            self.tell_setting(&result);
-            self.screen.mark_dirty();
-        }
         if !self.is_running() {
             return;
         }
@@ -58,7 +55,6 @@ impl ControlCore {
                 .map(|(adapter, group)| (adapter.clone(), group.to_owned()))
                 .collect(),
             epoch: self.scheduler.epoch(),
-            config_revision: self.config.effective().revision,
             catalog: self.catalog.snapshot(),
             policy: self.policy.snapshot(),
         };
@@ -84,8 +80,7 @@ impl ControlCore {
                         .pages()
                         .abandon(&expired.adapter_id)
                         .map_or(0, |cycle| cycle.records);
-                    let span =
-                        ms_to_ns(u64::from(self.config.effective().sampling.read_deadline_ms));
+                    let span = ms_to_ns(u64::from(READ_DEADLINE_MS));
                     self.record_gap(GapRecord {
                         key: None,
                         adapter_id: Some(expired.adapter_id),
@@ -149,7 +144,7 @@ impl ControlCore {
         if now_ns >= self.timers.next_maintain_ns {
             self.timers.next_maintain_ns = now_ns.saturating_add(MAINTAIN_NS);
             // Refused for a full state queue: asked again next period.
-            self.ingestion.retry_sampling().unwrap_or_default();
+            self.ingestion.retry_interval();
             self.ingestion.request_maintenance().unwrap_or_default();
             // The process history's writes leave on time without commits.
             self.process_history.tick();
@@ -199,7 +194,6 @@ impl ControlCore {
             .view(self.screen.state(), columns, now_ns, |request| {
                 history_charts(&snapshot, &catalog, now_ns, request)
             });
-        let effective = self.config.effective();
         build_view_model_measured(&PresentationContext {
             frame_revision,
             now_boot_ns: now_ns,
@@ -208,14 +202,12 @@ impl ControlCore {
             session: self.screen.state(),
             viewport: self.screen.viewport(),
             settings: SettingsInputs {
-                saved: self.config.saved(),
-                effective,
-                origins: self.config.origins(),
-                restart_pending: self.config.restart_pending(),
-                pending: self.config.pending_label(),
-                last_result: self.config.last_result(),
-                status: self.config.status(),
+                current: self.settings.current(),
+                held: self.settings.held(),
+                trouble: self.settings.trouble(),
+                reads_gpus: self.settings.reads_gpus(),
             },
+            max_bytes: MAX_PROJECTION_BYTES,
             hosts: &self.hosts.statuses(),
             intervals: &self.scheduler.intervals(),
             overload: self.overload.state(),
@@ -224,7 +216,6 @@ impl ControlCore {
             trends: self.trends.as_ref(),
             processes: &self.process_history.model(),
             facts: &self.facts,
-            enabled_modules: &effective.viewer.enabled_modules,
             slowdowns: &slowdowns,
         })
     }

@@ -1,10 +1,10 @@
 //! `QualityPolicyService`: the versioned arbitration policy handed to
 //! collectors (`PolicySnapshot`).
 //!
-//! The snapshot combines `config.quality`, the sampling stale factor, the
-//! effective period of every scheduled read group (`naming::period_key`) plus
-//! the discovery period of every adapter (`naming::static_period_key`, used for
-//! static metadata sources) and the namespace accepted into canonical state.
+//! The snapshot combines the tolerances below, the effective period of every
+//! scheduled read group (`naming::period_key`) plus the discovery period of
+//! every adapter (`naming::static_period_key`, used for static metadata
+//! sources) and the namespace accepted into canonical state.
 //! The revision only moves when the content changes, so collectors and the
 //! store see a new `policy_revision` exactly when arbitration inputs differ.
 
@@ -12,13 +12,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dgxtop_core::canonical::PolicySnapshot;
-use dgxtop_core::config::Config;
 use dgxtop_core::quality::Namespace;
+use dgxtop_core::sampling::STALE_FACTOR;
 
-/// Engineering default for the disagreement tolerance of non-temperature
-/// gauges, in percent of magnitude. Schema v2 has no field for it, so it is a
-/// documented constant rather than a hidden heuristic.
-pub(crate) const RELATIVE_TOLERANCE_PERCENT: f64 = 10.0;
+/// Readings a better source has to give in a row before it is taken.
+const SWITCH_SUCCESSES: u32 = 3;
+/// How long a source is kept at least.
+const SWITCH_MIN_HOLD_MS: u32 = 5000;
+/// Two temperatures of the same thing further apart than this contradict
+/// each other, in degrees Celsius.
+const TEMPERATURE_DISAGREEMENT_DEG_C: f64 = 8.0;
+/// The same for other gauges, in percent of their magnitude.
+const RELATIVE_TOLERANCE_PERCENT: f64 = 10.0;
+/// Readings this close in time are of the same moment.
+const ALIGNMENT_TOLERANCE_MS: u32 = 250;
 
 #[derive(Debug)]
 pub(crate) struct QualityPolicyService {
@@ -26,13 +33,9 @@ pub(crate) struct QualityPolicyService {
 }
 
 impl QualityPolicyService {
-    pub(crate) fn new(
-        config: &Config,
-        periods: BTreeMap<String, u32>,
-        namespace: Namespace,
-    ) -> Self {
+    pub(crate) fn new(periods: BTreeMap<String, u32>, namespace: Namespace) -> Self {
         Self {
-            current: Arc::new(build(config, periods, namespace, 1)),
+            current: Arc::new(build(periods, namespace, 1)),
         }
     }
 
@@ -45,51 +48,32 @@ impl QualityPolicyService {
         self.current.revision
     }
 
-    /// Rebuilds the policy; returns whether a new revision was published.
-    pub(crate) fn update(&mut self, config: &Config, periods: BTreeMap<String, u32>) -> bool {
-        let candidate = build(
-            config,
-            periods,
-            self.current.namespace,
-            self.current.revision,
-        );
-        if candidate == *self.current {
+    /// Takes over the periods in force; whether that made a new revision.
+    pub(crate) fn update(&mut self, periods: BTreeMap<String, u32>) -> bool {
+        if periods == self.current.effective_periods_ms {
             return false;
         }
         let revision = self.current.revision.saturating_add(1);
-        self.current = Arc::new(PolicySnapshot {
-            revision,
-            ..candidate
-        });
+        self.current = Arc::new(build(periods, self.current.namespace, revision));
         true
     }
 }
 
-fn build(
-    config: &Config,
+const fn build(
     periods: BTreeMap<String, u32>,
     namespace: Namespace,
     revision: u32,
 ) -> PolicySnapshot {
-    let quality = &config.quality;
     PolicySnapshot {
         revision,
-        switch_successes: quality.switch_successes,
-        switch_min_hold_ms: quality.switch_min_hold_ms,
-        temperature_disagreement_deg_c: quality.temperature_disagreement_deg_c,
+        switch_successes: SWITCH_SUCCESSES,
+        switch_min_hold_ms: SWITCH_MIN_HOLD_MS,
+        temperature_disagreement_deg_c: TEMPERATURE_DISAGREEMENT_DEG_C,
         relative_tolerance_percent: RELATIVE_TOLERANCE_PERCENT,
-        alignment_tolerance_ms: quality.alignment_tolerance_ms,
-        excluded_sources: quality
-            .excluded_sources
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
-        pinned_sources: quality
-            .pinned_sources
-            .iter()
-            .map(|pin| (pin.key.clone(), pin.source_id.clone()))
-            .collect(),
-        stale_factor: config.sampling.stale_factor,
+        alignment_tolerance_ms: ALIGNMENT_TOLERANCE_MS,
+        excluded_sources: BTreeSet::new(),
+        pinned_sources: BTreeMap::new(),
+        stale_factor: STALE_FACTOR,
         effective_periods_ms: periods,
         namespace,
     }
@@ -108,17 +92,12 @@ mod tests {
 
     #[test]
     fn revision_moves_only_on_content_change() {
-        let config = Config::defaults().unwrap();
-        let mut policy = QualityPolicyService::new(&config, periods(1000), Namespace::Live);
-        assert!(!policy.update(&config, periods(1000)));
+        let mut policy = QualityPolicyService::new(periods(1000), Namespace::Live);
+        assert!(!policy.update(periods(1000)));
         assert_eq!(policy.revision(), 1);
-        let mut stricter = config.clone();
-        stricter.quality.temperature_disagreement_deg_c = 4.0;
-        assert!(policy.update(&stricter, periods(1000)));
+        // The overload multiplier changes the effective periods.
+        assert!(policy.update(periods(2000)));
         assert_eq!(policy.revision(), 2);
-        // Overload multiplier changes the effective periods: new revision.
-        assert!(policy.update(&stricter, periods(2000)));
-        assert_eq!(policy.revision(), 3);
         assert_eq!(policy.snapshot().namespace, Namespace::Live);
         assert_eq!(
             policy.snapshot().effective_periods_ms.get("procfs/cpu"),

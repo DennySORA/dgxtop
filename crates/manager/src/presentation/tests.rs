@@ -277,7 +277,7 @@ fn reference_load_projection_stays_under_one_mebibyte() {
 }
 
 /// The bound replaces writing the JSON only where that changes nothing: a
-/// projection is published at most at `max_projection_bytes` of real JSON,
+/// projection is published at most at `max_bytes` of real JSON,
 /// trimmed exactly as the exact length would trim it, for every budget and
 /// view of the reference load.
 #[test]
@@ -292,7 +292,7 @@ fn the_accounted_size_never_exceeds_the_budget_nor_trims_differently() {
         for max_bytes in [8_192_u32, 32_768, 65_536, 131_072, 262_144, 1_048_576] {
             let mut fixture = reference_fixture(256, 256);
             fixture.session.view = view;
-            fixture.effective.runtime.max_projection_bytes = max_bytes;
+            fixture.max_bytes = max_bytes;
             let limit = usize::try_from(max_bytes).unwrap();
             let (model, measured) = build_view_model_measured(&fixture.context());
             let exact = model.estimated_bytes();
@@ -337,15 +337,16 @@ fn a_projection_inside_the_budget_is_accounted_at_its_bound() {
 #[test]
 fn small_budget_is_respected_and_announced() {
     let mut fixture = reference_fixture(256, 256);
-    fixture.effective.runtime.max_projection_bytes = 65_536;
+    fixture.max_bytes = 65_536;
     let (model, measured) = build_view_model_measured(&fixture.context());
     assert!(measured <= 65_536, "{measured} bytes");
     assert_eq!(measured, model.accounted_bytes(65_536));
     assert!(measured >= model.estimated_bytes());
     assert!(
-        model.banners.iter().any(
-            |banner| banner.text == "view reduced to fit runtime.max_projection_bytes (64 KiB)"
-        )
+        model
+            .banners
+            .iter()
+            .any(|banner| banner.text == "view reduced to fit 64 KiB")
     );
     let gpu = model.modules.gpu.as_ref().unwrap();
     assert_eq!(gpu.cards.len(), 8);

@@ -30,8 +30,8 @@ impl Signal {
     }
 }
 
-/// What the configuration allows of ending processes (`actions`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the settings allow of ending processes (`actions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ActionRules {
     pub enabled: bool,
     pub read_only: bool,
@@ -146,43 +146,6 @@ pub enum Refusal {
     Unreadable(&'static str),
 }
 
-/// How well a file on disk is kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersistenceState {
-    Disabled,
-    Healthy,
-    /// Working but near a cap (WAL/disk/quota) or recovering.
-    Degraded,
-    /// Writes refused (disk full, corrupt, version gate, locked).
-    Failed,
-    /// Unknown future schema: diagnostics only, never rewritten.
-    ReadOnlyDiagnostic,
-}
-
-/// The status of the configuration file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PersistenceStatus {
-    pub state: PersistenceState,
-    pub detail: Option<String>,
-    pub bytes_used: u64,
-    pub bytes_limit: u64,
-    pub wal_bytes: u64,
-}
-
-impl PersistenceStatus {
-    #[must_use]
-    pub const fn healthy() -> Self {
-        Self {
-            state: PersistenceState::Healthy,
-            detail: None,
-            bytes_used: 0,
-            bytes_limit: 0,
-            wal_bytes: 0,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,7 +157,7 @@ mod tests {
     };
 
     #[test]
-    fn the_configuration_refuses_before_anything_is_asked() {
+    fn the_settings_refuse_before_anything_is_asked() {
         assert_eq!(ALLOWED.refusal(Signal::Sigterm), None);
         assert_eq!(ALLOWED.refusal(Signal::Sigkill), None);
         let gentle = ActionRules {

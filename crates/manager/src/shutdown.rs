@@ -80,18 +80,14 @@ impl ShutdownTrigger {
     }
 }
 
-/// Result of [`crate::Manager::run`]: what the bounded shutdown finished and
-/// what it had to leave behind.
+/// Result of [`crate::Manager::run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShutdownSummary {
     pub reason: String,
     pub started_boot_ns: u64,
     pub finished_boot_ns: u64,
-    /// The bounded wait ended before every control completion arrived.
+    /// The bounded wait ended before the process history was written.
     pub timed_out: bool,
-    /// Work that did not finish (a pending config persist, a history flush).
-    /// Empty on a clean shutdown.
-    pub unfinished: Vec<String>,
 }
 
 #[cfg(test)]

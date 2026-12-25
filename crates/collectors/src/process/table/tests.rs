@@ -8,7 +8,7 @@ use dgxtop_core::quality::{Quality, ReadStatus, SampleKind};
 use dgxtop_core::testing::{ObservationBuilder, metric_key};
 
 use super::*;
-use crate::testkit::{PlanBuilder, SECOND, catalog, collect, host_entity, limits, reading};
+use crate::testkit::{PlanBuilder, SECOND, catalog, collect, host_entity, reading};
 
 const NS: &str = "pid:[4026531836]";
 const CLK_TCK: u64 = 100;
@@ -676,7 +676,7 @@ fn table_limits(max_processes: u32, max_links: u32) -> CollectionLimits {
     CollectionLimits {
         max_processes,
         max_process_gpu_links: max_links,
-        ..limits()
+        ..CollectionLimits::default()
     }
 }
 

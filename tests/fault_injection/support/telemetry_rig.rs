@@ -8,9 +8,8 @@ use std::time::Duration;
 
 use dgxtop_adapters::replay::{FaultKind, FixtureFault, ReplayAdapter, ReplayFixture};
 use dgxtop_collectors::registry::default_collectors;
-use dgxtop_core::budget::ByteLedger;
+use dgxtop_core::budget::{ByteLedger, MEMORY_LIMIT_MIB};
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::config::Config;
 use dgxtop_core::identity::{AdapterId, CollectorId};
 use dgxtop_core::ports::{Logger, SnapshotReader, TelemetryPort};
 use dgxtop_core::quality::Namespace;
@@ -26,7 +25,6 @@ use super::workers::{Completions, WorkerSet, spawn_collector_pool, spawn_state_w
 
 /// Short, so that a fault shows within a few seconds.
 pub const SAMPLING_MS: u32 = 200;
-pub const READ_DEADLINE_MS: u32 = 300;
 
 /// The sources of the demo whose read groups start with `prefix`, or all
 /// but the GPUs' for an empty one. From the read cycle `hang.0` on, every
@@ -71,16 +69,13 @@ pub struct TelemetryRig {
 
 impl TelemetryRig {
     pub fn start(fixtures: Vec<(&str, ReplayFixture)>) -> Self {
-        let mut config = Config::defaults().expect("embedded defaults");
-        config.sampling.interval_ms = SAMPLING_MS;
-        config.sampling.read_deadline_ms = READ_DEADLINE_MS;
         let clock: Arc<dyn TimeProvider> = Arc::new(BootClock::new().expect("boot clock"));
         let host_id = host_identity(Path::new("/")).expect("host identity");
-        let ledger = ByteLedger::for_memory_limit_mib(u64::from(config.store.memory_limit_mib));
+        let ledger = ByteLedger::for_memory_limit_mib(MEMORY_LIMIT_MIB);
         let logger: Arc<dyn Logger> = Arc::new(MemoryLogger::default());
         let channels = ManagerChannels::create();
         let inboxes = channels.inboxes();
-        let completions = Completions::from_inboxes(&inboxes);
+        let completions = Completions(inboxes.ingestion.clone());
 
         let sources: Vec<(AdapterId, Source)> = fixtures
             .into_iter()
@@ -101,23 +96,18 @@ impl TelemetryRig {
         let readers =
             Readers::start(sources, inboxes.ingestion, &clock, &logger).expect("start the readers");
 
-        let (writer, snapshots) = LiveState::new(
-            &config.store,
-            &config.sampling,
-            ledger.clone(),
-            Namespace::Replay,
-        )
-        .into_parts();
+        let (writer, snapshots) =
+            LiveState::new(SAMPLING_MS, ledger.clone(), Namespace::Replay).into_parts();
         let trends = Arc::new(writer.trends());
         let mut workers = WorkerSet::default();
         let state = spawn_state_worker(writer, Arc::clone(&clock), completions.clone());
         workers.track(&state);
         let registry = default_collectors();
-        let collectors = spawn_collector_pool(&config, registry.clone(), completions);
+        let collectors = spawn_collector_pool(registry.clone(), completions);
         workers.track(&collectors);
 
         let identity = Identity::new(host_id, clock.as_ref());
-        let setup = manager_setup(&config, &identity, adapters, Namespace::Replay);
+        let setup = manager_setup(SAMPLING_MS, &identity, adapters, Namespace::Replay);
         let ports = ManagerPorts {
             adapters: Box::new(readers.clone()),
             collectors: Box::new(collectors),
@@ -129,7 +119,7 @@ impl TelemetryRig {
                 Arc::clone(&clock),
                 Arc::new(snapshots.clone()),
                 &ledger,
-                ingress_gate(&config, &ledger),
+                ingress_gate(&ledger),
             )
         };
         Self {

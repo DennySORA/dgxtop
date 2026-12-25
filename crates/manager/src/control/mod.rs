@@ -12,40 +12,42 @@ mod shutdown;
 mod stop;
 mod timers;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use dgxtop_core::action::{Actor, StopRequest};
 use dgxtop_core::budget::{ByteLedger, QueueGate};
-use dgxtop_core::canonical::GapRecord;
+use dgxtop_core::canonical::{CollectionLimits, GapRecord};
 use dgxtop_core::clock::{TimeProvider, ms_to_ns};
-use dgxtop_core::commands::Setting;
-use dgxtop_core::config::Config;
+use dgxtop_core::commands::About;
 use dgxtop_core::identity::AdapterId;
 use dgxtop_core::naming::{self, adapters, groups};
 use dgxtop_core::ports::{CatalogReader, Dispatch, LogLevel, Logger, TrendReader};
+use dgxtop_core::view::{BannerLevel, OverloadState};
 
 use crate::catalog::DeviceCatalog;
-use crate::config::ConfigurationService;
 use crate::followed::FollowedProcesses;
 use crate::history::HistoryService;
 use crate::hosts::HostTable;
-use crate::ingestion::{IngestionPorts, IngestionService, IngestionSettings, collection_limits};
+use crate::ingestion::{IngestionPorts, IngestionService, IngestionSettings, MAX_PENDING};
 use crate::overload::OverloadController;
 use crate::pacing::FramePacing;
 use crate::policy::QualityPolicyService;
 use crate::presentation::HostFacts;
 use crate::process_link::ProcessHistoryLink;
-use crate::projection::PresentationService;
-use crate::scheduler::SamplingScheduler;
+use crate::projection::{
+    MAX_FPS, MAX_PROJECTION_BYTES, PresentationService, frame_interval_ns, projection_interval_ns,
+};
+use crate::scheduler::{SamplingScheduler, SchedulerSettings};
 use crate::screen::Screen;
 use crate::session::Session;
+use crate::settings::RunSettings;
 use crate::setup::{ManagerPorts, ManagerSetup};
 use crate::shutdown::{ShutdownSignal, ShutdownTrigger};
 use crate::slowdown::GpuSlowdowns;
 
-/// Total time the shutdown waits for the configuration and the histories.
+/// Total time the shutdown waits for the histories.
 const SHUTDOWN_WAIT_NS: u64 = 3_000_000_000;
 /// How often the shutdown looks whether the last writes are done.
 const DRAIN_LOOK_NS: u64 = 2_000_000;
@@ -100,11 +102,7 @@ pub(crate) struct ControlCore {
     /// The processes the process table is about.
     followed: FollowedProcesses,
     history: HistoryService,
-    config: ConfigurationService,
-    /// Changes asked for while another is being saved.
-    settings_waiting: VecDeque<Setting>,
-    /// The change being saved.
-    setting_saved: Option<Setting>,
+    settings: RunSettings,
     actor: Actor,
     stops: Box<dyn Dispatch<StopRequest>>,
     screen: Screen,
@@ -117,18 +115,15 @@ pub(crate) struct ControlCore {
     ledger: ByteLedger,
     timers: Timers,
     phase: Phase,
-    slice: Duration,
 }
 
-/// What the ingestion keeps to: this host's identity, the collection
-/// limits and how long a job may take.
-fn ingestion_settings(setup: &ManagerSetup, effective: &Config, fast_ms: u32) -> IngestionSettings {
+/// What the ingestion keeps to: this host's identity and how long a job
+/// may take.
+fn ingestion_settings(setup: &ManagerSetup, fast_ms: u32) -> IngestionSettings {
     IngestionSettings {
         host_id: setup.host_id.clone(),
         boot_id: setup.boot_id.clone(),
-        limits: collection_limits(effective),
-        max_pending_per_collector: usize::try_from(effective.queues.collection_batches)
-            .unwrap_or(1),
+        max_pending_per_collector: MAX_PENDING,
         job_timeout_ns: ms_to_ns(u64::from(fast_ms)).saturating_mul(JOB_TIMEOUT_PERIODS),
     }
 }
@@ -141,12 +136,22 @@ impl ControlCore {
         shutdown: Arc<ShutdownSignal>,
     ) -> Self {
         let now = ports.clock.now_boot_ns();
-        let effective = setup.effective_config.clone();
-        let scheduler = SamplingScheduler::new(ports.adapters, &setup.adapters, &effective, now);
+        let settings =
+            RunSettings::new(setup.settings.clone(), setup.facts.any_user, ports.settings);
+        let scheduler = SamplingScheduler::new(
+            ports.adapters,
+            &setup.adapters,
+            SchedulerSettings {
+                interval_ms: settings.current().interval_ms,
+                slow_ms: setup.slow_interval_ms,
+                gpu_enabled: settings.reads_gpus(),
+            },
+            now,
+        );
         let fast_ms = scheduler.effective_fast_interval_ms();
         let periods = scheduler.effective_periods();
         let process_ms = process_list_period_ms(&periods).unwrap_or_else(|| u64::from(fast_ms));
-        let policy = QualityPolicyService::new(&effective, periods, setup.namespace);
+        let policy = QualityPolicyService::new(periods, setup.namespace);
         let ingestion = IngestionService::new(
             IngestionPorts {
                 collectors: ports.collectors,
@@ -154,7 +159,7 @@ impl ControlCore {
                 snapshots: ports.snapshots,
                 registry: ports.collector_registry,
             },
-            ingestion_settings(&setup, &effective, fast_ms),
+            ingestion_settings(&setup, fast_ms),
         );
         let process_history = ProcessHistoryLink::new(ports.process_history);
         let history = HistoryService::new(
@@ -163,28 +168,21 @@ impl ControlCore {
             Arc::clone(&ports.clock),
             setup.facts.utc_offset_s,
         );
-        let catalog = DeviceCatalog::new(setup.host_id, setup.boot_id, effective.store.max_sources);
-        let config = ConfigurationService::new(
-            ports.config,
-            setup.saved_config,
-            setup.effective_config,
-            setup.value_origins,
-            setup.config_file,
+        let catalog = DeviceCatalog::new(
+            setup.host_id,
+            setup.boot_id,
+            CollectionLimits::default().max_sources,
         );
-        Self {
+        let core = Self {
             hosts: HostTable::new(&setup.adapters),
             trends: ports.trends,
             process_period_ms: process_ms,
             process_history,
             followed: FollowedProcesses::default(),
             screen: Screen::new(session),
-            presentation: PresentationService::new(
-                ports.ledger.clone(),
-                effective.runtime.max_projection_bytes,
-            ),
-            overload: OverloadController::new(&effective.runtime, now),
+            presentation: PresentationService::new(ports.ledger.clone(), MAX_PROJECTION_BYTES),
+            overload: OverloadController::new(now),
             slowdowns: GpuSlowdowns::default(),
-            slice: Duration::from_millis(u64::from(effective.runtime.control_slice_ms)),
             clock: ports.clock,
             logger: ports.logger,
             facts: setup.facts,
@@ -193,9 +191,7 @@ impl ControlCore {
             scheduler,
             ingestion,
             history,
-            config,
-            settings_waiting: VecDeque::new(),
-            setting_saved: None,
+            settings,
             actor: setup.actor,
             stops: ports.stops,
             shutdown,
@@ -206,12 +202,11 @@ impl ControlCore {
                 next_maintain_ns: now,
             },
             phase: Phase::Running,
+        };
+        if let Some(trouble) = core.settings.trouble() {
+            core.tell(About::Setting, BannerLevel::Warning, trouble.to_owned());
         }
-    }
-
-    /// Per-iteration CPU budget of the control thread.
-    pub(crate) const fn slice(&self) -> Duration {
-        self.slice
+        core
     }
 
     pub(crate) fn now_boot_ns(&self) -> u64 {
@@ -245,13 +240,11 @@ impl ControlCore {
     /// The frame pacing in force: the viewer's frame rate for the current
     /// overload state, and whether a collection cycle is still committing.
     pub(crate) fn frame_pacing(&self) -> FramePacing {
-        let fps = self.overload.max_fps(self.config.effective().viewer.fps);
+        let fps = self.overload.max_fps(MAX_FPS);
+        let normal = self.overload.state() == OverloadState::Normal;
         FramePacing {
-            input_interval_ns: crate::projection::projection_interval_ns(
-                self.overload.state() == dgxtop_core::view::OverloadState::Normal,
-                fps,
-            ),
-            data_interval_ns: crate::projection::frame_interval_ns(fps),
+            input_interval_ns: projection_interval_ns(normal, fps),
+            data_interval_ns: frame_interval_ns(fps),
             cycle_settling: self.ingestion.is_collecting()
                 || self.scheduler.awaited_reads().next().is_some(),
         }
@@ -270,7 +263,6 @@ impl ControlCore {
             running.then_some(self.timers.next_overload_ns),
             running.then_some(self.timers.next_maintain_ns),
             running.then_some(frame),
-            self.config.next_deadline(),
             draining,
         ]
         .into_iter()
@@ -309,7 +301,7 @@ impl ControlCore {
         if let Some(process_ms) = process_list_period_ms(&periods) {
             self.process_period_ms = process_ms;
         }
-        self.policy.update(self.config.effective(), periods);
+        self.policy.update(periods);
     }
 }
 

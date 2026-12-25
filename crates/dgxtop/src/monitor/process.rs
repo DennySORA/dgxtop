@@ -8,7 +8,6 @@ use std::sync::{Arc, OnceLock};
 use dgxtop_adapters::common::RootedFiles;
 use dgxtop_adapters::procfs::ProcfsProcessProbe;
 use dgxtop_collectors::process::ProcessProbeDeriver;
-use dgxtop_core::config::Config;
 use dgxtop_core::identity::BootId;
 use dgxtop_core::ports::{
     Dispatch, LogLevel, Logger, ProcessHistoryCompletion, ProcessHistoryInput, ProcessHistoryJob,
@@ -36,17 +35,19 @@ const PROCESS_HISTORY_LOG_TARGET: &str = "history.process";
 
 impl Wiring {
     /// The process history with its probe and stores, answers wired to the
-    /// actor (D-76, D-79).
+    /// actor (D-76, D-79). Without `paths` it has no stores: the runs then
+    /// live only while dgxtop runs.
     pub(super) fn spawn_process_history_parts(
         &self,
-        effective: &Config,
-        paths: &StatePaths,
+        paths: Option<&StatePaths>,
         (boot_id, utc_offset_s): (BootId, i32),
         workers: &mut Workers,
     ) -> Result<ProcessHistoryHandles, StartError> {
         let inbox: ProcessInbox = Arc::new(OnceLock::new());
         let probe = self.spawn_process_probe(&inbox, workers)?;
-        let store = self.spawn_process_history_store(effective, paths, &inbox, workers)?;
+        let store = paths
+            .map(|paths| self.spawn_process_history_store(paths, &inbox, workers))
+            .transpose()?;
         self.spawn_process_history((probe, store), (boot_id, utc_offset_s), &inbox, workers)
     }
 
@@ -116,27 +117,21 @@ impl Wiring {
         })
     }
 
-    /// The process history's stores (D-76), on with
-    /// `store.process_history_enabled`, unset following the history archive
-    /// (D-80): without them the runs live only while dgxtop runs. What a
-    /// job did goes to the history's process actor.
+    /// The process history's stores (D-76). What a job did goes to the
+    /// history's process actor.
     fn spawn_process_history_store(
         &self,
-        effective: &Config,
         paths: &StatePaths,
         inbox: &ProcessInbox,
         workers: &mut Workers,
-    ) -> Result<Option<PoolHandle<ProcessHistoryJob>>, StartError> {
-        if !effective.store.process_history_on_disk() {
-            return Ok(None);
-        }
+    ) -> Result<PoolHandle<ProcessHistoryJob>, StartError> {
         let store = ProcessHistoryFiles::new(
             paths.process_history_database.clone(),
             Arc::clone(&self.logger),
         );
         let inbox = Arc::clone(inbox);
         let logger = Arc::clone(&self.logger);
-        let handle = workers.actor(
+        workers.actor(
             "process-history-store",
             PROCESS_HISTORY_QUEUE,
             store,
@@ -144,8 +139,7 @@ impl Wiring {
                 let completion = run_process_store_job(store, job);
                 deliver_process_input(&inbox, ProcessHistoryInput::Store(completion), &logger);
             },
-        )?;
-        Ok(Some(handle))
+        )
     }
 }
 

@@ -1,12 +1,10 @@
 //! Command line.
-//!
-//! Every overridable setting is an `Option`: `None` means "not given" and
-//! must never overwrite a persisted value.
 
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser};
-use dgxtop_core::config::{CliOverrides, Theme};
+use dgxtop_core::commands::Setting;
+use dgxtop_core::config::{INTERVAL_MS, NETWORK_ROWS, Theme};
 use thiserror::Error;
 
 /// Terminal GPU monitor for NVIDIA DGX Spark and Linux machines with NVIDIA GPUs.
@@ -50,7 +48,7 @@ pub struct Cli {
     #[arg(long, value_name = "ABSOLUTE_PATH")]
     pub state_dir: Option<PathBuf>,
 
-    /// Validate the configuration and print configured/effective values; samples nothing, writes nothing.
+    /// Print every setting with its value, and what in the configuration file does not fit; samples nothing, writes nothing.
     #[arg(long)]
     pub check_config: bool,
 
@@ -114,58 +112,38 @@ pub enum CliError {
     Theme(String),
     #[error("--net-max must be within 1..=20 (got {0})")]
     NetMax(u32),
-    #[error("{flag} must be an absolute path (got {path})")]
-    RelativePath { flag: &'static str, path: String },
 }
 
 impl Cli {
-    /// Explicit overrides only; absent flags stay `None`.
+    /// What the command line sets for this run, instead of the saved
+    /// settings.
     ///
     /// # Errors
     ///
-    /// Returns a `CliError` when a command line value is out of its range or
-    /// not of its form.
-    pub fn overrides(&self) -> Result<CliOverrides, CliError> {
-        Ok(CliOverrides {
-            interval_ms: self.interval.map(interval_seconds_to_ms).transpose()?,
-            gpu_enabled: self.no_gpu.then_some(false),
-            theme: self
-                .theme
-                .as_deref()
-                .map(|name| Theme::parse(name).ok_or_else(|| CliError::Theme(name.to_owned())))
-                .transpose()?,
-            network_max_visible: self
-                .net_max
-                .map(|visible| {
-                    if (1..=20).contains(&visible) {
-                        Ok(visible)
-                    } else {
-                        Err(CliError::NetMax(visible))
-                    }
-                })
-                .transpose()?,
-            read_only: (self.read_only || self.keeps_private_state()).then_some(true),
-        })
-    }
-
-    /// Validates path flags (absolute only; symlink/owner checks happen at open).
-    ///
-    /// # Errors
-    ///
-    /// Returns a `CliError` when a command line value is out of its range or
-    /// not of its form.
-    pub fn validate_paths(&self) -> Result<(), CliError> {
-        for (flag, path) in [("--config", &self.config), ("--state-dir", &self.state_dir)] {
-            if let Some(path) = path
-                && !path.is_absolute()
-            {
-                return Err(CliError::RelativePath {
-                    flag,
-                    path: path.display().to_string(),
-                });
-            }
+    /// Returns a `CliError` when a value is out of its range or not of its
+    /// form.
+    pub fn overrides(&self) -> Result<Vec<Setting>, CliError> {
+        let mut overrides = Vec::new();
+        if let Some(seconds) = self.interval {
+            overrides.push(Setting::Interval(interval_seconds_to_ms(seconds)?));
         }
-        Ok(())
+        if self.no_gpu {
+            overrides.push(Setting::GpuEnabled(false));
+        }
+        if let Some(name) = &self.theme {
+            let theme = Theme::parse(name).ok_or_else(|| CliError::Theme(name.clone()))?;
+            overrides.push(Setting::Theme(theme));
+        }
+        if let Some(rows) = self.net_max {
+            if !NETWORK_ROWS.contains(&rows) {
+                return Err(CliError::NetMax(rows));
+            }
+            overrides.push(Setting::NetworkRows(rows));
+        }
+        if self.read_only || self.keeps_private_state() {
+            overrides.push(Setting::ReadOnly(true));
+        }
+        Ok(overrides)
     }
 
     /// Whether this run keeps its state in a private temporary root and
@@ -177,13 +155,12 @@ impl Cli {
     }
 }
 
-/// Converts seconds to whole milliseconds and checks the schema range.
-fn interval_seconds_to_ms(seconds: f64) -> Result<u32, CliError> {
-    if !seconds.is_finite() {
-        return Err(CliError::Interval(seconds.to_string()));
-    }
+/// An interval in whole milliseconds, when it is within its range.
+pub(crate) fn interval_seconds_to_ms(seconds: f64) -> Result<u32, CliError> {
     let milliseconds = (seconds * 1000.0).round();
-    if !(100.0..=60_000.0).contains(&milliseconds) {
+    let range = f64::from(*INTERVAL_MS.start())..=f64::from(*INTERVAL_MS.end());
+    // Nothing compares with a value that is no number.
+    if !range.contains(&milliseconds) {
         return Err(CliError::Interval(seconds.to_string()));
     }
     #[expect(
@@ -205,29 +182,12 @@ mod tests {
     }
 
     #[test]
-    fn absent_flags_produce_no_overrides() {
-        let overrides = parse(&[]).overrides().unwrap();
-        assert_eq!(
-            overrides,
-            CliOverrides::default(),
-            "no flag may override persisted settings"
-        );
-    }
-
-    /// `--any-user` is a run's choice, no configuration override (D-127).
-    #[test]
-    fn any_user_is_a_flag_of_the_run() {
-        assert!(parse(&["--any-user"]).any_user);
-        assert!(!parse(&[]).any_user);
-        assert_eq!(
-            parse(&["--any-user"]).overrides().unwrap(),
-            parse(&[]).overrides().unwrap()
-        );
-    }
-
-    #[test]
-    fn explicit_flags_override() {
-        let overrides = parse(&[
+    fn only_what_is_given_overrides_a_setting() {
+        assert_eq!(parse(&[]).overrides().unwrap(), []);
+        // Whom a signal may reach is the run's choice alone.
+        assert!(parse(&["--any-user"]).any_user && !parse(&[]).any_user);
+        assert_eq!(parse(&["--any-user"]).overrides().unwrap(), []);
+        let given = parse(&[
             "--interval",
             "0.25",
             "--no-gpu",
@@ -236,48 +196,37 @@ mod tests {
             "--net-max",
             "5",
             "--read-only",
-        ])
-        .overrides()
-        .unwrap();
-        assert_eq!(overrides.interval_ms, Some(250));
-        assert_eq!(overrides.gpu_enabled, Some(false));
-        assert_eq!(overrides.theme, Some(Theme::Amber));
-        assert_eq!(overrides.network_max_visible, Some(5));
-        assert_eq!(overrides.read_only, Some(true));
+        ]);
+        assert_eq!(
+            given.overrides().unwrap(),
+            [
+                Setting::Interval(250),
+                Setting::GpuEnabled(false),
+                Setting::Theme(Theme::Amber),
+                Setting::NetworkRows(5),
+                Setting::ReadOnly(true),
+            ]
+        );
     }
 
     #[test]
     fn invalid_values_are_rejected() {
-        assert!(matches!(
-            parse(&["--interval", "0.01"]).overrides(),
-            Err(CliError::Interval(_))
-        ));
-        assert!(matches!(
-            parse(&["--interval", "NaN"]).overrides(),
-            Err(CliError::Interval(_))
-        ));
-        assert!(matches!(
-            parse(&["--interval", "61"]).overrides(),
-            Err(CliError::Interval(_))
-        ));
-        assert!(matches!(
+        for seconds in ["0.01", "NaN", "inf", "61"] {
+            assert_eq!(
+                parse(&["--interval", seconds]).overrides(),
+                Err(CliError::Interval(seconds.to_owned()))
+            );
+        }
+        assert_eq!(
             parse(&["--theme", "neon"]).overrides(),
-            Err(CliError::Theme(_))
-        ));
-        assert!(matches!(
-            parse(&["--net-max", "0"]).overrides(),
-            Err(CliError::NetMax(0))
-        ));
-        assert!(
-            parse(&["--config", "relative.json"])
-                .validate_paths()
-                .is_err()
+            Err(CliError::Theme("neon".to_owned()))
         );
-        assert!(
-            parse(&["--config", "/abs/config.json"])
-                .validate_paths()
-                .is_ok()
-        );
+        for rows in [0, 21] {
+            assert_eq!(
+                parse(&["--net-max", &rows.to_string()]).overrides(),
+                Err(CliError::NetMax(rows))
+            );
+        }
     }
 
     #[test]
@@ -290,10 +239,8 @@ mod tests {
 
     #[test]
     fn replay_forces_read_only() {
-        let overrides = parse(&["--replay", "/tmp/fixture.json"])
-            .overrides()
-            .unwrap();
-        assert_eq!(overrides.read_only, Some(true));
+        let replay = parse(&["--replay", "/tmp/fixture.json"]);
+        assert_eq!(replay.overrides().unwrap(), [Setting::ReadOnly(true)]);
     }
 
     /// A snapshot starts no process action and keeps a state of its own
@@ -303,10 +250,14 @@ mod tests {
     fn a_snapshot_is_read_only_in_a_private_state() {
         let snapshot = parse(&["--snapshot-json", "--interval", "0.5", "--no-gpu"]);
         assert!(snapshot.snapshot_json && snapshot.keeps_private_state());
-        let overrides = snapshot.overrides().unwrap();
-        assert_eq!(overrides.read_only, Some(true));
-        assert_eq!(overrides.interval_ms, Some(500));
-        assert_eq!(overrides.gpu_enabled, Some(false));
+        assert_eq!(
+            snapshot.overrides().unwrap(),
+            [
+                Setting::Interval(500),
+                Setting::GpuEnabled(false),
+                Setting::ReadOnly(true),
+            ]
+        );
         assert!(parse(&["--snapshot-json", "--replay", "/tmp/fixture.json"]).snapshot_json);
         assert!(parse(&["--snapshot-json", "--config", "/abs/config.json"]).snapshot_json);
         assert!(!parse(&[]).keeps_private_state());

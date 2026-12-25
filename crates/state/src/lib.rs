@@ -21,9 +21,7 @@ mod counters;
 mod dedup;
 mod estimate;
 mod periods;
-
 mod retained;
-mod settings;
 mod snapshot;
 mod trends;
 mod validate;
@@ -33,15 +31,14 @@ use std::sync::Arc;
 
 use dgxtop_core::budget::{ByteLedger, BytePermit, Partition};
 use dgxtop_core::canonical::{
-    AckStatus, CollectionBatch, CollectorState, CommitGuard, DomainSnapshot, GapRecord,
-    ImmutableSnapshot, ProcessTable, SampleIndexCache, StoreAck, StoreHealth,
+    AckStatus, CollectionBatch, CollectionLimits, CollectorState, CommitGuard, DomainSnapshot,
+    GapRecord, ImmutableSnapshot, ProcessTable, SampleIndexCache, StoreAck, StoreHealth,
 };
-use dgxtop_core::config::{SamplingConfig, StoreConfig};
+use dgxtop_core::clock::{NANOS_PER_SECOND, ms_to_ns};
 use dgxtop_core::identity::{CollectorId, MetricKey};
 use dgxtop_core::metric::Domain;
 use dgxtop_core::ports::StoreWriter;
 use dgxtop_core::quality::Namespace;
-use dgxtop_core::sampling::SamplingTiming;
 use uuid::Uuid;
 
 pub use counters::StoreCounters;
@@ -50,10 +47,14 @@ pub use trends::SharedTrends;
 
 use dedup::{REMEMBERED_BATCHES, Recall, RememberedBatches};
 use retained::RetainedAllocations;
-use settings::StateSettings;
 use snapshot::RecentGaps;
 use trends::TrendRecorder;
 use validate::{ContentRules, DescriptorIndex, EpochState, Rejection};
+
+/// How long the snapshot holds a value that is no longer committed.
+const KEY_TTL_NS: u64 = 24 * 3600 * NANOS_PER_SECOND;
+/// The same for a value of one process.
+const PROCESS_KEY_TTL_NS: u64 = 300 * NANOS_PER_SECOND;
 
 /// The two handles of one live state, built together.
 ///
@@ -67,17 +68,11 @@ pub struct LiveState {
 impl LiveState {
     /// Builds an empty state (snapshot revision 0) on the shared ledger.
     ///
-    /// `namespace` is the only data namespace accepted (live, or replay in
-    /// `--replay`).
+    /// `interval_ms` is the sampling interval, `namespace` the only data
+    /// namespace accepted (live, or replay in `--replay`).
     #[must_use]
-    pub fn new(
-        store: &StoreConfig,
-        sampling: &SamplingConfig,
-        ledger: ByteLedger,
-        namespace: Namespace,
-    ) -> Self {
-        let timing = SamplingTiming::from_sampling(sampling);
-        let settings = StateSettings::new(store);
+    pub fn new(interval_ms: u32, ledger: ByteLedger, namespace: Namespace) -> Self {
+        let step_ns = ms_to_ns(u64::from(interval_ms));
         let initial = Arc::new(ImmutableSnapshot {
             health: StoreHealth {
                 ledger: Some(ledger.snapshot()),
@@ -91,8 +86,7 @@ impl LiveState {
         }
         let snapshots = SharedSnapshot::new(Arc::clone(&initial));
         let writer = StateWriter {
-            settings,
-            timing,
+            interval_ms,
             namespace,
             descriptors: DescriptorIndex::new(),
             shared: snapshots.clone(),
@@ -102,8 +96,8 @@ impl LiveState {
             retained,
             remembered: RememberedBatches::new(&ledger, REMEMBERED_BATCHES),
             epochs: EpochState::default(),
-            recent_gaps: RecentGaps::new(timing.fast_period_ns),
-            trends: TrendRecorder::new(timing.fast_period_ns),
+            recent_gaps: RecentGaps::new(step_ns),
+            trends: TrendRecorder::new(step_ns),
             counters: StoreCounters::default(),
             revision: 0,
             last_now_ns: 0,
@@ -151,8 +145,7 @@ struct SnapshotChange {
 
 /// Write side of the live state (`StoreWriter`), owned by the state actor.
 pub struct StateWriter {
-    settings: StateSettings,
-    timing: SamplingTiming,
+    interval_ms: u32,
     namespace: Namespace,
     ledger: ByteLedger,
     descriptors: DescriptorIndex,
@@ -183,11 +176,11 @@ impl std::fmt::Debug for StateWriter {
 }
 
 impl StateWriter {
-    /// Applies a new sampling configuration to future samples only; stored
-    /// stale deadlines and totals never change.
-    pub fn set_sampling(&mut self, sampling: &SamplingConfig) {
-        self.timing = SamplingTiming::from_sampling(sampling);
-        self.trends.set_step(self.timing.fast_period_ns);
+    /// Samples come in another interval from now on; the stored ones keep
+    /// their stale deadlines.
+    pub fn set_interval(&mut self, interval_ms: u32) {
+        self.interval_ms = interval_ms;
+        self.trends.set_step(ms_to_ns(u64::from(interval_ms)));
     }
 
     /// The read side of the trends this writer fills (D-99).
@@ -299,8 +292,7 @@ impl StateWriter {
             namespace: self.namespace,
             descriptors: &self.descriptors,
             key_owners: &self.key_owners,
-            max_processes: self.settings.max_processes,
-            max_process_gpu_links: self.settings.max_process_gpu_links,
+            limits: CollectionLimits::default(),
         };
         let new_keys = validate::check_contents(&batch, &rules)?;
         let previous = self.current.domains.get(&batch.collector_id).cloned();
@@ -320,7 +312,7 @@ impl StateWriter {
     ) -> PreparedCommit {
         let revision = self.revision.saturating_add(1);
         let state_revision = batch.state_base_revision.saturating_add(1);
-        let periods = periods::source_periods(&batch.inputs, &self.timing);
+        let periods = periods::source_periods(&batch.inputs, self.interval_ms);
         // The raw input batches are needed only for their periods: left in
         // `batch`, they are dropped when this returns, releasing their
         // ingress bytes before the publish (D-84).
@@ -337,8 +329,7 @@ impl StateWriter {
         } = batch;
         let windows = snapshot::StaleWindows {
             periods: &periods,
-            stale_factor: self.timing.stale_factor,
-            default_period_ns: self.timing.fast_period_ns,
+            default_period_ms: self.interval_ms,
         };
         let domain = snapshot::build_domain(
             previous,
@@ -494,9 +485,9 @@ impl StateWriter {
             .get(key.metric_id.as_str())
             .is_some_and(|descriptor| descriptor.domain == Domain::Process);
         if process {
-            self.settings.process_key_ttl_ns
+            PROCESS_KEY_TTL_NS
         } else {
-            self.settings.key_ttl_ns
+            KEY_TTL_NS
         }
     }
 

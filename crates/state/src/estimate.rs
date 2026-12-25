@@ -236,7 +236,6 @@ mod tests {
             collector_id: CollectorId::new("gpu").unwrap(),
             cycle_id: 1,
             epoch: 1,
-            config_revision: 1,
             catalog_revision: 1,
             policy_revision: 1,
             state_base_revision: 0,

@@ -12,7 +12,7 @@ use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use thiserror::Error;
 
-use crate::fs::PRIVATE_FILE_MODE;
+use crate::PRIVATE_FILE_MODE;
 use crate::paths::INSTANCE_LOCK_NAME;
 
 /// Bytes read back from a lock file to name the holder (a decimal pid).

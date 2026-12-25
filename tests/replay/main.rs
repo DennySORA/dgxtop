@@ -146,7 +146,6 @@ impl Pipeline {
                 batch_id: Uuid::new_v4(),
                 cycle_id: self.cycle,
                 epoch: 1,
-                config_revision: 1,
                 host_id: self.host_id.clone(),
                 boot_id: self.clock.boot_id(),
                 catalog: Arc::clone(&self.catalog),

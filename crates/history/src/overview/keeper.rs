@@ -141,10 +141,7 @@ impl OverviewKeeper {
     }
 
     fn report(&self, error: &InfraError) {
-        let line = format!(
-            "HISTORY_NOT_KEPT [{}]: only this run is shown: {error}",
-            error.code().as_str()
-        );
+        let line = format!("HISTORY_NOT_KEPT: only this run is shown: {error}");
         self.logger.log(LogLevel::Warn, LOG_TARGET, &line);
     }
 }

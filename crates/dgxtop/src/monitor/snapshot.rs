@@ -7,9 +7,8 @@
 //! reading of every read group and a second one of every counter (a rate is
 //! the difference of two readings). The second reading of a group read
 //! every five seconds comes five seconds after the first; a snapshot
-//! therefore reads the slow groups as often as the configuration allows
-//! ([`read_slow_groups_soon`]) and waits until the committed metrics have
-//! stopped growing for one such period.
+//! therefore reads the slow groups every [`SLOW_PERIOD_MS`] and waits until
+//! the committed metrics have stopped growing for one such period.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +16,6 @@ use std::time::Duration;
 use dgxtop_core::canonical::ImmutableSnapshot;
 use dgxtop_core::clock::{TimeProvider, ms_to_ns};
 use dgxtop_core::commands::{Command, ViewKind};
-use dgxtop_core::config::SamplingConfig;
 use dgxtop_core::ports::{CatalogReader, SessionPort, SnapshotReader};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::snapshot_report::{ReportContext, SnapshotReport};
@@ -38,22 +36,9 @@ const RATE_INTERVALS: u64 = 2;
 const COMMIT_MARGIN: Duration = Duration::from_millis(300);
 /// Cadence of the wait.
 const POLL: Duration = Duration::from_millis(50);
-/// The period a snapshot reads the slow groups at: the shortest one the
-/// configuration allows.
-const SLOW_PERIOD_MS: u32 = 1000;
+/// Milliseconds between two readings of a slow group in a snapshot.
+pub(super) const SLOW_PERIOD_MS: u32 = 1000;
 const NANOS_PER_MILLI: i128 = 1_000_000;
-
-/// Reads the capacity and slow-health groups every [`SLOW_PERIOD_MS`] in
-/// this run, where the configuration reads them more rarely: a rate among
-/// them needs a second reading. Returns the longest period a read group is
-/// left with.
-pub(super) fn read_slow_groups_soon(sampling: &mut SamplingConfig) -> u32 {
-    sampling.capacity_interval_ms = sampling.capacity_interval_ms.min(SLOW_PERIOD_MS);
-    sampling.slow_health_interval_ms = sampling.slow_health_interval_ms.min(SLOW_PERIOD_MS);
-    sampling
-        .capacity_interval_ms
-        .max(sampling.slow_health_interval_ms)
-}
 
 /// Shows the GPU view to nobody: what only that view shows is read while
 /// it is open (D-152), and the document holds it as well.
@@ -89,8 +74,6 @@ pub(super) struct Waiting<'a> {
     pub(super) snapshots: &'a dyn SnapshotReader,
     pub(super) clock: &'a dyn TimeProvider,
     pub(super) interval_ms: u32,
-    /// The longest period of a read group in this run.
-    pub(super) slow_period_ms: u32,
     /// An adapter is still starting.
     pub(super) starting: &'a dyn Fn() -> bool,
     /// The run was asked to stop.
@@ -107,7 +90,6 @@ impl Waiting<'_> {
             snapshots,
             clock,
             interval_ms,
-            slow_period_ms,
             starting,
             stopped,
             pause,
@@ -129,7 +111,7 @@ impl Waiting<'_> {
         let rates_ns = first_commit_ns
             .saturating_add(ms_to_ns(u64::from(interval_ms)).saturating_mul(RATE_INTERVALS))
             .saturating_add(margin_ns);
-        let quiet_ns = ms_to_ns(u64::from(slow_period_ms)).saturating_add(margin_ns);
+        let quiet_ns = ms_to_ns(u64::from(SLOW_PERIOD_MS)).saturating_add(margin_ns);
         let settle_by_ns = first_commit_ns.saturating_add(duration_ns(SETTLE_BUDGET));
         let mut growth = Growth::default();
         loop {
@@ -210,7 +192,6 @@ impl Reporting<'_> {
 #[cfg(test)]
 mod tests {
     use dgxtop_core::canonical::CatalogSnapshot;
-    use dgxtop_core::config::Config;
     use dgxtop_core::metric::ids;
     use dgxtop_core::testing::{FakeClock, metric_key, snapshot_entry, snapshot_of};
 
@@ -304,7 +285,6 @@ mod tests {
                 snapshots: &state,
                 clock: clock.as_ref(),
                 interval_ms: self.interval_ms,
-                slow_period_ms: SLOW_PERIOD_MS,
                 starting: &starting,
                 stopped: &stopped,
                 pause: &mut pause,
@@ -383,23 +363,6 @@ mod tests {
         let mut after = Run::of(&[(500, 40)]);
         after.stop_after_ms = Some(900);
         assert_eq!(after.wait(), (Err(WaitError::Stopped), 900));
-    }
-
-    /// A snapshot reads the slow groups every second where the
-    /// configuration reads them more rarely, and leaves a faster setting
-    /// and everything else as it is.
-    #[test]
-    fn a_snapshot_reads_the_slow_groups_within_a_second() {
-        let mut sampling = Config::defaults().unwrap().sampling;
-        let saved = sampling.clone();
-        assert!(saved.capacity_interval_ms > SLOW_PERIOD_MS);
-        assert_eq!(read_slow_groups_soon(&mut sampling), SLOW_PERIOD_MS);
-        assert_eq!(sampling.capacity_interval_ms, SLOW_PERIOD_MS);
-        assert_eq!(sampling.slow_health_interval_ms, SLOW_PERIOD_MS);
-        assert_eq!(sampling.interval_ms, saved.interval_ms);
-        assert_eq!(sampling.discovery_interval_ms, saved.discovery_interval_ms);
-        assert_eq!(sampling.gpu_enabled, saved.gpu_enabled);
-        assert_eq!(read_slow_groups_soon(&mut sampling), SLOW_PERIOD_MS);
     }
 
     /// The document carries the moment it was taken at, the run's facts and

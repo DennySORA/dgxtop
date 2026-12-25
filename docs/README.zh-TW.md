@@ -61,7 +61,7 @@ htop 以 CPU 為主，nvtop 和 nvidia-smi 只在你盯著的時候顯示 GPU。
 - **記憶體壓力，而不是虛構的 VRAM 數字。** 顯示核心回報的記憶體、CPU 與 I/O 壓力（PSI）在 10 秒、1 分鐘、5 分鐘內的數值：工作因為等待該資源而停頓的時間比例；另外顯示開機以來核心因記憶體不足而終止的程序數。壓力能回答「剛才變慢是不是記憶體造成的」，不能回答「還剩多少空間」；剩多少要看 Memory 面板的 `avail`。RAM 用了七成的機器，壓力仍可能是 0 %。總覽只在壓力有任一平均值大於零時才列出它；`avail` 旁會寫出它佔 RAM 的比例，顏色代表剩得有多少。
 - **GPU 被降速時會明說。** 驅動因為過熱、硬體訊號、功耗上限或電壓上限而壓低 GPU 時脈時，每個畫面最上方都會出現橫幅，用白話寫出是哪張 GPU、原因、目前時脈與 boost 最高時脈、這是否屬正常，以及該檢查什麼（`GPU 0 slowed down: power limit 360 W · 2715 of 3090 MHz · normal under load, a limit up to 390 W lifts it`）；GPU 那一列的溫度旁也會標出 `▼` 與原因。橫幅在最後一次讀到降速後保留十秒，不會閃爍；知道了之後按 `Esc` 可以隱藏，出現新的原因時才會再跳出來。閒置的 GPU 就算驅動整天回報某個上限，也不會被說成降速。
 - **為 DGX Spark 打造。** 在 GB10 的統一記憶體上，RAM 長條會分出系統佔用與每個 GPU 工作佔用的部分；GPU 畫面顯示還可用的記憶體與記憶體壓力，而不是一個 GPU 實際上沒有的 VRAM 容量。dgxtop 也會讀取 GB10 的 CPU 叢集溫度（並標出最熱的叢集）與 NVLink-C2C 連線，並提供原生 aarch64 版本。
-- **程式內設定。** 調整採樣間隔與顯示模組，並查看每個資料來源的狀態。每項設定都顯示儲存值與生效值、來源，以及是立即生效還是重開後生效。
+- **程式內設定。** 調整採樣間隔與顯示模組，並查看每個資料來源的狀態。變更立即生效，並保存到下次啟動。
 
 ## 畫面
 
@@ -181,7 +181,7 @@ dgxtop --no-gpu              # 不讀取 GPU
 dgxtop --read-only           # 不允許程序操作
 sudo -H dgxtop --any-user    # K／F9 可結束任何使用者的程序，如同以 root 執行的 htop
 dgxtop --replay fixture.json # 只用模擬資料、唯讀、使用獨立的暫存狀態
-dgxtop --check-config        # 驗證設定並列出儲存值與生效值
+dgxtop --check-config        # 列出每一項設定，以及設定檔中不合的值
 dgxtop --diagnostics-json    # 以 JSON 輸出版本、SQLite、能力與健康狀態
 dgxtop --snapshot-json       # 以 JSON 輸出目前所有指標與 GPU 程序後結束
 dgxtop --snapshot-json --redact   # 同上，但可以分享：不含主機、硬體與使用者的名稱
@@ -244,7 +244,9 @@ sudo -H ./target/release/dgxtop   # 從原始碼建置；在專案目錄執行
 | 程序歷史（約 40 MiB） | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` 與 `process_recent.json` |
 | 日誌與執行個體鎖 | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`、`instance.lock` |
 
-目錄以 `0700`、檔案以 `0600` 建立。資料庫滿了時，最舊的資料先讓出空間：程序歷史中是最久沒出現的已結束執行。dgxtop 不會刪除這些檔案：損壞或格式不同而不能用的資料庫會改名為 `<檔名>.unusable`（只留最近一個），再建立新的。`history.sqlite3` 是 2.7 以前版本的每分鐘資料，會併入長條一次，之後改名為 `history.sqlite3.before-3`；`audit.sqlite3` 是 2.7.0 以前的程序操作紀錄，已不再使用，會留在原處。從 v1 升級不會修改 `~/.config/dgxtop/config.json`：先用 `--import-legacy <path> --dry-run` 檢查對應，再用 `--apply` 寫入 v2 設定檔。
+目錄以 `0700`、檔案以 `0600` 建立。資料庫滿了時，最舊的資料先讓出空間：程序歷史中是最久沒出現的已結束執行。dgxtop 不會刪除這些檔案：損壞或格式不同而不能用的資料庫會改名為 `<檔名>.unusable`（只留最近一個），再建立新的。`history.sqlite3` 是 2.7 以前版本的每分鐘資料，會併入長條一次，之後改名為 `history.sqlite3.before-3`；`audit.sqlite3` 是 2.7.0 以前的程序操作紀錄，已不再使用，會留在原處。
+
+`config.json` 只需要寫出與預設不同的項目；`dgxtop --check-config` 會列出每一項設定。dgxtop 不認得的名稱會略過；不合的值會指出來，並說明改用哪個預設值。舊版保存的設定仍然有效；第一次儲存變更時，舊檔會留存為 `config.json.before-3`，無法讀取的檔案則留存為 `config.json.unusable`。從 v1 升級不會修改 `~/.config/dgxtop/config.json`：先用 `--import-legacy <path> --dry-run` 檢查對應，再用 `--apply` 寫入 v2 設定檔。
 
 ## 授權
 

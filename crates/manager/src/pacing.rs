@@ -5,7 +5,7 @@
 //!   result): at most every `input_interval_ns` (50 ms in the normal state),
 //!   so the view answers keys at once;
 //! * **data** (a commit, a refreshed chart): at most once per frame
-//!   interval of `viewer.fps`, which is all the viewer draws. The commits of
+//!   interval ([`MAX_FPS`](crate::projection::MAX_FPS)). The commits of
 //!   one collection cycle arrive one collector at a time, so after the first
 //!   the frame waits while the cycle is still being collected, for at most
 //!   [`SETTLE_NS`], and shows them together;

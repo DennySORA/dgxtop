@@ -1,8 +1,7 @@
-//! Global banners ordered by priority: errors (persistence failures,
+//! Global banners ordered by priority: errors (a history that is not kept,
 //! quarantined hosts), then warnings (overload, conflicts, degraded hosts)
 //! and info.
 
-use dgxtop_core::action::{PersistenceState, PersistenceStatus};
 use dgxtop_core::canonical::ImmutableSnapshot;
 use dgxtop_core::naming::adapters;
 use dgxtop_core::quality::SelectionState;
@@ -13,12 +12,11 @@ use dgxtop_core::view::{
 use super::PresentationContext;
 use super::gpu_directory::GpuDirectory;
 use super::index::SnapshotLookup;
-use super::labels::{bounded_list, host_state_text, label_text, note_text};
+use super::labels::{host_state_text, label_text, note_text};
 use super::slowdown_banner::slowdown_banner;
 
 /// Banners kept per projection, the most severe first.
 pub(crate) const MAX_BANNERS: usize = 8;
-const MAX_LISTED_PATHS: usize = 4;
 
 /// Facts computed while building the module views.
 pub(crate) struct BannerFacts<'a> {
@@ -31,21 +29,16 @@ pub(crate) fn build_banners(
     facts: &BannerFacts<'_>,
 ) -> Vec<Banner> {
     let mut banners = Vec::new();
-    settings_file_banner(context.settings.status, &mut banners);
     if let DiskHistory::Failed(issue) = context.disk_history {
         let text = format!("history archive failed: {issue}; only in-memory history is kept");
         push(&mut banners, BannerLevel::Error, note_text(&text));
     }
-    host_banners(
-        context.hosts,
-        context.settings.effective.sampling.gpu_enabled,
-        &mut banners,
-    );
+    host_banners(context.hosts, context.settings.reads_gpus, &mut banners);
     slowdown_banners(context, &mut banners);
     overload_banner(
         context.overload,
         context.intervals,
-        context.settings.effective.sampling.interval_ms,
+        context.settings.current.interval_ms,
         &mut banners,
     );
     if facts.conflict_count > 0 {
@@ -66,16 +59,6 @@ pub(crate) fn build_banners(
                 "module disabled: {} (enable in Settings)",
                 facts.disabled_in_view.join(", ")
             ),
-        );
-    }
-    if !context.settings.restart_pending.is_empty() {
-        push(
-            &mut banners,
-            BannerLevel::Info,
-            note_text(&format!(
-                "restart required to apply: {}",
-                bounded_list(context.settings.restart_pending, MAX_LISTED_PATHS)
-            )),
         );
     }
     order_and_bound(banners)
@@ -104,29 +87,6 @@ pub(crate) fn order_and_bound(mut banners: Vec<Banner>) -> Vec<Banner> {
 
 pub(crate) fn push(banners: &mut Vec<Banner>, level: BannerLevel, text: String) {
     banners.push(Banner::new(level, text));
-}
-
-fn settings_file_banner(status: &PersistenceStatus, banners: &mut Vec<Banner>) {
-    let detail = status
-        .detail
-        .as_deref()
-        .map_or_default(|detail| format!(": {detail}"));
-    let (level, text) = match status.state {
-        PersistenceState::Failed => (
-            BannerLevel::Error,
-            format!("settings could not be saved{detail}; previous values stay active"),
-        ),
-        PersistenceState::ReadOnlyDiagnostic => (
-            BannerLevel::Error,
-            format!("settings store has an unknown schema; read-only{detail}"),
-        ),
-        PersistenceState::Degraded => (
-            BannerLevel::Warning,
-            format!("settings persistence degraded{detail}"),
-        ),
-        PersistenceState::Healthy | PersistenceState::Disabled => return,
-    };
-    push(banners, level, note_text(&text));
 }
 
 /// Quarantined hosts need intervention (error); degraded and circuit-open
@@ -210,7 +170,6 @@ mod tests {
             host_status("hwmon", HostState::CircuitOpen, Some("3 timeouts")),
             host_status("nvml", HostState::Quarantined, Some("child not reaped")),
         ];
-        fixture.restart_pending = vec!["queues".into()];
         let facts = BannerFacts {
             disabled_in_view: &["disk"],
             conflict_count: 1,
@@ -224,7 +183,6 @@ mod tests {
                 BannerLevel::Warning,
                 BannerLevel::Warning,
                 BannerLevel::Warning,
-                BannerLevel::Info,
                 BannerLevel::Info,
             ]
         );
@@ -246,7 +204,6 @@ mod tests {
             banners[4].text,
             "module disabled: disk (enable in Settings)"
         );
-        assert_eq!(banners[5].text, "restart required to apply: queues");
     }
 
     /// A GPU its driver slows down is told on every view (D-146, D-147):
@@ -294,30 +251,6 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_file_that_failed_is_an_error_and_a_degraded_one_a_warning() {
-        let mut fixture = Fixture::new();
-        fixture.config_status.state = PersistenceState::Failed;
-        fixture.config_status.detail = Some("disk full".into());
-        let failed = build(&fixture, &NO_FACTS);
-        assert_eq!(
-            (failed[0].level, failed[0].text.as_str()),
-            (
-                BannerLevel::Error,
-                "settings could not be saved: disk full; previous values stay active"
-            )
-        );
-        fixture.config_status = PersistenceStatus {
-            state: PersistenceState::Degraded,
-            ..PersistenceStatus::healthy()
-        };
-        let degraded = build(&fixture, &NO_FACTS);
-        assert_eq!(
-            (degraded[0].level, degraded[0].text.as_str()),
-            (BannerLevel::Warning, "settings persistence degraded")
-        );
-    }
-
-    #[test]
     fn a_history_that_cannot_be_kept_on_disk_is_told_while_it_fails() {
         let mut fixture = Fixture::new();
         for disk in [DiskHistory::On, DiskHistory::Off] {
@@ -346,7 +279,7 @@ mod tests {
             build(&fixture, &NO_FACTS)[0].text,
             "adapter nvml circuit open: no driver"
         );
-        fixture.effective.sampling.gpu_enabled = false;
+        fixture.settings.gpu_enabled = false;
         assert_eq!(build(&fixture, &NO_FACTS).len(), 0);
         fixture.hosts = (0..20)
             .map(|index| host_status(&format!("host{index}"), HostState::Degraded, None))

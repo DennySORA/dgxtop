@@ -7,10 +7,11 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use dgxtop_core::commands::ViewKind;
+use dgxtop_core::sampling::READ_DEADLINE_MS;
 use dgxtop_core::view::{CellState, HostState};
 
 use crate::support::probes::{serial, wait_until};
-use crate::support::telemetry_rig::{READ_DEADLINE_MS, SAMPLING_MS, TelemetryRig, demo_of};
+use crate::support::telemetry_rig::{SAMPLING_MS, TelemetryRig, demo_of};
 
 const GPUS: &str = "replay-1";
 const REST: &str = "replay-2";

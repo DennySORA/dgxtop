@@ -1,32 +1,30 @@
-//! Public-API tests with a real control thread (`Manager::run`): bounded
-//! shutdown in real time and a control thread that panics (AT39).
+//! Public-API tests with a real control thread (`Manager::run`): what was
+//! asked right before the quit, and a control thread that panics (AT39).
 //! Every port is a fake from `dgxtop_core::testing`; no real I/O happens.
 
 // A test-only crate: its helpers may unwrap and panic, so a broken fixture
 // fails loudly (`allow-*-in-tests` reaches the whole crate).
 #![cfg(test)]
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
 
-use dgxtop_core::action::{Actor, PersistenceStatus, Signal, StopRequest};
+use crossbeam_channel::{Receiver, unbounded};
+use dgxtop_core::action::{Actor, Signal, StopRequest};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, ImmutableSnapshot};
 use dgxtop_core::commands::{Command, Setting};
-use dgxtop_core::config::Config;
+use dgxtop_core::config::Settings;
 use dgxtop_core::identity::{AdapterId, CollectorId, PidNamespace};
-use dgxtop_core::ports::{
-    Collector, ConfigJob, Dispatch, DispatchError, SessionPort, SnapshotReader,
-};
+use dgxtop_core::ports::{Collector, Dispatch, DispatchError, SessionPort, SnapshotReader};
 use dgxtop_core::quality::Namespace;
+use dgxtop_core::sampling::SLOW_INTERVAL_MS;
 use dgxtop_core::testing::{
     CapturingDispatch, FakeClock, adapter_id, boot_id, host_id, test_process_key,
 };
 use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::testing::inert_ports;
-use dgxtop_manager::{Manager, ManagerPorts, ManagerSetup};
+use dgxtop_manager::{Manager, ManagerPorts, ManagerSetup, StartSettings};
 
 #[derive(Default)]
 struct Snapshots(Mutex<Arc<ImmutableSnapshot>>);
@@ -54,7 +52,6 @@ impl Collector for NoopCollector {
             collector_id: plan.collector_id.clone(),
             cycle_id: plan.cycle_id,
             epoch: plan.epoch,
-            config_revision: plan.config_revision,
             catalog_revision: plan.catalog.revision,
             policy_revision: plan.policy.revision,
             state_base_revision: plan.state_revision,
@@ -68,11 +65,6 @@ impl Collector for NoopCollector {
     }
 }
 
-struct Fixture {
-    manager: Manager,
-    config_jobs: CapturingDispatch<ConfigJob>,
-}
-
 /// A port whose first use panics: an invariant failure injected into the
 /// control thread.
 struct PanickingStops;
@@ -83,17 +75,13 @@ impl Dispatch<StopRequest> for PanickingStops {
     }
 }
 
-fn fixture() -> Fixture {
-    fixture_with_stops(Box::new(CapturingDispatch::<StopRequest>::new()))
-}
-
-fn fixture_with_stops(stops: Box<dyn Dispatch<StopRequest>>) -> Fixture {
-    let config = Config::defaults().unwrap();
+/// A Manager, and what it gives out to be saved.
+fn manager(stops: Box<dyn Dispatch<StopRequest>>) -> (Manager, Receiver<Settings>) {
     let ledger = ByteLedger::for_memory_limit_mib(256);
-    let config_jobs = CapturingDispatch::new();
+    let (settings, saved) = unbounded();
     let ports = ManagerPorts {
         collector_registry: vec![Arc::new(NoopCollector(CollectorId::new("cpu").unwrap()))],
-        config: Box::new(config_jobs.clone()),
+        settings: Some(settings),
         stops,
         ..inert_ports(
             FakeClock::new(1_000_000_000_000),
@@ -103,10 +91,8 @@ fn fixture_with_stops(stops: Box<dyn Dispatch<StopRequest>>) -> Fixture {
         )
     };
     let setup = ManagerSetup {
-        saved_config: config.clone(),
-        effective_config: config,
-        value_origins: BTreeMap::new(),
-        config_file: PersistenceStatus::healthy(),
+        settings: StartSettings::default(),
+        slow_interval_ms: SLOW_INTERVAL_MS,
         host_id: host_id("test-host"),
         boot_id: boot_id("fake-boot"),
         actor: Actor {
@@ -122,15 +108,12 @@ fn fixture_with_stops(stops: Box<dyn Dispatch<StopRequest>>) -> Fixture {
         namespace: Namespace::Live,
     };
     let (manager, _inboxes) = Manager::new(setup, ports).unwrap();
-    Fixture {
-        manager,
-        config_jobs,
-    }
+    (manager, saved)
 }
 
 #[test]
 fn at39_a_control_thread_that_panics_still_tells_the_screen_to_stop() {
-    let manager = fixture_with_stops(Box::new(PanickingStops)).manager;
+    let (manager, _saved) = manager(Box::new(PanickingStops));
     let session = manager.session();
     assert!(!session.shutdown_requested());
     session
@@ -149,37 +132,20 @@ fn at39_a_control_thread_that_panics_still_tells_the_screen_to_stop() {
     assert!(session.shutdown_requested());
 }
 
+/// What the user changed right before they quit is given out to be saved,
+/// and then the writer hears that nothing follows.
 #[test]
-fn at39_run_shuts_down_within_three_seconds_despite_a_hung_config_worker() {
-    let Fixture {
-        manager,
-        config_jobs,
-    } = fixture();
+fn at39_a_change_right_before_the_quit_is_still_saved() {
+    let (manager, saved) = manager(Box::new(CapturingDispatch::<StopRequest>::new()));
     let session = manager.session();
-    let trigger = manager.shutdown_trigger();
-    let runner = thread::spawn(move || manager.run());
-    // A configuration change whose persist receipt never arrives.
     session
         .submit(Command::Set(Setting::Interval(2000)))
         .unwrap();
-    let waited = Instant::now();
-    while config_jobs.is_empty() {
-        assert!(
-            waited.elapsed() < Duration::from_secs(5),
-            "persist dispatched"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-    let started = Instant::now();
-    trigger.trigger("integration test");
-    let summary = runner.join().unwrap();
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(3_800),
-        "bounded: {elapsed:?}"
-    );
-    assert!(summary.timed_out);
-    assert_eq!(summary.unfinished.len(), 1);
+    session.request_shutdown("integration test");
+    let summary = thread::spawn(move || manager.run()).join().unwrap();
+    assert!(!summary.timed_out);
+    let intervals: Vec<u32> = saved.iter().map(|settings| settings.interval_ms).collect();
+    assert_eq!(intervals, [2000]);
     assert!(session.shutdown_requested());
     // After run() returned, a command fails at once instead of waiting.
     assert_eq!(

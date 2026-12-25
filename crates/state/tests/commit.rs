@@ -12,7 +12,6 @@ use dgxtop_core::canonical::{
     AckStatus, CanonicalValue, CollectionBatch, CollectorState, CommitGuard, CounterBase,
     Explanation, ProcessTable, StoreAck,
 };
-use dgxtop_core::config::Config;
 use dgxtop_core::identity::{CollectorId, MetricKey};
 use dgxtop_core::metric::{CanonicalUnit, Scalar, descriptor, ids};
 use dgxtop_core::num::ToF64Lossy;
@@ -40,9 +39,7 @@ impl Harness {
     }
 
     fn build(ledger: ByteLedger, namespace: Namespace) -> Self {
-        let config = Config::defaults().unwrap();
-        let (writer, snapshots) =
-            LiveState::new(&config.store, &config.sampling, ledger.clone(), namespace).into_parts();
+        let (writer, snapshots) = LiveState::new(1000, ledger.clone(), namespace).into_parts();
         Self {
             writer,
             snapshots,
@@ -60,7 +57,6 @@ impl Harness {
             collector_id: self.collector.clone(),
             cycle_id: self.cycle,
             epoch: self.epoch,
-            config_revision: 1,
             catalog_revision: 1,
             policy_revision: 1,
             state_base_revision: self.snapshots.latest().collector_state(&self.collector).0,

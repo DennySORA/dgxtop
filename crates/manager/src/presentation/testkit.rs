@@ -1,16 +1,14 @@
 //! Test fixtures: hand-built snapshots, catalogs and presentation contexts
 //! made only of core types (no I/O, no clocks).
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dgxtop_core::action::PersistenceStatus;
 use dgxtop_core::canonical::{
     CandidateDisposition, CandidateExplanation, CanonicalSample, CatalogSnapshot, DomainSnapshot,
     Explanation, ImmutableSnapshot, LastGood, ProcessGpuLink, ProcessRow, SnapshotEntry,
 };
 use dgxtop_core::commands::ViewKind;
-use dgxtop_core::config::{Config, ValueOrigin};
+use dgxtop_core::config::{HeldByCommandLine, Settings};
 use dgxtop_core::identity::{EntityId, MetricKey, OriginIdentity, Pid, PidNamespace, ProcessKey};
 use dgxtop_core::metric::{NativeUnit, Scalar};
 use dgxtop_core::naming::collector_id;
@@ -25,6 +23,7 @@ use dgxtop_core::view::{
 
 use super::cell::canonical_unit_of;
 use super::{HostFacts, PresentationContext, SettingsInputs};
+use crate::projection::MAX_PROJECTION_BYTES;
 use dgxtop_core::trends::TrendBook;
 
 /// Boot-clock "now" of every fixture.
@@ -329,13 +328,8 @@ pub(crate) struct Fixture {
     pub(crate) catalog: CatalogSnapshot,
     pub(crate) session: SessionState,
     pub(crate) viewport: (u16, u16),
-    pub(crate) saved: Config,
-    pub(crate) effective: Config,
-    pub(crate) origins: BTreeMap<String, ValueOrigin>,
-    pub(crate) restart_pending: Vec<String>,
-    pub(crate) pending: Option<String>,
-    pub(crate) last_result: Option<String>,
-    pub(crate) config_status: PersistenceStatus,
+    pub(crate) settings: Settings,
+    pub(crate) max_bytes: u32,
     pub(crate) disk_history: DiskHistory,
     pub(crate) hosts: Vec<HostStatus>,
     pub(crate) intervals: Vec<IntervalView>,
@@ -346,19 +340,16 @@ pub(crate) struct Fixture {
     /// What the history's process actor published.
     pub(crate) processes: ProcessHistoryModel,
     pub(crate) facts: HostFacts,
-    pub(crate) enabled_modules: Vec<String>,
     pub(crate) now_boot_ns: u64,
 }
 
 impl Fixture {
     pub(crate) fn new() -> Self {
-        let config = Config::defaults().unwrap();
         let catalog = CatalogSnapshot {
             host_id: Some(host_id("test-host")),
             boot_id: Some(boot_id("fake-boot")),
             ..CatalogSnapshot::default()
         };
-        let enabled_modules = config.viewer.enabled_modules.clone();
         Self {
             snapshot: ImmutableSnapshot {
                 revision: 7,
@@ -368,13 +359,8 @@ impl Fixture {
             catalog,
             session: SessionState::default(),
             viewport: (160, 50),
-            saved: config.clone(),
-            effective: config,
-            origins: BTreeMap::new(),
-            restart_pending: Vec::new(),
-            pending: None,
-            last_result: None,
-            config_status: PersistenceStatus::healthy(),
+            settings: Settings::default(),
+            max_bytes: MAX_PROJECTION_BYTES,
             disk_history: DiskHistory::On,
             hosts: Vec::new(),
             intervals: Vec::new(),
@@ -388,7 +374,6 @@ impl Fixture {
                 version: "0.2.0".to_owned(),
                 ..HostFacts::default()
             },
-            enabled_modules,
             now_boot_ns: NOW,
         }
     }
@@ -402,14 +387,12 @@ impl Fixture {
             session: &self.session,
             viewport: self.viewport,
             settings: SettingsInputs {
-                saved: &self.saved,
-                effective: &self.effective,
-                origins: &self.origins,
-                restart_pending: &self.restart_pending,
-                pending: self.pending.clone(),
-                last_result: self.last_result.clone(),
-                status: &self.config_status,
+                current: &self.settings,
+                held: HeldByCommandLine::default(),
+                trouble: None,
+                reads_gpus: self.settings.gpu_enabled,
             },
+            max_bytes: self.max_bytes,
             hosts: &self.hosts,
             intervals: &self.intervals,
             overload: self.overload,
@@ -420,7 +403,6 @@ impl Fixture {
             trends: &self.trends,
             processes: &self.processes,
             facts: &self.facts,
-            enabled_modules: &self.enabled_modules,
             slowdowns: &self.slowdowns,
         }
     }

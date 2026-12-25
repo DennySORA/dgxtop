@@ -38,13 +38,11 @@ pub(crate) use history_charts::history_charts;
 pub use plan::visible_modules;
 pub(crate) use run_history::{ended_runs_kept, run_request};
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dgxtop_core::action::PersistenceStatus;
 use dgxtop_core::canonical::{CatalogSnapshot, ImmutableSnapshot};
 use dgxtop_core::commands::ViewKind;
-use dgxtop_core::config::{BUILTIN_MODULES, Config, ValueOrigin};
+use dgxtop_core::config::{HeldByCommandLine, Settings};
 use dgxtop_core::identity::ModuleId;
 use dgxtop_core::metric::ids;
 use dgxtop_core::naming::{adapters, entity};
@@ -59,8 +57,10 @@ use dgxtop_core::view::{
 use banners::BannerFacts;
 use gpu::{CardDetail, GpuEnvironment};
 use gpu_directory::GpuDirectory;
+use labels::note_text;
 use plan::{ViewPlan, ViewportLayout};
 use reader::MetricReader;
+use settings::build_settings_view;
 
 /// Static host facts shown in the header.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -82,16 +82,15 @@ pub struct HostFacts {
     pub users: UserNames,
 }
 
-/// Settings presentation inputs.
-#[derive(Debug, Clone, PartialEq)]
+/// The settings of this run.
+#[derive(Debug, Clone, Copy)]
 pub struct SettingsInputs<'a> {
-    pub saved: &'a Config,
-    pub effective: &'a Config,
-    pub origins: &'a BTreeMap<String, ValueOrigin>,
-    pub restart_pending: &'a [String],
-    pub pending: Option<String>,
-    pub last_result: Option<String>,
-    pub status: &'a PersistenceStatus,
+    pub current: &'a Settings,
+    pub held: HeldByCommandLine,
+    /// Why their file could not be read or written.
+    pub trouble: Option<&'a str>,
+    /// Whether the GPUs are read now.
+    pub reads_gpus: bool,
 }
 
 /// Everything a projection is built from (all immutable).
@@ -105,6 +104,8 @@ pub struct PresentationContext<'a> {
     /// Terminal size reported by the session (columns, rows).
     pub viewport: (u16, u16),
     pub settings: SettingsInputs<'a>,
+    /// Largest projection.
+    pub max_bytes: u32,
     pub hosts: &'a [HostStatus],
     pub intervals: &'a [IntervalView],
     pub overload: OverloadState,
@@ -119,8 +120,6 @@ pub struct PresentationContext<'a> {
     /// published (D-64, D-76, D-79).
     pub processes: &'a ProcessHistoryModel,
     pub facts: &'a HostFacts,
-    /// Module ids enabled in the effective configuration.
-    pub enabled_modules: &'a [String],
     /// The GPUs their driver slows down now or did a moment ago (D-146).
     pub slowdowns: &'a [GpuSlowdown],
 }
@@ -135,7 +134,7 @@ impl std::fmt::Debug for PresentationContext<'_> {
 
 /// Builds the header shown on every view.
 fn build_header(context: &PresentationContext<'_>, reader: &MetricReader<'_>) -> HeaderView {
-    let effective = context.settings.effective;
+    let settings = context.settings.current;
     let healthy = context
         .hosts
         .iter()
@@ -148,18 +147,18 @@ fn build_header(context: &PresentationContext<'_>, reader: &MetricReader<'_>) ->
         version: context.facts.version.clone(),
         namespace_label: context.facts.namespace_label.clone(),
         overload: context.overload,
-        configured_interval_ms: effective.sampling.interval_ms,
+        configured_interval_ms: settings.interval_ms,
         effective_interval_ms: context
             .intervals
             .iter()
             .map(|interval| interval.effective_ms)
             .min()
-            .unwrap_or(effective.sampling.interval_ms),
+            .unwrap_or(settings.interval_ms),
         hosts_healthy: u32::try_from(healthy).unwrap_or(u32::MAX),
         hosts_total: u32::try_from(context.hosts.len()).unwrap_or(u32::MAX),
-        read_only: effective.actions.read_only || !effective.actions.enabled,
+        read_only: settings.actions.read_only || !settings.actions.enabled,
         any_user: context.facts.any_user,
-        theme: effective.viewer.theme,
+        theme: settings.theme,
         total_power: reader.cell(ids::HOST_POWER_TOTAL, entity::HOST, entity::SCOPE_HOST),
     }
 }
@@ -167,13 +166,13 @@ fn build_header(context: &PresentationContext<'_>, reader: &MetricReader<'_>) ->
 /// Builds one immutable projection for one session.
 ///
 /// Only the modules visible in the session's view (and enabled) are filled,
-/// and the result is kept within `runtime.max_projection_bytes`. Returns it
-/// with the size it is accounted
-/// at ([`ViewModel::accounted_bytes`]), so the caller can size its byte
-/// permit without measuring the projection a second time.
+/// and the result is kept within `max_bytes`. Returns it with the size it is
+/// accounted at ([`ViewModel::accounted_bytes`]), so the caller can size its
+/// byte permit without measuring the projection a second time.
 #[must_use]
 pub fn build_view_model_measured(context: &PresentationContext<'_>) -> (ViewModel, usize) {
-    let plan = ViewPlan::new(context.session.view, context.enabled_modules);
+    let settings = context.settings.current;
+    let plan = ViewPlan::new(context.session.view, &settings.enabled_modules);
     let layout = ViewportLayout::new(context.viewport);
     let reader = MetricReader::new(context.snapshot, context.catalog, context.now_boot_ns)
         .with_trends(context.trends);
@@ -196,12 +195,18 @@ pub fn build_view_model_measured(context: &PresentationContext<'_>) -> (ViewMode
         session: context.session.clone(),
         modules: build_modules(context, &plan, &inputs),
         banners: banners::build_banners(context, &facts),
-        enabled_modules: enabled_module_ids(context.enabled_modules),
-        folded: context.settings.effective.viewer.folded.clone(),
+        settings: settings.clone(),
+        held: context.settings.held,
+        settings_trouble: context.settings.trouble.map(note_text),
+        enabled_modules: settings
+            .enabled_modules
+            .iter()
+            .filter_map(|module| ModuleId::new(module.as_str()).ok())
+            .collect(),
+        folded: settings.folded.clone(),
         permit: None,
     };
-    let max_bytes = usize::try_from(context.settings.effective.runtime.max_projection_bytes)
-        .unwrap_or(usize::MAX);
+    let max_bytes = usize::try_from(context.max_bytes).unwrap_or(usize::MAX);
     let size = budget::fit_projection(&mut model, max_bytes);
     (model, size)
 }
@@ -222,7 +227,7 @@ fn build_modules(
 ) -> ModuleViews {
     let reader = inputs.reader;
     let layout = inputs.layout;
-    let effective = context.settings.effective;
+    let settings = context.settings.current;
     let mut modules = ModuleViews::default();
     if plan.shows(plan::CPU) {
         let model = context.facts.cpu_model.as_deref();
@@ -253,7 +258,7 @@ fn build_modules(
     if plan.shows(plan::NETWORK) {
         modules.network = Some(Arc::new(network::build_network_view(
             reader,
-            effective.viewer.network_max_visible,
+            settings.network_max_visible,
             layout.half_chart_points(),
         )));
     }
@@ -284,15 +289,7 @@ fn build_modules(
         )));
     }
     if plan.shows(plan::SETTINGS) {
-        modules.settings = Some(Arc::new(settings::build_settings_view(
-            &context.settings,
-            &settings::SettingsRuntime {
-                intervals: context.intervals,
-                overload: context.overload,
-                enabled_modules: context.enabled_modules,
-                hosts: context.hosts,
-            },
-        )));
+        modules.settings = Some(Arc::new(build_settings_view(settings, context.hosts)));
     }
     modules
 }
@@ -320,21 +317,11 @@ fn build_gpu(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> Gp
             .hosts
             .iter()
             .find(|host| host.adapter_id == adapters::NVML),
-        gpu_enabled: context.settings.effective.sampling.gpu_enabled,
+        gpu_enabled: context.settings.reads_gpus,
     };
     let mut view = gpu::build_gpu_view(inputs.reader, inputs.directory, environment, detail);
     if let Some(history) = &context.history {
         gpu::add_recorded_power(&mut view, history);
     }
     view
-}
-
-/// The enabled built-in modules; a retired id a saved file still enables
-/// is left out (D-91).
-fn enabled_module_ids(enabled: &[String]) -> Vec<ModuleId> {
-    enabled
-        .iter()
-        .filter(|module| BUILTIN_MODULES.contains(&module.as_str()))
-        .filter_map(|module| ModuleId::new(module.as_str()).ok())
-        .collect()
 }

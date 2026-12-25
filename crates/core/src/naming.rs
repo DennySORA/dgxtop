@@ -97,15 +97,13 @@ pub mod groups {
     pub const CAPACITY: &str = "capacity";
 }
 
-/// Which period class a read group follows.
+/// How often a read group is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeriodClass {
-    /// `sampling.interval_ms`.
+    /// Every interval.
     Fast,
-    /// `sampling.capacity_interval_ms`.
-    Capacity,
-    /// `sampling.slow_health_interval_ms`.
-    SlowHealth,
+    /// Every [`SLOW_INTERVAL_MS`](crate::sampling::SLOW_INTERVAL_MS).
+    Slow,
 }
 
 /// When a read group is read at all.
@@ -218,7 +216,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
     ReadGroupSpec {
         adapter: adapters::NVML,
         group: groups::SLOW_HEALTH,
-        period: PeriodClass::SlowHealth,
+        period: PeriodClass::Slow,
         demand: Demand::Always,
         paged: true,
         collectors: &[collectors::GPU],
@@ -226,7 +224,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
     ReadGroupSpec {
         adapter: adapters::NVML,
         group: groups::COUNTERS,
-        period: PeriodClass::SlowHealth,
+        period: PeriodClass::Slow,
         demand: Demand::GpuDetails,
         paged: true,
         collectors: &[collectors::GPU],
@@ -250,7 +248,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
     ReadGroupSpec {
         adapter: adapters::FILESYSTEM,
         group: groups::CAPACITY,
-        period: PeriodClass::Capacity,
+        period: PeriodClass::Slow,
         demand: Demand::Always,
         paged: true,
         collectors: &[collectors::DISK],

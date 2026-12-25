@@ -22,8 +22,8 @@ use dgxtop_core::text::sanitize_message;
 use dgxtop_core::tiers::TIER_BUCKETS;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
+use crate::PRIVATE_FILE_MODE;
 use crate::aside::set_unusable_aside;
-use crate::fs::PRIVATE_FILE_MODE;
 
 /// The oldest SQLite with the fix for a journal reset that lost data.
 const _: () = assert!(rusqlite::ffi::SQLITE_VERSION_NUMBER >= 3_051_003);

@@ -1,7 +1,6 @@
 //! Bounded shutdown (AT39): stop scheduling and collection, tell the screen
-//! to stop and wait at most 3 s (boot clock and real time) for the
-//! configuration and the process history; the summary names what is
-//! unfinished.
+//! to stop and wait at most 3 s (boot clock and real time) for the process
+//! history.
 
 use std::time::{Duration, Instant};
 
@@ -46,26 +45,15 @@ impl ControlCore {
         };
         let now_ns = self.clock.now_boot_ns();
         let timed_out = now_ns >= draining.deadline_ns || Instant::now() >= draining.real_deadline;
-        let saving = self.config.has_pending() || !self.settings_waiting.is_empty();
-        let settled = !saving && self.process_history.settled();
+        let settled = self.process_history.settled();
         if !settled && !timed_out {
             return None;
-        }
-        let mut unfinished = Vec::new();
-        if saving {
-            unfinished.push("a changed setting may not be saved".to_owned());
-            self.logger.log(
-                LogLevel::Warn,
-                "manager.shutdown",
-                &format!("shutdown left work unfinished: {}", unfinished.join("; ")),
-            );
         }
         let summary = ShutdownSummary {
             reason: draining.reason.clone(),
             started_boot_ns: draining.started_ns,
             finished_boot_ns: now_ns,
             timed_out: !settled,
-            unfinished,
         };
         self.phase = Phase::Finished;
         Some(summary)

@@ -703,7 +703,6 @@ name = "dgxtop-store"
 version = "2.7.0"
 dependencies = [
  "dgxtop-core",
- "dgxtop-store",
  "libc",
  "nix 0.32.0",
  "rusqlite",

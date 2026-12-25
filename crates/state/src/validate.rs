@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dgxtop_core::canonical::{AckStatus, CollectionBatch, CommitGuard, MAX_CANDIDATE_IDS};
+use dgxtop_core::canonical::{
+    AckStatus, CollectionBatch, CollectionLimits, CommitGuard, MAX_CANDIDATE_IDS,
+};
 use dgxtop_core::identity::{CollectorId, MetricKey};
 use dgxtop_core::metric::{METRIC_CATALOG, MetricDescriptor};
 use dgxtop_core::quality::Namespace;
@@ -132,8 +134,7 @@ pub(crate) struct ContentRules<'a> {
     pub namespace: Namespace,
     pub descriptors: &'a DescriptorIndex,
     pub key_owners: &'a BTreeMap<MetricKey, CollectorId>,
-    pub max_processes: usize,
-    pub max_process_gpu_links: usize,
+    pub limits: CollectionLimits,
 }
 
 fn check_bounds(batch: &CollectionBatch) -> Result<(), Rejection> {
@@ -218,22 +219,26 @@ fn check_explanations(batch: &CollectionBatch, rules: &ContentRules<'_>) -> Resu
     Ok(())
 }
 
+fn as_len(limit: u32) -> usize {
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
 fn check_process_table(batch: &CollectionBatch, rules: &ContentRules<'_>) -> Result<(), Rejection> {
     let Some(table) = &batch.process_table else {
         return Ok(());
     };
-    if table.rows.len() > rules.max_processes {
+    if table.rows.len() > as_len(rules.limits.max_processes) {
         return Err(Rejection::invalid(format!(
             "process table has {} rows (limit {})",
             table.rows.len(),
-            rules.max_processes
+            rules.limits.max_processes
         )));
     }
     let links: usize = table.rows.iter().map(|row| row.gpu.len()).sum();
-    if links > rules.max_process_gpu_links {
+    if links > as_len(rules.limits.max_process_gpu_links) {
         return Err(Rejection::invalid(format!(
             "process table has {links} GPU links (limit {})",
-            rules.max_process_gpu_links
+            rules.limits.max_process_gpu_links
         )));
     }
     Ok(())

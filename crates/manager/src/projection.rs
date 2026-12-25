@@ -3,10 +3,10 @@
 //!
 //! The view models themselves are built by `crate::presentation`;
 //! `crate::pacing` decides *when* the screen gets one (data at most
-//! `viewer.fps` per second, ≤ 2 fps outside the normal overload state) and
+//! [`MAX_FPS`] times a second, ≤ 2 outside the normal overload state) and
 //! this service makes sure every published projection holds a
 //! presentation-partition `BytePermit`. A whole
-//! `runtime.max_projection_bytes` is reserved *before* a model is built
+//! [`MAX_PROJECTION_BYTES`] is reserved *before* a model is built
 //! (AT21: the peak is admitted before it is allocated) and shrunk to the
 //! measured size afterwards. A frame the ledger cannot admit is skipped
 //! before building, and a projection larger than the cap is dropped, instead
@@ -21,6 +21,11 @@ use dgxtop_core::clock::{NANOS_PER_MILLI, NANOS_PER_SECOND};
 use dgxtop_core::view::ViewModel;
 
 use crate::session::Session;
+
+/// Frames that new data asks for in a second at most.
+pub(crate) const MAX_FPS: u32 = 4;
+/// Largest projection.
+pub(crate) const MAX_PROJECTION_BYTES: u32 = 1 << 20;
 
 /// Outcome of publishing one projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -37,7 +37,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 dgxtop-core = { workspace = true, features = ["testing"] }
-dgxtop-store = { workspace = true, features = ["testing"] }
 dgxtop-manager = { workspace = true, features = ["testing"] }
 jsonschema.workspace = true
 nix.workspace = true

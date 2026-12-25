@@ -12,7 +12,6 @@ mod structure;
 use std::path::PathBuf;
 
 use dgxtop_core::canonical::{CanonicalSample, CanonicalValue};
-use dgxtop_core::config::Config;
 use dgxtop_core::identity::SourceId;
 use dgxtop_core::metric::{CanonicalUnit, Scalar};
 use dgxtop_core::quality::{Freshness, Quality, SampleKind, SelectionState};
@@ -84,42 +83,12 @@ example_round_trip!(
     "canonical.schema.json",
     CanonicalSample
 );
-/// D-88: the REF configuration, written by an earlier version, parses; dgxtop
-/// writes it back without the retired keys and everything else as written.
-#[test]
-fn example_config_reference() {
-    let original = load_json("examples/config.reference.json");
-    assert_valid("config.schema.json", &original);
-    let parsed = Config::from_json(&original.to_string()).unwrap();
-    assert_eq!(
-        parsed.retired_keys_present(),
-        vec![
-            "store.raw_candidate_seconds",
-            "store.max_query_scan_records",
-            "runtime.max_history_result_bytes",
-            "viewer.redline_threshold_percent"
-        ]
-    );
-    let reencoded = to_value(&parsed);
-    assert_valid("config.schema.json", &reencoded);
-    let mut expected = original;
-    dgxtop_core::config::remove_retired_keys(&mut expected);
-    assert_eq!(reencoded, expected);
-}
 
 #[test]
 fn display_module_example_matches_schema() {
     assert_valid(
         "display-module.schema.json",
         &load_json("examples/display-module.cpu.json"),
-    );
-}
-
-#[test]
-fn embedded_default_config_is_schema_valid() {
-    assert_valid(
-        "config.schema.json",
-        &to_value(&Config::defaults().unwrap()),
     );
 }
 
@@ -211,20 +180,8 @@ fn canonical_samples_follow_schema_conditionals() {
 }
 
 #[test]
-fn unknown_fields_are_rejected_by_rust_and_schema() {
-    let mut config = load_json("examples/config.reference.json");
-    config["runtime"]["turbo"] = json!(true);
-    assert_invalid("config.schema.json", &config);
-    assert!(Config::from_json(&config.to_string()).is_err());
-}
-
-#[test]
 fn every_schema_compiles() {
-    for name in [
-        "canonical.schema.json",
-        "config.schema.json",
-        "display-module.schema.json",
-    ] {
+    for name in ["canonical.schema.json", "display-module.schema.json"] {
         let _ = validator(name);
     }
 }

@@ -1,5 +1,4 @@
-//! XDG paths, private directories and the instance lock, plus the startup
-//! order (safe paths and lock before config and SQLite).
+//! The private directories and the lock of the running instance.
 
 // A test-only crate: its helpers may unwrap and panic, so a broken fixture
 // fails loudly (`allow-*-in-tests` reaches the whole crate).
@@ -7,14 +6,9 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use dgxtop_core::ports::{ConfigRepository, LoadOrigin};
-use dgxtop_core::quality::Namespace;
-use dgxtop_store::config::FileConfigRepository;
-use dgxtop_store::fs::{FailpointFileSystem, FileSystemOps, RealFileSystem};
 use dgxtop_store::lock::InstanceLock;
-use dgxtop_store::paths::{MapEnv, PathError, StatePaths, ensure_private_dir};
+use dgxtop_store::paths::{PathError, ensure_private_dir};
 
 struct TempDir(PathBuf);
 
@@ -53,12 +47,12 @@ fn mode(path: &Path) -> u32 {
 fn ensure_private_dir_creates_every_missing_level_with_0700() {
     let dir = TempDir::new("create");
     let deep = dir.path().join("a").join("b").join("c");
-    ensure_private_dir(&RealFileSystem, &deep).unwrap();
+    ensure_private_dir(&deep).unwrap();
     for level in [dir.path().join("a"), dir.path().join("a/b"), deep.clone()] {
         assert_eq!(mode(&level), 0o700, "{}", level.display());
     }
     // Idempotent on an existing private directory.
-    ensure_private_dir(&RealFileSystem, &deep).unwrap();
+    ensure_private_dir(&deep).unwrap();
 }
 
 #[test]
@@ -70,29 +64,29 @@ fn ensure_private_dir_refuses_unsafe_final_components() {
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     assert!(matches!(
-        ensure_private_dir(&RealFileSystem, &link),
+        ensure_private_dir(&link),
         Err(PathError::Symlink { .. })
     ));
     let shared = dir.path().join("shared");
     std::fs::create_dir(&shared).unwrap();
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
     assert!(matches!(
-        ensure_private_dir(&RealFileSystem, &shared),
+        ensure_private_dir(&shared),
         Err(PathError::GroupOrWorldWritable { mode: 0o777, .. })
     ));
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o770)).unwrap();
     assert!(matches!(
-        ensure_private_dir(&RealFileSystem, &shared),
+        ensure_private_dir(&shared),
         Err(PathError::GroupOrWorldWritable { .. })
     ));
     let file = dir.path().join("file");
     std::fs::write(&file, b"x").unwrap();
     assert!(matches!(
-        ensure_private_dir(&RealFileSystem, &file),
+        ensure_private_dir(&file),
         Err(PathError::NotADirectory { .. })
     ));
     assert!(matches!(
-        ensure_private_dir(&RealFileSystem, Path::new("relative/dir")),
+        ensure_private_dir(Path::new("relative/dir")),
         Err(PathError::RelativeDirectory { .. })
     ));
     // Nothing was created behind the symlink.
@@ -102,28 +96,24 @@ fn ensure_private_dir_refuses_unsafe_final_components() {
 #[test]
 fn ensure_private_dir_refuses_directories_owned_by_another_uid() {
     let dir = TempDir::new("foreign");
-    let existing = dir.path().join("existing");
-    std::fs::create_dir(&existing).unwrap();
-    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let fs = FailpointFileSystem::over_real();
-    fs.set_effective_uid(Some(fs.effective_uid().wrapping_add(1)));
+    // Root gives a directory away, everyone else finds one of root's.
+    let foreign = if nix::unistd::geteuid().is_root() {
+        std::os::unix::fs::chown(dir.path(), Some(1), None).unwrap();
+        dir.path()
+    } else {
+        Path::new("/usr")
+    };
     assert!(matches!(
-        ensure_private_dir(&fs, &existing),
+        ensure_private_dir(foreign),
         Err(PathError::ForeignOwner { .. })
     ));
 }
 
 #[test]
-fn a_first_start_locks_its_directory_and_reads_the_defaults() {
+fn a_first_start_makes_its_directory_and_locks_it() {
     let dir = TempDir::new("startup");
-    let env = MapEnv::new().with("HOME", dir.path().to_str().unwrap());
-    let paths = StatePaths::resolve(&env, None, None, Namespace::Live).unwrap();
-    let fs: Arc<dyn FileSystemOps> = Arc::new(RealFileSystem);
-    paths.ensure_directories(fs.as_ref()).unwrap();
-    let _lock = InstanceLock::acquire(&paths.state_dir).unwrap();
-    let mut config = FileConfigRepository::new(paths.config_file.clone(), fs.clone());
-    let loaded = config.load().unwrap();
-    assert_eq!(loaded.origin, LoadOrigin::Defaults);
-    assert_eq!(mode(&paths.state_dir), 0o700);
-    assert!(!paths.config_file.exists(), "reading writes nothing");
+    let state = dir.path().join("state/dgxtop/v2");
+    ensure_private_dir(&state).unwrap();
+    let _lock = InstanceLock::acquire(&state).unwrap();
+    assert_eq!(mode(&state), 0o700);
 }

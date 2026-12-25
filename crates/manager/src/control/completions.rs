@@ -1,26 +1,25 @@
 //! Completion handling: data-path completions (adapter replies, collector
-//! results, state acks, host status) and control-path completions (config,
-//! stops).
+//! results, state acks, host status) and control-path completions (saved
+//! settings, stops).
 
 use std::sync::Arc;
 
 use dgxtop_core::canonical::{CollectionBatch, GapRecord, ImmutableSnapshot, StoreAck};
 use dgxtop_core::clock::ms_to_ns;
+use dgxtop_core::commands::About;
 use dgxtop_core::identity::{AdapterId, CollectorId};
 use dgxtop_core::naming::{adapters, groups};
 use dgxtop_core::observation::{CatalogDelta, ObservationBatch};
-use dgxtop_core::ports::{
-    AdapterFailure, ControlCompletion, IngestionCompletion, LogLevel, PersistError, PersistReceipt,
-};
+use dgxtop_core::ports::{AdapterFailure, ControlCompletion, IngestionCompletion, LogLevel};
 use dgxtop_core::process_model::ProcessTableSample;
 use dgxtop_core::quality::Availability;
+use dgxtop_core::sampling::{READ_DEADLINE_MS, stale_deadline};
 use dgxtop_core::text::sanitize_display;
 use dgxtop_core::view::HostStatus;
 use uuid::Uuid;
 
 use super::ControlCore;
 use crate::catalog::SourceKnowledge;
-use crate::config::{AppliedChange, PersistOutcome, applied_result};
 use crate::hosts::HostStatusRejection;
 use crate::ingestion::pages::PagePush;
 use crate::ingestion::{CollectedOutcome, CommitOutcome, CycleInput};
@@ -32,10 +31,12 @@ const DYNAMIC_ENTITY_PREFIXES: [&str; 2] = ["process:", "gpupid:"];
 
 impl ControlCore {
     pub(crate) fn on_control(&mut self, completion: ControlCompletion) {
-        let now_ns = self.clock.now_boot_ns();
         match completion {
-            ControlCompletion::Config { request_id, result } => {
-                self.on_config_result(request_id, result, now_ns);
+            ControlCompletion::SettingsSaved(saved) => {
+                if let Some((level, text)) = self.settings.on_saved(saved) {
+                    self.tell(About::Setting, level, text);
+                }
+                self.screen.mark_dirty();
             }
             ControlCompletion::Stop(report) => self.on_stop(report),
         }
@@ -69,48 +70,6 @@ impl ControlCore {
             IngestionCompletion::Committed(ack) => self.on_committed(&ack, now),
             IngestionCompletion::HostStatus(status) => self.on_host_status(status, now),
         }
-    }
-
-    // ----- configuration ----------------------------------------------------
-
-    fn on_config_result(
-        &mut self,
-        request_id: Uuid,
-        result: Result<PersistReceipt, PersistError>,
-        now_ns: u64,
-    ) {
-        match self.config.on_persist_result(request_id, result) {
-            PersistOutcome::Applied(change) => {
-                self.apply_config_change(&change, now_ns);
-                if change.reply_pending {
-                    self.tell_setting(&applied_result(&change));
-                }
-            }
-            PersistOutcome::Failed(result) => self.tell_setting(&result),
-            PersistOutcome::LateFailure => self.logger.log(
-                LogLevel::Warn,
-                "manager.config",
-                "late configuration persist failure; configuration unchanged",
-            ),
-            PersistOutcome::Stale => {}
-        }
-        self.screen.mark_dirty();
-        self.save_next_setting(now_ns);
-    }
-
-    /// The infallible part of a durable configuration change: new epoch when
-    /// scheduling changed, new policy revision when quality/periods changed.
-    fn apply_config_change(&mut self, change: &AppliedChange, now_ns: u64) {
-        let effective = self.config.effective().clone();
-        if change.previous.scheduling_changed(&effective) {
-            self.scheduler.reconfigure(&effective, now_ns);
-            // A full state queue keeps the old sampling until the next
-            // periodic retry.
-            self.ingestion
-                .apply_sampling(effective.sampling.clone())
-                .unwrap_or_default();
-        }
-        self.refresh_policy();
     }
 
     // ----- adapter replies --------------------------------------------------
@@ -150,7 +109,7 @@ impl ControlCore {
             .abandon(adapter_id)
             .map_or(0, |cycle| cycle.records);
         let reason = format!("read_{}", failure_label(failure));
-        let gap = self.adapter_gap(adapter_id, &reason, records, now);
+        let gap = adapter_gap(adapter_id, &reason, records, now);
         self.record_gap(gap);
     }
 
@@ -175,7 +134,7 @@ impl ControlCore {
             }
             PagePush::Complete(batches) => self.route_cycle(adapter_id, reply, batches, now),
             PagePush::Discarded { records } => {
-                let gap = self.adapter_gap(adapter_id, "page_out_of_order", records, now);
+                let gap = adapter_gap(adapter_id, "page_out_of_order", records, now);
                 self.record_gap(gap);
             }
         }
@@ -187,27 +146,8 @@ impl ControlCore {
             .pages()
             .abandon(adapter_id)
             .map_or(0, |cycle| cycle.records);
-        let gap = self.adapter_gap(adapter_id, reason, records, now);
+        let gap = adapter_gap(adapter_id, reason, records, now);
         self.record_gap(gap);
-    }
-
-    /// Gap covering the request window that produced no usable data.
-    fn adapter_gap(
-        &self,
-        adapter_id: &AdapterId,
-        reason: &str,
-        affected: u32,
-        now: u64,
-    ) -> GapRecord {
-        let span = ms_to_ns(u64::from(self.config.effective().sampling.read_deadline_ms));
-        GapRecord {
-            key: None,
-            adapter_id: Some(adapter_id.clone()),
-            start_boot_ns: now.saturating_sub(span),
-            end_boot_ns: now,
-            reason: reason.to_owned(),
-            affected_count: affected,
-        }
     }
 
     fn route_cycle(
@@ -221,7 +161,6 @@ impl ControlCore {
             .scheduler
             .group_effective_ms(adapter_id, &reply.group)
             .unwrap_or_else(|| self.scheduler.effective_fast_interval_ms());
-        let stale_factor = u64::from(self.config.effective().sampling.stale_factor);
         let mut input = CycleInput::new(
             adapter_id.clone(),
             reply.group.clone(),
@@ -237,8 +176,7 @@ impl ControlCore {
         } else {
             data_ns
         };
-        input.expires_ns =
-            base.saturating_add(ms_to_ns(u64::from(period_ms)).saturating_mul(stale_factor.max(1)));
+        input.expires_ns = stale_deadline(base, period_ms);
         input.arrived_ns = now;
         if adapter_id.as_str() == adapters::NVML && reply.group == groups::PROCESS {
             self.follow_gpu_processes(&input.batches, now);
@@ -482,6 +420,18 @@ impl ControlCore {
         if update.state_changed {
             self.screen.mark_dirty();
         }
+    }
+}
+
+/// Gap covering the request window that produced no usable data.
+fn adapter_gap(adapter_id: &AdapterId, reason: &str, affected: u32, now: u64) -> GapRecord {
+    GapRecord {
+        key: None,
+        adapter_id: Some(adapter_id.clone()),
+        start_boot_ns: now.saturating_sub(ms_to_ns(u64::from(READ_DEADLINE_MS))),
+        end_boot_ns: now,
+        reason: reason.to_owned(),
+        affected_count: affected,
     }
 }
 

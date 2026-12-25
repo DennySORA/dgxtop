@@ -797,7 +797,6 @@ impl<'a> Session<'a> {
             collector_id: plan.collector_id.clone(),
             cycle_id: plan.cycle_id,
             epoch: plan.epoch,
-            config_revision: plan.config_revision,
             catalog_revision: plan.catalog.revision,
             policy_revision: plan.policy.revision,
             state_base_revision: plan.state_revision,

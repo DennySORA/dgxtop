@@ -608,6 +608,18 @@ pub struct CollectionLimits {
     pub max_process_gpu_links: u32,
 }
 
+impl Default for CollectionLimits {
+    fn default() -> Self {
+        Self {
+            max_series: 512,
+            max_sources: 2048,
+            max_candidates_per_series: 4,
+            max_processes: 256,
+            max_process_gpu_links: 1024,
+        }
+    }
+}
+
 /// Input of one collector job.
 #[derive(Debug, Clone)]
 pub struct CollectionPlan {
@@ -615,7 +627,6 @@ pub struct CollectionPlan {
     pub batch_id: Uuid,
     pub cycle_id: u64,
     pub epoch: u64,
-    pub config_revision: u32,
     pub host_id: HostId,
     pub boot_id: BootId,
     pub catalog: Arc<CatalogSnapshot>,
@@ -681,7 +692,6 @@ pub struct CollectionBatch {
     pub collector_id: CollectorId,
     pub cycle_id: u64,
     pub epoch: u64,
-    pub config_revision: u32,
     pub catalog_revision: u32,
     pub policy_revision: u32,
     pub state_base_revision: u64,
@@ -1023,7 +1033,6 @@ mod tests {
             collector_id: CollectorId::new("cpu").unwrap(),
             cycle_id: 42,
             epoch: 1,
-            config_revision: 1,
             catalog_revision: 1,
             policy_revision: 1,
             state_base_revision: 3,
@@ -1042,7 +1051,6 @@ mod tests {
         let fingerprint = original.content_fingerprint();
         assert_eq!(original.content_fingerprint(), fingerprint);
         let mut annotated = original;
-        annotated.config_revision = 9;
         annotated.failures.push(CollectionFailure {
             source_id: None,
             key: None,

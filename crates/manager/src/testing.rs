@@ -11,15 +11,15 @@ use dgxtop_core::action::StopRequest;
 use dgxtop_core::budget::{ByteLedger, QueueGate};
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::ports::{AdapterJob, ConfigJob, SnapshotReader, StateJob};
+use dgxtop_core::ports::{AdapterJob, SnapshotReader, StateJob};
 use dgxtop_core::testing::{CapturingDispatch, MemoryLogger, StaticOverview};
 use dgxtop_core::trends::TrendBook;
 
 use crate::ManagerPorts;
 
 /// Ports where nothing happens: every job is captured and never reaches a
-/// worker, the histories are empty, no process history is attached and the
-/// log is kept in memory.
+/// worker, the histories are empty, no process history is attached, no
+/// setting is saved and the log is kept in memory.
 pub fn inert_ports(
     clock: Arc<dyn TimeProvider>,
     snapshots: Arc<dyn SnapshotReader>,
@@ -35,7 +35,7 @@ pub fn inert_ports(
         snapshots,
         trends: Arc::new(TrendBook::default()),
         overview: Arc::new(StaticOverview::default()),
-        config: Box::new(CapturingDispatch::<ConfigJob>::new()),
+        settings: None,
         stops: Box::new(CapturingDispatch::<StopRequest>::new()),
         process_history: None,
         logger: Arc::new(MemoryLogger::default()),
