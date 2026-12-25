@@ -120,7 +120,6 @@ impl NameRules {
         };
         Self {
             databases: [
-                &paths.audit_database,
                 &paths.history_database,
                 &paths.history_tiers_database,
                 &paths.process_history_database,
@@ -219,7 +218,7 @@ mod tests {
 
     /// Backups, orphan journals and interrupted writes are found; the
     /// databases, their live journals, the short-term file, the log, the
-    /// lock and files of others are not.
+    /// lock, files of others and the audit an older version kept are not.
     #[test]
     fn only_files_dgxtop_no_longer_needs_are_found() {
         let scratch = Scratch::new("find");
@@ -252,10 +251,6 @@ mod tests {
                     LeftoverKind::InterruptedWrite
                 ),
                 (
-                    "audit.sqlite3.pre-v2-20260101T000000Z-1a2b3c4d.bak".to_owned(),
-                    LeftoverKind::MigrationBackup
-                ),
-                (
                     "history_tiers.sqlite3-wal".to_owned(),
                     LeftoverKind::OrphanJournal
                 ),
@@ -276,7 +271,7 @@ mod tests {
             remove_leftover(&RealFileSystem, leftover).unwrap();
         }
         assert!(scratch.0.join("notes.txt").exists());
-        assert!(scratch.0.join("audit.sqlite3-wal").exists());
+        assert!(scratch.0.join("history.sqlite3-wal").exists());
     }
 
     /// A link is removed as a link, its target stays; a directory with a
@@ -288,22 +283,22 @@ mod tests {
         let target = outside.touch("precious.bin");
         let link = scratch.0.join("history.sqlite3.pre-v2-x-y.bak");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        std::fs::create_dir(scratch.0.join("audit.sqlite3-wal")).unwrap();
+        std::fs::create_dir(scratch.0.join("history_tiers.sqlite3-wal")).unwrap();
         let found = find_leftovers(&RealFileSystem, &scratch.paths()).unwrap();
         assert_eq!(found.len(), 1);
         remove_leftover(&RealFileSystem, &found[0]).unwrap();
         assert!(std::fs::symlink_metadata(&link).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"x");
-        assert!(scratch.0.join("audit.sqlite3-wal").is_dir());
+        assert!(scratch.0.join("history_tiers.sqlite3-wal").is_dir());
     }
 
     /// Nothing is looked for in a state directory others may write.
     #[test]
     fn a_state_directory_that_is_not_private_is_refused() {
         let scratch = Scratch::new("open");
-        scratch.touch("audit.sqlite3.pre-v2-x-y.bak");
+        scratch.touch("history.sqlite3.pre-v2-x-y.bak");
         std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(find_leftovers(&RealFileSystem, &scratch.paths()).is_err());
-        assert!(scratch.0.join("audit.sqlite3.pre-v2-x-y.bak").exists());
+        assert!(scratch.0.join("history.sqlite3.pre-v2-x-y.bak").exists());
     }
 }

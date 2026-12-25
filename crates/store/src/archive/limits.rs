@@ -112,7 +112,6 @@ impl ArchiveLimits {
     pub(crate) const fn capacity_policy(&self) -> CapacityPolicy {
         CapacityPolicy {
             limit_bytes: self.limit_bytes,
-            reserve_bytes: 0,
             wal_checkpoint_bytes: self.wal_checkpoint_bytes,
             wal_stop_bytes: self.wal_stop_bytes,
             min_free_disk_bytes: self.min_free_disk_bytes,

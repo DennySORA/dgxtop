@@ -11,10 +11,6 @@
 pub const ARCHIVE_QUEUE: usize = 8;
 /// State jobs waiting: commits, gaps, maintenance and sampling changes.
 pub const STATE_QUEUE: usize = 64;
-/// Audit operations waiting: intents, outcomes, attempts and recovery.
-pub const AUDIT_QUEUE: usize = 64;
-/// Process actions waiting; the Manager keeps few in flight.
-pub const ACTION_QUEUE: usize = 16;
 /// Configuration swaps waiting; the Manager sends one at a time.
 pub const CONFIG_QUEUE: usize = 8;
 /// History tier jobs waiting (D-82): the history sends one startup read at

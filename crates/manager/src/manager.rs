@@ -2,8 +2,9 @@
 //! single control thread.
 //!
 //! One iteration, within `runtime.control_slice_ms`:
-//! 1. out-of-band shutdown flag;
-//! 2. ≤ 8 control completions (config, audit, actions, history);
+//! 1. the out-of-band shutdown flag, and with it every command sent
+//!    before it;
+//! 2. ≤ 8 control completions (config, stops, history);
 //! 3. ≤ 8 commands;
 //! 4. ≤ 4 ingestion completions;
 //! 5. due timers.
@@ -227,8 +228,14 @@ impl Manager {
             };
         }
         let budget = Slice::start(self.core.slice());
-        self.core.start_once();
-        self.core.check_shutdown_flag();
+        if self.core.must_begin_shutdown() {
+            // What was asked before the quit still happens: `F9`, `y`, `q`
+            // pressed at once ends the process.
+            while let Ok(command) = self.receivers.commands.try_recv() {
+                self.core.on_command(command);
+            }
+            self.core.begin_shutdown();
+        }
         let core = &mut self.core;
         let mut more = drain(
             &self.receivers.control,

@@ -1,8 +1,8 @@
 //! `BEGIN IMMEDIATE` transactions with a bounded busy deadline.
 //!
 //! Each attempt waits at most the connection's `busy_timeout`; attempts are
-//! repeated until the partition's total deadline (audit 1000 ms, archive
-//! 500 ms) and then reported as busy instead of blocking the worker forever.
+//! repeated until the partition's total deadline (archive 500 ms) and then
+//! reported as busy instead of blocking the worker forever.
 //! The deadline uses the real monotonic clock because it bounds real waiting.
 
 use std::time::{Duration, Instant};
@@ -11,32 +11,15 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::errors::{FaultKind, fault_kind};
 
-/// Failure of one step inside the transaction.
-#[derive(Debug)]
-pub(crate) enum StepError<E> {
-    /// Policy decided to stop (conflict, duplicate, ...): rolled back.
-    Abort(E),
-    Sqlite(rusqlite::Error),
-}
-
-impl<E> From<rusqlite::Error> for StepError<E> {
-    fn from(error: rusqlite::Error) -> Self {
-        Self::Sqlite(error)
-    }
-}
-
 /// Outcome of a failed transaction; nothing was committed except where noted.
 #[derive(Debug)]
-pub(crate) enum TxError<E> {
-    Abort(E),
+pub(crate) enum TxError {
     /// Failed before COMMIT; rolled back.
     Sqlite(rusqlite::Error),
     /// COMMIT itself failed; for I/O errors durability is unknown.
     Commit(rusqlite::Error),
     /// The write lock was not obtained before the deadline.
-    BusyTimeout {
-        elapsed_ms: u64,
-    },
+    BusyTimeout { elapsed_ms: u64 },
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -45,11 +28,11 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 /// Runs `work` inside `BEGIN IMMEDIATE … COMMIT`, retrying on busy until
 /// `deadline` has elapsed.
-pub(crate) fn immediate_transaction<T, E>(
+pub(crate) fn immediate_transaction<T>(
     connection: &mut Connection,
     deadline: Duration,
-    mut work: impl FnMut(&Transaction<'_>) -> Result<T, StepError<E>>,
-) -> Result<T, TxError<E>> {
+    mut work: impl FnMut(&Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, TxError> {
     let started = Instant::now();
     loop {
         let retry = match attempt(connection, &mut work) {
@@ -65,23 +48,19 @@ pub(crate) fn immediate_transaction<T, E>(
     }
 }
 
-enum Attempt<E> {
+enum Attempt {
     Busy,
-    Failed(TxError<E>),
+    Failed(TxError),
 }
 
-fn attempt<T, E>(
+fn attempt<T>(
     connection: &mut Connection,
-    work: &mut impl FnMut(&Transaction<'_>) -> Result<T, StepError<E>>,
-) -> Result<T, Attempt<E>> {
+    work: &mut impl FnMut(&Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, Attempt> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| busy_or(error, TxError::Sqlite))?;
-    let value = match work(&transaction) {
-        Ok(value) => value,
-        Err(StepError::Abort(reason)) => return Err(Attempt::Failed(TxError::Abort(reason))),
-        Err(StepError::Sqlite(error)) => return Err(busy_or(error, TxError::Sqlite)),
-    };
+    let value = work(&transaction).map_err(|error| busy_or(error, TxError::Sqlite))?;
     // A failed COMMIT drops the transaction, which rolls it back.
     transaction
         .commit()
@@ -89,7 +68,7 @@ fn attempt<T, E>(
     Ok(value)
 }
 
-fn busy_or<E>(error: rusqlite::Error, wrap: fn(rusqlite::Error) -> TxError<E>) -> Attempt<E> {
+fn busy_or(error: rusqlite::Error, wrap: fn(rusqlite::Error) -> TxError) -> Attempt {
     if fault_kind(&error) == FaultKind::Busy {
         Attempt::Busy
     } else {
@@ -117,24 +96,22 @@ mod tests {
     }
 
     #[test]
-    fn commits_and_aborts() {
+    fn commits_and_rolls_a_failed_step_back() {
         let (dir, path) = temp_database();
         let mut connection = Connection::open(&path).unwrap();
-        let inserted: Result<usize, TxError<&str>> =
-            immediate_transaction(&mut connection, Duration::from_millis(100), |tx| {
-                Ok(tx.execute("INSERT INTO t(x) VALUES (1)", [])?)
-            });
+        let inserted = immediate_transaction(&mut connection, Duration::from_millis(100), |tx| {
+            tx.execute("INSERT INTO t(x) VALUES (1)", [])
+        });
         assert_eq!(inserted.unwrap(), 1);
-        let aborted: Result<(), TxError<&str>> =
-            immediate_transaction(&mut connection, Duration::from_millis(100), |tx| {
-                tx.execute("INSERT INTO t(x) VALUES (2)", [])?;
-                Err(StepError::Abort("policy"))
-            });
-        assert!(matches!(aborted, Err(TxError::Abort("policy"))));
+        let failed = immediate_transaction(&mut connection, Duration::from_millis(100), |tx| {
+            tx.execute("INSERT INTO t(x) VALUES (2)", [])?;
+            tx.execute("INSERT INTO missing(x) VALUES (2)", [])
+        });
+        assert!(matches!(failed, Err(TxError::Sqlite(_))));
         let count: i64 = connection
             .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(count, 1, "the aborted insert was rolled back");
+        assert_eq!(count, 1, "the insert before the failure was rolled back");
         drop(connection);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -147,11 +124,9 @@ mod tests {
         let mut connection = Connection::open(&path).unwrap();
         connection.busy_timeout(Duration::from_millis(20)).unwrap();
         let started = Instant::now();
-        let result: Result<(), TxError<()>> =
-            immediate_transaction(&mut connection, Duration::from_millis(120), |tx| {
-                tx.execute("INSERT INTO t(x) VALUES (3)", [])?;
-                Ok(())
-            });
+        let result = immediate_transaction(&mut connection, Duration::from_millis(120), |tx| {
+            tx.execute("INSERT INTO t(x) VALUES (3)", [])
+        });
         assert!(matches!(result, Err(TxError::BusyTimeout { .. })));
         assert!(started.elapsed() >= Duration::from_millis(120));
         assert!(started.elapsed() < Duration::from_secs(5));

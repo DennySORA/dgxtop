@@ -1,5 +1,5 @@
-//! Controller behavior: input modes, identity-based selection, safe
-//! confirmation and coalescing. The `HitMap` comes from a real Viewer render
+//! Controller behavior: input modes, identity-based selection, the question
+//! before a signal and coalescing. The `HitMap` comes from a real Viewer render
 //! so `K` targets exactly what the process table drew.
 
 use std::cell::{Cell, RefCell};
@@ -9,7 +9,7 @@ use std::time::Duration;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use dgxtop_core::action::{ActionState, Signal};
+use dgxtop_core::action::Signal;
 use dgxtop_core::commands::{
     CommandBody, CommandEnvelope, CommandRejection, CommandResult, ViewKind,
 };
@@ -21,7 +21,7 @@ use ratatui::layout::Rect;
 use super::*;
 use crate::registry::controls;
 use crate::stage::at_rest;
-use crate::test_fixtures::{self, token};
+use crate::test_fixtures;
 use crate::viewer::{RenderInput, Viewer};
 
 struct FakeSink {
@@ -103,7 +103,6 @@ impl Harness {
             hit_map: &self.hit_map,
             frame_revision: self.hit_map.frame_revision(),
             now: self.now,
-            projection_received_at: Some(Duration::ZERO),
         };
         self.controller.handle_event(event, &context, &self.sink);
     }
@@ -122,7 +121,6 @@ impl Harness {
             hit_map: &self.hit_map,
             frame_revision: self.hit_map.frame_revision(),
             now: self.now,
-            projection_received_at: Some(Duration::ZERO),
         };
         self.controller.finish_input_batch(&context, &self.sink);
     }
@@ -133,7 +131,6 @@ impl Harness {
             hit_map: &self.hit_map,
             frame_revision: self.hit_map.frame_revision(),
             now: self.now,
-            projection_received_at: Some(Duration::ZERO),
         };
         self.controller.on_result(result, &context, &self.sink);
     }
@@ -147,7 +144,6 @@ impl Harness {
             hit_map: &self.hit_map,
             frame_revision: self.hit_map.frame_revision(),
             now: self.now,
-            projection_received_at: Some(self.now),
         };
         self.controller.on_projection(&self.model, &context);
     }
@@ -205,19 +201,23 @@ impl Harness {
             .expect("an UpdateViewSession with bar sizes was submitted")
     }
 
-    /// K, then the Manager answers the `PrepareSignal` with a token.
-    fn activate_confirmation(&mut self) -> ProcessKey {
-        self.keys(&[shift('K')]);
-        let envelope = self.take().pop().expect("PrepareSignal submitted");
-        let CommandBody::PrepareSignal { target, .. } = envelope.body else {
-            panic!("expected PrepareSignal, got {:?}", envelope.body);
-        };
-        let mut result = CommandResult::completed(envelope.request_id, "prepared");
-        result.confirmation_token = Some(token());
-        result.expires_boot_ns = Some(self.model.generated_boot_ns + 9_000_000_000);
-        self.deliver(&result);
-        assert_eq!(self.controller.mode(), ModeKind::Confirm);
-        target
+    /// The question on the screen, if one is.
+    fn question(&self) -> Option<Question> {
+        match self.controller.ui_state(self.now).mode {
+            ModeView::Question(question) => Some(question),
+            _ => None,
+        }
+    }
+
+    /// The signals sent so far, each with the process it goes to.
+    fn signals(&self) -> Vec<(ProcessKey, Signal)> {
+        self.submitted()
+            .into_iter()
+            .filter_map(|body| match body {
+                CommandBody::StopProcess { target, signal } => Some((target, signal)),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -312,51 +312,51 @@ fn k_without_a_visible_selection_does_nothing() {
     );
 }
 
+/// K and F9 ask at once, naming the process of the row drawn selected and
+/// the signal, and send nothing before the answer (D-70, D-109).
 #[test]
-fn k_builds_prepare_signal_with_the_full_process_key() {
-    let mut harness = Harness::new(ViewKind::Overview);
-    let drawn = harness.hit_map.visible_selected_process().cloned().unwrap();
-    harness.keys(&[shift('K')]);
-    let submitted = harness.submitted();
-    assert_eq!(submitted.len(), 1);
-    let CommandBody::PrepareSignal { target, signal } = &submitted[0] else {
-        panic!("{submitted:?}");
-    };
-    assert_eq!(*signal, Signal::Sigterm);
-    assert_eq!(target, &drawn);
-    assert_eq!(
-        target,
-        &test_fixtures::process_key(4242, 90_100),
-        "complete identity incl. start time and namespace"
-    );
-    assert!(
-        harness
-            .controller
-            .ui_state(harness.now)
-            .awaiting_confirmation
-    );
+fn k_and_f9_ask_before_anything_is_sent() {
+    for (asking, signal) in [
+        (shift('K'), Signal::Sigterm),
+        (code(KeyCode::F(9)), Signal::Sigkill),
+    ] {
+        let mut harness = Harness::new(ViewKind::Overview);
+        let drawn = harness.hit_map.visible_selected_process().cloned().unwrap();
+        let rows = &harness.model.modules.processes.as_ref().unwrap().rows;
+        let name = rows
+            .iter()
+            .find(|row| row.key == drawn)
+            .unwrap()
+            .name
+            .clone();
+        assert_eq!(
+            drawn,
+            test_fixtures::process_key(4242, 90_100),
+            "complete identity incl. start time and namespace"
+        );
+        harness.keys(&[asking]);
+        assert_eq!(
+            harness.question(),
+            Some(Question::Signal {
+                target: drawn,
+                name,
+                signal
+            })
+        );
+        assert_eq!(harness.controller.mode(), ModeKind::Confirm);
+        assert!(harness.submitted().is_empty(), "{:?}", harness.submitted());
+    }
 }
 
-/// F9 asks to force kill the selected process (D-70): the same `PrepareSignal`
-/// and confirmation as K, with SIGKILL; the Manager's policy decides.
+/// A run that only reads never asks: the refusal is said at once.
 #[test]
-fn f9_builds_prepare_signal_with_sigkill() {
+fn a_read_only_run_refuses_instead_of_asking() {
     let mut harness = Harness::new(ViewKind::Overview);
-    let drawn = harness.hit_map.visible_selected_process().cloned().unwrap();
+    harness.model.header.read_only = true;
     harness.keys(&[code(KeyCode::F(9))]);
-    let submitted = harness.submitted();
-    assert_eq!(submitted.len(), 1);
-    let CommandBody::PrepareSignal { target, signal } = &submitted[0] else {
-        panic!("{submitted:?}");
-    };
-    assert_eq!(*signal, Signal::Sigkill);
-    assert_eq!(target, &drawn);
-    assert!(
-        harness
-            .controller
-            .ui_state(harness.now)
-            .awaiting_confirmation
-    );
+    assert_eq!(harness.question(), None);
+    let notices = notice_texts(&harness);
+    assert!(notices[0].starts_with("terminate refused: "), "{notices:?}");
 }
 
 fn wheel(down: bool, column: u16, row: u16) -> Event {
@@ -675,102 +675,96 @@ fn an_opened_run_expands_and_copies_its_command() {
     assert!(harness.controller.take_clipboard().is_none(), "once");
 }
 
+/// y/Enter send the signal the question named, once; without a question
+/// they send nothing.
 #[test]
-fn y_only_confirms_in_confirm_mode_with_a_token() {
-    let mut harness = Harness::new(ViewKind::Overview);
-    harness.keys(&[key('y'), code(KeyCode::Enter)]);
-    assert!(
-        harness.submitted().is_empty(),
-        "y/Enter do nothing without a token"
-    );
-    let target = harness.activate_confirmation();
-    harness.keys(&[key('y')]);
-    let submitted = harness.submitted();
-    assert_eq!(submitted.len(), 1);
-    let CommandBody::ConfirmSignal { confirmation_token } = &submitted[0] else {
-        panic!("{submitted:?}");
-    };
-    assert_eq!(confirmation_token, &token());
-    assert_eq!(
-        harness.controller.mode(),
-        ModeKind::Normal,
-        "the token is consumed"
-    );
-    harness.keys(&[key('y')]);
-    assert_eq!(harness.submitted().len(), 1, "never resent");
-    assert_eq!(target.pid.get(), 4242);
-}
-
-#[test]
-fn enter_confirms_and_esc_or_n_cancel() {
-    let mut harness = Harness::new(ViewKind::Overview);
-    harness.activate_confirmation();
-    harness.keys(&[code(KeyCode::Enter)]);
-    assert!(matches!(
-        harness.submitted()[0],
-        CommandBody::ConfirmSignal { .. }
-    ));
-    for cancel_key in [code(KeyCode::Esc), key('n')] {
+fn y_or_enter_sends_the_signal_once() {
+    for confirm_key in [key('y'), code(KeyCode::Enter)] {
         let mut harness = Harness::new(ViewKind::Overview);
-        harness.activate_confirmation();
-        harness.keys(&[cancel_key]);
-        let submitted = harness.submitted();
-        assert!(
-            matches!(&submitted[0], CommandBody::CancelSignal { confirmation_token } if *confirmation_token == token())
-        );
+        harness.keys(&[key('y'), code(KeyCode::Enter)]);
+        assert_eq!(harness.submitted().len(), 0);
+        harness.keys(&[code(KeyCode::F(9)), confirm_key.clone()]);
+        let target = test_fixtures::process_key(4242, 90_100);
+        assert_eq!(harness.signals(), vec![(target, Signal::Sigkill)]);
         assert_eq!(harness.controller.mode(), ModeKind::Normal);
+        harness.keys(&[confirm_key]);
+        assert_eq!(harness.signals().len(), 1, "never sent again");
     }
 }
 
 #[test]
-fn other_keys_are_ignored_while_confirming() {
+fn n_or_esc_sends_nothing_and_says_so() {
+    for cancel_key in [code(KeyCode::Esc), key('n')] {
+        let mut harness = Harness::new(ViewKind::Overview);
+        harness.keys(&[shift('K'), cancel_key]);
+        assert_eq!(harness.controller.mode(), ModeKind::Normal);
+        assert_eq!(harness.submitted().len(), 0);
+        assert_eq!(
+            notice_texts(&harness),
+            ["confirmation cancelled; nothing was sent"]
+        );
+    }
+}
+
+/// No other key does anything while the question is open, so a stray one
+/// neither answers it nor types, moves or switches; the mouse is ignored
+/// too, and quitting still works.
+#[test]
+fn other_keys_and_clicks_wait_for_the_answer() {
     let mut harness = Harness::new(ViewKind::Overview);
-    harness.activate_confirmation();
-    harness.keys(&[key('j'), code(KeyCode::Tab), shift('K'), key('s'), key('/')]);
+    let row = harness
+        .hit_map
+        .targets()
+        .iter()
+        .find(|target| target.control_id == controls::PROCESS_ROW)
+        .unwrap()
+        .rect;
+    harness.keys(&[shift('K')]);
+    let asked = harness.question();
+    harness.keys(&[
+        key('j'),
+        code(KeyCode::Tab),
+        code(KeyCode::F(9)),
+        key('s'),
+        key('/'),
+        key('d'),
+        click(row.x, row.y),
+    ]);
     assert_eq!(harness.submitted().len(), 0);
-    assert_eq!(harness.controller.mode(), ModeKind::Confirm);
+    assert_eq!(harness.question(), asked);
     harness.keys(&[key('q')]);
     assert!(harness.controller.quit_requested(), "quit still works");
 }
 
-/// While the token is on its way no typing can start (D-109): `/` waits
-/// like every key but the answers, so a `y` meant as text never confirms;
-/// the token arrives into the confirmation, unanswered.
+/// The question names the row it was asked from though the table goes on:
+/// a new projection neither changes nor answers it.
 #[test]
-fn no_typing_starts_while_a_token_is_on_its_way() {
-    let mut harness = Harness::new(ViewKind::Overview);
-    harness.keys(&[shift('K')]);
-    let prepare = harness.take().pop().unwrap();
-    harness.keys(&[key('/')]);
-    assert_eq!(harness.controller.mode(), ModeKind::Confirm);
-    assert_eq!(harness.controller.ui_state(harness.now).early_answer, None);
-    let mut result = CommandResult::completed(prepare.request_id, "prepared");
-    result.confirmation_token = Some(token());
-    harness.deliver(&result);
-    assert!(harness.submitted().is_empty(), "{:?}", harness.submitted());
-    assert!(matches!(
-        harness.controller.ui_state(harness.now).mode,
-        ModeView::Confirm { .. }
-    ));
+fn a_new_projection_leaves_the_question_as_asked() {
+    let mut harness = Harness::with_model(processes_model(ViewKind::Overview, 5, 0, 5, 1));
+    harness.keys(&[code(KeyCode::F(9))]);
+    let asked = harness.question();
+    assert!(asked.is_some());
+    harness.project(processes_model(ViewKind::Overview, 5, 0, 5, 3));
+    assert_eq!(harness.question(), asked);
 }
 
+/// With the queue full nothing is lost: the question stays, and the same
+/// key sends the signal once there is room.
 #[test]
-fn the_token_never_reaches_ui_state_or_debug_output() {
+fn a_full_queue_keeps_the_question() {
     let mut harness = Harness::new(ViewKind::Overview);
-    harness.activate_confirmation();
-    let secret = token().as_str().to_owned();
-    assert!(!format!("{:?}", harness.controller.ui_state(harness.now)).contains(&secret));
-    assert!(!format!("{:?}", harness.controller).contains(&secret));
-    let ModeView::Confirm {
-        target,
-        remaining_ms,
-        ..
-    } = harness.controller.ui_state(harness.now).mode
-    else {
-        panic!("confirm mode");
-    };
-    assert_eq!(target.pid.get(), 4242);
-    assert!(remaining_ms.unwrap() <= 9_000);
+    harness.keys(&[code(KeyCode::F(9))]);
+    harness.sink.busy.set(true);
+    harness.keys(&[key('y')]);
+    assert_eq!(harness.controller.mode(), ModeKind::Confirm);
+    assert!(
+        notice_texts(&harness)[0].starts_with("command queue busy"),
+        "{:?}",
+        notice_texts(&harness)
+    );
+    harness.sink.busy.set(false);
+    harness.keys(&[key('y')]);
+    assert_eq!(harness.signals().len(), 1);
 }
 
 #[test]
@@ -806,19 +800,6 @@ fn j_and_k_select_by_process_key_across_a_reordered_projection() {
     harness.take();
     harness.keys(&[key('k')]);
     assert_eq!(harness.last_session().2, Some(first_rows[1].clone()));
-}
-
-#[test]
-fn destructive_commands_are_never_coalesced_and_keep_order() {
-    let mut harness = Harness::new(ViewKind::Overview);
-    harness.keys(&[key('j'), shift('K')]);
-    let submitted = harness.submitted();
-    assert_eq!(submitted.len(), 2);
-    assert!(matches!(
-        submitted[0],
-        CommandBody::UpdateViewSession { .. }
-    ));
-    assert!(matches!(submitted[1], CommandBody::PrepareSignal { .. }));
 }
 
 #[test]
@@ -988,26 +969,58 @@ fn interval_keys_require_the_settings_revision() {
     );
 }
 
+/// What became of the signal is told in the Manager's words, a process
+/// that goes on running as a warning and a refusal as an error; while a
+/// notice shows, something on the screen ends by itself.
 #[test]
-fn results_become_honest_notices() {
+fn what_became_of_a_signal_is_told() {
     let mut harness = Harness::new(ViewKind::Overview);
-    harness.activate_confirmation();
-    harness.keys(&[key('y')]);
-    let confirm = harness.take().pop().unwrap();
-    let mut result = CommandResult::completed(confirm.request_id, "sent");
-    result.action_state = Some(ActionState::SignalSent);
-    harness.deliver(&result);
-    let notices = harness.controller.ui_state(harness.now).notices;
-    assert!(
-        notices
-            .iter()
-            .any(|notice| notice.text.contains("signal sent") && notice.level == BannerLevel::Info)
-    );
-    assert!(
-        !notices
-            .iter()
-            .any(|notice| notice.text.contains("terminated"))
-    );
+    assert!(!harness.controller.is_timed());
+    harness.keys(&[code(KeyCode::F(9)), key('y')]);
+    let id = harness.take().pop().unwrap().request_id;
+    for (result, level) in [
+        (
+            CommandResult::in_progress(id, "pid 4242: signal sent (exit not observed)"),
+            BannerLevel::Info,
+        ),
+        (
+            CommandResult::completed(id, "pid 4242: exit observed"),
+            BannerLevel::Info,
+        ),
+        (
+            CommandResult::unknown(id, "pid 4242: still running"),
+            BannerLevel::Warning,
+        ),
+        (
+            CommandResult::rejected(
+                id,
+                ErrorCode::CapabilityDenied,
+                "signal not sent to pid 4242: it belongs to another user",
+            ),
+            BannerLevel::Error,
+        ),
+    ] {
+        let mut harness = Harness::new(ViewKind::Overview);
+        harness.keys(&[code(KeyCode::F(9)), key('y')]);
+        let sent = harness.take().pop().unwrap().request_id;
+        let text = result.message.clone();
+        harness.deliver(&CommandResult {
+            request_id: sent,
+            ..result
+        });
+        let notices = harness.controller.ui_state(harness.now).notices;
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.text == text && notice.level == level),
+            "{notices:?}"
+        );
+        assert!(harness.controller.is_timed());
+        harness
+            .controller
+            .tick(harness.now + Duration::from_secs(60));
+        assert!(!harness.controller.is_timed());
+    }
 }
 
 /// The History module's id.
@@ -1426,11 +1439,11 @@ fn d_deletes_the_ended_runs_it_asked_about() {
     harness.keys(&[key('5'), key('d')]);
     assert_eq!(
         harness.controller.ui_state(harness.now).mode,
-        ModeView::ConfirmDelete {
+        ModeView::Question(Question::DeleteRuns {
             runs: 1,
             running: 0,
             every: false,
-        }
+        })
     );
     harness.keys(&[key('n')]);
     assert_eq!(harness.controller.mode(), ModeKind::Normal);
@@ -1462,11 +1475,11 @@ fn d_deletes_the_ended_runs_it_asked_about() {
     harness.keys(&[key('g'), key(' '), key(' '), key('d')]);
     assert_eq!(
         harness.controller.ui_state(harness.now).mode,
-        ModeView::ConfirmDelete {
+        ModeView::Question(Question::DeleteRuns {
             runs: 1,
             running: 1,
             every: false,
-        }
+        })
     );
     harness.keys(&[code(KeyCode::Enter)]);
     assert_eq!(deletions(&harness), vec![vec![42]]);
@@ -1489,11 +1502,11 @@ fn an_opened_run_is_deleted_alone_and_the_list_comes_back() {
     harness.keys(&[key('d')]);
     assert_eq!(
         harness.controller.ui_state(harness.now).mode,
-        ModeView::ConfirmDelete {
+        ModeView::Question(Question::DeleteRuns {
             runs: 1,
             running: 0,
             every: false,
-        }
+        })
     );
     harness.keys(&[key('y')]);
     let sent = harness.take();
@@ -1551,11 +1564,11 @@ fn a_large_deletion_is_sent_a_bounded_command_at_a_time() {
     harness.keys(&[key('5'), key('a'), key(' '), key('k'), key(' '), key('d')]);
     assert_eq!(
         harness.controller.ui_state(harness.now).mode,
-        ModeView::ConfirmDelete {
+        ModeView::Question(Question::DeleteRuns {
             runs: 300,
             running: 0,
             every: false,
-        }
+        })
     );
     harness.keys(&[key('y')]);
     assert_eq!(deletions(&harness).len(), 1, "one command at a time");
@@ -1588,11 +1601,11 @@ fn a_then_d_deletes_every_ended_run_beyond_the_list_too() {
     harness.keys(&[key('5'), key('a'), key('d')]);
     assert_eq!(
         harness.controller.ui_state(harness.now).mode,
-        ModeView::ConfirmDelete {
+        ModeView::Question(Question::DeleteRuns {
             runs: 599,
             running: 1,
             every: true,
-        }
+        })
     );
     harness.keys(&[key('y')]);
     let sent: Vec<CommandBody> = harness
@@ -1621,11 +1634,11 @@ fn a_then_d_deletes_every_ended_run_beyond_the_list_too() {
     harness.keys(&[key('a'), key(' '), key('k'), key(' '), key('d')]);
     assert_eq!(
         harness.controller.ui_state(harness.now).mode,
-        ModeView::ConfirmDelete {
+        ModeView::Question(Question::DeleteRuns {
             runs: 1,
             running: 0,
             every: false,
-        },
+        }),
         "the listed runs marked one by one"
     );
 }
@@ -1666,11 +1679,11 @@ fn a_refused_deletion_stops_and_keeps_the_marks() {
     harness.keys(&[key('d')]);
     assert_eq!(
         harness.controller.ui_state(harness.now).mode,
-        ModeView::ConfirmDelete {
+        ModeView::Question(Question::DeleteRuns {
             runs: 100,
             running: 0,
             every: true,
-        },
+        }),
         "asked again"
     );
 }
@@ -1699,114 +1712,6 @@ fn an_unanswered_deletion_stops_with_a_warning() {
     );
 }
 
-/// While a signal waits for its confirmation the Process History does not
-/// ask to delete, so y/Enter always answer the question shown (D-108): the
-/// keys that would ask wait with the rest (D-109).
-#[test]
-fn a_pending_signal_keeps_the_deletion_question_away() {
-    let mut harness = Harness::new(ViewKind::Overview);
-    harness.keys(&[shift('K')]);
-    let prepare = harness.take().pop().expect("PrepareSignal submitted");
-    assert!(matches!(prepare.body, CommandBody::PrepareSignal { .. }));
-    let mut model = test_fixtures::view_model(ViewKind::History, 6);
-    model.modules = harness.model.modules.clone();
-    harness.project(model);
-    harness.keys(&[key('5'), key('d')]);
-    assert!(
-        !matches!(
-            harness.controller.ui_state(harness.now).mode,
-            ModeView::ConfirmDelete { .. }
-        ),
-        "the signal's answer is awaited"
-    );
-    let mut result = CommandResult::completed(prepare.request_id, "prepared");
-    result.confirmation_token = Some(token());
-    result.expires_boot_ns = Some(harness.model.generated_boot_ns + 9_000_000_000);
-    harness.deliver(&result);
-    assert_eq!(harness.controller.mode(), ModeKind::Confirm);
-    harness.keys(&[key('y')]);
-    let bodies = harness.submitted();
-    assert!(
-        bodies
-            .iter()
-            .any(|body| matches!(body, CommandBody::ConfirmSignal { .. })),
-        "{bodies:?}"
-    );
-    assert_eq!(deletions(&harness).len(), 0);
-}
-
-/// The prepare of a signal that `F9` sent, and its token-bearing result.
-fn prepared_f9(harness: &mut Harness) -> (CommandEnvelope, CommandResult) {
-    harness.keys(&[code(KeyCode::F(9))]);
-    let prepare = harness
-        .take()
-        .into_iter()
-        .rev()
-        .find(|envelope| matches!(envelope.body, CommandBody::PrepareSignal { .. }))
-        .expect("PrepareSignal submitted");
-    let mut result = CommandResult::completed(prepare.request_id, "prepared");
-    result.confirmation_token = Some(token());
-    result.expires_boot_ns = Some(harness.model.generated_boot_ns + 9_000_000_000);
-    (prepare, result)
-}
-
-/// y/Enter pressed before the token arrives are kept, and the kill goes
-/// out the moment the token does: a fast F9 then y is never lost (D-109).
-/// The banner says what will happen.
-#[test]
-fn a_kill_confirmed_before_its_token_is_sent_when_the_token_arrives() {
-    for confirm_key in [key('y'), code(KeyCode::Enter)] {
-        let mut harness = Harness::new(ViewKind::Overview);
-        let (_, result) = prepared_f9(&mut harness);
-        assert_eq!(
-            harness.controller.mode(),
-            ModeKind::Confirm,
-            "it takes its answer"
-        );
-        harness.keys(&[confirm_key]);
-        let ui = harness.controller.ui_state(harness.now);
-        assert_eq!(ui.early_answer, Some(true));
-        assert!(harness.submitted().is_empty(), "nothing without the token");
-        harness.deliver(&result);
-        let submitted = harness.submitted();
-        assert!(
-            matches!(&submitted[..], [CommandBody::ConfirmSignal { confirmation_token }] if *confirmation_token == token()),
-            "{submitted:?}"
-        );
-        assert_eq!(
-            harness.controller.mode(),
-            ModeKind::Normal,
-            "the token is used"
-        );
-    }
-}
-
-/// n/Esc before the token arrives cancel it on arrival, so nothing is
-/// sent; the last answer counts (D-109).
-#[test]
-fn a_kill_cancelled_before_its_token_is_never_sent() {
-    let mut harness = Harness::new(ViewKind::Overview);
-    let (_, result) = prepared_f9(&mut harness);
-    harness.keys(&[key('y'), code(KeyCode::Esc)]);
-    assert_eq!(
-        harness.controller.ui_state(harness.now).early_answer,
-        Some(false)
-    );
-    harness.deliver(&result);
-    let submitted = harness.submitted();
-    assert!(
-        matches!(&submitted[..], [CommandBody::CancelSignal { confirmation_token }] if *confirmation_token == token()),
-        "{submitted:?}"
-    );
-    assert_eq!(harness.controller.mode(), ModeKind::Normal);
-    // Other keys wait while the token is on its way.
-    let mut waiting = Harness::new(ViewKind::Overview);
-    prepared_f9(&mut waiting);
-    waiting.keys(&[key('j'), key('/'), code(KeyCode::Tab)]);
-    assert!(waiting.submitted().is_empty(), "{:?}", waiting.submitted());
-    assert_eq!(waiting.controller.mode(), ModeKind::Confirm);
-}
-
 /// K and F9 act on the row the user selected last, though the frame still
 /// highlights the one before (the highlight follows a step later); a
 /// selection the frame did not draw is never a target (D-109).
@@ -1831,32 +1736,12 @@ fn a_kill_targets_the_row_selected_last_when_it_was_drawn() {
         .unwrap()
         .rect;
     harness.press(&click(row.x, row.y));
-    harness.keys(&[code(KeyCode::F(9))]);
-    let targets: Vec<ProcessKey> = harness
-        .submitted()
-        .into_iter()
-        .filter_map(|body| match body {
-            CommandBody::PrepareSignal { target, .. } => Some(target),
-            _ => None,
-        })
-        .collect();
+    harness.keys(&[code(KeyCode::F(9)), key('y')]);
     assert_eq!(
-        targets,
-        vec![next.clone()],
+        harness.signals(),
+        vec![(next, Signal::Sigkill)],
         "not the stale highlight {highlighted:?}"
     );
-    // The selection goes out before the prepare, so the Manager checks the
-    // prepare against it.
-    let bodies = harness.submitted();
-    let selection = bodies
-        .iter()
-        .position(|body| matches!(body, CommandBody::UpdateViewSession { selected_process: Some(key), .. } if *key == next))
-        .expect("selection sent");
-    let prepare = bodies
-        .iter()
-        .position(|body| matches!(body, CommandBody::PrepareSignal { .. }))
-        .unwrap();
-    assert!(selection < prepare);
     // A selection the frame did not draw falls back to the drawn highlight.
     let mut offscreen = Harness::new(ViewKind::Overview);
     let mut map = HitMap::new(offscreen.hit_map.frame_revision());
@@ -1867,16 +1752,8 @@ fn a_kill_targets_the_row_selected_last_when_it_was_drawn() {
     }
     offscreen.hit_map = map;
     offscreen.press(&click(row.x, row.y));
-    offscreen.keys(&[code(KeyCode::F(9))]);
-    let fallback: Vec<ProcessKey> = offscreen
-        .submitted()
-        .into_iter()
-        .filter_map(|body| match body {
-            CommandBody::PrepareSignal { target, .. } => Some(target),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(fallback, vec![highlighted]);
+    offscreen.keys(&[code(KeyCode::F(9)), key('y')]);
+    assert_eq!(offscreen.signals(), vec![(highlighted, Signal::Sigkill)]);
 }
 
 /// In the GPU view ↑/↓ (j/k, PgUp/PgDn) turn the pages of the GPU's
@@ -2193,7 +2070,7 @@ fn esc_hides_a_known_slowdown_until_a_new_cause_appears() {
             causes,
         }),
     };
-    let lasting = Banner::new(BannerLevel::Error, "action audit unavailable");
+    let lasting = Banner::new(BannerLevel::Error, "history archive failed");
     let mut model = test_fixtures::view_model(ViewKind::Overview, 5);
     model.banners = vec![slowdown(0x400), lasting.clone()];
     let mut harness = Harness::with_model(model);

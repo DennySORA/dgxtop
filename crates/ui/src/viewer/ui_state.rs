@@ -1,6 +1,5 @@
-//! Redacted controller state handed to the Viewer for one frame. It carries
-//! what must be drawn (mode, filter buffer, notices, confirmation target)
-//! and, by construction, never the confirmation token.
+//! The controller's state handed to the Viewer for one frame: what must be
+//! drawn beside the projection (mode, filter buffer, notices, a question).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -26,16 +25,22 @@ pub enum ModeView {
         /// Byte offset of the cursor inside `buffer` (always a char boundary).
         cursor: usize,
     },
-    /// An active token exists; y/Enter would confirm, n/Esc cancels.
-    Confirm {
+    /// A question over the view: y/Enter does it, n/Esc leaves it.
+    Question(Question),
+}
+
+/// What is asked before something that cannot be undone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Question {
+    /// Send `signal` to `target`, `name` as the process table shows it.
+    Signal {
         target: ProcessKey,
+        name: String,
         signal: Signal,
-        remaining_ms: Option<u64>,
     },
-    /// The user asked to delete `runs` ended runs from the Process History
-    /// (D-108), `every` one the filter keeps (D-128); y/Enter deletes,
-    /// n/Esc cancels. `running` runs stay.
-    ConfirmDelete {
+    /// Delete `runs` ended runs from the Process History (D-108), `every`
+    /// one the filter keeps (D-128); `running` ones stay.
+    DeleteRuns {
         runs: usize,
         running: usize,
         every: bool,
@@ -47,11 +52,6 @@ pub enum ModeView {
 pub struct UiState {
     pub mode: ModeView,
     pub notices: Vec<Notice>,
-    /// A `PrepareSignal` was accepted and its token has not arrived yet.
-    pub awaiting_confirmation: bool,
-    /// The answer given before the token arrived: true sends, false
-    /// cancels (D-109).
-    pub early_answer: Option<bool>,
     /// Collapsible modules the user expanded (presentation only; nothing is
     /// sent to the Manager).
     pub expanded: BTreeSet<ModuleId>,
@@ -76,9 +76,6 @@ pub struct UiState {
 impl UiState {
     #[must_use]
     pub const fn is_confirming(&self) -> bool {
-        matches!(
-            self.mode,
-            ModeView::Confirm { .. } | ModeView::ConfirmDelete { .. }
-        )
+        matches!(self.mode, ModeView::Question(_))
     }
 }

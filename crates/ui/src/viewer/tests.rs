@@ -579,14 +579,13 @@ fn retired_views_render_a_note() {
 #[test]
 fn a_question_stands_over_the_view_and_is_never_clipped_at_40x10() {
     let mut model = model(ViewKind::Overview);
-    model.modules.actions = Some(Arc::new(test_fixtures::actions_view(true)));
     model.banners = vec![Banner::new(BannerLevel::Info, "informational banner")];
     let ui = UiState {
-        mode: ModeView::Confirm {
+        mode: ModeView::Question(Question::Signal {
             target: process_key(4242, 90_100),
+            name: "python3".into(),
             signal: Signal::Sigterm,
-            remaining_ms: Some(9_000),
-        },
+        }),
         ..UiState::default()
     };
     for size in [(160, 50), (80, 24), (40, 10)] {
@@ -601,7 +600,6 @@ fn a_question_stands_over_the_view_and_is_never_clipped_at_40x10() {
         ] {
             assert!(text.contains(part), "{size:?} {part}\n{text}");
         }
-        assert!(!text.contains(test_fixtures::token().as_str()));
     }
 }
 

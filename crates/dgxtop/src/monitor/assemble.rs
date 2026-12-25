@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use dgxtop_collectors::registry::default_collectors;
+use dgxtop_core::action::{Actor, acting_uid};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::config::Config;
@@ -28,6 +29,7 @@ use dgxtop_store::paths::StatePaths;
 
 use super::hosts::host_specs;
 use super::signals::SignalWatch;
+use super::stops::Stops;
 use super::workers::{Completions, Workers};
 use super::{Application, LiveReaders, PrivateRoot, StartError};
 use crate::cli::Cli;
@@ -164,8 +166,7 @@ impl Wiring {
         )?;
         let config_file = config_repository.status();
         let config = Self::spawn_config(config_repository, completions.clone(), &mut workers)?;
-        let audit = self.spawn_audit(effective, paths, completions.clone(), &mut workers)?;
-        let actions = self.spawn_actions(completions.clone(), &mut workers)?;
+        let (stops, unsent_signals) = Stops::new(completions.control.clone());
         let facts = host_facts(self.namespace, cli.any_user);
         let process_history = self.spawn_process_history_parts(
             effective,
@@ -198,12 +199,16 @@ impl Wiring {
             effective_config: effective.clone(),
             value_origins: loaded.origins.clone(),
             config_file,
-            host_id,
-            boot_id,
-            pid_namespace,
-            euid: current_euid(),
-            sudo_uid: sudo_uid(),
-            self_pid,
+            host_id: host_id.clone(),
+            boot_id: boot_id.clone(),
+            actor: Actor {
+                host_id,
+                boot_id,
+                pid_namespace,
+                pid: self_pid,
+                uid: acting_uid(current_euid(), sudo_uid()),
+                any_user: cli.any_user,
+            },
             adapters: manifests,
             facts: facts.clone(),
             namespace: self.namespace,
@@ -218,8 +223,7 @@ impl Wiring {
             trends,
             history: Box::new(history),
             config: Box::new(config),
-            audit: Box::new(audit),
-            actions: Box::new(actions),
+            stops: Box::new(stops),
             process_history: Some(process_history.handles),
             logger: Arc::clone(&self.logger),
             ledger: self.ledger.clone(),
@@ -263,6 +267,7 @@ impl Wiring {
             manager_thread: Some(manager_thread),
             supervisor,
             workers,
+            unsent_signals,
             logger,
             readers,
             private_root,

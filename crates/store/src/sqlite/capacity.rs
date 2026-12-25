@@ -1,5 +1,5 @@
 //! Disk footprint, page accounting, PASSIVE checkpoints and the pure
-//! admission policy shared by the audit and the archive.
+//! admission policy of the archive.
 //!
 //! Capacity counts the main file, `-wal` and `-shm`. Deleting rows does not
 //! shrink the main file (no VACUUM on the hot path), so admission uses the
@@ -160,16 +160,6 @@ pub(crate) fn pages_and_backlog(
     }
 }
 
-/// Whether a write may consume the reserve kept for pending outcomes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriteClass {
-    /// New intents, attempts and archive rows: never use the reserve and are
-    /// refused at the free-disk and WAL stop thresholds.
-    NewRecord,
-    /// Outcomes of already committed intents: may use the reserve.
-    ReservedOutcome,
-}
-
 /// Measurements an admission decision is made on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CapacityView {
@@ -242,8 +232,6 @@ impl std::fmt::Display for Refusal {
 )]
 pub(crate) struct CapacityPolicy {
     pub limit_bytes: u64,
-    /// Kept free for outcomes of committed intents (0 for the archive).
-    pub reserve_bytes: u64,
     /// PASSIVE checkpoint threshold; also the connection's
     /// `journal_size_limit`, i.e. what a restarted WAL is truncated back to.
     pub wal_checkpoint_bytes: u64,
@@ -275,37 +263,20 @@ impl CapacityPolicy {
 
     /// Decides whether a write of about `estimate_bytes` may start.
     ///
-    /// New records must leave the WAL within `wal_stop_bytes`, keep the
-    /// outcome reserve free in pages and bytes, and need the free-disk
-    /// low-water mark. Outcomes may use the reserve and are only bound by
-    /// the hard page cap and `limit_bytes`.
-    pub(crate) fn admit(
-        &self,
-        view: &CapacityView,
-        class: WriteClass,
-        estimate_bytes: u64,
-    ) -> Result<(), Refusal> {
+    /// It must leave the WAL within `wal_stop_bytes`, stay below the hard
+    /// page cap and `limit_bytes`, and needs the free-disk low-water mark.
+    pub(crate) fn admit(&self, view: &CapacityView, estimate_bytes: u64) -> Result<(), Refusal> {
         let page_size = view.pages.page_size.max(1);
         let wal_after = self
             .wal_before_next_write(view)
             .saturating_add(Self::wal_growth(page_size, estimate_bytes));
-        let reserve = match class {
-            WriteClass::NewRecord => {
-                self.admit_new_record(view, wal_after)?;
-                self.reserve_bytes
-            }
-            WriteClass::ReservedOutcome => 0,
-        };
+        self.admit_wal_and_disk(view, wal_after)?;
         let estimate_pages = estimate_bytes.div_ceil(page_size).max(1);
         let pages_after = view.pages.used_pages().saturating_add(estimate_pages);
-        let page_budget = view
-            .pages
-            .max_page_count
-            .saturating_sub(reserve.div_ceil(page_size));
-        if pages_after > page_budget {
+        if pages_after > view.pages.max_page_count {
             return Err(Refusal::PageCap {
                 needed: pages_after,
-                available: page_budget,
+                available: view.pages.max_page_count,
             });
         }
         let projected_database = view
@@ -315,9 +286,11 @@ impl CapacityPolicy {
         let projected = projected_database
             .saturating_add(wal_after)
             .saturating_add(view.footprint.shm_bytes);
-        let allowed = self.limit_bytes.saturating_sub(reserve);
-        if projected > allowed {
-            return Err(Refusal::OverLimit { projected, allowed });
+        if projected > self.limit_bytes {
+            return Err(Refusal::OverLimit {
+                projected,
+                allowed: self.limit_bytes,
+            });
         }
         Ok(())
     }
@@ -334,7 +307,7 @@ impl CapacityPolicy {
         }
     }
 
-    const fn admit_new_record(&self, view: &CapacityView, wal_after: u64) -> Result<(), Refusal> {
+    const fn admit_wal_and_disk(&self, view: &CapacityView, wal_after: u64) -> Result<(), Refusal> {
         if view.free_disk_bytes < self.min_free_disk_bytes {
             return Err(Refusal::LowDisk {
                 available: view.free_disk_bytes,
@@ -387,7 +360,6 @@ mod tests {
     fn policy() -> CapacityPolicy {
         CapacityPolicy {
             limit_bytes: 1 << 20,
-            reserve_bytes: 64 * 1024,
             wal_checkpoint_bytes: 64 * 1024,
             wal_stop_bytes: 128 * 1024,
             min_free_disk_bytes: 1 << 20,
@@ -425,29 +397,13 @@ mod tests {
     }
 
     #[test]
-    fn new_records_keep_the_reserve_but_outcomes_may_use_it() {
+    fn a_write_past_the_page_cap_is_refused() {
         let policy = policy();
-        // 216-page cap, 16-page reserve: 200 usable pages for new records.
-        let near_reserve = view(199, 0);
-        assert_eq!(
-            policy.admit(&near_reserve, WriteClass::NewRecord, PAGE),
-            Ok(())
-        );
-        let at_reserve = view(200, 0);
+        assert_eq!(policy.admit(&view(215, 0), PAGE), Ok(()));
         assert!(matches!(
-            policy.admit(&at_reserve, WriteClass::NewRecord, PAGE),
+            policy.admit(&view(216, 0), PAGE),
             Err(Refusal::PageCap { .. })
         ));
-        assert_eq!(
-            policy.admit(&at_reserve, WriteClass::ReservedOutcome, PAGE),
-            Ok(())
-        );
-        let full = view(216, 0);
-        assert!(
-            policy
-                .admit(&full, WriteClass::ReservedOutcome, PAGE)
-                .is_err()
-        );
     }
 
     #[test]
@@ -457,51 +413,37 @@ mod tests {
         reused.pages.page_count = 216;
         reused.pages.freelist_count = 100;
         reused.footprint.database_bytes = 216 * PAGE;
-        assert_eq!(policy.admit(&reused, WriteClass::NewRecord, PAGE), Ok(()));
+        assert_eq!(policy.admit(&reused, PAGE), Ok(()));
     }
 
     #[test]
-    fn low_disk_and_wal_backlog_refuse_only_new_records() {
+    fn low_disk_and_a_wal_backlog_refuse_a_write() {
         let policy = policy();
         let mut low_disk = view(10, 0);
         low_disk.free_disk_bytes = 1000;
         assert!(matches!(
-            policy.admit(&low_disk, WriteClass::NewRecord, PAGE),
+            policy.admit(&low_disk, PAGE),
             Err(Refusal::LowDisk {
                 available: 1000,
                 ..
             })
         ));
-        assert_eq!(
-            policy.admit(&low_disk, WriteClass::ReservedOutcome, PAGE),
-            Ok(())
-        );
         let mut pinned = view(10, 200 * 1024);
         pinned.wal_backlog_bytes = 128 * 1024;
         assert!(matches!(
-            policy.admit(&pinned, WriteClass::NewRecord, PAGE),
+            policy.admit(&pinned, PAGE),
             Err(Refusal::WalBacklog { .. })
         ));
-        assert_eq!(
-            policy.admit(&pinned, WriteClass::ReservedOutcome, PAGE),
-            Ok(())
-        );
     }
 
     #[test]
-    fn a_pinned_wal_counts_toward_the_total() {
+    fn a_pinned_wal_stops_at_its_threshold() {
         let policy = policy();
-        // 100 pages = 400 KiB db with a pinned 600 KiB WAL: new records stop
-        // at the WAL threshold and even outcomes exceed the 1 MiB budget.
         let mut big_wal = view(100, 600 * 1024);
         big_wal.wal_backlog_bytes = 4096;
         assert!(matches!(
-            policy.admit(&big_wal, WriteClass::NewRecord, PAGE),
+            policy.admit(&big_wal, PAGE),
             Err(Refusal::WalBacklog { .. })
-        ));
-        assert!(matches!(
-            policy.admit(&big_wal, WriteClass::ReservedOutcome, PAGE),
-            Err(Refusal::OverLimit { .. })
         ));
         assert!(policy.is_near_limits(&big_wal));
         assert!(!policy.is_near_limits(&view(10, 0)));
@@ -512,13 +454,10 @@ mod tests {
         let policy = policy();
         // 200 KiB of pages would grow an empty WAL past the 128 KiB stop.
         assert!(matches!(
-            policy.admit(&view(10, 0), WriteClass::NewRecord, 200 * 1024),
+            policy.admit(&view(10, 0), 200 * 1024),
             Err(Refusal::WalBudget { .. })
         ));
-        assert_eq!(
-            policy.admit(&view(10, 0), WriteClass::NewRecord, 32 * 1024),
-            Ok(())
-        );
+        assert_eq!(policy.admit(&view(10, 0), 32 * 1024), Ok(()));
     }
 
     #[test]
@@ -542,10 +481,7 @@ mod tests {
         // Same 600 KiB file, but nothing is pinned: the next write restarts
         // the WAL and truncates it to the 64 KiB journal size limit.
         let checkpointed = view(100, 600 * 1024);
-        assert_eq!(
-            policy.admit(&checkpointed, WriteClass::NewRecord, PAGE),
-            Ok(())
-        );
+        assert_eq!(policy.admit(&checkpointed, PAGE), Ok(()));
     }
 
     #[test]

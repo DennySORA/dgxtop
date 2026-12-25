@@ -1,7 +1,7 @@
-//! Bounded shutdown (AT39): revoke every token not yet
-//! sending, stop scheduling and collection, tell frontends to stop, wait at
-//! most 3 s (boot clock and real time) for config/audit/action completions,
-//! answer every accepted command once and report what is unfinished.
+//! Bounded shutdown (AT39): stop scheduling and collection, tell frontends
+//! to stop, wait at most 3 s (boot clock and real time) for the
+//! configuration and the process history, answer every accepted command
+//! once and report what is unfinished.
 
 use std::time::{Duration, Instant};
 
@@ -12,24 +12,18 @@ use dgxtop_core::ports::LogLevel;
 use uuid::Uuid;
 
 use super::{ControlCore, Draining, Phase, SHUTDOWN_WAIT_NS};
-use crate::effects::Effects;
 use crate::session::QueuedCommand;
 use crate::shutdown::ShutdownSummary;
 
 impl ControlCore {
-    /// The out-of-band flag is checked before any queue each iteration.
-    pub(crate) fn check_shutdown_flag(&mut self) {
-        if self.is_running() && self.shutdown.is_requested() {
-            self.begin_shutdown();
-        }
+    /// Whether the out-of-band flag was raised since the last iteration.
+    pub(crate) fn must_begin_shutdown(&self) -> bool {
+        self.is_running() && self.shutdown.is_requested()
     }
 
-    fn begin_shutdown(&mut self) {
-        let now = self.now();
+    pub(crate) fn begin_shutdown(&mut self) {
+        let now_ns = self.clock.now_boot_ns();
         let reason = self.shutdown.reason();
-        let mut fx = Effects::default();
-        self.process.begin_shutdown(now, &mut fx);
-        self.apply(fx);
         // The process actor's store worker writes these while the shutdown
         // drains.
         self.process_history.flush();
@@ -44,8 +38,8 @@ impl ControlCore {
         );
         self.phase = Phase::Draining(Draining {
             reason,
-            started_ns: now.boot_ns,
-            deadline_ns: now.boot_ns.saturating_add(SHUTDOWN_WAIT_NS),
+            started_ns: now_ns,
+            deadline_ns: now_ns.saturating_add(SHUTDOWN_WAIT_NS),
             real_deadline: Instant::now() + Duration::from_nanos(SHUTDOWN_WAIT_NS),
         });
     }
@@ -61,9 +55,7 @@ impl ControlCore {
         };
         let timed_out = self.clock.now_boot_ns() >= draining.deadline_ns
             || Instant::now() >= draining.real_deadline;
-        let settled = !self.config.has_pending()
-            && !self.process.awaiting_control()
-            && self.process_history.settled();
+        let settled = !self.config.has_pending() && self.process_history.settled();
         if !settled && !timed_out {
             return None;
         }
@@ -75,10 +67,10 @@ impl ControlCore {
         commands: &Receiver<QueuedCommand>,
         timed_out: bool,
     ) -> ShutdownSummary {
-        let now = self.now();
+        let now_ns = self.clock.now_boot_ns();
         let (reason, started_ns) = match &self.phase {
             Phase::Draining(draining) => (draining.reason.clone(), draining.started_ns),
-            _ => (self.shutdown.reason(), now.boot_ns),
+            _ => (self.shutdown.reason(), now_ns),
         };
         let mut unfinished = Vec::new();
         let config_pending = self.config.pending_request();
@@ -87,9 +79,6 @@ impl ControlCore {
                 "config persist {request_id}: no receipt; on-disk state unknown"
             ));
         }
-        let mut fx = Effects::default();
-        unfinished.extend(self.process.finish_shutdown(now, &mut fx));
-        self.apply(fx);
         // No command can enter the queue after this point.
         self.inbox.close();
         while let Ok(queued) = commands.try_recv() {
@@ -125,7 +114,7 @@ impl ControlCore {
         ShutdownSummary {
             reason,
             started_boot_ns: started_ns,
-            finished_boot_ns: now.boot_ns,
+            finished_boot_ns: now_ns,
             timed_out,
             unfinished,
         }

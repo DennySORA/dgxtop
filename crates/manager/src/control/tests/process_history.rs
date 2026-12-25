@@ -7,7 +7,7 @@
 
 use dgxtop_core::ports::ProcessHistoryInput;
 use dgxtop_core::process_model::{ProcessHistoryModel, RunRequest, WriteProgress};
-use dgxtop_core::testing::{gpu_process, process_table};
+use dgxtop_core::testing::{gpu_process, process_table, test_process_key};
 use dgxtop_core::tiers::BarSize;
 
 use super::*;
@@ -70,7 +70,7 @@ fn a_committed_table_goes_to_the_process_actor_once() {
 #[test]
 fn the_opened_run_is_asked_of_the_process_actor() {
     let mut harness = harness();
-    let opened = target(9);
+    let opened = test_process_key(9);
     harness
         .submit(navigation(ViewKind::History, Some(opened.clone()), ""))
         .unwrap();
@@ -127,7 +127,7 @@ fn the_shutdown_waits_for_the_process_history_flush() {
 fn a_deletion_of_runs_is_handed_to_the_process_actor() {
     let mut harness = harness();
     harness.ports.process_inputs.take();
-    let runs = vec![target(9), target(10)];
+    let runs = vec![test_process_key(9), test_process_key(10)];
     let delete = harness
         .submit(CommandBody::DeleteRuns { runs: runs.clone() })
         .unwrap();
@@ -148,7 +148,7 @@ fn a_deletion_of_runs_is_handed_to_the_process_actor() {
     harness.ports.process_inputs.set_busy(true);
     let busy = harness
         .submit(CommandBody::DeleteRuns {
-            runs: vec![target(9)],
+            runs: vec![test_process_key(9)],
         })
         .unwrap();
     harness.settle();
@@ -162,7 +162,7 @@ fn a_deletion_of_runs_is_handed_to_the_process_actor() {
     let mut without = ready_harness(&HarnessOptions::default());
     let off = without
         .submit(CommandBody::DeleteRuns {
-            runs: vec![target(9)],
+            runs: vec![test_process_key(9)],
         })
         .unwrap();
     without.settle();

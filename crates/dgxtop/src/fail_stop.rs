@@ -1,11 +1,10 @@
 //! Fail-stop for unrecoverable invariant failures of the Manager and the hot
 //! store (AT39).
 //!
-//! A panic on either thread is caught at the thread boundary: process
-//! actions stop sending, shutdown is requested so the frontend restores the
-//! terminal, and the process exits with a failure status. Nothing keeps
-//! sending signals with unknown state. Driver aborts, aborting UI modules
-//! and host OOM are outside what `catch_unwind` can guarantee.
+//! A panic on either thread is caught at the thread boundary: shutdown is
+//! requested so the frontend restores the terminal, and the process exits
+//! with a failure status. Driver aborts, aborting UI modules and host OOM
+//! are outside what `catch_unwind` can guarantee.
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -59,8 +58,7 @@ impl FailStop {
         }
     }
 
-    /// Records the first unrecoverable failure, halts process actions and
-    /// requests shutdown.
+    /// Records the first unrecoverable failure and requests shutdown.
     pub fn halt(&self, component: &str, detail: &str) {
         let reason = sanitize_message(&format!("{component}: {detail}"));
         let first = {
@@ -79,7 +77,7 @@ impl FailStop {
             self.inner.logger.log(
                 LogLevel::Error,
                 "fail_stop",
-                &format!("fail-stop: {reason}; process actions halted"),
+                &format!("fail-stop: {reason}"),
             );
         }
         self.request_shutdown(&reason);

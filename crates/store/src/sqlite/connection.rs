@@ -6,29 +6,13 @@ use std::time::Duration;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
-/// `PRAGMA synchronous` level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Synchronous {
-    /// Audit: an intent is durable once COMMIT returns.
-    Full,
-    /// The archive, the tiers and the process history: power loss may drop
-    /// the most recent transactions (declared).
-    Normal,
-}
-
-impl Synchronous {
-    pub(crate) const fn pragma_value(self) -> i64 {
-        match self {
-            Self::Full => 2,
-            Self::Normal => 1,
-        }
-    }
-}
+/// `PRAGMA synchronous` NORMAL: power loss may drop the most recent
+/// transactions, never damage the file.
+const SYNCHRONOUS_NORMAL: i64 = 1;
 
 /// PRAGMA settings of one partition's writer connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConnectionProfile {
-    pub synchronous: Synchronous,
     /// Page cache size in KiB (applied as a negative `cache_size`).
     pub cache_size_kib: u32,
     pub busy_timeout: Duration,
@@ -37,21 +21,9 @@ pub(crate) struct ConnectionProfile {
 }
 
 impl ConnectionProfile {
-    /// Audit: FULL, 2 MiB cache, 100 ms busy timeout.
-    pub(crate) const fn audit(journal_size_limit_bytes: u64) -> Self {
-        Self {
-            synchronous: Synchronous::Full,
-            cache_size_kib: 2048,
-            busy_timeout: Duration::from_millis(100),
-            journal_size_limit_bytes,
-        }
-    }
-
-    /// The archive, the tiers and the process history: NORMAL, 4 MiB cache,
-    /// 50 ms busy timeout.
+    /// 4 MiB cache, 50 ms busy timeout.
     pub(crate) const fn best_effort(journal_size_limit_bytes: u64) -> Self {
         Self {
-            synchronous: Synchronous::Normal,
             cache_size_kib: 4096,
             busy_timeout: Duration::from_millis(50),
             journal_size_limit_bytes,
@@ -124,12 +96,8 @@ pub(crate) fn apply_profile(
             found: journal_mode,
         });
     }
-    connection.pragma_update(None, "synchronous", profile.synchronous.pragma_value())?;
-    verify_integer(
-        connection,
-        "synchronous",
-        profile.synchronous.pragma_value(),
-    )?;
+    connection.pragma_update(None, "synchronous", SYNCHRONOUS_NORMAL)?;
+    verify_integer(connection, "synchronous", SYNCHRONOUS_NORMAL)?;
     connection.pragma_update(None, "cache_size", -i64::from(profile.cache_size_kib))?;
     connection.pragma_update(None, "foreign_keys", true)?;
     verify_integer(connection, "foreign_keys", 1)?;

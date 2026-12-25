@@ -1,8 +1,7 @@
 //! Classification of SQLite failures into the few classes persistence
 //! policy distinguishes (busy, full, corrupt, I/O, constraint, ...), and
 //! the one mapping of a failed statement or transaction to an
-//! [`InfraError`] that every partition reporting `InfraError` uses (the
-//! audit maps the same classes to its own `AuditFailure` codes).
+//! [`InfraError`] that every partition uses.
 
 use dgxtop_core::errors::InfraError;
 use rusqlite::ErrorCode;
@@ -76,7 +75,7 @@ pub(crate) fn infra_error(operation: &'static str, error: &rusqlite::Error) -> I
 /// A failed transaction of `operation`: like [`infra_error`], except that
 /// an I/O error of COMMIT itself is `Uncertain` (it may have reached the
 /// disk) and the lock deadline is a `Timeout`.
-pub(crate) fn tx_infra_error<E>(operation: &'static str, error: &TxError<E>) -> InfraError {
+pub(crate) fn tx_infra_error(operation: &'static str, error: &TxError) -> InfraError {
     match error {
         TxError::Commit(error) if fault_kind(error) == FaultKind::Io => InfraError::Uncertain {
             operation,
@@ -87,15 +86,14 @@ pub(crate) fn tx_infra_error<E>(operation: &'static str, error: &TxError<E>) -> 
             operation,
             elapsed_ms: *elapsed_ms,
         },
-        TxError::Abort(_) => InfraError::Database(format!("{operation}: aborted")),
     }
 }
 
 /// The SQLite error inside a failed transaction, if there is one.
-pub(crate) const fn tx_sqlite_error<E>(error: &TxError<E>) -> Option<&rusqlite::Error> {
+pub(crate) const fn tx_sqlite_error(error: &TxError) -> Option<&rusqlite::Error> {
     match error {
         TxError::Sqlite(error) | TxError::Commit(error) => Some(error),
-        TxError::Abort(_) | TxError::BusyTimeout { .. } => None,
+        TxError::BusyTimeout { .. } => None,
     }
 }
 

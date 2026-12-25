@@ -25,7 +25,6 @@ const SMALL_WAL_CHECKPOINT_BYTES: u64 = 4 * MIB;
 /// db + wal + shm of a small database (the tiers, the process history).
 const SMALL_DATABASE_POLICY: CapacityPolicy = CapacityPolicy {
     limit_bytes: 64 * MIB,
-    reserve_bytes: 0,
     wal_checkpoint_bytes: SMALL_WAL_CHECKPOINT_BYTES,
     wal_stop_bytes: 16 * MIB,
     min_free_disk_bytes: 64 * MIB,
@@ -114,12 +113,11 @@ pub(crate) fn drain(
     batch_rows: u64,
     rounds_left: &mut u32,
     work: impl Fn(&Connection) -> rusqlite::Result<u64>,
-) -> Result<Drained, TxError<()>> {
+) -> Result<Drained, TxError> {
     let mut removed = 0u64;
     while *rounds_left > 0 {
         *rounds_left -= 1;
-        let batch =
-            immediate_transaction(connection, deadline, |transaction| Ok(work(transaction)?))?;
+        let batch = immediate_transaction(connection, deadline, |transaction| work(transaction))?;
         removed = removed.saturating_add(batch);
         if batch < batch_rows {
             return Ok(Drained {

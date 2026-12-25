@@ -10,14 +10,12 @@ use std::collections::BTreeSet;
 
 use rusqlite::Connection;
 
-/// `audit.sql`, applied verbatim.
-pub const AUDIT_DDL: &str = include_str!("audit.sql");
 /// `history.sql`, applied verbatim.
 pub const HISTORY_DDL: &str = include_str!("history.sql");
 /// The process history's DDL (D-76, D-77).
 pub(crate) const PROCESS_HISTORY_DDL: &str = include_str!("../process_history/schema.sql");
-/// `PRAGMA user_version` written by `audit.sql` and `history.sql`.
-const SCHEMA_USER_VERSION: i64 = 2;
+/// `PRAGMA user_version` written by `history.sql`.
+const HISTORY_USER_VERSION: i64 = 2;
 /// `PRAGMA user_version` of the process history's DDL.
 const PROCESS_HISTORY_USER_VERSION: i64 = 3;
 /// The Overview History tiers' DDL (D-82), dgxtop's own.
@@ -48,7 +46,6 @@ fn format_of(application_id: i32) -> Option<u16> {
 /// Which SQLite partition a database belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaKind {
-    Audit,
     History,
     ProcessHistory,
     HistoryTiers,
@@ -58,7 +55,6 @@ impl SchemaKind {
     #[must_use]
     pub const fn ddl(self) -> &'static str {
         match self {
-            Self::Audit => AUDIT_DDL,
             Self::History => HISTORY_DDL,
             Self::ProcessHistory => PROCESS_HISTORY_DDL,
             Self::HistoryTiers => HISTORY_TIERS_DDL,
@@ -69,7 +65,7 @@ impl SchemaKind {
     #[must_use]
     pub const fn user_version(self) -> i64 {
         match self {
-            Self::Audit | Self::History => SCHEMA_USER_VERSION,
+            Self::History => HISTORY_USER_VERSION,
             Self::ProcessHistory => PROCESS_HISTORY_USER_VERSION,
             Self::HistoryTiers => HISTORY_TIERS_USER_VERSION,
         }
@@ -86,7 +82,7 @@ impl SchemaKind {
     #[must_use]
     pub const fn format_version(self) -> u16 {
         match self {
-            Self::Audit | Self::History | Self::ProcessHistory => 1,
+            Self::History | Self::ProcessHistory => 1,
             // 2: `tier_series.last_utc_ns` and its index dropped (D-95).
             Self::HistoryTiers => 2,
         }
@@ -101,7 +97,6 @@ impl SchemaKind {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Audit => "audit",
             Self::History => "history",
             Self::ProcessHistory => "process history",
             Self::HistoryTiers => "history tiers",
@@ -112,14 +107,6 @@ impl SchemaKind {
     #[must_use]
     pub const fn objects(self) -> &'static [&'static str] {
         match self {
-            Self::Audit => &[
-                "action_intents",
-                "action_events",
-                "action_attempts",
-                "idx_action_events_time",
-                "idx_action_intents_time",
-                "idx_action_attempts_time",
-            ],
             Self::History => &[
                 "history_segments",
                 "history_buckets",
@@ -292,8 +279,7 @@ mod tests {
         }
     }
 
-    const KINDS: [SchemaKind; 4] = [
-        SchemaKind::Audit,
+    const KINDS: [SchemaKind; 3] = [
         SchemaKind::History,
         SchemaKind::ProcessHistory,
         SchemaKind::HistoryTiers,
@@ -301,8 +287,7 @@ mod tests {
 
     #[test]
     fn ddl_is_the_spec_text() {
-        assert!(AUDIT_DDL.contains("CREATE TABLE IF NOT EXISTS action_intents"));
-        assert!(AUDIT_DDL.contains("PRAGMA user_version = 2;"));
+        assert!(HISTORY_DDL.contains("PRAGMA user_version = 2;"));
         assert!(HISTORY_DDL.contains("CREATE TABLE IF NOT EXISTS counter_bridges"));
         assert!(HISTORY_DDL.contains("BEGIN IMMEDIATE;"));
         assert!(PROCESS_HISTORY_DDL.contains("PRAGMA user_version = 3;"));
@@ -320,8 +305,7 @@ mod tests {
         assert!(format_stamp(1) > 0);
     }
 
-    /// Every partition, the audit included, follows one rule (D-85): the
-    /// same format, version and objects are kept, every difference is a
+    /// Every partition follows one rule (D-85): the same format, version and objects are kept, every difference is a
     /// refusal the open sequence answers by recreating the file.
     #[test]
     fn every_partition_keeps_only_its_own_format() {

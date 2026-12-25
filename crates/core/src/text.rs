@@ -1,4 +1,4 @@
-//! Text hygiene for anything that reaches a terminal, a log or an audit row.
+//! Text hygiene for anything that reaches a terminal, a log or a database.
 //!
 //! Driver labels, process names and error strings are untrusted: they may carry
 //! ANSI/OSC escape sequences or unbounded length. Every displayed or persisted
@@ -50,46 +50,6 @@ pub fn sanitize_command_name(comm: &str) -> String {
     } else {
         cleaned
     }
-}
-
-/// Bounded, auditable form of untrusted text for persistent records
-/// (displays strip control codes, the Store keeps them escaped).
-///
-/// Control characters, DEL, C1 and bidi overrides become `\u{XX}`; a
-/// literal backslash becomes `\\`, so the form is unambiguous. The result
-/// never exceeds `max_bytes` and never ends inside an escape.
-#[must_use]
-pub fn escape_for_audit(input: &str, max_bytes: usize) -> String {
-    let mut output = String::with_capacity(input.len().min(max_bytes));
-    for character in input.chars() {
-        let piece = match character {
-            '\\' => r"\\".to_owned(),
-            c if c.is_control() || is_bidi_override(c) => format!(r"\u{{{:x}}}", u32::from(c)),
-            c => c.to_string(),
-        };
-        if output.len() + piece.len() > max_bytes {
-            break;
-        }
-        output.push_str(&piece);
-    }
-    output
-}
-
-/// Command name for persistent records.
-///
-/// An absolute path is reduced to its final component (privacy: a full path
-/// is never stored), a kernel command name keeps its slashes
-/// (`kworker/0:1H`), and the result is escaped and bounded by
-/// [`escape_for_audit`].
-#[must_use]
-pub fn audit_command_name(comm_or_path: &str) -> String {
-    let name = if comm_or_path.starts_with('/') {
-        let trimmed = comm_or_path.trim_end_matches('/');
-        trimmed.rsplit('/').next().unwrap_or(trimmed)
-    } else {
-        comm_or_path
-    };
-    escape_for_audit(name, MAX_BASENAME_BYTES)
 }
 
 /// Sanitizes a free-form message to the shared message limit.
@@ -166,41 +126,6 @@ mod tests {
     fn strips_c0_c1_and_bidi_controls() {
         let hostile = "a\u{0}b\u{7f}c\u{85}d\u{202e}e\tf\ng";
         assert_eq!(sanitize_display(hostile, 256), "abcde f g");
-    }
-
-    #[test]
-    fn audit_escapes_keep_hostile_bytes_visible_and_unambiguous() {
-        assert_eq!(escape_for_audit("sleep", 64), "sleep");
-        assert_eq!(escape_for_audit("kworker/0:1H", 64), "kworker/0:1H");
-        assert_eq!(
-            escape_for_audit("evil\u{1b}[31m\u{7}\u{202e}x", 64),
-            r"evil\u{1b}[31m\u{7}\u{202e}x"
-        );
-        assert_eq!(
-            escape_for_audit("a\tb\u{85}c\u{7f}d", 64),
-            r"a\u{9}b\u{85}c\u{7f}d"
-        );
-        // A literal backslash is escaped so it never looks like an escape.
-        assert_eq!(escape_for_audit(r"a\u{1b}", 64), r"a\\u{1b}");
-        assert_eq!(escape_for_audit("溫度", 64), "溫度");
-    }
-
-    #[test]
-    fn audit_command_names_drop_paths_but_keep_kernel_slashes() {
-        assert_eq!(audit_command_name("/opt/conda/bin/python3"), "python3");
-        assert_eq!(audit_command_name("kworker/0:1H"), "kworker/0:1H");
-        assert_eq!(audit_command_name("evil\u{1b}[2J/x"), r"evil\u{1b}[2J/x");
-        assert_eq!(audit_command_name("/usr/bin/"), "bin");
-        assert_eq!(audit_command_name("sleep"), "sleep");
-    }
-
-    #[test]
-    fn audit_escapes_are_bounded_without_splitting_an_escape() {
-        // `\u{1b}` needs 6 bytes after "ab": it is left out whole.
-        assert_eq!(escape_for_audit("ab\u{1b}cd", 7), "ab");
-        assert_eq!(escape_for_audit("ab\u{1b}cd", 8), r"ab\u{1b}");
-        assert_eq!(escape_for_audit("溫度溫度", 7), "溫度");
-        assert_eq!(escape_for_audit("", 8), "");
     }
 
     #[test]

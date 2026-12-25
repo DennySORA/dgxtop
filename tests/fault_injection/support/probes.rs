@@ -17,7 +17,7 @@ use dgxtop_store::sqlite::FreeSpaceProbe;
 const MIB: u64 = 1024 * 1024;
 /// Comfortably above every low-water mark.
 const PLENTY_OF_SPACE: u64 = 100 * 1024 * MIB;
-/// Below the 64 MiB low-water mark of the audit and the archive.
+/// Below the 64 MiB low-water mark of the archive.
 const BELOW_LOW_WATER: u64 = 16 * MIB;
 /// A gated worker gives up waiting after this long, so a failed test can
 /// never leave a thread blocked for the rest of the run.
@@ -67,16 +67,8 @@ impl Drop for TempDir {
 pub struct AdjustableFreeSpace(AtomicU64);
 
 impl AdjustableFreeSpace {
-    pub fn plenty() -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(PLENTY_OF_SPACE)))
-    }
-
     pub fn below_low_water() -> Arc<Self> {
         Arc::new(Self(AtomicU64::new(BELOW_LOW_WATER)))
-    }
-
-    pub fn drop_below_low_water(&self) {
-        self.0.store(BELOW_LOW_WATER, Ordering::SeqCst);
     }
 
     pub fn restore(&self) {
@@ -115,22 +107,14 @@ impl fmt::Debug for Gate {
 }
 
 impl Gate {
-    pub fn open() -> Self {
-        Self::default()
-    }
-
     pub fn closed() -> Self {
         let gate = Self::default();
-        gate.close();
+        gate.lock().closed = true;
         gate
     }
 
     fn lock(&self) -> MutexGuard<'_, GateState> {
         self.shared.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn close(&self) {
-        self.lock().closed = true;
     }
 
     pub fn release(&self) {
@@ -187,15 +171,13 @@ pub fn open_descriptor_count() -> usize {
 /// runtime's pools/actors (`<pool>-<index>`) and the supervisor thread.
 /// libtest's own threads are named after tests (`module::test`) and are
 /// deliberately not counted: they come and go as tests are scheduled.
-const RIG_THREAD_PREFIXES: [&str; 9] = [
+const RIG_THREAD_PREFIXES: [&str; 7] = [
     "fault-manager",
     "dgxtop-supervis",
     "state-",
     "collector-",
     "history-",
     "config-",
-    "audit-",
-    "action-",
     "archive-",
 ];
 
@@ -220,12 +202,6 @@ pub fn rig_threads() -> Vec<String> {
                 .any(|prefix| name.starts_with(prefix))
         })
         .collect()
-}
-
-/// Whether a thread of this process carries `name` (as set by the runtime's
-/// pools: `<pool>-<index>`).
-pub fn thread_exists(name: &str) -> bool {
-    thread_names().iter().any(|thread| thread == name)
 }
 
 pub fn own_pid() -> i32 {

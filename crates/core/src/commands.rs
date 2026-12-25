@@ -1,4 +1,4 @@
-//! Typed commands and results (`command.schema.json`, `command-result.schema.json`).
+//! Typed commands and results.
 //!
 //! The Controller only produces these intents; the Manager re-validates every
 //! semantic rule. There is no arbitrary execute/SQL command.
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::action::{ActionState, ConfirmationToken, Signal};
+use crate::action::Signal;
 use crate::config::Config;
 use crate::errors::{ErrorCode, ErrorDetail, ResultCode};
 use crate::identity::{EntityId, ModuleId, ProcessKey, SessionId};
@@ -115,9 +115,8 @@ impl SortKey {
 ///   (`metric_id|scope|entity_id`), `filter` = the sources text filter; on
 ///   the history view the Process History's runs whose name or PID hold it
 ///   (D-113).
-/// * `overview_bar` / `process_bar` (D-80, a contract extension in
-///   `contracts/command.schema.json`): the bar sizes of the Overview and the
-///   Process History; unset is 1 minute and `auto`.
+/// * `overview_bar` / `process_bar` (D-80): the bar sizes of the Overview
+///   and the Process History; unset is 1 minute and `auto`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum CommandBody {
@@ -143,15 +142,10 @@ pub enum CommandBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         process_bar: Option<crate::tiers::BarSize>,
     },
-    PrepareSignal {
+    /// Ends a process: the user answered the question for it.
+    StopProcess {
         target: ProcessKey,
         signal: Signal,
-    },
-    ConfirmSignal {
-        confirmation_token: ConfirmationToken,
-    },
-    CancelSignal {
-        confirmation_token: ConfirmationToken,
     },
     SetModuleEnabled {
         module_id: ModuleId,
@@ -189,9 +183,7 @@ impl CommandBody {
             Self::SetSamplingInterval { .. } => "SetSamplingInterval",
             Self::ReplaceConfig { .. } => "ReplaceConfig",
             Self::UpdateViewSession { .. } => "UpdateViewSession",
-            Self::PrepareSignal { .. } => "PrepareSignal",
-            Self::ConfirmSignal { .. } => "ConfirmSignal",
-            Self::CancelSignal { .. } => "CancelSignal",
+            Self::StopProcess { .. } => "StopProcess",
             Self::SetModuleEnabled { .. } => "SetModuleEnabled",
             Self::DeleteRuns { .. } => "DeleteRuns",
             Self::DeleteAllRuns { .. } => "DeleteAllRuns",
@@ -299,9 +291,7 @@ impl CommandEnvelope {
                     return Err(CommandSyntaxError::Folded);
                 }
             }
-            CommandBody::PrepareSignal { .. }
-            | CommandBody::ConfirmSignal { .. }
-            | CommandBody::CancelSignal { .. } => {}
+            CommandBody::StopProcess { .. } => {}
         }
         Ok(())
     }
@@ -365,7 +355,7 @@ pub fn delete_run_batches(
     batches
 }
 
-/// Command status (`command-result.schema.json`).
+/// Command status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandStatus {
@@ -387,10 +377,6 @@ pub struct CommandResult {
     pub message: String,
     pub config_revision: Option<u32>,
     pub effective_interval_ms: Option<u32>,
-    pub action_state: Option<ActionState>,
-    pub confirmation_token: Option<ConfirmationToken>,
-    #[serde(with = "crate::wire::opt_u64_decimal")]
-    pub expires_boot_ns: Option<u64>,
 }
 
 /// Message marker of a `commit_uncertain` error.
@@ -406,9 +392,6 @@ impl CommandResult {
             message: crate::text::sanitize_message(message),
             config_revision: None,
             effective_interval_ms: None,
-            action_state: None,
-            confirmation_token: None,
-            expires_boot_ns: None,
         }
     }
 
@@ -478,13 +461,6 @@ impl CommandResult {
     pub fn commit_uncertain(&self) -> bool {
         self.message.contains(COMMIT_UNCERTAIN_MARKER)
     }
-
-    /// Action state projected onto the result enum.
-    #[must_use]
-    pub const fn with_action_state(mut self, state: ActionState) -> Self {
-        self.action_state = Some(state.result_state());
-        self
-    }
 }
 
 /// Immediate submission rejection (queue full or invalid syntax).
@@ -516,37 +492,6 @@ mod tests {
         .uncertain();
         let message = CommandResult::from_error(request_id, &named).message;
         assert_eq!(message.matches(COMMIT_UNCERTAIN_MARKER).count(), 1);
-    }
-
-    #[test]
-    fn spec_prepare_signal_example_parses() {
-        let text = include_str!("../../../contracts/examples/command.prepare-signal.json");
-        let envelope: CommandEnvelope = serde_json::from_str(text).unwrap();
-        envelope.validate_syntax().unwrap();
-        assert!(matches!(
-            envelope.body,
-            CommandBody::PrepareSignal {
-                signal: Signal::Sigterm,
-                ..
-            }
-        ));
-        assert_eq!(
-            serde_json::to_value(&envelope).unwrap(),
-            serde_json::from_str::<serde_json::Value>(text).unwrap()
-        );
-    }
-
-    #[test]
-    fn spec_interval_result_example_parses() {
-        let text = include_str!("../../../contracts/examples/command-result.interval.json");
-        let result: CommandResult = serde_json::from_str(text).unwrap();
-        assert_eq!(result.status, CommandStatus::Completed);
-        assert!(result.code.is_ok());
-        assert_eq!(result.effective_interval_ms, Some(1000));
-        assert_eq!(
-            serde_json::to_value(&result).unwrap(),
-            serde_json::from_str::<serde_json::Value>(text).unwrap()
-        );
     }
 
     #[test]

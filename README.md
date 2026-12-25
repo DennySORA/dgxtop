@@ -63,8 +63,8 @@ of the whole machine.
   `python3`.
 - **GPU processes.** Every process using a GPU, with its GPU, type (compute or graphics), GPU use,
   GPU memory, CPU and RAM. Sort by any column, filter by GPU or name, and stop a process with `K`
-  (SIGTERM) or `F9` (SIGKILL) after a confirmation. `F9` then `y` typed at once still counts, and a
-  stopped process leaves the list as soon as it exits.
+  (SIGTERM) or `F9` (SIGKILL): dgxtop asks first, `y` sends the signal at once, and the process
+  leaves the list as soon as it exits.
 - **Process History.** Every GPU process is recorded as a run, from start to end: its runtime, peak
   GPU memory and RAM, GPU and CPU use, and how it ended: exited with a code, killed by a signal,
   stopped from dgxtop, most likely the OOM killer, or still running. Open a run for its full
@@ -223,8 +223,8 @@ one, after a confirmation; a run still running is kept.
   read. Process History keeps the command lines, working folders and programs of GPU processes;
   environments are never stored.
 - **Safe process actions.** Only your own processes (under `sudo`, those of the user who ran it;
-  never from a plain root login), and only after a confirmation that expires. Signals go through a pidfd, so a reused PID is never hit, and every
-  action is logged. `--read-only` turns them off.
+  never from a plain root login), and only after a confirmation. Signals go through a pidfd to the
+  process you saw selected, so a reused PID is never hit. `--read-only` turns them off.
 - **Safe upgrades.** The installer verifies every download and keeps the previous version for a
   one-command rollback.
 
@@ -245,7 +245,7 @@ flowchart LR
     history --> manager
     manager --> viewer["Viewer<br/>Ratatui"]
     viewer -. keys and mouse .-> manager
-    manager -. K or F9, confirmed .-> actions["Process actions<br/>pidfd, audit log"]
+    manager -. K or F9, confirmed .-> actions["Process actions<br/>pidfd"]
 ```
 
 | Component | What it does |
@@ -356,8 +356,8 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | `s` / `r` | Next sort column / reverse order |
 | `g` | Cycle the GPU filter (all GPUs → each GPU) |
 | `/` | Filter processes, or Process History's runs, by name or PID (`Enter` applies, `Esc` clears; `Ctrl-B`/`Ctrl-F`/`Ctrl-A`/`Ctrl-E` move the cursor) |
-| `K` / `F9` | Stop the selected process with SIGTERM / SIGKILL (asks for confirmation; `y` typed before the question shows counts) |
-| `y`/`Enter`, `n`/`Esc` | Confirm / cancel a pending process action or deletion |
+| `K` / `F9` | Stop the selected process with SIGTERM / SIGKILL (asks for confirmation) |
+| `y`/`Enter`, `n`/`Esc` | Answer the question: do it / leave it |
 | `h`/`l`, `←`/`→` | Previous / next GPU in the GPU view; previous / next bar size in the history views (also `W` / `w`) |
 | `k`/`j`, `↑`/`↓` | Previous / next page in the GPU view and of an opened run's charts; previous / next run in the Process History list; previous / next GPU in the GPU History; scroll the Overview History's charts when they do not all fit |
 | `PgUp`/`PgDn`, `Ctrl-U`/`Ctrl-D` | Previous / next page in the GPU view and of an opened run's charts; scroll the Overview History's or the GPU History's charts when they do not all fit |
@@ -379,12 +379,12 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | Overview History: every bar size (about 40 MiB) | `$XDG_STATE_HOME/dgxtop/v2/history_tiers.sqlite3` (`~/.local/state/...`) |
 | Overview History: recent minutes (7 days, at most 1 GiB) | `$XDG_STATE_HOME/dgxtop/v2/history.sqlite3` |
 | Process History (about 40 MiB) | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` and `process_recent.json` |
-| Log of process actions (30 days) | `$XDG_STATE_HOME/dgxtop/v2/audit.sqlite3` |
 | Log file and instance lock | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`, `instance.lock` |
 
 Directories are created `0700` and files `0600`. When a database is full, the oldest data gives way
 first: in Process History, the ended runs seen longest ago. A database from a version with another
-format is started empty instead of migrated; `config.json` is always kept. Upgrading from v1 never
+format is started empty instead of migrated; `config.json` is always kept. An `audit.sqlite3`, the
+log of process actions up to 2.7.0, is no longer used and stays where it is. Upgrading from v1 never
 modifies `~/.config/dgxtop/config.json`: review the mapping with `--import-legacy <path> --dry-run`,
 then write the v2 file with `--apply`.
 

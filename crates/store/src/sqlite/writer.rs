@@ -21,7 +21,7 @@ pub(crate) enum DatabaseFailure {
     },
     Transaction {
         operation: &'static str,
-        error: TxError<()>,
+        error: TxError,
     },
     /// A row SQLite read but this build cannot decode: this format never
     /// writes one, so the file holds something it should not. Reported,
@@ -37,14 +37,14 @@ impl DatabaseFailure {
         move |error| Self::Statement { operation, error }
     }
 
-    pub(crate) fn transaction(operation: &'static str) -> impl Fn(TxError<()>) -> Self {
+    pub(crate) fn transaction(operation: &'static str) -> impl Fn(TxError) -> Self {
         move |error| Self::Transaction { operation, error }
     }
 }
 
 /// The writer connection of one partition.
 pub(crate) struct Writer {
-    /// "archive", "audit", ...: names the partition in what it reports.
+    /// "archive", ...: names the partition in what it reports.
     label: &'static str,
     state: Result<Connection, Unusable>,
 }
@@ -118,10 +118,10 @@ impl Writer {
 
     /// The `InfraError` of a failed transaction, stopping the partition on
     /// corruption.
-    pub(crate) fn transaction_failed<E>(
+    pub(crate) fn transaction_failed(
         &mut self,
         operation: &'static str,
-        error: &TxError<E>,
+        error: &TxError,
     ) -> InfraError {
         let mapped = tx_infra_error(operation, error);
         if let Some(sqlite) = tx_sqlite_error(error) {
@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn a_failed_commit_of_unknown_outcome_is_uncertain() {
         let mut writer = open_writer();
-        let io: TxError<()> = TxError::Commit(failure(rusqlite::ffi::SQLITE_IOERR_FSYNC));
+        let io = TxError::Commit(failure(rusqlite::ffi::SQLITE_IOERR_FSYNC));
         assert!(matches!(
             writer.transaction_failed("acme.write", &io),
             InfraError::Uncertain {
@@ -191,17 +191,17 @@ mod tests {
                 ..
             }
         ));
-        let before_commit: TxError<()> = TxError::Sqlite(failure(rusqlite::ffi::SQLITE_IOERR));
+        let before_commit = TxError::Sqlite(failure(rusqlite::ffi::SQLITE_IOERR));
         assert!(matches!(
             writer.transaction_failed("acme.write", &before_commit),
             InfraError::Io { .. }
         ));
-        let full: TxError<()> = TxError::Commit(failure(rusqlite::ffi::SQLITE_FULL));
+        let full = TxError::Commit(failure(rusqlite::ffi::SQLITE_FULL));
         assert!(matches!(
             writer.transaction_failed("acme.write", &full),
             InfraError::DiskFull { .. }
         ));
-        let busy: TxError<()> = TxError::BusyTimeout { elapsed_ms: 7 };
+        let busy = TxError::BusyTimeout { elapsed_ms: 7 };
         assert!(matches!(
             writer.transaction_failed("acme.write", &busy),
             InfraError::Timeout { elapsed_ms: 7, .. }
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn corruption_stops_the_partition_with_its_reason() {
         let mut writer = open_writer();
-        let corrupt: TxError<()> = TxError::Sqlite(failure(rusqlite::ffi::SQLITE_CORRUPT));
+        let corrupt = TxError::Sqlite(failure(rusqlite::ffi::SQLITE_CORRUPT));
         let mapped = writer.transaction_failed("acme.write", &corrupt);
         assert!(matches!(mapped, InfraError::Database(_)), "{mapped:?}");
         let reason = &writer.unusable().unwrap().reason;

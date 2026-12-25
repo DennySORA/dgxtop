@@ -1,8 +1,8 @@
 //! # dgxtop-manager
 //!
 //! Application layer: sampling scheduler, device catalog, quality policy,
-//! ingestion (single logical writer), history, configuration, protected
-//! process actions, presentation pacing and view sessions — all driven by
+//! ingestion (single logical writer), history, configuration, ending a
+//! process, presentation pacing and view sessions — all driven by
 //! one control thread that never blocks on I/O. Depends only on
 //! `dgxtop-core` ports; the composition root supplies the implementations.
 //!
@@ -15,7 +15,6 @@ mod archive;
 mod catalog;
 mod config;
 mod control;
-mod effects;
 mod error;
 mod followed;
 mod history;
@@ -26,7 +25,6 @@ mod overload;
 mod pacing;
 mod policy;
 pub mod presentation;
-mod process;
 mod process_link;
 mod projection;
 mod results;
@@ -39,7 +37,6 @@ mod slowdown;
 mod test_support;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-mod time_format;
 mod views;
 
 pub use error::ManagerError;

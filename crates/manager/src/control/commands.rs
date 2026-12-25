@@ -3,7 +3,6 @@
 //! maps the typed command to its service. Every accepted command gets
 //! exactly one result.
 
-use dgxtop_core::action::Signal;
 use dgxtop_core::commands::{CommandBody, CommandEnvelope, CommandResult};
 use dgxtop_core::errors::ErrorCode;
 use dgxtop_core::identity::{ProcessKey, SessionId};
@@ -12,9 +11,7 @@ use uuid::Uuid;
 
 use super::ControlCore;
 use crate::config::{ConfigDecision, ConfigRequest};
-use crate::effects::Effects;
 use crate::presentation::ended_runs_kept;
-use crate::process::{Now, PrepareRequest, TokenCommand};
 use crate::process_link::Deletion;
 use crate::results::CacheLookup;
 use crate::session::QueuedCommand;
@@ -43,10 +40,10 @@ impl ControlCore {
             self.deliver(&envelope.session_id, result);
             return;
         }
-        let now = self.now();
+        let now_ns = self.clock.now_boot_ns();
         let request_id = envelope.request_id;
         let digest = envelope.payload_digest();
-        match self.results.lookup(request_id, &digest, now.boot_ns) {
+        match self.results.lookup(request_id, &digest, now_ns) {
             CacheLookup::Miss => {}
             CacheLookup::Completed(result) => {
                 self.deliver(&envelope.session_id, result);
@@ -67,9 +64,9 @@ impl ControlCore {
                 return;
             }
         }
-        self.results.begin(request_id, digest.clone());
+        self.results.begin(request_id, digest);
         self.routes.insert(request_id, envelope.session_id.clone());
-        self.dispatch_command(envelope, digest, now);
+        self.dispatch_command(envelope, now_ns);
     }
 
     /// Answers a command accepted before shutdown started.
@@ -82,7 +79,7 @@ impl ControlCore {
         self.deliver(&envelope.session_id, result);
     }
 
-    fn dispatch_command(&mut self, envelope: CommandEnvelope, digest: String, now: Now) {
+    fn dispatch_command(&mut self, envelope: CommandEnvelope, now_ns: u64) {
         let request_id = envelope.request_id;
         let session_id = envelope.session_id;
         match envelope.body {
@@ -95,7 +92,7 @@ impl ControlCore {
                     interval_ms,
                     expected_revision: expected_config_revision,
                 },
-                now,
+                now_ns,
             ),
             // The wire keeps the command (command.schema.json); no frontend
             // sends it, so it is refused before validating any candidate.
@@ -115,7 +112,7 @@ impl ControlCore {
                     enabled,
                     expected_revision: expected_config_revision,
                 },
-                now,
+                now_ns,
             ),
             CommandBody::UpdateViewSession {
                 view,
@@ -141,43 +138,15 @@ impl ControlCore {
                     overview_bar: overview_bar.unwrap_or(BarSize::overview_default()),
                     process_bar: process_bar.unwrap_or_default(),
                 },
-                now,
+                now_ns,
             ),
-            CommandBody::PrepareSignal { target, signal } => {
-                self.prepare_signal(request_id, &session_id, target, signal, digest, now);
-            }
-            CommandBody::ConfirmSignal { confirmation_token } => {
-                let mut fx = Effects::default();
-                self.process.confirm(
-                    &TokenCommand {
-                        request_id,
-                        session_id: &session_id,
-                        token: &confirmation_token,
-                        payload_sha256: digest,
-                    },
-                    now,
-                    &mut fx,
-                );
-                self.apply(fx);
-            }
-            CommandBody::CancelSignal { confirmation_token } => {
-                let mut fx = Effects::default();
-                self.process.cancel(
-                    &TokenCommand {
-                        request_id,
-                        session_id: &session_id,
-                        token: &confirmation_token,
-                        payload_sha256: digest,
-                    },
-                    now,
-                    &mut fx,
-                );
-                self.apply(fx);
+            CommandBody::StopProcess { target, signal } => {
+                self.stop_process(request_id, target, signal);
             }
             CommandBody::DeleteRuns { runs } => self.delete_runs(request_id, runs),
             CommandBody::DeleteAllRuns { filter } => self.delete_all_runs(request_id, &filter),
             CommandBody::SetFolded { panels } => {
-                self.submit_config(request_id, ConfigRequest::Folds { panels }, now);
+                self.submit_config(request_id, ConfigRequest::Folds { panels }, now_ns);
             }
             // The session refuses it before the queue (D-93); kept total.
             CommandBody::Shutdown { .. } => self.finish(CommandResult::rejected(
@@ -224,12 +193,9 @@ impl ControlCore {
         self.delete_runs(request_id, runs);
     }
 
-    fn submit_config(&mut self, request_id: Uuid, request: ConfigRequest, now: Now) {
+    fn submit_config(&mut self, request_id: Uuid, request: ConfigRequest, now_ns: u64) {
         let catalog = self.catalog.snapshot();
-        match self
-            .config
-            .submit(request_id, request, &catalog, now.boot_ns)
-        {
+        match self.config.submit(request_id, request, &catalog, now_ns) {
             ConfigDecision::Reply(result) => self.finish(result),
             // The settings view shows the pending change until the receipt.
             ConfigDecision::Pending => self.sessions.mark_all_dirty(),
@@ -241,7 +207,7 @@ impl ControlCore {
         request_id: Uuid,
         session_id: &SessionId,
         update: ViewUpdate,
-        now: Now,
+        now_ns: u64,
     ) {
         let snapshot = self.ingestion.snapshots().latest();
         let catalog = self.catalog.snapshot();
@@ -256,7 +222,7 @@ impl ControlCore {
                 // The run the Process History tab opened is asked of the
                 // process actor with the session's next frame (D-76).
                 if changed {
-                    self.sync_history(session_id, now.boot_ns);
+                    self.sync_history(session_id, now_ns);
                 }
                 self.finish(CommandResult::completed(request_id, "view updated"));
             }
@@ -280,44 +246,5 @@ impl ControlCore {
         {
             self.sessions.mark_dirty(session_id);
         }
-    }
-
-    fn prepare_signal(
-        &mut self,
-        request_id: Uuid,
-        session_id: &SessionId,
-        target: ProcessKey,
-        signal: Signal,
-        digest: String,
-        now: Now,
-    ) {
-        let snapshot = self.ingestion.snapshots().latest();
-        let row =
-            match self
-                .sessions
-                .check_signal_target(session_id, &target, &snapshot.process_table)
-            {
-                Ok(row) => row,
-                Err(detail) => {
-                    self.finish(CommandResult::from_error(request_id, &detail));
-                    return;
-                }
-            };
-        let protected = self.hosts.protected_pids();
-        let mut fx = Effects::default();
-        self.process.prepare(
-            PrepareRequest {
-                request_id,
-                session_id,
-                target,
-                signal,
-                payload_sha256: digest,
-                row: Some(row),
-                protected_pids: &protected,
-            },
-            now,
-            &mut fx,
-        );
-        self.apply(fx);
     }
 }

@@ -127,7 +127,8 @@ pub struct ErrorDetail {
     pub retryable: bool,
     pub request_id: Option<Uuid>,
     pub affected_ids: Vec<String>,
-    /// fsync/rename or audit outcome could not be determined; never auto-retry.
+    /// The outcome of the fsync or rename could not be determined; never
+    /// auto-retry.
     #[serde(default)]
     pub commit_uncertain: bool,
 }

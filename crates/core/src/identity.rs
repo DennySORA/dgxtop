@@ -582,7 +582,7 @@ impl ProcessKey {
         })
     }
 
-    /// Short, non-secret digest of the identity for display/audit summaries.
+    /// What tells this process from a later one with its PID, in one line.
     #[must_use]
     pub fn summary(&self) -> String {
         format!(

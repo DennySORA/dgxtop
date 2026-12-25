@@ -130,7 +130,7 @@ impl Backoff {
 ///
 /// The instant is in nanoseconds since the Unix epoch, clamped to years
 /// 0000..=9999 so the text keeps a fixed width and its lexical order
-/// (audit/archive `*_utc` columns and retention cutoffs). UTC is
+/// (the archive's `*_utc` columns and retention cutoffs). UTC is
 /// display/index only; it never yields a duration inside a boot.
 #[must_use]
 pub fn format_utc_rfc3339(unix_ns: i128) -> String {

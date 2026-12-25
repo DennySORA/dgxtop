@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dgxtop_core::action::{AuditCompletion, AuditOp, PersistenceKind, PersistenceStatus};
+use dgxtop_core::action::{Actor, PersistenceKind, PersistenceStatus, Signal, StopRequest};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, ImmutableSnapshot};
 use dgxtop_core::commands::{CommandBody, CommandEnvelope, SortKey, ViewKind};
@@ -20,11 +20,13 @@ use dgxtop_core::errors::{ErrorCode, ResultCode};
 use dgxtop_core::identity::{AdapterId, CollectorId, PidNamespace};
 use dgxtop_core::observation::{AdapterManifest, AdapterOperation, Isolation};
 use dgxtop_core::ports::{
-    AdapterJob, Collector, ConfigJob, ControlCompletion, Dispatch, DispatchError,
-    IngestionCompletion, SessionPort, SnapshotReader,
+    AdapterJob, Collector, ConfigJob, Dispatch, DispatchError, IngestionCompletion, SessionPort,
+    SnapshotReader,
 };
 use dgxtop_core::quality::Namespace;
-use dgxtop_core::testing::{CapturingDispatch, FakeClock, adapter_id, boot_id, host_id};
+use dgxtop_core::testing::{
+    CapturingDispatch, FakeClock, adapter_id, boot_id, host_id, test_process_key,
+};
 use dgxtop_core::view::{HostState, HostStatus};
 use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::testing::inert_ports;
@@ -94,21 +96,21 @@ fn manifest() -> AdapterManifest {
     }
 }
 
-/// An audit port whose first use panics: an invariant failure injected into
-/// the control thread (the Manager asks the audit for recovery at start).
-struct PanickingAudit;
+/// A port whose first use panics: an invariant failure injected into the
+/// control thread.
+struct PanickingStops;
 
-impl Dispatch<AuditOp> for PanickingAudit {
-    fn try_dispatch(&self, _job: AuditOp) -> Result<(), DispatchError> {
+impl Dispatch<StopRequest> for PanickingStops {
+    fn try_dispatch(&self, _job: StopRequest) -> Result<(), DispatchError> {
         panic!("injected invariant failure in the control thread");
     }
 }
 
 fn fixture() -> Fixture {
-    fixture_with_audit(Box::new(CapturingDispatch::<AuditOp>::new()))
+    fixture_with_stops(Box::new(CapturingDispatch::<StopRequest>::new()))
 }
 
-fn fixture_with_audit(audit: Box<dyn Dispatch<AuditOp>>) -> Fixture {
+fn fixture_with_stops(stops: Box<dyn Dispatch<StopRequest>>) -> Fixture {
     let config = Config::defaults().unwrap();
     let ledger = ByteLedger::for_memory_limit_mib(256);
     let config_jobs = CapturingDispatch::new();
@@ -117,7 +119,7 @@ fn fixture_with_audit(audit: Box<dyn Dispatch<AuditOp>>) -> Fixture {
         adapters: Box::new(adapters.clone()),
         collector_registry: vec![Arc::new(NoopCollector(CollectorId::new("cpu").unwrap()))],
         config: Box::new(config_jobs.clone()),
-        audit,
+        stops,
         ..inert_ports(
             FakeClock::new(1_000_000_000_000),
             Arc::new(Snapshots::default()),
@@ -132,10 +134,14 @@ fn fixture_with_audit(audit: Box<dyn Dispatch<AuditOp>>) -> Fixture {
         config_file: PersistenceStatus::healthy(PersistenceKind::Config),
         host_id: host_id("test-host"),
         boot_id: boot_id("fake-boot"),
-        pid_namespace: PidNamespace::new("pid:[1]").unwrap(),
-        euid: 1000,
-        sudo_uid: None,
-        self_pid: 4000,
+        actor: Actor {
+            host_id: host_id("test-host"),
+            boot_id: boot_id("fake-boot"),
+            pid_namespace: PidNamespace::new("pid:[1]").unwrap(),
+            pid: 4000,
+            uid: Some(1000),
+            any_user: false,
+        },
         adapters: vec![manifest()],
         facts: HostFacts::default(),
         namespace: Namespace::Live,
@@ -169,9 +175,18 @@ fn navigation(session: &dyn SessionPort) -> CommandEnvelope {
 
 #[test]
 fn at39_a_control_thread_that_panics_still_tells_every_session_to_stop() {
-    let mut fixture = fixture_with_audit(Box::new(PanickingAudit));
+    let mut fixture = fixture_with_stops(Box::new(PanickingStops));
     let session = fixture.manager.open_session().unwrap();
     assert!(!session.shutdown_requested());
+    session
+        .submit(CommandEnvelope::new(
+            session.session_id().clone(),
+            CommandBody::StopProcess {
+                target: test_process_key(4242),
+                signal: Signal::Sigkill,
+            },
+        ))
+        .unwrap();
     let manager = fixture.manager;
     let outcome = thread::spawn(move || manager.run()).join();
     assert!(
@@ -188,12 +203,6 @@ fn at39_run_shuts_down_within_three_seconds_despite_a_hung_config_worker() {
     let mut fixture = fixture();
     let session = fixture.manager.open_session().unwrap();
     let trigger = fixture.manager.shutdown_trigger();
-    let control = fixture.inboxes.control.clone();
-    control
-        .send(ControlCompletion::Audit(AuditCompletion::Status(
-            PersistenceStatus::healthy(PersistenceKind::Audit),
-        )))
-        .unwrap();
     let manager = fixture.manager;
     let runner = thread::spawn(move || manager.run());
     // A configuration change whose persist receipt never arrives.

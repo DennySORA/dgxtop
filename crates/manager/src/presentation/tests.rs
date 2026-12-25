@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use dgxtop_core::action::Signal;
 use dgxtop_core::commands::{SortKey, ViewKind};
 use dgxtop_core::config::BUILTIN_MODULES;
 use dgxtop_core::metric::{CanonicalUnit, ids};
@@ -11,8 +10,7 @@ use dgxtop_core::naming::attributes;
 use dgxtop_core::observation::EntityKind;
 use dgxtop_core::testing::metric_key;
 use dgxtop_core::view::{
-    BannerLevel, CellState, ConfirmationView, DiskHistory, HistoryChartKind, HistoryPointView,
-    HistoryView, ViewModel,
+    CellState, DiskHistory, HistoryChartKind, HistoryPointView, HistoryView, ViewModel,
 };
 
 use super::testkit::{
@@ -204,23 +202,10 @@ fn filled(model: &ViewModel) -> Vec<&'static str> {
         ("processes", modules.processes.is_some()),
         ("history", modules.history.is_some()),
         ("settings", modules.settings.is_some()),
-        ("actions", modules.actions.is_some()),
     ]
     .into_iter()
     .filter_map(|(name, present)| present.then_some(name))
     .collect()
-}
-
-fn confirmation() -> ConfirmationView {
-    ConfirmationView {
-        request_id: uuid::Uuid::nil(),
-        target: process_key(4242, 1000),
-        uid: 1000,
-        basename: "python3".to_owned(),
-        signal: Signal::Sigterm,
-        expires_in_ms: 10_000,
-        warning: "SIGTERM cannot be undone".to_owned(),
-    }
 }
 
 /// D-106: the header carries the host's total power on every view, and
@@ -254,10 +239,7 @@ fn each_view_fills_only_its_visible_topics() {
         let mut fixture = Fixture::new();
         fixture.session.view = view;
         let model = build_view_model_measured(&fixture.context()).0;
-        // The process actions' state rides on every view (D-91).
-        let mut expected = visible_modules(view).to_vec();
-        expected.push("actions");
-        assert_eq!(filled(&model), expected, "{view:?}");
+        assert_eq!(filled(&model), visible_modules(view), "{view:?}");
     }
     let model = build_view_model_measured(&fixture_base.context()).0;
     assert_eq!(model.frame_revision, 3);
@@ -273,26 +255,6 @@ fn each_view_fills_only_its_visible_topics() {
         .collect();
     assert_eq!(enabled, BUILTIN_MODULES.to_vec());
     assert_eq!(model.banners.len(), 0);
-}
-
-#[test]
-fn pending_confirmation_is_first_and_carries_action_details_on_any_view() {
-    let mut fixture = Fixture::new();
-    fixture.session.view = ViewKind::Overview;
-    let mut actions = (*fixture.actions).clone();
-    actions.confirmation = Some(confirmation());
-    fixture.actions = Arc::new(actions);
-    fixture.overload = dgxtop_core::view::OverloadState::Pressured;
-    let model = build_view_model_measured(&fixture.context()).0;
-    assert_eq!(model.banners[0].level, BannerLevel::Confirmation);
-    assert_eq!(
-        model.banners[0].text,
-        "Confirm SIGTERM to python3 (pid 4242)? y = confirm · n/Esc = cancel · expires in 10s"
-    );
-    assert_eq!(model.banners[1].level, BannerLevel::Warning);
-    let actions = model.modules.actions.as_ref().unwrap();
-    assert_eq!(actions.confirmation.as_ref().unwrap().uid, 1000);
-    assert!(model.modules.processes.is_some());
 }
 
 #[test]

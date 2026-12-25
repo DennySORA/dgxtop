@@ -9,16 +9,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dgxtop_core::action::PersistenceState;
-use dgxtop_core::ports::{AuditRepository, ConfigRepository, LoadOrigin};
+use dgxtop_core::ports::{ConfigRepository, LoadOrigin};
 use dgxtop_core::quality::Namespace;
-use dgxtop_core::testing::FakeClock;
-use dgxtop_store::audit::{AuditLimits, SqliteAuditRepository};
 use dgxtop_store::config::FileConfigRepository;
 use dgxtop_store::fs::{FailpointFileSystem, FileSystemOps, RealFileSystem};
 use dgxtop_store::lock::InstanceLock;
 use dgxtop_store::paths::{MapEnv, PathError, StatePaths, ensure_private_dir};
-use dgxtop_store::sqlite::StatvfsFreeSpace;
 
 struct TempDir(PathBuf);
 
@@ -118,7 +114,7 @@ fn ensure_private_dir_refuses_directories_owned_by_another_uid() {
 }
 
 #[test]
-fn startup_order_paths_lock_config_then_audit() {
+fn a_first_start_locks_its_directory_and_reads_the_defaults() {
     let dir = TempDir::new("startup");
     let env = MapEnv::new().with("HOME", dir.path().to_str().unwrap());
     let paths = StatePaths::resolve(&env, None, None, Namespace::Live).unwrap();
@@ -128,18 +124,6 @@ fn startup_order_paths_lock_config_then_audit() {
     let mut config = FileConfigRepository::new(paths.config_file.clone(), fs.clone());
     let loaded = config.load().unwrap();
     assert_eq!(loaded.origin, LoadOrigin::Defaults);
-    let mut audit = SqliteAuditRepository::open(
-        &paths.audit_database,
-        AuditLimits::from_config(&loaded.config),
-        FakeClock::new(1),
-        Arc::new(StatvfsFreeSpace),
-    )
-    .unwrap();
-    assert_eq!(audit.status().state, PersistenceState::Healthy);
-    assert!(paths.audit_database.exists());
-    assert_eq!(mode(&paths.audit_database), 0o600);
-    assert!(
-        !paths.history_database.exists(),
-        "the archive is off by default"
-    );
+    assert_eq!(mode(&paths.state_dir), 0o700);
+    assert!(!paths.config_file.exists(), "reading writes nothing");
 }

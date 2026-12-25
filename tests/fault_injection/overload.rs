@@ -31,10 +31,9 @@ use uuid::Uuid;
 use crate::support::manager_rig::{
     Identity, RunningManager, inert_ports, ingress_gate, manager_setup,
 };
-use crate::support::probes::{Gate, TempDir, serial, wait_until};
+use crate::support::probes::{TempDir, serial, wait_until};
 use crate::support::workers::{
-    Completions, WorkerSet, spawn_audit_worker, spawn_config_worker, spawn_history_pool,
-    spawn_state_worker,
+    Completions, WorkerSet, spawn_config_worker, spawn_history_pool, spawn_state_worker,
 };
 
 const SECOND_NS: u64 = 1_000_000_000;
@@ -92,22 +91,12 @@ impl OverloadRig {
         workers.track(&state);
         let config_worker = spawn_config_worker(repository, completions.clone());
         workers.track(&config_worker);
-        // The product's fail-closed audit stand-in (SQLite gate failed).
-        let audit = spawn_audit_worker(
-            Box::new(dgxtop::audit_unavailable::UnavailableAudit::new(
-                "not under test",
-            )),
-            Gate::open(),
-            completions.clone(),
-        );
-        workers.track(&audit);
         let history_pool =
             spawn_history_pool(&config, Arc::new(history), Arc::clone(&time), completions);
         workers.track(&history_pool);
         let ports = ManagerPorts {
             state: Box::new(state),
             config: Box::new(config_worker),
-            audit: Box::new(audit),
             history: Box::new(history_pool),
             logger: Arc::clone(&logger) as Arc<dyn Logger>,
             trends,

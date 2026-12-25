@@ -15,9 +15,7 @@ use dgxtop_core::process_history::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::sqlite::{
-    BucketTable, DatabaseFailure, StepError, checkpoint, immediate_transaction, used_bytes,
-};
+use crate::sqlite::{BucketTable, DatabaseFailure, checkpoint, immediate_transaction, used_bytes};
 
 /// A transaction waits this long for the write lock at most.
 const BUSY_DEADLINE: Duration = Duration::from_millis(500);
@@ -57,7 +55,7 @@ pub(super) fn append(
         if let Some(runs) = journal.keep_runs {
             keep_runs(transaction, runs)?;
         }
-        Ok::<_, StepError<()>>(usage(transaction)?)
+        usage(transaction)
     })
     .map_err(DatabaseFailure::transaction("process_history.append"))?;
     checkpoint(connection).map_err(DatabaseFailure::statement("process_history.checkpoint"))?;

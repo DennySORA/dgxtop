@@ -1,14 +1,13 @@
 //! Controller: input → typed intents, never side effects.
 //!
-//! Five parts: the `InputBackend` ([`crate::terminal::InputSource`]), the
-//! [`keymap`], the context router (this module: mode/view/HitMap routing),
-//! the command builder ([`session`] drafts + typed `CommandBody` values) and
-//! the confirmation input ([`confirmation`]). The Controller validates only
-//! syntax, length and key context; the Manager re-validates everything.
+//! Four parts: the `InputBackend` ([`crate::terminal::InputSource`]), the
+//! [`keymap`], the context router (this module: mode/view/HitMap routing)
+//! and the command builder ([`session`] drafts + typed `CommandBody`
+//! values). What cannot be undone is asked first, from the rows the user
+//! sees; the Manager re-validates everything.
 //! Selection is always sent as `ProcessKey`/entity identity with the frame
 //! revision of the frame the user saw, never as a row index.
 
-mod confirmation;
 mod deletion;
 mod filter;
 mod folds;
@@ -26,7 +25,7 @@ use std::time::Duration;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use dgxtop_core::action::Signal;
+use dgxtop_core::action::{Refusal, Signal};
 use dgxtop_core::commands::{
     CommandBody, CommandEnvelope, CommandRejection, CommandResult, CommandStatus, ViewKind,
 };
@@ -37,14 +36,12 @@ use dgxtop_core::view::{BannerLevel, ViewModel};
 
 use crate::num::saturate_u16;
 
-pub use confirmation::{ConfirmationInput, MAX_CONFIRMATION_TTL};
 pub use filter::{FilterEdit, FilterEditError};
 pub use keymap::{KeyAction, ModeKind};
 pub use navigation::{INTERVAL_STEPS_MS, Movement};
 pub use notices::MAX_NOTICES;
 pub use session::SessionFields;
 
-use confirmation::PrepareOutcome;
 use notices::Notices;
 use paging::PageStep;
 use requests::{PendingRequests, RequestKind};
@@ -56,7 +53,7 @@ use crate::modules::{
 };
 use crate::registry::controls;
 pub use crate::viewer::UiState;
-use crate::viewer::{HiddenBanners, HitMap, ModeView};
+use crate::viewer::{HiddenBanners, HitMap, ModeView, Question};
 use crate::views;
 
 /// Lines a module's scrollable part may be scrolled past its start.
@@ -102,20 +99,51 @@ pub struct ControllerContext<'a> {
     pub frame_revision: u64,
     /// Loop clock.
     pub now: Duration,
-    /// When the active projection was received (loop clock).
-    pub projection_received_at: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InputMode {
     Normal,
     Filter(FilterEdit),
-    /// Asking to delete these ended runs from the Process History (D-108),
-    /// or every one the filter keeps (D-128); `running` runs stay.
-    ConfirmDelete {
+    Asking(Asked),
+}
+
+/// What `y`/`Enter` does while a question is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asked {
+    /// Sends `signal` to the process drawn as `name`.
+    Signal {
+        target: ProcessKey,
+        name: String,
+        signal: Signal,
+    },
+    /// Deletes these ended runs from the Process History (D-108), or every
+    /// one the filter keeps (D-128); `running` runs stay.
+    DeleteRuns {
         runs: deletion::RunSet,
         running: usize,
     },
+}
+
+impl Asked {
+    fn question(&self) -> Question {
+        match self {
+            Self::Signal {
+                target,
+                name,
+                signal,
+            } => Question::Signal {
+                target: target.clone(),
+                name: name.clone(),
+                signal: *signal,
+            },
+            Self::DeleteRuns { runs, running } => Question::DeleteRuns {
+                runs: runs.len(),
+                running: *running,
+                every: matches!(runs, deletion::RunSet::Every { .. }),
+            },
+        }
+    }
 }
 
 /// A selection move whose target lies outside the projected window.
@@ -133,7 +161,6 @@ struct ProcessSeek {
 #[derive(Debug)]
 pub struct Controller {
     mode: InputMode,
-    confirmation: ConfirmationInput,
     drafts: SessionDrafts,
     seek: Option<ProcessSeek>,
     requests: PendingRequests,
@@ -204,7 +231,6 @@ impl Controller {
     pub fn new() -> Self {
         Self {
             mode: InputMode::Normal,
-            confirmation: ConfirmationInput::default(),
             drafts: SessionDrafts::default(),
             seek: None,
             requests: PendingRequests::default(),
@@ -239,12 +265,6 @@ impl Controller {
         self.version
     }
 
-    /// Whether something on the screen ends or counts down by itself.
-    #[must_use]
-    pub fn is_timed(&self) -> bool {
-        !self.notices.is_empty() || !self.confirmation.is_idle()
-    }
-
     const fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
     }
@@ -255,47 +275,37 @@ impl Controller {
         self.bump();
     }
 
-    /// Current input mode. A signal waiting for its token already takes
-    /// its answer (D-109).
+    /// Something on the screen ends or counts by itself: a notice, which
+    /// [`Self::tick`] takes away in time.
+    #[must_use]
+    pub fn is_timed(&self) -> bool {
+        !self.notices.is_empty()
+    }
+
+    /// Current input mode.
     #[must_use]
     pub const fn mode(&self) -> ModeKind {
-        if self.confirmation.is_active() || self.confirmation.is_awaiting() {
-            return ModeKind::Confirm;
-        }
         match self.mode {
             InputMode::Normal => ModeKind::Normal,
             InputMode::Filter(_) => ModeKind::Filter,
-            InputMode::ConfirmDelete { .. } => ModeKind::Confirm,
+            InputMode::Asking(_) => ModeKind::Confirm,
         }
     }
 
-    /// Redacted state for the Viewer (never contains the token).
+    /// What the Viewer draws beside the projection.
     #[must_use]
-    pub fn ui_state(&self, now: Duration) -> UiState {
-        let mode = match (self.confirmation.summary(now), &self.mode) {
-            (Some(summary), _) => ModeView::Confirm {
-                target: summary.target,
-                signal: summary.signal,
-                remaining_ms: Some(
-                    u64::try_from(summary.remaining.as_millis()).unwrap_or(u64::MAX),
-                ),
-            },
-            (None, InputMode::Filter(edit)) => ModeView::Filter {
+    pub fn ui_state(&self, _now: Duration) -> UiState {
+        let mode = match &self.mode {
+            InputMode::Normal => ModeView::Normal,
+            InputMode::Filter(edit) => ModeView::Filter {
                 buffer: edit.text().to_owned(),
                 cursor: edit.cursor(),
             },
-            (None, InputMode::ConfirmDelete { runs, running }) => ModeView::ConfirmDelete {
-                runs: runs.len(),
-                running: *running,
-                every: matches!(runs, deletion::RunSet::Every { .. }),
-            },
-            (None, InputMode::Normal) => ModeView::Normal,
+            InputMode::Asking(asked) => ModeView::Question(asked.question()),
         };
         UiState {
             mode,
             notices: self.notices.visible(),
-            awaiting_confirmation: self.confirmation.is_awaiting(),
-            early_answer: self.confirmation.early_answer(),
             live: self.live.is_some(),
             expanded: self.expanded.clone(),
             scroll: self.scroll.clone(),
@@ -334,26 +344,9 @@ impl Controller {
         self.save_folds(context, sink);
     }
 
-    /// Housekeeping on the loop clock (notices, token and request expiry).
+    /// Housekeeping on the loop clock (notices and requests expire).
     pub fn tick(&mut self, now: Duration) {
         if self.notices.expire(now) {
-            self.bump();
-        }
-        let was_active = self.confirmation.is_active();
-        let was_awaiting = self.confirmation.is_awaiting();
-        if self.confirmation.expire(now) {
-            self.notify(
-                BannerLevel::Warning,
-                "confirmation expired; nothing was sent",
-                now,
-            );
-        } else if was_awaiting && self.confirmation.is_idle() {
-            self.notify(
-                BannerLevel::Warning,
-                "no answer to the terminate request; nothing was sent",
-                now,
-            );
-        } else if was_active && !self.confirmation.is_active() {
             self.bump();
         }
         self.requests.expire(now);
@@ -421,8 +414,8 @@ impl Controller {
             }
             KeyAction::FasterInterval => self.change_interval(true, context, sink),
             KeyAction::SlowerInterval => self.change_interval(false, context, sink),
-            KeyAction::Terminate => self.prepare_signal(Signal::Sigterm, context, sink),
-            KeyAction::Kill => self.prepare_signal(Signal::Sigkill, context, sink),
+            KeyAction::Terminate => self.ask_signal(Signal::Sigterm, context),
+            KeyAction::Kill => self.ask_signal(Signal::Sigkill, context),
             KeyAction::Confirm => self.answer(true, context, sink),
             KeyAction::Cancel => self.answer(false, context, sink),
             KeyAction::NextHistoryBarSize => self.cycle_history_bar_size(true, context),
@@ -1265,25 +1258,19 @@ impl Controller {
         );
     }
 
-    /// `K` (SIGTERM) and `F9` (SIGKILL, D-70): `PrepareSignal` for the
-    /// selected process exactly as drawn in the visible process table, with
-    /// its full `ProcessKey`; the same confirmation follows either, and the
-    /// Manager's policy decides whether SIGKILL may be sent.
-    fn prepare_signal<S: CommandSink + ?Sized>(
-        &mut self,
-        signal: Signal,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        if !self.confirmation.is_idle() {
+    /// `K` (SIGTERM) and `F9` (SIGKILL, D-70): asks to send the signal to
+    /// the selected process exactly as drawn in the visible process table.
+    /// A signal the configuration never allows is refused instead of asked.
+    fn ask_signal(&mut self, signal: Signal, context: &ControllerContext<'_>) {
+        if context.model.is_some_and(|model| model.header.read_only) {
             self.notify(
-                BannerLevel::Info,
-                "a terminate request is already pending",
+                BannerLevel::Error,
+                format!("terminate refused: {}", Refusal::ReadOnly),
                 context.now,
             );
             return;
         }
-        let Some(target) = self.signal_target(context) else {
+        let Some((target, name)) = self.signal_target(context) else {
             self.notify(
                 BannerLevel::Info,
                 "no visible selected process: select one in the process table first",
@@ -1291,22 +1278,11 @@ impl Controller {
             );
             return;
         };
-        let body = CommandBody::PrepareSignal {
-            target: target.clone(),
+        self.set_mode(InputMode::Asking(Asked::Signal {
+            target,
+            name,
             signal,
-        };
-        if let Some(request_id) = self.submit(
-            body,
-            RequestKind::Prepare {
-                target: target.clone(),
-            },
-            context,
-            sink,
-        ) {
-            self.confirmation
-                .begin(request_id, target, signal, context.now);
-            self.bump();
-        }
+        }));
     }
 
     /// Where the panels a key folds show now (D-148): the Overview, the
@@ -1368,97 +1344,71 @@ impl Controller {
         }
     }
 
-    /// y/Enter (`confirmed`) or n/Esc: a signal's confirmation first, the
-    /// one the banner shows (D-108), kept for its token when that is still
-    /// on its way (D-109); else the deletion prompt.
+    /// y/Enter (`confirmed`) or n/Esc on the open question.
     fn answer<S: CommandSink + ?Sized>(
         &mut self,
         confirmed: bool,
         context: &ControllerContext<'_>,
         sink: &S,
     ) {
-        if self.confirmation.is_awaiting() {
-            self.confirmation.answer_early(confirmed);
-            self.bump();
+        let InputMode::Asking(asked) = std::mem::replace(&mut self.mode, InputMode::Normal) else {
             return;
-        }
-        if !self.confirmation.is_active()
-            && let InputMode::ConfirmDelete { runs, .. } =
-                std::mem::replace(&mut self.mode, InputMode::Normal)
-        {
-            if confirmed {
-                self.confirm_delete(&runs, context, sink);
-            } else {
-                self.bump();
+        };
+        self.bump();
+        match asked {
+            Asked::Signal {
+                target,
+                name,
+                signal,
+            } if confirmed => {
+                let body = CommandBody::StopProcess {
+                    target: target.clone(),
+                    signal,
+                };
+                if self
+                    .submit(body, RequestKind::Stop, context, sink)
+                    .is_none()
+                {
+                    // Not sent: the question stays, to be answered again.
+                    self.mode = InputMode::Asking(Asked::Signal {
+                        target,
+                        name,
+                        signal,
+                    });
+                }
             }
-            return;
-        }
-        if confirmed {
-            self.confirm(context, sink);
-        } else {
-            self.cancel(context, sink);
+            Asked::Signal { .. } => self.notify(
+                BannerLevel::Info,
+                "confirmation cancelled; nothing was sent",
+                context.now,
+            ),
+            Asked::DeleteRuns { runs, .. } if confirmed => {
+                self.confirm_delete(&runs, context, sink);
+            }
+            Asked::DeleteRuns { .. } => {}
         }
     }
 
-    /// The process K and F9 act on: the one the user selected last when
-    /// the frame drew its row, though the highlight follows a step later
-    /// (D-109); else the row drawn selected. Never a row not drawn.
-    fn signal_target(&mut self, context: &ControllerContext<'_>) -> Option<ProcessKey> {
-        self.drafts
+    /// The process K and F9 act on, and its name as drawn: the one the
+    /// user selected last when the frame drew its row, though the highlight
+    /// follows a step later (D-109); else the row drawn selected. Never a
+    /// row not drawn.
+    fn signal_target(&mut self, context: &ControllerContext<'_>) -> Option<(ProcessKey, String)> {
+        let target = self
+            .drafts
             .current(context.model, context.now)
             .and_then(|fields| fields.selected_process)
             .filter(|key| context.hit_map.draws_process(key))
-            .or_else(|| context.hit_map.visible_selected_process().cloned())
-    }
-
-    fn confirm<S: CommandSink + ?Sized>(&mut self, context: &ControllerContext<'_>, sink: &S) {
-        let Some((token, target)) = self.confirmation.token() else {
-            return;
-        };
-        let body = CommandBody::ConfirmSignal {
-            confirmation_token: token,
-        };
-        if self
-            .submit(body, RequestKind::Confirm { target }, context, sink)
-            .is_some()
-        {
-            self.confirmation.finish();
-            self.bump();
-        }
-    }
-
-    fn cancel<S: CommandSink + ?Sized>(&mut self, context: &ControllerContext<'_>, sink: &S) {
-        let Some((token, _)) = self.confirmation.token() else {
-            return;
-        };
-        let body = CommandBody::CancelSignal {
-            confirmation_token: token,
-        };
-        if self
-            .submit(body, RequestKind::Cancel, context, sink)
-            .is_some()
-        {
-            self.confirmation.finish();
-            self.bump();
-        }
-    }
-
-    /// Local deadline of a token from the result's boot-clock expiry, mapped
-    /// through the projection's generation time; bounded by the max TTL.
-    fn confirmation_deadline(result: &CommandResult, context: &ControllerContext<'_>) -> Duration {
-        let fallback = context.now.saturating_add(MAX_CONFIRMATION_TTL);
-        match (
-            result.expires_boot_ns,
-            context.model,
-            context.projection_received_at,
-        ) {
-            (Some(expires), Some(model), Some(received)) => {
-                let remaining =
-                    Duration::from_nanos(expires.saturating_sub(model.generated_boot_ns));
-                received.saturating_add(remaining).min(fallback)
-            }
-            _ => fallback,
-        }
+            .or_else(|| context.hit_map.visible_selected_process().cloned())?;
+        let row = context
+            .model?
+            .modules
+            .processes
+            .as_deref()?
+            .rows
+            .iter()
+            .find(|row| row.key == target)?;
+        Some((target, row.name.clone()))
     }
 
     /// Routes one command result (results are never coalesced away).
@@ -1476,7 +1426,6 @@ impl Controller {
                 let accepted = result.status == CommandStatus::Completed;
                 self.drafts.on_result(request_id, accepted);
             }
-            Some(RequestKind::Prepare { .. }) => self.on_prepare_result(result, context, sink),
             Some(RequestKind::DeleteRuns) if terminal => {
                 self.on_deletion_result(request_id, result, context, sink);
             }
@@ -1492,36 +1441,6 @@ impl Controller {
         }
         if let Some((level, text)) = requests::notice_for(kind.as_ref(), result) {
             self.notify(level, text, context.now);
-        }
-    }
-
-    fn on_prepare_result<S: CommandSink + ?Sized>(
-        &mut self,
-        result: &CommandResult,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let may_activate = self.mode == InputMode::Normal;
-        let deadline = Self::confirmation_deadline(result, context);
-        match self
-            .confirmation
-            .on_prepare_result(result, may_activate, deadline)
-        {
-            PrepareOutcome::MustCancel(token) => {
-                let body = CommandBody::CancelSignal {
-                    confirmation_token: token,
-                };
-                self.submit(body, RequestKind::Cancel, context, sink);
-                self.notify(
-                    BannerLevel::Warning,
-                    "confirmation cancelled because another input was open; press K again",
-                    context.now,
-                );
-            }
-            PrepareOutcome::Answered(true) => self.confirm(context, sink),
-            PrepareOutcome::Answered(false) => self.cancel(context, sink),
-            PrepareOutcome::Activated | PrepareOutcome::Failed => self.bump(),
-            PrepareOutcome::Waiting | PrepareOutcome::Unrelated => {}
         }
     }
 

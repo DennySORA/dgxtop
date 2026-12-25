@@ -11,9 +11,6 @@ const SECONDS_PER_DAY: i64 = 86_400;
 
 /// `YYYY-MM-DDTHH:MM:SSZ`, clamped to years 0000..=9999 so the text keeps a
 /// fixed width and its lexical order.
-///
-/// Shared with the Manager through core so the audit validates exactly the
-/// format the Manager produces.
 #[must_use]
 pub fn format_utc_rfc3339(unix_ns: i128) -> String {
     dgxtop_core::clock::format_utc_rfc3339(unix_ns)

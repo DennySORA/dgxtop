@@ -1,6 +1,6 @@
 //! The workers beside the Manager: the live state's actor and the archive
 //! it feeds, the history's tier store and read pool, the collector pool and
-//! the configuration, audit and action actors. Each is spawned through
+//! the configuration actor. Each is spawned through
 //! [`Workers`], which keeps it for the bounded stop at shutdown.
 
 use std::path::Path;
@@ -8,21 +8,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
-use dgxtop_core::action::{ActionOp, AuditOp};
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::config::Config;
 use dgxtop_core::identity::HostId;
 use dgxtop_core::overview_history::{HistoryTierCompletion, HistoryTierJob};
 use dgxtop_core::ports::{
     ArchiveGapCause, ArchiveJournal, ArchiveOutcome, ArchiveReader, ArchiveReceipt, ArchiveSink,
-    AuditRepository, Collector, ConfigJob, ControlCompletion, Dispatch, HistoryJob,
-    HistoryTierStore, IngestionCompletion, LogLevel, Logger, OverviewReader, StateJob,
+    Collector, ConfigJob, ControlCompletion, Dispatch, HistoryJob, HistoryTierStore,
+    IngestionCompletion, LogLevel, Logger, OverviewReader, StateJob,
 };
 use dgxtop_history::OverviewTiers;
 use dgxtop_runtime::queues::{PoolHandle, spawn_actor, spawn_pool};
 use dgxtop_state::StateWriter;
 use dgxtop_store::archive::{ArchiveLimits, SqliteArchive, SqliteArchiveReader};
-use dgxtop_store::audit::{AuditLimits, SqliteAuditRepository};
 use dgxtop_store::config::FileConfigRepository;
 use dgxtop_store::history_tiers::SqliteHistoryTiers;
 use dgxtop_store::paths::StatePaths;
@@ -31,11 +29,9 @@ use dgxtop_store::sqlite::StatvfsFreeSpace;
 use super::StartError;
 use super::assemble::Wiring;
 use crate::collection_ops::run_collection;
-use crate::control_ops::{run_action_op, run_audit_op, run_config_job, run_history_job};
+use crate::control_ops::{run_config_job, run_history_job};
 use crate::state_actor::run_state_job;
-use crate::worker_queues::{
-    ACTION_QUEUE, ARCHIVE_QUEUE, AUDIT_QUEUE, CONFIG_QUEUE, HISTORY_TIERS_QUEUE, STATE_QUEUE,
-};
+use crate::worker_queues::{ARCHIVE_QUEUE, CONFIG_QUEUE, HISTORY_TIERS_QUEUE, STATE_QUEUE};
 
 /// Bounded wait for a worker to hand a completion to the Manager.
 pub(super) const COMPLETION_SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -335,62 +331,6 @@ impl Wiring {
             repository,
             move |repository: &mut FileConfigRepository, job: ConfigJob| {
                 completions.control(run_config_job(repository, job));
-            },
-        )
-    }
-
-    pub(super) fn spawn_audit(
-        &self,
-        effective: &Config,
-        paths: &StatePaths,
-        completions: Completions,
-        workers: &mut Workers,
-    ) -> Result<PoolHandle<AuditOp>, StartError> {
-        let repository: Box<dyn AuditRepository> = if self.sqlite_ok {
-            let audit = SqliteAuditRepository::open(
-                &paths.audit_database,
-                AuditLimits::from_config(effective),
-                Arc::clone(&self.clock),
-                Arc::new(StatvfsFreeSpace),
-            )?;
-            log_recreated(
-                self.logger.as_ref(),
-                &paths.audit_database,
-                audit.recreated(),
-            );
-            Box::new(audit)
-        } else {
-            Box::new(crate::audit_unavailable::UnavailableAudit::new(
-                "SQLite runtime gate failed",
-            ))
-        };
-        workers.actor(
-            "audit",
-            AUDIT_QUEUE,
-            repository,
-            move |repository: &mut Box<dyn AuditRepository>, op: AuditOp| {
-                let completion = run_audit_op(repository.as_mut(), op);
-                completions.control(ControlCompletion::Audit(completion));
-            },
-        )
-    }
-
-    pub(super) fn spawn_actions(
-        &self,
-        completions: Completions,
-        workers: &mut Workers,
-    ) -> Result<PoolHandle<ActionOp>, StartError> {
-        let clock = Arc::clone(&self.clock);
-        let adapter = dgxtop_adapters::process_action::PidfdActionAdapter::new(Arc::clone(&clock));
-        let fail_stop = self.fail_stop.clone();
-        workers.actor(
-            "action",
-            ACTION_QUEUE,
-            adapter,
-            move |port: &mut dgxtop_adapters::process_action::PidfdActionAdapter, op: ActionOp| {
-                let halted = fail_stop.reason();
-                let completion = run_action_op(port, op, clock.as_ref(), halted.as_deref());
-                completions.control(ControlCompletion::Action(completion));
             },
         )
     }

@@ -256,6 +256,17 @@ pub struct ActionsConfig {
     pub deny_root_session: bool,
 }
 
+impl ActionsConfig {
+    #[must_use]
+    pub const fn rules(&self) -> crate::action::ActionRules {
+        crate::action::ActionRules {
+            enabled: self.enabled,
+            read_only: self.read_only,
+            allow_force: self.allow_force,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
@@ -1025,12 +1036,6 @@ impl Config {
     #[must_use]
     pub fn scheduling_changed(&self, candidate: &Self) -> bool {
         self.sampling != candidate.sampling
-    }
-
-    /// Whether action policy changed in a way that must revoke pending tokens.
-    #[must_use]
-    pub fn action_policy_changed(&self, candidate: &Self) -> bool {
-        self.actions != candidate.actions
     }
 
     /// Effective per-command payload cap: 64 KiB, reduced (never exceeded) when

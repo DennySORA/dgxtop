@@ -18,14 +18,12 @@
 //! session remembers the last [`STALE_FRAME_WINDOW`] revisions it was sent.
 //! An update whose frame is older than that window while carrying a selection
 //! that no longer exists is `StaleView`; a frame never sent is invalid. A
-//! selection is never moved to another row. A destructive command must target
-//! a process present in the current table and, when the session has a
-//! selection, exactly that selection.
+//! selection is never moved to another row.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use dgxtop_core::canonical::{CatalogSnapshot, ProcessRow, ProcessTable};
+use dgxtop_core::canonical::{CatalogSnapshot, ProcessTable};
 use dgxtop_core::commands::{MAX_FILTER_BYTES, SortKey, ViewKind};
 use dgxtop_core::errors::{ErrorCode, ErrorDetail};
 use dgxtop_core::identity::{BootId, EntityId, HostId, MetricKey, ProcessKey, SessionId};
@@ -149,10 +147,6 @@ impl ViewSessionService {
             .any(|record| record.state.view == view)
     }
 
-    pub(crate) fn open_ids(&self) -> BTreeSet<SessionId> {
-        self.sessions.keys().cloned().collect()
-    }
-
     /// Validates and applies an update; returns whether the state changed.
     pub(crate) fn update(
         &mut self,
@@ -192,37 +186,6 @@ impl ViewSessionService {
             record.demand.on_input();
         }
         Ok(changed)
-    }
-
-    /// A destructive command's target must be in the current table and match
-    /// the session's selection when there is one. Never retargets.
-    pub(crate) fn check_signal_target<'t>(
-        &self,
-        session_id: &SessionId,
-        target: &ProcessKey,
-        table: &'t ProcessTable,
-    ) -> Result<&'t ProcessRow, ErrorDetail> {
-        let row = table
-            .rows
-            .iter()
-            .find(|row| &row.key == target)
-            .ok_or_else(|| {
-                ErrorDetail::new(
-                    ErrorCode::ProcessExited,
-                    "target is not in the current process table (exited or stale view); reselect",
-                )
-            })?;
-        let selection = self
-            .sessions
-            .get(session_id)
-            .and_then(|record| record.state.selected_process.as_ref());
-        if selection.is_some_and(|selected| selected != target) {
-            return Err(ErrorDetail::new(
-                ErrorCode::StaleView,
-                "target differs from the session's current selection; reselect",
-            ));
-        }
-        Ok(row)
     }
 
     /// Asks for a prompt frame: what the session shows answers its user.
@@ -439,6 +402,7 @@ fn validate_series(update: &ViewUpdate, context: &ViewContext<'_>) -> Result<(),
 mod tests {
     use super::*;
     use crate::session::Outstanding;
+    use dgxtop_core::canonical::ProcessRow;
     use dgxtop_core::identity::{Pid, PidNamespace};
     use dgxtop_core::observation::EntityKind;
     use dgxtop_core::quality::SampleKind;
@@ -606,45 +570,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationFailed);
-    }
-
-    #[test]
-    fn destructive_targets_must_exist_and_match_the_selection() {
-        let mut bench = bench();
-        let rows = table(&[10, 11]);
-        let catalog = CatalogSnapshot::default();
-        assert!(
-            bench
-                .service
-                .check_signal_target(&bench.session, &key(10), &rows)
-                .is_ok()
-        );
-        let gone = bench
-            .service
-            .check_signal_target(&bench.session, &key(12), &rows)
-            .unwrap_err();
-        assert_eq!(gone.code, ErrorCode::ProcessExited);
-        // Same PID, different start time: a different process.
-        let mut reused = key(10);
-        reused.start_time_ticks = 99;
-        assert!(
-            bench
-                .service
-                .check_signal_target(&bench.session, &reused, &rows)
-                .is_err()
-        );
-        apply(
-            &mut bench,
-            update(ViewKind::Overview, Some(key(10)), None, 0),
-            &rows,
-            &catalog,
-        )
-        .unwrap();
-        let other = bench
-            .service
-            .check_signal_target(&bench.session, &key(11), &rows)
-            .unwrap_err();
-        assert_eq!(other.code, ErrorCode::StaleView);
     }
 
     #[test]
@@ -833,7 +758,6 @@ mod tests {
             bench.service.open(third),
             Err(ManagerError::SessionLimit { max: 2 })
         );
-        assert_eq!(bench.service.open_ids().len(), 2);
         assert_eq!(bench.service.reap_closed().len(), 0);
         bench.service.mark_shutdown_requested_all();
         assert!(bench.service.contains(&bench.session));

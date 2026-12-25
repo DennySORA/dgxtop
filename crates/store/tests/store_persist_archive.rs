@@ -467,7 +467,6 @@ fn low_free_disk_refuses_appends_and_recovers() {
     );
     let status = archive.status();
     assert_eq!(status.state, PersistenceState::Failed);
-    assert!(!status.accepts_writes());
     assert_eq!(count(&fixture.reader(), "history_segments"), 0);
     fixture.free.0.store(100 * 1024 * MIB, Ordering::SeqCst);
     assert_eq!(

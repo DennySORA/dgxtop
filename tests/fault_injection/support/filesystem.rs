@@ -1,6 +1,5 @@
-//! `FileSystemOps` double: the store's failpoint filesystem plus two faults
-//! its failpoints cannot express — a file fsync that hangs (the disk stopped
-//! answering mid-commit) and a configuration file that cannot be read back
+//! `FileSystemOps` double: the store's failpoint filesystem plus a fault its
+//! failpoints cannot express — a configuration file that cannot be read back
 //! once a rename replaced it (EIO), so an uncertain commit cannot be reloaded.
 
 use std::ffi::OsString;
@@ -13,34 +12,21 @@ use dgxtop_store::fs::{
     ReadLimitedError,
 };
 
-use super::probes::Gate;
-
 #[derive(Debug)]
 pub struct FaultyFileSystem {
     pub failpoints: FailpointFileSystem,
-    fsync_gate: Gate,
-    unreadable_after_rename: Option<PathBuf>,
+    unreadable_after_rename: PathBuf,
     unreadable: AtomicBool,
 }
 
 impl FaultyFileSystem {
-    fn build(fsync_gate: Gate, unreadable_after_rename: Option<PathBuf>) -> Self {
-        Self {
-            failpoints: FailpointFileSystem::over_real(),
-            fsync_gate,
-            unreadable_after_rename,
-            unreadable: AtomicBool::new(false),
-        }
-    }
-
-    /// Every file fsync first passes `gate`.
-    pub fn with_fsync_gate(gate: Gate) -> Self {
-        Self::build(gate, None)
-    }
-
     /// `path` reads fail with EIO once a rename replaced it.
     pub fn unreadable_after_rename_of(path: PathBuf) -> Self {
-        Self::build(Gate::open(), Some(path))
+        Self {
+            failpoints: FailpointFileSystem::over_real(),
+            unreadable_after_rename: path,
+            unreadable: AtomicBool::new(false),
+        }
     }
 }
 
@@ -54,13 +40,12 @@ impl FileSystemOps for FaultyFileSystem {
     }
 
     fn sync_file(&self, file: &PrivateFile) -> io::Result<()> {
-        self.fsync_gate.pass();
         self.failpoints.sync_file(file)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.failpoints.rename(from, to)?;
-        if self.unreadable_after_rename.as_deref() == Some(to) {
+        if self.unreadable_after_rename == to {
             self.unreadable.store(true, Ordering::SeqCst);
         }
         Ok(())
@@ -75,9 +60,7 @@ impl FileSystemOps for FaultyFileSystem {
     }
 
     fn read_limited(&self, path: &Path, max_bytes: u64) -> Result<LimitedRead, ReadLimitedError> {
-        let replaced = self.unreadable_after_rename.as_deref() == Some(path)
-            && self.unreadable.load(Ordering::SeqCst);
-        if replaced {
+        if self.unreadable_after_rename == path && self.unreadable.load(Ordering::SeqCst) {
             return Err(ReadLimitedError::Io(io::Error::from_raw_os_error(
                 libc::EIO,
             )));

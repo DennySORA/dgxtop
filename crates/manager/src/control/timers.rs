@@ -1,5 +1,4 @@
-//! Due timers of one control iteration: session lifecycle, action/config
-//! deadlines, scheduling, collector jobs, history refreshes, overload
+//! Due timers of one control iteration: session lifecycle, config deadlines, scheduling, collector jobs, history refreshes, overload
 //! sampling, state maintenance and projection frames.
 
 use dgxtop_core::canonical::{CatalogSnapshot, GapRecord, ImmutableSnapshot};
@@ -12,13 +11,11 @@ use dgxtop_core::view::{HostStatus, IntervalView, ViewModel};
 use std::sync::Arc;
 
 use super::{ControlCore, MAINTAIN_NS, QueueLevels};
-use crate::effects::Effects;
 use crate::ingestion::PumpContext;
 use crate::overload::{OVERLOAD_SAMPLE_MS, OverloadSignals};
 use crate::presentation::{
     PresentationContext, SettingsInputs, build_view_model_measured, history_charts, run_request,
 };
-use crate::process::Now;
 use crate::projection::PublishOutcome;
 use crate::scheduler::{DispatchContext, RequestKind, TickReport};
 use crate::slowdown::GpuSlowdown;
@@ -38,34 +35,31 @@ struct FrameInputs {
 
 impl ControlCore {
     pub(crate) fn run_timers(&mut self, levels: QueueLevels) {
-        let now = self.now();
-        self.reap_closed_sessions(now);
-        let mut fx = Effects::default();
-        self.process.tick(now, &mut fx);
-        self.apply(fx);
-        if let Some((_, result)) = self.config.expire(now.boot_ns) {
+        let now_ns = self.clock.now_boot_ns();
+        self.reap_closed_sessions();
+        if let Some((_, result)) = self.config.expire(now_ns) {
             self.finish(result);
             self.sessions.mark_all_dirty();
         }
         if !self.is_running() {
             return;
         }
-        self.tick_scheduler(now.boot_ns);
-        let gaps = self.ingestion.expire_jobs(now.boot_ns);
+        self.tick_scheduler(now_ns);
+        let gaps = self.ingestion.expire_jobs(now_ns);
         for gap in gaps {
             self.record_gap(gap);
         }
-        self.pump_collectors(now.boot_ns);
-        self.tick_history(now.boot_ns);
+        self.pump_collectors(now_ns);
+        self.tick_history(now_ns);
         // The process actor published what a session may show.
         if self.process_history.take_changed() {
             self.followed.take_live_runs(&self.process_history.model());
             self.scheduler.ask_about(self.followed.pids());
-            self.sessions.mark_all_data_changed(now.boot_ns);
+            self.sessions.mark_all_data_changed(now_ns);
         }
-        self.sample_overload(now.boot_ns, levels);
-        self.periodic(now.boot_ns);
-        self.publish_frames(now.boot_ns);
+        self.sample_overload(now_ns, levels);
+        self.periodic(now_ns);
+        self.publish_frames(now_ns);
     }
 
     /// Dispatches one coalesced job to every idle collector with inputs.
@@ -90,11 +84,8 @@ impl ControlCore {
         }
     }
 
-    fn reap_closed_sessions(&mut self, now: Now) {
+    fn reap_closed_sessions(&mut self) {
         for session_id in self.sessions.reap_closed() {
-            let mut fx = Effects::default();
-            self.process.revoke_session(&session_id, now, &mut fx);
-            self.apply(fx);
             self.history.close_session(&session_id);
             self.process_history.forget(&session_id);
             self.logger.log(
@@ -311,7 +302,6 @@ impl ControlCore {
             hosts: &inputs.hosts,
             intervals: &inputs.intervals,
             overload: self.overload.state(),
-            actions: self.process.view_for(session_id, now_ns),
             history: self.history.view(session_id),
             trends: self.trends.as_ref(),
             processes: &inputs.processes,

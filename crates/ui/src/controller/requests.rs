@@ -5,13 +5,11 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use dgxtop_core::action::ActionState;
 use dgxtop_core::commands::{CommandResult, CommandStatus};
 use dgxtop_core::errors::{ErrorCode, ResultCode};
-use dgxtop_core::identity::{ModuleId, ProcessKey};
+use dgxtop_core::identity::ModuleId;
 use dgxtop_core::view::BannerLevel;
 
-use crate::format::action_state_label;
 use crate::format::{clean, format_interval_ms};
 
 /// Bound of tracked requests (oldest are forgotten first).
@@ -23,13 +21,8 @@ const REQUEST_TTL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestKind {
     ViewSession,
-    Prepare {
-        target: ProcessKey,
-    },
-    Confirm {
-        target: ProcessKey,
-    },
-    Cancel,
+    /// Ending a process.
+    Stop,
     Interval {
         interval_ms: u32,
     },
@@ -138,9 +131,7 @@ pub fn notice_for(
 ) -> Option<(BannerLevel, String)> {
     match kind {
         Some(RequestKind::ViewSession) | None => view_session_notice(result),
-        Some(RequestKind::Prepare { .. }) => prepare_notice(result),
-        Some(RequestKind::Confirm { target }) => confirm_notice(target, result),
-        Some(RequestKind::Cancel) => cancel_notice(result),
+        Some(RequestKind::Stop) => Some(stop_notice(result)),
         Some(RequestKind::Interval { interval_ms }) => Some(interval_notice(*interval_ms, result)),
         Some(RequestKind::ModuleToggle { module_id, enabled }) => {
             module_notice(module_id, *enabled, result)
@@ -164,64 +155,16 @@ fn view_session_notice(result: &CommandResult) -> Option<(BannerLevel, String)> 
     }
 }
 
-fn prepare_notice(result: &CommandResult) -> Option<(BannerLevel, String)> {
-    match result.status {
-        CommandStatus::Rejected | CommandStatus::Unknown => Some((
-            BannerLevel::Error,
-            format!("terminate refused: {}", failure(result)),
-        )),
-        _ => None,
-    }
-}
-
-fn confirm_notice(target: &ProcessKey, result: &CommandResult) -> Option<(BannerLevel, String)> {
-    let pid = target.pid;
-    match (result.status, result.action_state) {
-        (CommandStatus::Rejected, _) => Some((
-            BannerLevel::Error,
-            format!("signal not sent to pid {pid}: {}", failure(result)),
-        )),
-        (CommandStatus::Unknown, _) | (_, Some(ActionState::Unknown)) => Some((
-            BannerLevel::Error,
-            format!("outcome for pid {pid} is unknown; it is not retried automatically"),
-        )),
-        (_, Some(state)) => {
-            let level = if matches!(state, ActionState::StillRunning) {
-                BannerLevel::Warning
-            } else {
-                BannerLevel::Info
-            };
-            Some((level, format!("pid {pid}: {}", action_state_label(state))))
+/// The Manager's own words for each step of ending a process.
+fn stop_notice(result: &CommandResult) -> (BannerLevel, String) {
+    let level = match result.status {
+        CommandStatus::Rejected => BannerLevel::Error,
+        CommandStatus::Unknown => BannerLevel::Warning,
+        CommandStatus::Completed | CommandStatus::Accepted | CommandStatus::InProgress => {
+            BannerLevel::Info
         }
-        (CommandStatus::Accepted | CommandStatus::InProgress, None) => None,
-        (CommandStatus::Completed, None) => Some((
-            BannerLevel::Info,
-            format!("pid {pid}: {}", clean(&result.message)),
-        )),
-    }
-}
-
-fn cancel_notice(result: &CommandResult) -> Option<(BannerLevel, String)> {
-    let too_late = result
-        .action_state
-        .is_some_and(ActionState::is_past_point_of_no_return)
-        || result.status == CommandStatus::InProgress;
-    if too_late {
-        return Some((
-            BannerLevel::Warning,
-            "too late to cancel: the signal is already being sent".to_owned(),
-        ));
-    }
-    match result.status {
-        CommandStatus::Completed => Some((
-            BannerLevel::Info,
-            "confirmation cancelled; nothing was sent".to_owned(),
-        )),
-        CommandStatus::Rejected | CommandStatus::Unknown => {
-            Some((BannerLevel::Warning, format!("cancel: {}", failure(result))))
-        }
-        CommandStatus::Accepted | CommandStatus::InProgress => None,
-    }
+    };
+    (level, clean(&result.message))
 }
 
 fn interval_notice(interval_ms: u32, result: &CommandResult) -> (BannerLevel, String) {
@@ -308,7 +251,7 @@ fn module_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_fixtures::{TEST_REQUEST_ID, process_key};
+    use crate::test_fixtures::TEST_REQUEST_ID;
 
     fn result(status: CommandStatus, code: ResultCode) -> CommandResult {
         let mut result = CommandResult::completed(TEST_REQUEST_ID.try_into().unwrap(), "done");
@@ -330,62 +273,6 @@ mod tests {
         assert!(pending.resolve(10, true).is_none());
         pending.expire(Duration::from_secs(61));
         assert_eq!(pending.len(), 0);
-    }
-
-    #[test]
-    fn signal_sent_is_reported_as_sent_not_terminated() {
-        let mut sent = result(CommandStatus::Completed, ResultCode::OK);
-        sent.action_state = Some(ActionState::SignalSent);
-        let (level, text) = notice_for(
-            Some(&RequestKind::Confirm {
-                target: process_key(4242, 1),
-            }),
-            &sent,
-        )
-        .unwrap();
-        assert_eq!(level, BannerLevel::Info);
-        assert!(text.contains("signal sent"), "{text}");
-        assert!(!text.contains("terminated"));
-    }
-
-    #[test]
-    fn unknown_outcomes_and_rejections_are_errors() {
-        let target = RequestKind::Confirm {
-            target: process_key(1, 1),
-        };
-        let unknown = result(
-            CommandStatus::Unknown,
-            ResultCode::from(ErrorCode::UnknownOutcome),
-        );
-        assert_eq!(
-            notice_for(Some(&target), &unknown).unwrap().0,
-            BannerLevel::Error
-        );
-        let expired = result(
-            CommandStatus::Rejected,
-            ResultCode::from(ErrorCode::ConfirmationExpired),
-        );
-        let (_, text) = notice_for(Some(&target), &expired).unwrap();
-        assert!(text.contains("ConfirmationExpired"), "{text}");
-    }
-
-    #[test]
-    fn cancel_reports_too_late_when_past_the_point_of_no_return() {
-        let mut late = result(CommandStatus::InProgress, ResultCode::OK);
-        late.action_state = Some(ActionState::Sending);
-        assert!(
-            notice_for(Some(&RequestKind::Cancel), &late)
-                .unwrap()
-                .1
-                .contains("too late")
-        );
-        let done = result(CommandStatus::Completed, ResultCode::OK);
-        assert!(
-            notice_for(Some(&RequestKind::Cancel), &done)
-                .unwrap()
-                .1
-                .contains("nothing was sent")
-        );
     }
 
     #[test]

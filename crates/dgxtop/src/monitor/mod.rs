@@ -12,12 +12,14 @@
 //! * [`hosts`]: the adapter hosts of a live run or a replay.
 //! * [`signals`]: termination signals and the bounded frontend wait.
 //! * [`snapshot`]: the headless frontend of `--snapshot-json`.
+//! * [`stops`]: the threads that end processes.
 
 mod assemble;
 mod hosts;
 mod process;
 mod signals;
 mod snapshot;
+mod stops;
 mod workers;
 
 use std::fmt;
@@ -54,6 +56,7 @@ use crate::startup;
 
 use self::assemble::{AssembleInputs, Wiring};
 use self::snapshot::{Reporting, WaitError, Waiting};
+use self::stops::UnsentSignals;
 use self::workers::Workers;
 
 /// Bound of all application-controlled waits at shutdown together, after
@@ -61,6 +64,8 @@ use self::workers::Workers;
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
 /// Part of the budget kept for flushing the log after everything else.
 const LOG_FLUSH_RESERVE: Duration = Duration::from_millis(250);
+/// Longest wait for signals asked for right before the quit.
+const SIGNAL_SEND_CAP: Duration = Duration::from_millis(500);
 /// Longest wait for one idle worker pool.
 const WORKER_STOP_CAP: Duration = Duration::from_millis(500);
 
@@ -158,6 +163,7 @@ struct Application {
     manager_thread: Option<std::thread::JoinHandle<Option<dgxtop_manager::ShutdownSummary>>>,
     supervisor: SupervisorHandle,
     workers: Workers,
+    unsent_signals: UnsentSignals,
     logger: Arc<FileLogger>,
     readers: LiveReaders,
     /// The state root of this run alone (a replay's or a snapshot's),
@@ -199,7 +205,7 @@ impl Application {
                 logger.log(
                     LogLevel::Error,
                     "composition",
-                    &format!("SQLite gate failed; audit and archive disabled: {error}"),
+                    &format!("SQLite gate failed; history on disk disabled: {error}"),
                 );
                 false
             }
@@ -329,6 +335,7 @@ impl Application {
                 }
             }
         }
+        self.unsent_signals.wait(control.remaining(SIGNAL_SEND_CAP));
         warnings.extend(
             self.workers
                 .stop_each(|| control.remaining(WORKER_STOP_CAP)),

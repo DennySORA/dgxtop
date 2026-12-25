@@ -54,8 +54,8 @@ use dgxtop_core::ports::TrendReader;
 use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::{
-    ActionsView, GpuView, HeaderView, HistoryView, HostStatus, IntervalView, ModuleViews,
-    OverloadState, SessionState, ViewModel,
+    GpuView, HeaderView, HistoryView, HostStatus, IntervalView, ModuleViews, OverloadState,
+    SessionState, ViewModel,
 };
 
 use banners::BannerFacts;
@@ -111,8 +111,6 @@ pub struct PresentationContext<'a> {
     pub hosts: &'a [HostStatus],
     pub intervals: &'a [IntervalView],
     pub overload: OverloadState,
-    /// Built by the `ProcessService`.
-    pub actions: Arc<ActionsView>,
     /// Built by the `HistoryService` for this session.
     pub history: Arc<HistoryView>,
     /// The state's short trends (D-99).
@@ -318,10 +316,6 @@ fn build_modules(
             },
         )));
     }
-    // The process actions' state is the session's, not a module's: every
-    // projection carries it, so a pending confirmation is a banner in
-    // every view (D-91).
-    modules.actions = Some(Arc::clone(&context.actions));
     modules
 }
 

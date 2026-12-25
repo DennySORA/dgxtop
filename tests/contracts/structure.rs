@@ -1,7 +1,6 @@
 //! Structural contracts that types alone cannot show, checked from the
-//! repository files so a wiring regression fails `cargo test`, not only the
-//! CI boundary script (AT01, AT05,
-//! AT11, AT25, AT34, AT20, AT37).
+//! repository files; `scripts/check_boundaries.py` checks the dependencies
+//! between the crates (AT01, AT05, AT11, AT34, AT20, AT37).
 
 use std::path::{Path, PathBuf};
 
@@ -14,30 +13,8 @@ fn read(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("{relative}: {error}"))
 }
 
-/// Package names of a crate's production `[dependencies]` (dev and build
-/// dependencies may assemble test doubles and are not production edges).
-fn production_dependencies(crate_dir: &str) -> Vec<String> {
-    let manifest = read(&format!("crates/{crate_dir}/Cargo.toml"));
-    let mut in_dependencies = false;
-    let mut names = Vec::new();
-    for line in manifest.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_dependencies = line == "[dependencies]";
-            continue;
-        }
-        if !in_dependencies || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let name = line
-            .split(|c: char| c == '=' || c == '.' || c.is_whitespace())
-            .next()
-            .unwrap_or_default();
-        names.push(name.to_owned());
-    }
-    names
-}
-
-/// Code lines (line comments removed) of every `.rs` file under `dir`.
+/// Code lines of every `.rs` file under `dir`, without line comments and
+/// without the test module that closes a file: a test may start a process.
 fn code_lines(dir: &Path) -> Vec<(PathBuf, String)> {
     let mut lines = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -48,7 +25,7 @@ fn code_lines(dir: &Path) -> Vec<(PathBuf, String)> {
                 pending.push(path);
             } else if path.extension().is_some_and(|extension| extension == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                for line in text.lines() {
+                for line in text.lines().take_while(|line| *line != "mod tests {") {
                     let code = line.split("//").next().unwrap_or_default();
                     lines.push((path.clone(), code.to_owned()));
                 }
@@ -56,108 +33,6 @@ fn code_lines(dir: &Path) -> Vec<(PathBuf, String)> {
         }
     }
     lines
-}
-
-const IMPLEMENTATION_CRATES: [&str; 9] = [
-    "runtime",
-    "adapters",
-    "collectors",
-    "state",
-    "history",
-    "compression",
-    "store",
-    "manager",
-    "ui",
-];
-
-/// Workspace crates a crate may use beside core (D-79): the history uses the
-/// pure compression.
-fn allowed_edges(crate_dir: &str) -> &'static [&'static str] {
-    match crate_dir {
-        "history" => &["dgxtop-compression"],
-        _ => &[],
-    }
-}
-
-#[test]
-fn implementation_crates_depend_on_no_workspace_crate_but_core() {
-    for crate_dir in IMPLEMENTATION_CRATES {
-        let workspace_edges: Vec<String> = production_dependencies(crate_dir)
-            .into_iter()
-            .filter(|name| name.starts_with("dgxtop") && name != "dgxtop-core")
-            .filter(|name| !allowed_edges(crate_dir).contains(&name.as_str()))
-            .collect();
-        assert!(
-            workspace_edges.is_empty(),
-            "crates/{crate_dir} depends on {workspace_edges:?}; only the composition root may"
-        );
-    }
-}
-
-#[test]
-fn core_and_the_viewer_carry_no_system_or_driver_dependencies() {
-    let forbidden_everywhere_but_infrastructure =
-        ["libc", "nix", "nvml-wrapper", "rusqlite", "tokio"];
-    let core = production_dependencies("core");
-    for name in forbidden_everywhere_but_infrastructure
-        .iter()
-        .chain(["ratatui", "crossterm"].iter())
-    {
-        assert!(
-            !core.contains(&(*name).to_owned()),
-            "core depends on {name}"
-        );
-    }
-    for crate_dir in [
-        "ui",
-        "collectors",
-        "manager",
-        "state",
-        "history",
-        "compression",
-    ] {
-        let dependencies = production_dependencies(crate_dir);
-        for name in forbidden_everywhere_but_infrastructure {
-            assert!(
-                !dependencies.contains(&name.to_owned()),
-                "crates/{crate_dir} depends on {name}"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_store_keeps_only_sqlite_and_file_modules() {
-    // D-79: the live state and the in-memory history are their own crates;
-    // the store only executes SQLite and file I/O.
-    let library = read("crates/store/src/lib.rs");
-    let modules: Vec<&str> = library
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("pub mod "))
-        .map(|rest| rest.trim_end_matches(';'))
-        .collect();
-    assert_eq!(
-        modules,
-        [
-            "archive",
-            "audit",
-            "config",
-            "fs",
-            "history_tiers",
-            // D-85: files of the state directory no build needs any more.
-            "leftovers",
-            "lock",
-            "paths",
-            "process_history",
-            "sqlite"
-        ]
-    );
-    assert!(
-        !library
-            .lines()
-            .any(|line| line.trim_start().starts_with("mod ")),
-        "crates/store/src/lib.rs declares a private module"
-    );
 }
 
 #[test]

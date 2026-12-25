@@ -21,8 +21,8 @@ use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::quality::{Freshness, Quality, ReadStatus, SampleKind, SelectionState};
 use dgxtop_core::testing::{adapter_id, boot_id, host_id, metric_key, source_id};
 use dgxtop_core::view::{
-    ActionsView, DiskHistory, HistoryChartKind, HistoryChartView, HistoryPointView, HistoryView,
-    HostState, HostStatus, IntervalView, OverloadState, SessionState,
+    DiskHistory, HistoryChartKind, HistoryChartView, HistoryPointView, HistoryView, HostState,
+    HostStatus, IntervalView, OverloadState, SessionState,
 };
 
 use super::cell::canonical_unit_of;
@@ -299,14 +299,6 @@ pub(crate) fn host_status(adapter: &str, state: HostState, detail: Option<&str>)
     }
 }
 
-pub(crate) fn empty_actions() -> ActionsView {
-    ActionsView {
-        confirmation: None,
-        audit: PersistenceStatus::healthy(PersistenceKind::Audit),
-        unknown_outcomes: 0,
-    }
-}
-
 pub(crate) fn empty_history() -> HistoryView {
     HistoryView {
         window_label: "5m".to_owned(),
@@ -357,7 +349,6 @@ pub(crate) struct Fixture {
     pub(crate) intervals: Vec<IntervalView>,
     pub(crate) overload: OverloadState,
     pub(crate) slowdowns: Vec<crate::slowdown::GpuSlowdown>,
-    pub(crate) actions: Arc<ActionsView>,
     pub(crate) history: Arc<HistoryView>,
     pub(crate) trends: TrendBook,
     /// What the history's process actor published.
@@ -407,7 +398,6 @@ impl Fixture {
             intervals: Vec::new(),
             overload: OverloadState::Normal,
             slowdowns: Vec::new(),
-            actions: Arc::new(empty_actions()),
             history: Arc::new(empty_history()),
             trends: TrendBook::new(120),
             processes: ProcessHistoryModel::default(),
@@ -441,7 +431,6 @@ impl Fixture {
             hosts: &self.hosts,
             intervals: &self.intervals,
             overload: self.overload,
-            actions: Arc::clone(&self.actions),
             history: Arc::clone(&self.history),
             trends: &self.trends,
             processes: &self.processes,

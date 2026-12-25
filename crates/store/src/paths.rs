@@ -3,7 +3,7 @@
 //! * Config: `$XDG_CONFIG_HOME/dgxtop/v2/config.json`, falling back to
 //!   `$HOME/.config/dgxtop/v2/config.json`.
 //! * State: `$XDG_STATE_HOME/dgxtop/v2/` (fallback `$HOME/.local/state/dgxtop/v2/`)
-//!   holding `audit.sqlite3`, `history.sqlite3`, `dgxtop.log`, `instance.lock`.
+//!   holding `history.sqlite3`, `dgxtop.log`, `instance.lock` and the like.
 //! * Relative XDG values are ignored with a diagnostic note; explicit
 //!   overrides must be absolute. The replay namespace lives under its own
 //!   `replay/` root so simulated data never shares files with live data.
@@ -21,7 +21,6 @@ pub const APP_DIRECTORY: &str = "dgxtop";
 pub const SCHEMA_DIRECTORY: &str = "v2";
 pub const REPLAY_DIRECTORY: &str = "replay";
 pub const CONFIG_FILE_NAME: &str = "config.json";
-pub const AUDIT_DATABASE_NAME: &str = "audit.sqlite3";
 pub const HISTORY_DATABASE_NAME: &str = "history.sqlite3";
 /// The process history's database (D-76).
 pub const PROCESS_HISTORY_DATABASE_NAME: &str = "process_history.sqlite3";
@@ -130,7 +129,6 @@ pub struct StatePaths {
     pub namespace: Namespace,
     pub config_file: PathBuf,
     pub state_dir: PathBuf,
-    pub audit_database: PathBuf,
     pub history_database: PathBuf,
     /// The Overview History's buckets of every bar size (D-82).
     pub history_tiers_database: PathBuf,
@@ -176,7 +174,6 @@ impl StatePaths {
         let legacy_config_file = legacy_location(env);
         Ok(Self {
             namespace,
-            audit_database: state_dir.join(AUDIT_DATABASE_NAME),
             history_database: state_dir.join(HISTORY_DATABASE_NAME),
             history_tiers_database: state_dir.join(HISTORY_TIERS_DATABASE_NAME),
             process_history_database: state_dir.join(PROCESS_HISTORY_DATABASE_NAME),
@@ -389,10 +386,6 @@ mod tests {
         );
         assert_eq!(paths.state_dir, PathBuf::from("/xdg/state/dgxtop/v2"));
         assert_eq!(
-            paths.audit_database,
-            PathBuf::from("/xdg/state/dgxtop/v2/audit.sqlite3")
-        );
-        assert_eq!(
             paths.history_database,
             PathBuf::from("/xdg/state/dgxtop/v2/history.sqlite3")
         );
@@ -461,7 +454,7 @@ mod tests {
             replay.config_file,
             PathBuf::from("/home/alice/.config/dgxtop/v2/replay/config.json")
         );
-        assert_ne!(live.audit_database, replay.audit_database);
+        assert_ne!(live.history_database, replay.history_database);
         assert_ne!(live.instance_lock, replay.instance_lock);
         let overridden = StatePaths::resolve(
             &env(),

@@ -88,7 +88,6 @@ macro_rules! context {
             hit_map: &$tui.hit_map,
             frame_revision: $tui.hit_map.frame_revision(),
             now: $now,
-            projection_received_at: $tui.model.is_some().then_some($tui.received_at),
         }
     };
 }

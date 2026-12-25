@@ -1,4 +1,4 @@
-//! SHA-256 helpers used for command payload idempotency and audit digests.
+//! SHA-256 of what is compared or named by its content.
 
 use sha2::{Digest, Sha256};
 

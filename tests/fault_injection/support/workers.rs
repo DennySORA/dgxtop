@@ -1,10 +1,9 @@
 //! Real worker wiring for the scenarios, mirroring the private assembly in
-//! `crates/dgxtop/src/monitor/`: the config, audit, action, collector,
-//! history and state workers on the runtime's fixed pools and actors, and
-//! the archive actor the state feeds. The only deviations are test seams:
-//! a [`Gate`] in front of storage workers, probes recording what the archive
-//! did, and a recording action port that never signals anything. Every
-//! worker runs the production job functions (`dgxtop::control_ops`,
+//! `crates/dgxtop/src/monitor/`: the config, collector, history and state
+//! workers on the runtime's fixed pools and actors, and the archive actor
+//! the state feeds. The only deviations are test seams: a [`Gate`] in front
+//! of the archive and a probe recording what it did. Every worker runs the
+//! production job functions (`dgxtop::control_ops`,
 //! `dgxtop::collection_ops`, `dgxtop::state_actor`) on the program's queue
 //! sizes (`dgxtop::worker_queues`).
 
@@ -14,22 +13,17 @@ use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use dgxtop::collection_ops::run_collection;
-use dgxtop::control_ops::{run_action_op, run_audit_op, run_config_job, run_history_job};
+use dgxtop::control_ops::{run_config_job, run_history_job};
 use dgxtop::state_actor::run_state_job;
-use dgxtop::worker_queues::{ACTION_QUEUE, ARCHIVE_QUEUE, AUDIT_QUEUE, CONFIG_QUEUE, STATE_QUEUE};
-use dgxtop_core::action::{
-    ActionError, ActionHandle, ActionOp, AuditOp, CapabilityContext, DurableReceipt,
-    ExitObservation, PersistenceStatus, PreparedProcess, Signal, SignalOutcome, VerifiedIdentity,
-};
+use dgxtop::worker_queues::{ARCHIVE_QUEUE, CONFIG_QUEUE, STATE_QUEUE};
+use dgxtop_core::action::PersistenceStatus;
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::config::Config;
 use dgxtop_core::errors::InfraError;
-use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::ports::{
-    ArchiveJournal, ArchiveReceipt, ArchiveSink, AuditRepository, Collector, ConfigJob,
-    ControlCompletion, Dispatch, HistoryJob, IngestionCompletion, OverviewReader,
-    ProcessActionPort, StateJob,
+    ArchiveJournal, ArchiveReceipt, ArchiveSink, Collector, ConfigJob, ControlCompletion, Dispatch,
+    HistoryJob, IngestionCompletion, OverviewReader, StateJob,
 };
 use dgxtop_manager::ManagerInboxes;
 use dgxtop_runtime::queues::{PoolHandle, StopReport, spawn_actor, spawn_pool};
@@ -122,141 +116,6 @@ pub fn spawn_config_worker(
         },
     )
     .expect("spawn config worker")
-}
-
-/// Audit actor. Intent writes first pass `intent_gate`: the audit disk hangs
-/// exactly under the write that would authorize a signal, while best-effort
-/// attempt records and status probes queued earlier still go through.
-pub fn spawn_audit_worker(
-    repository: Box<dyn AuditRepository>,
-    intent_gate: Gate,
-    completions: Completions,
-) -> PoolHandle<AuditOp> {
-    spawn_actor(
-        "audit",
-        AUDIT_QUEUE,
-        repository,
-        move |repository: &mut Box<dyn AuditRepository>, op: AuditOp| {
-            if matches!(op, AuditOp::AppendIntent(_)) {
-                intent_gate.pass();
-            }
-            let completion = run_audit_op(repository.as_mut(), op);
-            completions.control(ControlCompletion::Audit(completion));
-        },
-    )
-    .expect("spawn audit worker")
-}
-
-/// One call the action worker made on its port.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ActionCall {
-    Prepare(ProcessKey),
-    Send(ActionHandle),
-    ObserveExit(ActionHandle),
-    Release(ActionHandle),
-}
-
-/// Shared record of every action-port call.
-#[derive(Debug, Clone, Default)]
-pub struct ActionLog(Arc<Mutex<Vec<ActionCall>>>);
-
-impl ActionLog {
-    fn push(&self, call: ActionCall) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(call);
-    }
-
-    pub fn calls(&self) -> Vec<ActionCall> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    pub fn sends(&self) -> usize {
-        self.calls()
-            .iter()
-            .filter(|call| matches!(call, ActionCall::Send(_)))
-            .count()
-    }
-}
-
-/// `ProcessActionPort` stand-in: verifies every target as owned by
-/// `owner_uid` and reports sends as delivered. It never touches a process,
-/// so no scenario can signal anything it did not create.
-pub struct RecordingActionPort {
-    log: ActionLog,
-    owner_uid: u32,
-    next_handle: u64,
-}
-
-impl RecordingActionPort {
-    pub const fn new(log: ActionLog, owner_uid: u32) -> Self {
-        Self {
-            log,
-            owner_uid,
-            next_handle: 100,
-        }
-    }
-}
-
-impl ProcessActionPort for RecordingActionPort {
-    fn prepare(
-        &mut self,
-        key: &ProcessKey,
-        _signal: Signal,
-        _context: &CapabilityContext,
-    ) -> Result<PreparedProcess, ActionError> {
-        self.log.push(ActionCall::Prepare(key.clone()));
-        self.next_handle += 1;
-        Ok(PreparedProcess {
-            handle: ActionHandle(self.next_handle),
-            verified: VerifiedIdentity {
-                key: key.clone(),
-                uid: self.owner_uid,
-                basename: "train.py".to_owned(),
-            },
-            display_summary: key.summary(),
-        })
-    }
-
-    fn send(
-        &mut self,
-        handle: ActionHandle,
-        _signal: Signal,
-        _receipt: &DurableReceipt,
-    ) -> SignalOutcome {
-        self.log.push(ActionCall::Send(handle));
-        SignalOutcome::Sent
-    }
-
-    fn observe_exit(&mut self, handle: ActionHandle) -> ExitObservation {
-        self.log.push(ActionCall::ObserveExit(handle));
-        ExitObservation::ExitObserved
-    }
-
-    fn release(&mut self, handle: ActionHandle) {
-        self.log.push(ActionCall::Release(handle));
-    }
-}
-
-pub fn spawn_action_worker(
-    port: RecordingActionPort,
-    clock: Arc<dyn TimeProvider>,
-    completions: Completions,
-) -> PoolHandle<ActionOp> {
-    spawn_actor(
-        "action",
-        ACTION_QUEUE,
-        port,
-        move |port: &mut RecordingActionPort, op: ActionOp| {
-            let completion = run_action_op(port, op, clock.as_ref(), None);
-            completions.control(ControlCompletion::Action(completion));
-        },
-    )
-    .expect("spawn action worker")
 }
 
 pub fn spawn_collector_pool(

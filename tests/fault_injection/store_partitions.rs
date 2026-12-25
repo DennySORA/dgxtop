@@ -1,26 +1,20 @@
-//! AT06 (store partitions and partial persistence faults) and AT31 (SQLite
-//! disk low-water) across component boundaries:
-//!
-//! * the state actor feeding a real `SqliteArchive` actor whose storage
-//!   first stops answering and then runs out of space;
-//! * the Manager's `ProcessService` talking to a real `SqliteAuditRepository`
-//!   through the audit actor while the disk crosses the 64 MiB low-water mark
-//!   or the audit storage hangs.
+//! AT06 (partial persistence faults) and AT31 (SQLite disk low-water): the
+//! state actor feeding a real `SqliteArchive` actor whose storage first
+//! stops answering and then runs out of space.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
 use dgxtop::live_store::LiveStore;
-use dgxtop_core::action::{ActionState, PersistenceState};
+use dgxtop_core::action::PersistenceState;
 use dgxtop_core::budget::{ByteLedger, Partition};
 use dgxtop_core::canonical::{
     AckStatus, ArchiveState, CanonicalValue, CollectionBatch, CollectorState, CommitGuard,
 };
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::commands::{CommandBody, CommandStatus, ViewKind};
 use dgxtop_core::config::Config;
-use dgxtop_core::errors::{ErrorCode, InfraError, ResultCode};
+use dgxtop_core::errors::InfraError;
 use dgxtop_core::identity::{CollectorId, MetricKey};
 use dgxtop_core::metric::{CanonicalUnit, Scalar, ids};
 use dgxtop_core::ports::{Dispatch, IngestionCompletion, SnapshotReader, StateJob};
@@ -32,12 +26,9 @@ use dgxtop_state::SharedSnapshot;
 use dgxtop_store::archive::{ArchiveLimits, SqliteArchive};
 use uuid::Uuid;
 
-use crate::support::action_rig::{ActionRig, action_config};
-use crate::support::manager_rig::RESULT_WAIT;
 use crate::support::probes::{AdjustableFreeSpace, Gate, TempDir, serial, wait_until};
 use crate::support::workers::{
-    ActionCall, ArchiveFeed, ArchiveProbe, Completions, WorkerSet, spawn_archive_worker,
-    spawn_state_worker,
+    ArchiveFeed, ArchiveProbe, Completions, WorkerSet, spawn_archive_worker, spawn_state_worker,
 };
 
 const SECOND: u64 = 1_000_000_000;
@@ -45,8 +36,6 @@ const SECOND: u64 = 1_000_000_000;
 const START_NS: u64 = 1_000 * SECOND;
 /// A commit must be acknowledged this fast even while the archive is stuck.
 const ACK_BOUND: Duration = Duration::from_millis(500);
-
-// ----- LiveState + archive --------------------------------------------------
 
 /// The state actor with the archive actor behind it, on a fake clock.
 struct ArchivedStore {
@@ -307,161 +296,4 @@ fn at06_stuck_then_full_archive_never_stalls_hot_store_commits() {
         Some(PersistenceState::Healthy)
     );
     assert!(store.slowest_ack < ACK_BOUND);
-}
-
-// ----- Manager + audit -------------------------------------------------------
-
-#[test]
-#[ignore = "fault-injection run (opt-in): cargo test --test fault_injection -- --ignored"]
-fn at06_at31_audit_below_low_water_refuses_actions_before_the_action_worker() {
-    let _serial = serial();
-    let rig = ActionRig::start(
-        &action_config(),
-        AdjustableFreeSpace::below_low_water(),
-        Gate::open(),
-    );
-    rig.actions_view("the audit refusing new records", |actions| {
-        actions.audit.state == PersistenceState::Failed
-    });
-    let prepare = rig.manager.execute(rig.prepare_signal());
-    assert_eq!(prepare.status, CommandStatus::Rejected);
-    assert_eq!(prepare.code, ResultCode::from(ErrorCode::Unavailable));
-    assert!(
-        prepare.message.contains("audit store unavailable"),
-        "{prepare:?}"
-    );
-    assert!(prepare.confirmation_token.is_none());
-    assert!(
-        rig.actions.calls().is_empty(),
-        "the action worker never saw the target"
-    );
-}
-
-#[test]
-#[ignore = "fault-injection run (opt-in): cargo test --test fault_injection -- --ignored"]
-fn at06_at31_low_water_after_prepare_refuses_the_intent_and_recovers() {
-    let _serial = serial();
-    let free_space = AdjustableFreeSpace::plenty();
-    let mut rig = ActionRig::start(&action_config(), free_space.clone(), Gate::open());
-    rig.wait_until_audit_is_healthy();
-    let token = rig.prepare();
-
-    // The disk crosses the low-water mark between prepare and confirm: the
-    // real repository refuses the intent, so the signal is never sent.
-    free_space.drop_below_low_water();
-    let refused = rig.manager.submit(CommandBody::ConfirmSignal {
-        confirmation_token: token,
-    });
-    let result = rig.manager.result_for(refused, RESULT_WAIT);
-    assert_eq!(result.status, CommandStatus::Rejected);
-    assert_eq!(result.code, ResultCode::from(ErrorCode::PersistFailed));
-    assert!(
-        result.message.contains("audit intent not durable"),
-        "{result:?}"
-    );
-    assert!(result.message.contains("signal not sent"));
-    wait_until("the held descriptor to be released", RESULT_WAIT, || {
-        rig.actions
-            .calls()
-            .iter()
-            .any(|call| matches!(call, ActionCall::Release(_)))
-    });
-    assert_eq!(rig.actions.sends(), 0);
-
-    // Space is back: the Manager re-checks the audit and actions work again.
-    free_space.restore();
-    rig.wait_until_audit_is_healthy();
-    let token = rig.prepare();
-    let sent = rig.manager.submit(CommandBody::ConfirmSignal {
-        confirmation_token: token,
-    });
-    let result = rig.manager.result_for(sent, RESULT_WAIT);
-    assert_eq!(result.status, CommandStatus::Completed, "{result:?}");
-    assert_eq!(result.action_state, Some(ActionState::SignalSent));
-    assert_eq!(rig.actions.sends(), 1);
-
-    // The durable trail: no intent for the refused confirmation, a complete
-    // one for the sent signal.
-    let _ = rig.manager.shut_down("test done", Duration::from_secs(4));
-    rig.workers.stop_all(Duration::from_secs(2));
-    let mut audit = rig.reopen_audit();
-    assert_eq!(audit.lookup(refused).expect("lookup"), None);
-    let summary = audit
-        .lookup(sent)
-        .expect("lookup")
-        .expect("intent recorded");
-    // The bounded shutdown may end the exit watch first (`still_running`).
-    assert!(
-        matches!(
-            summary.state,
-            ActionState::SignalSent | ActionState::ExitObserved | ActionState::StillRunning
-        ),
-        "{summary:?}"
-    );
-}
-
-#[test]
-#[ignore = "fault-injection run (opt-in): cargo test --test fault_injection -- --ignored"]
-fn at06_at39_stuck_audit_times_out_the_intent_and_its_late_receipt_never_sends() {
-    let _serial = serial();
-    let mut config = action_config();
-    config.runtime.audit_intent_deadline_ms = 300;
-    let intent_gate = Gate::open();
-    let mut rig = ActionRig::start(&config, AdjustableFreeSpace::plenty(), intent_gate.clone());
-    rig.wait_until_audit_is_healthy();
-    let token = rig.prepare();
-
-    intent_gate.close();
-    let confirm = rig.manager.submit(CommandBody::ConfirmSignal {
-        confirmation_token: token,
-    });
-    wait_until("the audit worker to hang in storage", RESULT_WAIT, || {
-        intent_gate.blocked() == 1
-    });
-    // The control loop keeps serving while the audit worker hangs.
-    let responsive = Instant::now();
-    for view in [ViewKind::Overview, ViewKind::GpuDetail, ViewKind::Settings] {
-        rig.manager.show(view);
-    }
-    assert!(responsive.elapsed() < Duration::from_secs(1));
-    let result = rig.manager.result_for(confirm, RESULT_WAIT);
-    assert_eq!(result.status, CommandStatus::Rejected);
-    assert_eq!(
-        result.code,
-        ResultCode::from(ErrorCode::TimedOut),
-        "{result:?}"
-    );
-    assert!(result.message.contains("signal not sent"));
-
-    // The storage answers again: the intent commits late and its durable
-    // receipt reaches the Manager — which must not send any more.
-    intent_gate.release();
-    wait_until("the audit worker to drain", RESULT_WAIT, || {
-        intent_gate.blocked() == 0 && rig.audit.queued() == 0
-    });
-    // Control completions are handled before commands, so once this
-    // navigation is answered the late receipt has been processed.
-    rig.manager.show(ViewKind::Overview);
-    assert_eq!(rig.actions.sends(), 0, "a late receipt never sends");
-    assert!(
-        rig.actions
-            .calls()
-            .iter()
-            .any(|call| matches!(call, ActionCall::Release(_)))
-    );
-
-    let _ = rig.manager.shut_down("test done", Duration::from_secs(4));
-    rig.workers.stop_all(Duration::from_secs(2));
-    let summary = rig
-        .reopen_audit()
-        .lookup(confirm)
-        .expect("lookup")
-        .expect("the late intent is on disk");
-    // `not_sent` outcomes are stored under the terminal `rejected` status.
-    assert_eq!(
-        summary.state,
-        ActionState::Rejected,
-        "the durable trail closes the late intent without a send: {summary:?}"
-    );
-    assert_eq!(summary.result_code, ErrorCode::TimedOut.as_str());
 }

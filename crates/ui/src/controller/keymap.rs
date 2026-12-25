@@ -282,8 +282,8 @@ pub static KEYMAP: &[KeyBinding] = &[
     binding("Space", "enable / disable the selected module", None, ModeSet::NORMAL, ViewScope::Only(&[ViewKind::Settings]), &[KeyPattern::char(' ')], KeyAction::ToggleModule),
     binding("Enter", "apply the filter", Some("apply"), ModeSet::FILTER, ViewScope::All, &[KeyPattern::key(KeyCode::Enter)], KeyAction::FilterApply),
     binding("Esc", "clear the filter and leave input", Some("clear"), ModeSet::FILTER, ViewScope::All, &[KeyPattern::key(KeyCode::Esc)], KeyAction::FilterClear),
-    binding("y/Enter", "do what the confirmation asks: send the signal (pressed before it is verified, it goes out once it is), delete the runs", Some("confirm"), ModeSet::CONFIRM, ViewScope::All, &[KeyPattern::char('y'), KeyPattern::key(KeyCode::Enter)], KeyAction::Confirm),
-    binding("n/Esc", "cancel the confirmation (before it is verified too)", Some("cancel"), ModeSet::CONFIRM, ViewScope::All, &[KeyPattern::char('n'), KeyPattern::key(KeyCode::Esc)], KeyAction::Cancel),
+    binding("y/Enter", "do what is asked: send the signal, delete the runs", Some("confirm"), ModeSet::CONFIRM, ViewScope::All, &[KeyPattern::char('y'), KeyPattern::key(KeyCode::Enter)], KeyAction::Confirm),
+    binding("n/Esc", "leave it: nothing is sent or deleted", Some("cancel"), ModeSet::CONFIRM, ViewScope::All, &[KeyPattern::char('n'), KeyPattern::key(KeyCode::Esc)], KeyAction::Cancel),
 ];
 
 /// Resolves a key event in the given mode and view (`None` = unbound).

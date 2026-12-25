@@ -2,33 +2,34 @@
 //! driven by one thread.
 //!
 //! Handlers here only route typed inputs to the owning service and apply the
-//! returned effects (results, gaps, dirty sessions) in one place.
+//! results and gaps in one place.
 //! Nothing in this module performs I/O: all work leaves through `Dispatch`
 //! ports and comes back as completions.
 
 mod commands;
 mod completions;
 mod shutdown;
+mod stop;
 mod timers;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dgxtop_core::action::{Actor, StopRequest};
 use dgxtop_core::budget::{ByteLedger, QueueGate};
 use dgxtop_core::canonical::GapRecord;
 use dgxtop_core::clock::{TimeProvider, ms_to_ns};
 use dgxtop_core::commands::CommandResult;
 use dgxtop_core::config::Config;
-use dgxtop_core::identity::{AdapterId, BootId, HostId, SessionId};
+use dgxtop_core::identity::{AdapterId, BootId, HostId, ProcessKey, SessionId};
 use dgxtop_core::naming::{self, adapters, groups};
-use dgxtop_core::ports::{CatalogReader, LogLevel, Logger, TrendReader};
+use dgxtop_core::ports::{CatalogReader, Dispatch, LogLevel, Logger, TrendReader};
 use uuid::Uuid;
 
 use crate::archive::ArchiveTracker;
 use crate::catalog::DeviceCatalog;
 use crate::config::ConfigurationService;
-use crate::effects::Effects;
 use crate::error::ManagerError;
 use crate::followed::FollowedProcesses;
 use crate::history::{HistoryService, HistorySettings};
@@ -38,7 +39,6 @@ use crate::overload::OverloadController;
 use crate::pacing::FramePacing;
 use crate::policy::QualityPolicyService;
 use crate::presentation::HostFacts;
-use crate::process::{ActionIdentity, Now, ProcessPorts, ProcessService, acting_uid};
 use crate::process_link::ProcessHistoryLink;
 use crate::projection::PresentationService;
 use crate::results::ResultCache;
@@ -49,7 +49,7 @@ use crate::shutdown::{ShutdownSignal, ShutdownTrigger};
 use crate::slowdown::GpuSlowdowns;
 use crate::views::ViewSessionService;
 
-/// Total time the shutdown waits for config/audit/action completions.
+/// Total time the shutdown waits for the configuration and the histories.
 const SHUTDOWN_WAIT_NS: u64 = 3_000_000_000;
 /// Cadence of state maintenance requests (retention, minute rollover).
 const MAINTAIN_NS: u64 = 1_000_000_000;
@@ -105,7 +105,10 @@ pub(crate) struct ControlCore {
     followed: FollowedProcesses,
     history: HistoryService,
     config: ConfigurationService,
-    process: ProcessService,
+    actor: Actor,
+    stops: Box<dyn Dispatch<StopRequest>>,
+    /// The processes being ended, and the command that asked for each.
+    stopping: Vec<(ProcessKey, Uuid)>,
     sessions: ViewSessionService,
     presentation: PresentationService,
     archive: ArchiveTracker,
@@ -121,7 +124,6 @@ pub(crate) struct ControlCore {
     ledger: ByteLedger,
     timers: Timers,
     phase: Phase,
-    started: bool,
     slice: Duration,
 }
 
@@ -146,18 +148,6 @@ fn history_settings(setup: &ManagerSetup, effective: &Config) -> HistorySettings
         max_points: effective.store.max_history_points,
         utc_offset_s: setup.facts.utc_offset_s,
         kept_on_disk: effective.store.archive_enabled,
-    }
-}
-
-/// Who acts when a process action is asked from this session.
-fn action_identity(setup: &ManagerSetup) -> ActionIdentity {
-    ActionIdentity {
-        host_id: setup.host_id.clone(),
-        boot_id: setup.boot_id.clone(),
-        pid_namespace: setup.pid_namespace.clone(),
-        acting_uid: acting_uid(setup.euid, setup.sudo_uid),
-        any_user: setup.facts.any_user,
-        self_pid: setup.self_pid,
     }
 }
 
@@ -189,14 +179,6 @@ impl ControlCore {
             Arc::clone(&ports.clock),
             &history_settings(&setup, &effective),
             fast_ms,
-        );
-        let process = ProcessService::new(
-            ProcessPorts {
-                audit: ports.audit,
-                actions: ports.actions,
-            },
-            action_identity(&setup),
-            &effective,
         );
         let process_history = ProcessHistoryLink::new(ports.process_history);
         let catalog = DeviceCatalog::new(
@@ -241,7 +223,9 @@ impl ControlCore {
             ingestion,
             history,
             config,
-            process,
+            actor: setup.actor,
+            stops: ports.stops,
+            stopping: Vec::new(),
             routes: BTreeMap::new(),
             inbox,
             shutdown,
@@ -252,7 +236,6 @@ impl ControlCore {
                 next_maintain_ns: now,
             },
             phase: Phase::Running,
-            started: false,
         }
     }
 
@@ -265,29 +248,12 @@ impl ControlCore {
         self.clock.now_boot_ns()
     }
 
-    fn now(&self) -> Now {
-        Now {
-            boot_ns: self.clock.now_boot_ns(),
-            utc_ns: self.clock.now_utc_ns(),
-        }
-    }
-
     pub(crate) const fn is_running(&self) -> bool {
         matches!(self.phase, Phase::Running)
     }
 
     pub(crate) const fn is_finished(&self) -> bool {
         matches!(self.phase, Phase::Finished)
-    }
-
-    /// First-iteration work (audit recovery, initial health requests).
-    pub(crate) fn start_once(&mut self) {
-        if self.started {
-            return;
-        }
-        self.started = true;
-        let now = self.now();
-        self.process.start(now);
     }
 
     pub(crate) fn open_session(&mut self) -> Result<SessionHandle, ManagerError> {
@@ -352,28 +318,11 @@ impl ControlCore {
             running.then_some(self.timers.next_maintain_ns),
             running.then_some(frame).flatten(),
             self.config.next_deadline(),
-            self.process.next_deadline(),
             draining,
         ]
         .into_iter()
         .flatten()
         .min()
-    }
-
-    /// Applies the effects a service produced.
-    fn apply(&mut self, fx: Effects) {
-        for result in fx.results {
-            self.finish(result);
-        }
-        for gap in fx.gaps {
-            self.record_gap(gap);
-        }
-        if fx.dirty_all {
-            self.sessions.mark_all_dirty();
-        }
-        if fx.reread_processes {
-            self.reread_processes();
-        }
     }
 
     /// Reads the groups the process table is built from once more, now

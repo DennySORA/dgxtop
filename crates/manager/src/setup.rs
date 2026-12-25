@@ -3,18 +3,18 @@
 //! Every port is a `dgxtop_core` abstraction: the Manager never names a
 //! runtime, store, adapter or UI type. Each service receives only the ports
 //! it needs (the scheduler the adapter port, ingestion the collector/state
-//! ports, the `ProcessService` the audit and action ports, ...).
+//! ports, ...).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
-use dgxtop_core::action::{ActionOp, AuditOp, PersistenceStatus};
+use dgxtop_core::action::{Actor, PersistenceStatus, StopRequest};
 use dgxtop_core::budget::{ByteLedger, QueueGate};
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::config::{Config, ValueOrigin};
-use dgxtop_core::identity::{BootId, HostId, PidNamespace};
+use dgxtop_core::identity::{BootId, HostId};
 use dgxtop_core::observation::AdapterManifest;
 use dgxtop_core::ports::{
     AdapterJob, Collector, ConfigJob, ControlCompletion, Dispatch, HistoryJob, IngestionCompletion,
@@ -30,7 +30,7 @@ pub use crate::process_link::ProcessHistoryHandles;
 /// results, state acks, host status). Payload bytes are bounded separately by
 /// the ingress `QueueGate` permits the batches carry.
 pub const INGESTION_INBOX_CAPACITY: usize = 256;
-/// Capacity of the control completion inbox (config, audit, action, history).
+/// Capacity of the control completion inbox (config, stops, history).
 ///
 /// The Manager bounds its outstanding control jobs far below this, so workers
 /// may use a blocking send without ever waiting long: control completions are
@@ -51,8 +51,9 @@ pub struct ManagerPorts {
     /// The Overview History's reads (D-82).
     pub history: Box<dyn Dispatch<HistoryJob>>,
     pub config: Box<dyn Dispatch<ConfigJob>>,
-    pub audit: Box<dyn Dispatch<AuditOp>>,
-    pub actions: Box<dyn Dispatch<ActionOp>>,
+    /// Ends processes; its reports come back as
+    /// [`ControlCompletion::Stop`].
+    pub stops: Box<dyn Dispatch<StopRequest>>,
     /// The history's process actor (D-76, D-79): the GPU process runs and
     /// colors; `None` without one (tests and tools).
     pub process_history: Option<ProcessHistoryHandles>,
@@ -84,13 +85,8 @@ pub struct ManagerSetup {
     pub config_file: PersistenceStatus,
     pub host_id: HostId,
     pub boot_id: BootId,
-    pub pid_namespace: PidNamespace,
-    /// Real effective uid of this process (never taken from commands).
-    pub euid: u32,
-    /// The uid of the user who started this process with sudo (its
-    /// `SUDO_UID`), whom a root session's process actions act for (D-127).
-    pub sudo_uid: Option<u32>,
-    pub self_pid: i32,
+    /// Who ends the processes the user asks to end.
+    pub actor: Actor,
     pub adapters: Vec<AdapterManifest>,
     pub facts: HostFacts,
     /// Namespace accepted into canonical state (`live`, or `replay` in `--replay`).
@@ -128,9 +124,6 @@ pub(crate) fn validate(setup: &ManagerSetup, ports: &ManagerPorts) -> Result<(),
     }
     if ports.clock.boot_id() != setup.boot_id {
         return Err(invalid("setup boot_id differs from the clock's boot id"));
-    }
-    if setup.self_pid <= 0 {
-        return Err(invalid("self_pid must be positive"));
     }
     validate_adapters(setup)?;
     validate_collectors(&ports.collector_registry)

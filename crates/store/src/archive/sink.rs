@@ -24,8 +24,8 @@ use super::rows::{ArchiveBatch, ArchiveRow, storage_estimate};
 use crate::fs::{FileSystemOps, RealFileSystem};
 use crate::sqlite::{
     CapacityPolicy, CapacityView, ConnectionProfile, DatabaseSpec, FaultKind, FreeSpaceProbe,
-    PageUsage, Refusal, SchemaKind, StorageFootprint, TxError, VersionGate, WriteClass, Writer,
-    drain, ensure_sqlite_version, fault_kind, fault_message, immediate_transaction, open_database,
+    PageUsage, Refusal, SchemaKind, StorageFootprint, TxError, VersionGate, Writer, drain,
+    ensure_sqlite_version, fault_kind, fault_message, immediate_transaction, open_database,
     pages_and_backlog, path_problem, tx_sqlite_error,
 };
 
@@ -78,10 +78,10 @@ struct CleanupCounts {
 
 /// The optional history archive on `history.sqlite3`.
 ///
-/// Like the audit, a file that is not this build's format, or unreadable,
-/// is deleted and created afresh at open (D-85); what cannot be fixed that
-/// way still yields an archive whose status says why and whose appends fail
-/// with `InfraError::Unavailable`.
+/// A file that is not this build's format, or unreadable, is deleted and
+/// created afresh at open (D-85); what cannot be fixed that way still
+/// yields an archive whose status says why and whose appends fail with
+/// `InfraError::Unavailable`.
 ///
 /// Nothing here decides what goes (D-96): each journal says which minutes
 /// the compression holds (`prunes`), which rows are past the age the
@@ -335,7 +335,7 @@ impl SqliteArchive {
     }
 
     /// A failed transaction; corruption stops the archive (D-85).
-    fn tx_failure<E>(&mut self, operation: &'static str, error: &TxError<E>) -> InfraError {
+    fn tx_failure(&mut self, operation: &'static str, error: &TxError) -> InfraError {
         if let Some(sqlite) = tx_sqlite_error(error) {
             self.note_issue(operation, sqlite);
         }
@@ -490,10 +490,7 @@ impl SqliteArchive {
     ) -> Result<(), InfraError> {
         for _ in 0..MAX_EVICTION_ROUNDS {
             let view = self.capacity_view()?;
-            match self
-                .policy
-                .admit(&view, WriteClass::NewRecord, estimate_bytes)
-            {
+            match self.policy.admit(&view, estimate_bytes) {
                 Ok(()) => return Ok(()),
                 Err(Refusal::LowDisk { available, minimum }) => {
                     self.last_issue = Some(format!(
@@ -539,14 +536,13 @@ impl SqliteArchive {
         for bounds in chunk_bounds(&batch.rows, max_rows, self.limits.batch_bytes) {
             let chunk = batch.rows.get(bounds).unwrap_or_default();
             self.admit_with_eviction(storage_estimate(chunk), &protected_json)?;
-            let result: Result<u64, TxError<()>> =
-                immediate_transaction(self.connection()?, deadline, |transaction| {
-                    let mut written = 0u64;
-                    for row in chunk {
-                        written = written.saturating_add(insert_row(transaction, row)?);
-                    }
-                    Ok(written)
-                });
+            let result = immediate_transaction(self.connection()?, deadline, |transaction| {
+                let mut written = 0u64;
+                for row in chunk {
+                    written = written.saturating_add(insert_row(transaction, row)?);
+                }
+                Ok(written)
+            });
             let written = result.map_err(|error| self.tx_failure("archive.write", &error))?;
             let attempted = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
             written_total = written_total.saturating_add(written);
@@ -597,10 +593,7 @@ impl SqliteArchive {
             Ok(view) => view,
             Err(error) => return (PersistenceState::Failed, Some(error.to_string())),
         };
-        match self
-            .policy
-            .admit(&view, WriteClass::NewRecord, STATUS_PROBE_BYTES)
-        {
+        match self.policy.admit(&view, STATUS_PROBE_BYTES) {
             Err(refusal @ Refusal::LowDisk { .. }) => (
                 PersistenceState::Failed,
                 Some(format!("archive writes refused: {refusal}")),
@@ -827,8 +820,7 @@ mod tests {
         let status = archive.status();
         assert_eq!(status.state, PersistenceState::Degraded);
         assert!(status.detail.unwrap().contains("archive.write"));
-        let commit: TxError<()> =
-            TxError::Commit(sqlite_failure_of(rusqlite::ffi::SQLITE_IOERR_FSYNC));
+        let commit = TxError::Commit(sqlite_failure_of(rusqlite::ffi::SQLITE_IOERR_FSYNC));
         assert!(matches!(
             archive.tx_failure("archive.write", &commit),
             InfraError::Uncertain { .. }

@@ -1,8 +1,7 @@
 //! Manager-level tests: the real control loop with every port faked.
-//! AT05 (ingestion handshake), AT08 (config CAS), AT10/AT13 (actions,
-//! stale targets), AT22 (scheduling/epochs), AT23 (fairness, flood,
-//! idempotency), AT30 (overload effects), AT39 (bounded shutdown) and
-//! projection pacing/accounting.
+//! AT05 (ingestion handshake), AT08 (config CAS), AT22
+//! (scheduling/epochs), AT23 (fairness, flood, idempotency), AT30 (overload
+//! effects), AT39 (bounded shutdown) and projection pacing/accounting.
 
 // A test-only crate: its helpers may unwrap and panic, so a broken fixture
 // fails loudly (`allow-*-in-tests` reaches the whole crate).
@@ -12,18 +11,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dgxtop_core::action::{
-    ActionCompletion, ActionHandle, ActionOp, ActionState, AuditCompletion, AuditOp,
-    DurableReceipt, PreparedProcess, Signal, SignalOutcome, VerifiedIdentity,
-};
 use dgxtop_core::canonical::{
-    AckStatus, ArchiveState, CollectionBatch, CollectionPlan, CollectorState, ProcessRow,
-    ProcessTable, StoreAck,
+    AckStatus, ArchiveState, CollectionBatch, CollectionPlan, CollectorState, StoreAck,
 };
 use dgxtop_core::commands::{CommandBody, CommandResult, CommandStatus, SortKey, ViewKind};
 use dgxtop_core::config::Config;
 use dgxtop_core::errors::{ErrorCode, ResultCode};
-use dgxtop_core::identity::{Pid, PidNamespace, ProcessKey};
+use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::naming::groups;
 use dgxtop_core::observation::{
     BatchStatus, IPC_PROTOCOL_VERSION, Observation, ObservationBatch, PAGE_CONTINUES, ReadPlan,
@@ -33,15 +27,14 @@ use dgxtop_core::ports::{
     AdapterJob, ConfigJob, ControlCompletion, IngestionCompletion, IngressBatch, PersistReceipt,
     SessionPort, StateJob,
 };
-use dgxtop_core::quality::SampleKind;
-use dgxtop_core::testing::{boot_id, host_id, metric_key};
+use dgxtop_core::testing::{boot_id, metric_key};
 use uuid::Uuid;
 
 use crate::error::ManagerError;
 use crate::manager::Manager;
 use crate::test_support::{
-    HARNESS_EUID, Harness, HarnessOptions, committed_snapshot, harness_ports, harness_setup,
-    manifest, sample_entry,
+    Harness, HarnessOptions, committed_snapshot, harness_ports, harness_setup, manifest,
+    sample_entry,
 };
 
 const MS: u64 = 1_000_000;
@@ -170,42 +163,6 @@ fn navigation(view: ViewKind, process: Option<ProcessKey>, filter: &str) -> Comm
         overview_bar: None,
         process_bar: None,
     }
-}
-
-fn target(pid: i64) -> ProcessKey {
-    ProcessKey {
-        host_id: host_id("test-host"),
-        boot_id: boot_id("fake-boot"),
-        pid_namespace: PidNamespace::new("pid:[4026531836]").unwrap(),
-        pid: Pid::new(pid).unwrap(),
-        start_time_ticks: 777,
-    }
-}
-
-fn with_process_table(harness: &Harness, pids: &[i64]) {
-    let rows = pids
-        .iter()
-        .map(|pid| ProcessRow {
-            key: target(*pid),
-            name: "train.py".into(),
-            command: String::new(),
-            uid: Some(HARNESS_EUID),
-            state: Some('S'),
-            descendants: None,
-            cpu_percent: Some(1.0),
-            rss_bytes: Some(1 << 20),
-            missing_reason: None,
-            gpu: Vec::new(),
-            sample_kind: SampleKind::Measured,
-            read_finished_boot_ns: 0,
-        })
-        .collect();
-    harness.ports.snapshots.update(|snapshot| {
-        snapshot.process_table = Arc::new(ProcessTable {
-            rows,
-            ..ProcessTable::default()
-        });
-    });
 }
 
 // ----- AT22 -----------------------------------------------------------------
@@ -666,246 +623,6 @@ fn at08_persist_failure_keeps_the_running_configuration() {
     );
 }
 
-// ----- AT10 / AT13 -----------------------------------------------------------
-
-fn prepared_for(key: &ProcessKey) -> PreparedProcess {
-    PreparedProcess {
-        handle: ActionHandle(21),
-        verified: VerifiedIdentity {
-            key: key.clone(),
-            uid: HARNESS_EUID,
-            basename: "python3".into(),
-        },
-        display_summary: key.summary(),
-    }
-}
-
-#[test]
-fn at10_full_action_path_through_commands_sends_once() {
-    let mut harness = ready_harness(&HarnessOptions::default());
-    with_process_table(&harness, &[4242]);
-    let key = target(4242);
-    let select = harness
-        .submit(navigation(ViewKind::Overview, Some(key.clone()), ""))
-        .unwrap();
-    harness.settle();
-    assert!(harness.result_for(select).code.is_ok());
-    let prepare = harness
-        .submit(CommandBody::PrepareSignal {
-            target: key.clone(),
-            signal: Signal::Sigterm,
-        })
-        .unwrap();
-    harness.settle();
-    let ops = harness.ports.actions.take();
-    assert!(matches!(&ops[..], [ActionOp::Prepare { request_id, .. }] if *request_id == prepare));
-    harness.control(ControlCompletion::Action(ActionCompletion::Prepared {
-        request_id: prepare,
-        result: Ok(prepared_for(&key)),
-    }));
-    harness.settle();
-    let prepared = harness.result_for(prepare);
-    assert_eq!(prepared.action_state, Some(ActionState::Prepared));
-    let token = prepared.confirmation_token.unwrap();
-    harness.ports.audit.take();
-    let confirm = harness
-        .submit(CommandBody::ConfirmSignal {
-            confirmation_token: token,
-        })
-        .unwrap();
-    harness.settle();
-    let intent = harness
-        .ports
-        .audit
-        .take()
-        .into_iter()
-        .find_map(|op| match op {
-            AuditOp::AppendIntent(intent) => Some(intent),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(intent.request_id, confirm);
-    assert!(
-        harness.ports.actions.is_empty(),
-        "no signal before durability"
-    );
-    harness.control(ControlCompletion::Audit(AuditCompletion::IntentDurable {
-        request_id: intent.request_id,
-        intent_id: intent.intent_id,
-        result: Ok(DurableReceipt {
-            request_id: intent.request_id,
-            intent_id: intent.intent_id,
-            committed_boot_ns: harness.now_ns(),
-        }),
-    }));
-    harness.settle();
-
-    assert_eq!(
-        harness
-            .ports
-            .actions
-            .take()
-            .into_iter()
-            .filter(|op| matches!(op, ActionOp::Send { .. }))
-            .count(),
-        1
-    );
-    harness.control(ControlCompletion::Action(ActionCompletion::Sent {
-        request_id: confirm,
-        intent_id: intent.intent_id,
-        outcome: SignalOutcome::Sent,
-        sent_boot_ns: harness.now_ns(),
-    }));
-    harness.settle();
-    let result = harness.result_for(confirm);
-    assert_eq!(result.status, CommandStatus::Completed);
-    assert_eq!(result.action_state, Some(ActionState::SignalSent));
-}
-
-/// Once a process dgxtop killed is seen exiting, the process table is read
-/// again at once, outside its slot, so the process leaves the list without
-/// waiting for the next sampling (D-109).
-#[test]
-fn an_observed_exit_reads_the_process_table_at_once() {
-    let mut harness = ready_harness(&HarnessOptions::default());
-    with_process_table(&harness, &[4242]);
-    let key = target(4242);
-    harness
-        .submit(navigation(ViewKind::Overview, Some(key.clone()), ""))
-        .unwrap();
-    harness.settle();
-    let prepare = harness
-        .submit(CommandBody::PrepareSignal {
-            target: key.clone(),
-            signal: Signal::Sigkill,
-        })
-        .unwrap();
-    harness.settle();
-    harness.ports.actions.take();
-    harness.control(ControlCompletion::Action(ActionCompletion::Prepared {
-        request_id: prepare,
-        result: Ok(prepared_for(&key)),
-    }));
-    harness.settle();
-    let token = harness.result_for(prepare).confirmation_token.unwrap();
-    harness.ports.audit.take();
-    let confirm = harness
-        .submit(CommandBody::ConfirmSignal {
-            confirmation_token: token,
-        })
-        .unwrap();
-    harness.settle();
-    let intent = harness
-        .ports
-        .audit
-        .take()
-        .into_iter()
-        .find_map(|op| match op {
-            AuditOp::AppendIntent(intent) => Some(intent),
-            _ => None,
-        })
-        .unwrap();
-    harness.control(ControlCompletion::Audit(AuditCompletion::IntentDurable {
-        request_id: intent.request_id,
-        intent_id: intent.intent_id,
-        result: Ok(DurableReceipt {
-            request_id: intent.request_id,
-            intent_id: intent.intent_id,
-            committed_boot_ns: harness.now_ns(),
-        }),
-    }));
-    harness.settle();
-    harness.control(ControlCompletion::Action(ActionCompletion::Sent {
-        request_id: confirm,
-        intent_id: intent.intent_id,
-        outcome: SignalOutcome::Sent,
-        sent_boot_ns: harness.now_ns(),
-    }));
-    harness.settle();
-    // Right after the slot's own read of the processes.
-    let plan = next_read_of(&mut harness, groups::PROCESS);
-    let now = harness.now_ns();
-    harness.ingest(batch_reply(&plan, Vec::new(), false, now));
-    harness.settle();
-    harness.ports.adapters.take();
-    harness.control(ControlCompletion::Action(ActionCompletion::ExitObserved {
-        request_id: confirm,
-        observation: dgxtop_core::action::ExitObservation::ExitObserved,
-    }));
-    harness.settle();
-    let reads: Vec<String> = harness
-        .ports
-        .adapters
-        .take()
-        .into_iter()
-        .filter_map(|job| match job {
-            AdapterJob::Read(plan) => Some(group_of(&plan)),
-            AdapterJob::Discover(_) => None,
-        })
-        .collect();
-    assert_eq!(
-        reads,
-        vec![groups::PROCESS.to_owned()],
-        "at the same instant"
-    );
-}
-
-#[test]
-fn at13_absent_or_unselected_targets_are_rejected_and_never_retargeted() {
-    let mut harness = ready_harness(&HarnessOptions::default());
-    with_process_table(&harness, &[10, 11]);
-    let gone = harness
-        .submit(CommandBody::PrepareSignal {
-            target: target(12),
-            signal: Signal::Sigterm,
-        })
-        .unwrap();
-    harness.settle();
-    assert_eq!(
-        harness.result_for(gone).code,
-        ResultCode::from(ErrorCode::ProcessExited)
-    );
-    harness
-        .submit(navigation(ViewKind::Overview, Some(target(10)), ""))
-        .unwrap();
-    harness.settle();
-    harness.results();
-    let other = harness
-        .submit(CommandBody::PrepareSignal {
-            target: target(11),
-            signal: Signal::Sigterm,
-        })
-        .unwrap();
-    harness.settle();
-    assert_eq!(
-        harness.result_for(other).code,
-        ResultCode::from(ErrorCode::StaleView)
-    );
-    assert!(
-        harness.ports.actions.is_empty(),
-        "the worker never saw them"
-    );
-}
-
-#[test]
-fn at10_managed_host_pids_are_protected_targets() {
-    let mut harness = Harness::new(&HarnessOptions::default());
-    harness.host_up("procfs", 1, Some(4242));
-    with_process_table(&harness, &[4242]);
-    let request = harness
-        .submit(CommandBody::PrepareSignal {
-            target: target(4242),
-            signal: Signal::Sigterm,
-        })
-        .unwrap();
-    harness.settle();
-    assert_eq!(
-        harness.result_for(request).code,
-        ResultCode::from(ErrorCode::CapabilityDenied)
-    );
-    assert!(harness.ports.actions.is_empty());
-}
-
 // ----- AT39 -----------------------------------------------------------------
 
 #[test]
@@ -1146,6 +863,7 @@ fn invalid_setups_and_session_limits_are_rejected() {
 }
 
 mod process_history;
+mod stops;
 
 /// A fold save (D-114) goes to the configuration without an expected
 /// revision, and once durable every projection carries the folds: what a

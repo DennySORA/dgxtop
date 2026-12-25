@@ -1,5 +1,5 @@
-//! SQLite runtime gate (AT31), the verbatim audit and archive DDL and every
-//! partition's idempotent initialization.
+//! SQLite runtime gate (AT31), the archive's DDL and every partition's
+//! idempotent initialization.
 
 // A test-only crate: its helpers may unwrap and panic, so a broken fixture
 // fails loudly (`allow-*-in-tests` reaches the whole crate).
@@ -10,15 +10,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dgxtop_core::action::PersistenceState;
-use dgxtop_core::ports::{ArchiveSink, AuditRepository};
+use dgxtop_core::ports::ArchiveSink;
 use dgxtop_core::testing::FakeClock;
 use dgxtop_store::archive::{ArchiveLimits, SqliteArchive};
-use dgxtop_store::audit::{AuditLimits, SqliteAuditRepository};
 use dgxtop_store::history_tiers::SqliteHistoryTiers;
 use dgxtop_store::process_history::ProcessHistoryFiles;
 use dgxtop_store::sqlite::{
-    AUDIT_DDL, HISTORY_DDL, MIN_SQLITE_VERSION_NUMBER, SchemaKind, SqliteGateError,
-    StatvfsFreeSpace, check_version_number, check_versions, ensure_sqlite_version,
+    HISTORY_DDL, MIN_SQLITE_VERSION_NUMBER, SchemaKind, SqliteGateError, StatvfsFreeSpace,
+    check_version_number, check_versions, ensure_sqlite_version,
 };
 use rusqlite::Connection;
 
@@ -74,11 +73,8 @@ fn older_runtimes_and_mismatched_builds_are_refused() {
 
 #[test]
 fn ddl_is_the_spec_contract_verbatim() {
-    let audit = include_str!("../src/sqlite/audit.sql");
     let history = include_str!("../src/sqlite/history.sql");
-    assert_eq!(AUDIT_DDL, audit);
     assert_eq!(HISTORY_DDL, history);
-    assert_eq!(SchemaKind::Audit.ddl(), audit);
     assert_eq!(SchemaKind::History.ddl(), history);
 }
 
@@ -87,7 +83,6 @@ fn ddl_is_the_spec_contract_verbatim() {
 #[test]
 fn every_partition_initializes_once_and_reopens_idempotently() {
     let dir = TempDir::new("schema");
-    let audit_path = dir.0.join("audit.sqlite3");
     let history_path = dir.0.join("history.sqlite3");
     let tiers_path = dir.0.join("history_tiers.sqlite3");
     let process_path = dir.0.join("process_history.sqlite3");
@@ -96,14 +91,6 @@ fn every_partition_initializes_once_and_reopens_idempotently() {
         assert_eq!(tiers.recreated(), None);
         let process = ProcessHistoryFiles::open(&process_path, &dir.0.join("process_recent.json"));
         assert_eq!(process.recreated(), None);
-        let mut audit = SqliteAuditRepository::open(
-            &audit_path,
-            AuditLimits::default(),
-            FakeClock::new(1),
-            Arc::new(StatvfsFreeSpace),
-        )
-        .unwrap();
-        assert_eq!(audit.status().state, PersistenceState::Healthy);
         let mut archive = SqliteArchive::open(
             &history_path,
             ArchiveLimits::default(),
@@ -114,7 +101,6 @@ fn every_partition_initializes_once_and_reopens_idempotently() {
         assert_eq!(archive.status().state, PersistenceState::Healthy);
     }
     for (path, kind) in [
-        (&audit_path, SchemaKind::Audit),
         (&history_path, SchemaKind::History),
         (&tiers_path, SchemaKind::HistoryTiers),
         (&process_path, SchemaKind::ProcessHistory),

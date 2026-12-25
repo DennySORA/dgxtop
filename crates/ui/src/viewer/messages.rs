@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
 use super::hidden_banners::HiddenBanners;
-use super::ui_state::{ModeView, Notice, UiState};
+use super::ui_state::{ModeView, Notice, Question, UiState};
 use crate::color::Rgb;
 use crate::format::{clean, counted, display_width, format_interval_ms};
 use crate::num::saturate_u16;
@@ -173,7 +173,7 @@ fn draw_toast(cells: &mut Buffer, level: BannerLevel, lines: &[String], theme: &
 
 /// A question as it is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Question {
+struct Dialog {
     title: String,
     /// What it is about, the first line in bright letters.
     lines: Vec<String>,
@@ -186,13 +186,13 @@ pub(super) fn draw_question(
     canvas: &mut Canvas<'_>,
     body: Rect,
     ui: &UiState,
-    model: &ViewModel,
     theme: &ThemePalette,
 ) {
-    let Some(question) = question(ui, model) else {
+    let ModeView::Question(question) = &ui.mode else {
         return;
     };
-    let longest = question
+    let dialog = dialog(question);
+    let longest = dialog
         .lines
         .iter()
         .map(|line| display_width(line))
@@ -202,7 +202,7 @@ pub(super) fn draw_question(
         .clamp(QUESTION_WIDTHS.0, QUESTION_WIDTHS.1)
         .min(body.width);
     let room = usize::from(width.saturating_sub(6)).max(1);
-    let lines: Vec<Line<'_>> = question
+    let lines: Vec<Line<'_>> = dialog
         .lines
         .iter()
         .enumerate()
@@ -225,17 +225,17 @@ pub(super) fn draw_question(
         height,
     );
     canvas.layer("question", Above::Question(theme.ground), area, |cells| {
-        draw_dialog(cells, &question, &lines, theme);
+        draw_dialog(cells, &dialog, &lines, theme);
     });
     let yes = Rect::new(area.x + 3, area.bottom().saturating_sub(2), 3, 1);
     canvas.key(yes, "y", theme.danger.into());
 }
 
-fn draw_dialog(cells: &mut Buffer, question: &Question, lines: &[Line<'_>], theme: &ThemePalette) {
+fn draw_dialog(cells: &mut Buffer, dialog: &Dialog, lines: &[Line<'_>], theme: &ThemePalette) {
     let area = cells.area;
     paint_card(cells, theme.danger.into(), theme);
     let title = Style::new().fg(theme.danger).add_modifier(Modifier::BOLD);
-    cells.set_string(3, 1, &question.title, title);
+    cells.set_string(3, 1, &dialog.title, title);
     for (y, line) in (3..area.height.saturating_sub(3)).zip(lines) {
         cells.set_line(3, y, line, area.width.saturating_sub(6));
     }
@@ -249,32 +249,27 @@ fn draw_dialog(cells: &mut Buffer, question: &Question, lines: &[Line<'_>], them
         .add_modifier(Modifier::BOLD);
     let y = area.height.saturating_sub(2);
     let (x, _) = cells.set_stringn(3, y, " y ", 3, yes);
-    let (x, _) = cells.set_stringn(x + 1, y, question.yes, 40, theme.text_style());
+    let (x, _) = cells.set_stringn(x + 1, y, dialog.yes, 40, theme.text_style());
     let (x, _) = cells.set_stringn(x + 3, y, " n ", 3, no);
     cells.set_stringn(x + 1, y, "cancel", 40, theme.text_style());
 }
 
-fn question(ui: &UiState, model: &ViewModel) -> Option<Question> {
-    match &ui.mode {
-        ModeView::ConfirmDelete {
+fn dialog(question: &Question) -> Dialog {
+    match question {
+        Question::Signal {
+            target,
+            name,
+            signal,
+        } => send_signal(*signal, &clean(name), target.pid.get()),
+        Question::DeleteRuns {
             runs,
             running,
             every,
-        } => Some(delete_runs(*runs, *running, *every)),
-        ModeView::Confirm { target, signal, .. } => {
-            let name = model
-                .modules
-                .processes
-                .as_deref()
-                .and_then(|processes| processes.rows.iter().find(|row| row.key == *target))
-                .map_or_else(|| "process".to_owned(), |row| clean(&row.name));
-            Some(send_signal(*signal, &name, target.pid.get()))
-        }
-        ModeView::Normal | ModeView::Filter { .. } => None,
+        } => delete_runs(*runs, *running, *every),
     }
 }
 
-fn send_signal(signal: Signal, name: &str, pid: i32) -> Question {
+fn send_signal(signal: Signal, name: &str, pid: i32) -> Dialog {
     let (title, effect, yes) = match signal {
         Signal::Sigterm => (
             "End this process?",
@@ -287,14 +282,14 @@ fn send_signal(signal: Signal, name: &str, pid: i32) -> Question {
             "kill it",
         ),
     };
-    Question {
+    Dialog {
         title: title.to_owned(),
         lines: vec![format!("{name} · pid {pid}"), effect.to_owned()],
         yes,
     }
 }
 
-fn delete_runs(runs: usize, running: usize, every: bool) -> Question {
+fn delete_runs(runs: usize, running: usize, every: bool) -> Dialog {
     // Every one the filter keeps, listed or not (D-128).
     let all = if every { "all " } else { "" };
     let mut lines = vec![
@@ -308,7 +303,7 @@ fn delete_runs(runs: usize, running: usize, every: bool) -> Question {
             if running == 1 { "s" } else { "" }
         ));
     }
-    Question {
+    Dialog {
         title: "Delete from the Process History?".to_owned(),
         lines,
         yes: "delete",
@@ -421,21 +416,25 @@ mod tests {
     /// A question stands over the view with its two keys.
     #[test]
     fn a_question_names_the_process_and_its_keys() {
-        let model = test_fixtures::view_model(ViewKind::Overview, 1);
         let ui = UiState {
-            mode: ModeView::Confirm {
+            mode: ModeView::Question(Question::Signal {
                 target: test_fixtures::process_key(4242, 90_100),
+                name: "python3".into(),
                 signal: Signal::Sigterm,
-                remaining_ms: None,
-            },
+            }),
             ..UiState::default()
         };
         let area = Rect::new(0, 0, 136, 40);
         let (cells, ()) = at_rest(area, |canvas| {
-            draw_question(canvas, area, &ui, &model, ThemePalette::dark());
+            draw_question(canvas, area, &ui, ThemePalette::dark());
         });
         let text = rows(&cells).join("\n");
-        for wanted in ["End this process?", "pid 4242", " y  end it", " n  cancel"] {
+        for wanted in [
+            "End this process?",
+            "python3 · pid 4242",
+            " y  end it",
+            " n  cancel",
+        ] {
             assert!(text.contains(wanted), "{wanted}: {text}");
         }
     }

@@ -3,22 +3,22 @@
 //! the shutdown trigger. Ports default to inert capturing fakes; each
 //! scenario swaps in the real workers it exercises.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use dgxtop_core::action::Actor;
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
-use dgxtop_core::canonical::{ImmutableSnapshot, ProcessRow, ProcessTable};
+use dgxtop_core::canonical::ImmutableSnapshot;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::commands::{
     CommandBody, CommandEnvelope, CommandRejection, CommandResult, SortKey, ViewKind,
 };
 use dgxtop_core::config::Config;
-use dgxtop_core::identity::{BootId, HostId, Pid, PidNamespace, ProcessKey};
+use dgxtop_core::identity::{BootId, HostId, PidNamespace};
 use dgxtop_core::observation::AdapterManifest;
 use dgxtop_core::ports::{LoadOrigin, SessionPort, SnapshotReader};
-use dgxtop_core::quality::{Namespace, SampleKind};
+use dgxtop_core::quality::Namespace;
 use dgxtop_core::view::ViewModel;
 use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::{
@@ -29,15 +29,12 @@ use uuid::Uuid;
 
 use super::probes::wait_until;
 
-/// Effective uid the Manager believes it runs as (the action port is fake,
-/// so this never has to match the real uid).
-pub const TEST_EUID: u32 = 1000;
 const PID_NAMESPACE: &str = "pid:[4026531836]";
 const POLL_STEP: Duration = Duration::from_millis(5);
 /// Bound for one command's result in real time.
 pub const RESULT_WAIT: Duration = Duration::from_secs(5);
 
-/// Who this dgxtop instance is (the caller context of process actions).
+/// Who this dgxtop instance is.
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub host_id: HostId,
@@ -58,18 +55,6 @@ impl Identity {
     pub fn fault_host(clock: &dyn TimeProvider) -> Self {
         Self::new(HostId::new("fault-host").expect("host id"), clock)
     }
-
-    /// A user process of this host/boot/namespace (never a real process:
-    /// the recording action port only pretends to signal it).
-    pub fn process(&self, pid: i64) -> ProcessKey {
-        ProcessKey {
-            host_id: self.host_id.clone(),
-            boot_id: self.boot_id.clone(),
-            pid_namespace: self.pid_namespace.clone(),
-            pid: Pid::new(pid).expect("pid"),
-            start_time_ticks: 777,
-        }
-    }
 }
 
 pub fn manager_setup(
@@ -87,10 +72,14 @@ pub fn manager_setup(
         ),
         host_id: identity.host_id.clone(),
         boot_id: identity.boot_id.clone(),
-        pid_namespace: identity.pid_namespace.clone(),
-        euid: TEST_EUID,
-        sudo_uid: None,
-        self_pid: super::probes::own_pid(),
+        actor: Actor {
+            host_id: identity.host_id.clone(),
+            boot_id: identity.boot_id.clone(),
+            pid_namespace: identity.pid_namespace.clone(),
+            pid: super::probes::own_pid(),
+            uid: None,
+            any_user: false,
+        },
         adapters,
         facts: HostFacts {
             host_name: identity.host_id.to_string(),
@@ -113,64 +102,16 @@ pub fn ingress_gate(config: &Config, ledger: &ByteLedger) -> QueueGate {
 }
 
 /// Ports where nothing happens: no adapters, collectors, state, history,
-/// config, audit or action traffic reaches a real worker.
+/// config or stop traffic reaches a real worker.
 pub use dgxtop_manager::testing::inert_ports;
 
-/// Snapshot reader holding a fixed process table. It can be told to fail
-/// its next read, which happens on the Manager's control thread: the way a
-/// black-box test provokes a Manager invariant failure.
-#[derive(Debug)]
-pub struct ProcessTableSnapshots {
-    current: Mutex<Arc<ImmutableSnapshot>>,
-    fail_next_read: AtomicBool,
-}
+/// A state nothing was ever read into.
+#[derive(Debug, Default)]
+pub struct EmptySnapshots(Arc<ImmutableSnapshot>);
 
-impl ProcessTableSnapshots {
-    pub fn with_processes(rows: Vec<ProcessRow>) -> Arc<Self> {
-        let snapshot = ImmutableSnapshot {
-            revision: 1,
-            process_table: Arc::new(ProcessTable {
-                rows,
-                ..ProcessTable::default()
-            }),
-            ..ImmutableSnapshot::default()
-        };
-        Arc::new(Self {
-            current: Mutex::new(Arc::new(snapshot)),
-            fail_next_read: AtomicBool::new(false),
-        })
-    }
-
-    pub fn inject_invariant_failure(&self) {
-        self.fail_next_read.store(true, Ordering::SeqCst);
-    }
-}
-
-impl SnapshotReader for ProcessTableSnapshots {
+impl SnapshotReader for EmptySnapshots {
     fn latest(&self) -> Arc<ImmutableSnapshot> {
-        assert!(
-            !self.fail_next_read.swap(false, Ordering::SeqCst),
-            "injected Manager invariant failure: snapshot state is inconsistent"
-        );
-        Arc::clone(&self.current.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-}
-
-/// A process row owned by [`TEST_EUID`].
-pub fn process_row(key: ProcessKey) -> ProcessRow {
-    ProcessRow {
-        key,
-        name: "train.py".to_owned(),
-        command: String::new(),
-        uid: Some(TEST_EUID),
-        state: Some('S'),
-        descendants: None,
-        cpu_percent: Some(1.0),
-        rss_bytes: Some(1 << 20),
-        missing_reason: None,
-        gpu: Vec::new(),
-        sample_kind: SampleKind::Measured,
-        read_finished_boot_ns: 0,
+        Arc::clone(&self.0)
     }
 }
 

@@ -15,9 +15,7 @@ use dgxtop_core::overview_history::{
 use dgxtop_core::tiers::Tier;
 use rusqlite::{Connection, Row, Transaction, params};
 
-use crate::sqlite::{
-    BucketTable, DatabaseFailure, StepError, checkpoint, immediate_transaction, used_bytes,
-};
+use crate::sqlite::{BucketTable, DatabaseFailure, checkpoint, immediate_transaction, used_bytes};
 
 /// A transaction waits this long for the write lock at most.
 const BUSY_DEADLINE: Duration = Duration::from_millis(500);
@@ -53,7 +51,7 @@ pub(super) fn append(
         for (series_id, tier) in touched {
             TIER_BUCKETS.keep_latest(transaction, series_id, tier, keep)?;
         }
-        Ok::<_, StepError<()>>(usage(transaction)?)
+        usage(transaction)
     })
     .map_err(DatabaseFailure::transaction("history_tiers.append"))?;
     checkpoint(connection).map_err(DatabaseFailure::statement("history_tiers.checkpoint"))?;

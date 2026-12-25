@@ -27,7 +27,7 @@ pub use hidden_banners::HiddenBanners;
 pub use hitmap::HitMap;
 pub use isolation::in_isolated_render;
 pub use layout::{SizeTier, size_tier};
-pub use ui_state::{ModeView, Notice, UiState};
+pub use ui_state::{ModeView, Notice, Question, UiState};
 
 use crate::modules::PROCESSES_MODULE_ID;
 use crate::num::saturate_u16;
@@ -219,7 +219,7 @@ impl Viewer {
             plan.footer.y - plan.header.bottom(),
         );
         messages::draw_notices(canvas, body, &input.ui.notices, theme);
-        messages::draw_question(canvas, body, input.ui, model, theme);
+        messages::draw_question(canvas, body, input.ui, theme);
         report.place = tab.map(|tab| Place {
             tab: tab.number(),
             body,

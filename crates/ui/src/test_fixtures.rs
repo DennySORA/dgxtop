@@ -1,10 +1,10 @@
 //! Deterministic projections for unit tests: every module topic filled with
-//! realistic values, missing states, a source conflict, an estimated value,
-//! history gaps and (optionally) a pending confirmation.
+//! realistic values, missing states, a source conflict, an estimated value
+//! and history gaps.
 
 use std::sync::Arc;
 
-use dgxtop_core::action::{ConfirmationToken, PersistenceKind, PersistenceStatus, Signal};
+use dgxtop_core::action::{PersistenceKind, PersistenceStatus};
 use dgxtop_core::canonical::GpuUsageKind;
 use dgxtop_core::commands::{SortKey, ViewKind};
 use dgxtop_core::config::{Theme, ValueOrigin};
@@ -15,12 +15,12 @@ pub(crate) use dgxtop_core::testing::entity_id as entity;
 pub(crate) use dgxtop_core::testing::metric_key;
 use dgxtop_core::testing::test_process_key;
 use dgxtop_core::view::{
-    ActionsView, CellState, ConfirmationView, ConflictView, CoreView, CpuView, DiskDeviceView,
-    DiskHistory, DiskView, FilesystemView, FrequencyGroup, GpuCard, GpuDetails, GpuView,
-    HeaderView, HistoryChartKind, HistoryChartView, HistoryPointView, HistoryView, HostState,
-    HostStatus, InterfaceView, LabeledCell, LastGoodView, MemoryView, MetricCell, ModuleViews,
-    NetworkView, OverloadState, PressureView, ProcessGpuView, ProcessRowView, ProcessesView,
-    SessionState, SettingField, SettingsView, Trend, UnifiedMemoryView, ViewModel,
+    CellState, ConflictView, CoreView, CpuView, DiskDeviceView, DiskHistory, DiskView,
+    FilesystemView, FrequencyGroup, GpuCard, GpuDetails, GpuView, HeaderView, HistoryChartKind,
+    HistoryChartView, HistoryPointView, HistoryView, HostState, HostStatus, InterfaceView,
+    LabeledCell, LastGoodView, MemoryView, MetricCell, ModuleViews, NetworkView, OverloadState,
+    PressureView, ProcessGpuView, ProcessRowView, ProcessesView, SessionState, SettingField,
+    SettingsView, Trend, UnifiedMemoryView, ViewModel,
 };
 
 use ratatui::layout::Rect;
@@ -96,10 +96,6 @@ pub(crate) fn process_key(pid: i64, start: u64) -> ProcessKey {
         start_time_ticks: start,
         ..test_process_key(pid)
     }
-}
-
-pub(crate) fn token() -> ConfirmationToken {
-    ConfirmationToken::new("ab".repeat(32)).unwrap()
 }
 
 pub(crate) fn ok(value: f64, unit: CanonicalUnit) -> MetricCell {
@@ -862,22 +858,6 @@ pub(crate) fn settings_view() -> SettingsView {
     }
 }
 
-pub(crate) fn actions_view(with_confirmation: bool) -> ActionsView {
-    ActionsView {
-        confirmation: with_confirmation.then(|| ConfirmationView {
-            request_id: TEST_REQUEST_ID.try_into().unwrap(),
-            target: process_key(4242, 90_100),
-            uid: 1000,
-            basename: "python3".into(),
-            signal: Signal::Sigterm,
-            expires_in_ms: 9_000,
-            warning: "SIGTERM asks the process to exit; unsaved work may be lost".into(),
-        }),
-        audit: PersistenceStatus::healthy(PersistenceKind::Audit),
-        unknown_outcomes: 1,
-    }
-}
-
 /// Request id used by fixtures. The `uuid` crate is not a dependency of
 /// this crate, so values are built through core-visible trait conversions.
 pub(crate) const TEST_REQUEST_ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
@@ -901,7 +881,7 @@ pub(crate) fn header() -> HeaderView {
     }
 }
 
-pub(crate) fn full_modules(with_confirmation: bool) -> ModuleViews {
+pub(crate) fn full_modules() -> ModuleViews {
     ModuleViews {
         cpu: Some(Arc::new(cpu_view())),
         gpu: Some(Arc::new(gpu_view())),
@@ -912,7 +892,6 @@ pub(crate) fn full_modules(with_confirmation: bool) -> ModuleViews {
         history: Some(Arc::new(history_view())),
         process_history: Some(Arc::new(process_history_view())),
         settings: Some(Arc::new(settings_view())),
-        actions: Some(Arc::new(actions_view(with_confirmation))),
     }
 }
 
@@ -933,7 +912,7 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
             overview_bar: dgxtop_core::tiers::BarSize::OneMinute,
             process_bar: dgxtop_core::tiers::BarSize::Auto,
         },
-        modules: full_modules(false),
+        modules: full_modules(),
         banners: Vec::new(),
         enabled_modules: Vec::new(),
         folded: Vec::new(),

@@ -13,7 +13,7 @@ boundaries:
     cargo metadata --format-version 1 --locked > target/metadata.json
     python3 scripts/check_boundaries.py target/metadata.json
 
-# Hardware suites (real procfs/sysfs, NVML, pidfd on disposable children).
+# Hardware suites (real procfs/sysfs, NVML).
 hardware:
     cargo test --workspace --all-features --locked -- --ignored hardware_
 

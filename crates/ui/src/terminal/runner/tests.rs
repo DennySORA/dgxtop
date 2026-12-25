@@ -508,23 +508,18 @@ fn input_and_q_still_work_while_output_is_blocked_for_30_seconds() {
 }
 
 #[test]
-fn confirmation_tokens_come_from_drained_results() {
+fn a_signal_leaves_only_once_its_question_is_answered() {
     let mut rig = Rig::new(Mode::AcceptAll, (160, 50));
     rig.publish_revision(ViewKind::Overview, 1);
     rig.steps_until(20, |rig| rig.frames() == 1);
     rig.script.key('K');
-    rig.steps_until(20, |rig| !rig.submitted_bodies().is_empty());
-    let prepare = rig.session.lock().unwrap().submitted.pop().unwrap();
-    assert!(matches!(prepare.body, CommandBody::PrepareSignal { .. }));
-    let mut result = CommandResult::completed(prepare.request_id, "prepared");
-    result.confirmation_token = Some(test_fixtures::token());
-    rig.session.lock().unwrap().results.push_back(result);
     rig.steps_until(20, |rig| rig.tui.controller.mode() == ModeKind::Confirm);
     assert_eq!(rig.tui.controller.mode(), ModeKind::Confirm);
+    assert_eq!(rig.submitted_bodies().len(), 0);
     rig.script.key('y');
     rig.steps_until(20, |rig| !rig.submitted_bodies().is_empty());
-    let bodies = rig.submitted_bodies();
-    assert!(
-        matches!(&bodies[0], CommandBody::ConfirmSignal { confirmation_token } if *confirmation_token == test_fixtures::token())
-    );
+    assert!(matches!(
+        rig.submitted_bodies()[..],
+        [CommandBody::StopProcess { .. }]
+    ));
 }

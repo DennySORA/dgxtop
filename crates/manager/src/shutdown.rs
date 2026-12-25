@@ -89,8 +89,8 @@ pub struct ShutdownSummary {
     pub finished_boot_ns: u64,
     /// The bounded wait ended before every control completion arrived.
     pub timed_out: bool,
-    /// Work that did not finish (pending config persist, audit intents,
-    /// actions whose outcome is unknown, ...). Empty on a clean shutdown.
+    /// Work that did not finish (a pending config persist, a history flush).
+    /// Empty on a clean shutdown.
     pub unfinished: Vec<String>,
 }
 

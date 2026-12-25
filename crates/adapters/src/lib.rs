@@ -1,10 +1,8 @@
 //! # dgxtop-adapters
 //!
-//! Read-only telemetry adapters (one per driver interface) and the separate
-//! process action adapter. Telemetry adapters implement
-//! `dgxtop_core::ports::TelemetryPort`; `process_action` implements
-//! `dgxtop_core::ports::ProcessActionPort` and is never reachable from the
-//! telemetry path.
+//! Read-only telemetry adapters (one per driver interface), each a
+//! `dgxtop_core::ports::TelemetryPort`, and apart from them
+//! [`process_action`], the only code that signals a process.
 
 pub mod common;
 pub mod filesystem;

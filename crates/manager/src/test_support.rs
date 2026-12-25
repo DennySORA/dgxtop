@@ -6,7 +6,7 @@ use crate::presentation::HostFacts;
 use crate::session::SessionHandle;
 use crate::setup::{ManagerInboxes, ManagerPorts, ManagerSetup, ProcessHistoryHandles};
 use crate::testing::inert_ports;
-use dgxtop_core::action::{ActionOp, AuditCompletion, AuditOp, PersistenceKind, PersistenceStatus};
+use dgxtop_core::action::{Actor, PersistenceKind, PersistenceStatus, StopRequest};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, CollectorState, ImmutableSnapshot};
 use dgxtop_core::commands::{CommandBody, CommandEnvelope, CommandRejection, CommandResult};
@@ -226,8 +226,6 @@ pub(crate) use dgxtop_core::testing::{
 
 /// Boot time at which every harness starts.
 pub(crate) const HARNESS_START_NS: u64 = 1_000_000_000_000;
-pub(crate) const HARNESS_EUID: u32 = 1000;
-pub(crate) const HARNESS_SELF_PID: i32 = 4000;
 
 /// Captured ports of a harness Manager.
 pub(crate) struct Ports {
@@ -237,8 +235,7 @@ pub(crate) struct Ports {
     pub(crate) state: CapturingDispatch<StateJob>,
     pub(crate) history: CapturingDispatch<HistoryJob>,
     pub(crate) config: CapturingDispatch<ConfigJob>,
-    pub(crate) audit: CapturingDispatch<AuditOp>,
-    pub(crate) actions: CapturingDispatch<ActionOp>,
+    pub(crate) stops: CapturingDispatch<StopRequest>,
     /// The history's process actor, wired with
     /// [`HarnessOptions::process_history`].
     pub(crate) process_inputs: CapturingDispatch<ProcessHistoryInput>,
@@ -256,8 +253,6 @@ pub(crate) struct HarnessOptions {
     pub(crate) origins: BTreeMap<String, ValueOrigin>,
     pub(crate) adapters: Vec<AdapterManifest>,
     pub(crate) collectors: Vec<Arc<dyn Collector>>,
-    pub(crate) euid: u32,
-    pub(crate) audit_ready: bool,
     /// Wires a fake process actor (D-79); off, the Manager has none.
     pub(crate) process_history: bool,
 }
@@ -275,10 +270,20 @@ impl Default for HarnessOptions {
                 Arc::new(FakeCollector::new("memory", &[("procfs", "memory")])),
                 Arc::new(FakeCollector::new("process", &[("procfs", "process")])),
             ],
-            euid: HARNESS_EUID,
-            audit_ready: true,
             process_history: false,
         }
+    }
+}
+
+/// Who sends a harness Manager's signals.
+pub(crate) fn harness_actor() -> Actor {
+    Actor {
+        host_id: host_id("test-host"),
+        boot_id: boot_id("fake-boot"),
+        pid_namespace: PidNamespace::new("pid:[4026531836]").unwrap(),
+        pid: 4000,
+        uid: Some(1000),
+        any_user: false,
     }
 }
 
@@ -290,10 +295,7 @@ pub(crate) fn harness_setup(options: &HarnessOptions) -> ManagerSetup {
         config_file: PersistenceStatus::healthy(PersistenceKind::Config),
         host_id: host_id("test-host"),
         boot_id: boot_id("fake-boot"),
-        pid_namespace: PidNamespace::new("pid:[4026531836]").unwrap(),
-        euid: options.euid,
-        sudo_uid: None,
-        self_pid: HARNESS_SELF_PID,
+        actor: harness_actor(),
         adapters: options.adapters.clone(),
         facts: HostFacts {
             host_name: "test-host".into(),
@@ -314,8 +316,7 @@ pub(crate) fn harness_ports(options: &HarnessOptions) -> (ManagerPorts, Ports) {
         state: CapturingDispatch::new(),
         history: CapturingDispatch::new(),
         config: CapturingDispatch::new(),
-        audit: CapturingDispatch::new(),
-        actions: CapturingDispatch::new(),
+        stops: CapturingDispatch::new(),
         process_inputs: CapturingDispatch::new(),
         process_history: StaticProcessHistory::new(
             dgxtop_core::process_model::ProcessHistoryModel::default(),
@@ -338,8 +339,7 @@ pub(crate) fn harness_ports(options: &HarnessOptions) -> (ManagerPorts, Ports) {
         state: Box::new(ports.state.clone()),
         history: Box::new(ports.history.clone()),
         config: Box::new(ports.config.clone()),
-        audit: Box::new(ports.audit.clone()),
-        actions: Box::new(ports.actions.clone()),
+        stops: Box::new(ports.stops.clone()),
         process_history: options.process_history.then(|| ProcessHistoryHandles {
             inputs: Box::new(ports.process_inputs.clone()),
             runs: Arc::clone(&ports.process_history) as Arc<dyn ProcessHistoryReader>,
@@ -375,16 +375,6 @@ impl Harness {
             session,
         };
         harness.step();
-        if options.audit_ready {
-            harness.ports.audit.take();
-            harness.control(ControlCompletion::Audit(AuditCompletion::Recovered {
-                result: Ok(Vec::new()),
-            }));
-            harness.control(ControlCompletion::Audit(AuditCompletion::Status(
-                PersistenceStatus::healthy(PersistenceKind::Audit),
-            )));
-            harness.step();
-        }
         harness
     }
 

@@ -115,14 +115,6 @@ impl HostTable {
             .map(|entry| entry.status.clone())
             .collect()
     }
-
-    /// Pids of every managed adapter host (never valid action targets).
-    pub(crate) fn protected_pids(&self) -> Vec<i32> {
-        self.hosts
-            .values()
-            .filter_map(|entry| entry.status.pid)
-            .collect()
-    }
 }
 
 /// Whether the scheduler may send work to a host in this state.
@@ -157,14 +149,12 @@ mod tests {
     fn placeholders_until_reported_then_updates() {
         let mut table = HostTable::new(&[manifest("procfs", 100), manifest("nvml", 1000)]);
         assert_eq!(table.statuses().len(), 2);
-        assert_eq!(table.protected_pids().len(), 0);
         let update = table
             .apply(status("nvml", HostState::Healthy, 1, Some(4242)))
             .unwrap();
         assert!(update.dispatchable);
         assert!(update.state_changed);
         assert_eq!(update.detail.as_deref(), Some("ok"));
-        assert_eq!(table.protected_pids(), vec![4242]);
         let same = table
             .apply(status("nvml", HostState::Healthy, 1, Some(4242)))
             .unwrap();

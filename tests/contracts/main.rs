@@ -11,21 +11,15 @@ mod structure;
 
 use std::path::PathBuf;
 
-use dgxtop_core::action::{ActionState, ConfirmationToken, Signal};
 use dgxtop_core::canonical::{CanonicalSample, CanonicalValue};
-use dgxtop_core::commands::{CommandBody, CommandEnvelope, CommandResult, SortKey, ViewKind};
 use dgxtop_core::config::Config;
-use dgxtop_core::errors::ErrorCode;
-use dgxtop_core::identity::{
-    BootId, EntityId, HostId, ModuleId, PidNamespace, ProcessKey, SessionId, SourceId,
-};
+use dgxtop_core::identity::SourceId;
 use dgxtop_core::metric::{CanonicalUnit, Scalar};
 use dgxtop_core::observation::{
     AdapterManifest, IpcRequest, IpcRequestKind, Observation, ObservationBatch,
 };
 use dgxtop_core::quality::{Freshness, Quality, SampleKind, SelectionState};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 /// dgxtop's contracts: the JSON Schemas and, under `examples/`, documents
 /// that follow them.
@@ -72,20 +66,6 @@ fn to_value<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).expect("serializable contract value")
 }
 
-fn process_key() -> ProcessKey {
-    ProcessKey {
-        host_id: HostId::new("demo-host").unwrap(),
-        boot_id: BootId::new("demo-boot").unwrap(),
-        pid_namespace: PidNamespace::new("pid:[4026531836]").unwrap(),
-        pid: dgxtop_core::identity::Pid::new(4242).unwrap(),
-        start_time_ticks: u64::MAX,
-    }
-}
-
-fn token() -> ConfirmationToken {
-    ConfirmationToken::new("ab".repeat(32)).unwrap()
-}
-
 /// Example file -> (schema, parse into Rust, re-serialize, validate again).
 macro_rules! example_round_trip {
     ($test:ident, $example:literal, $schema:literal, $ty:ty) => {
@@ -125,18 +105,6 @@ example_round_trip!(
     "canonical.schema.json",
     CanonicalSample
 );
-example_round_trip!(
-    example_command_prepare,
-    "command.prepare-signal.json",
-    "command.schema.json",
-    CommandEnvelope
-);
-example_round_trip!(
-    example_command_result,
-    "command-result.interval.json",
-    "command-result.schema.json",
-    CommandResult
-);
 /// D-88: the REF configuration, written by an earlier version, parses; dgxtop
 /// writes it back without the retired keys and everything else as written.
 #[test]
@@ -172,38 +140,6 @@ example_round_trip!(
     AdapterManifest
 );
 
-/// D-80: the contracts accept the history's bar sizes and the Process
-/// History switch, and hold the bar sizes to the sizes dgxtop has.
-#[test]
-fn contract_extensions_are_accepted() {
-    let session = SessionId::new("session-1").unwrap();
-    let with_bars = CommandEnvelope::new(
-        session,
-        CommandBody::UpdateViewSession {
-            view: ViewKind::History,
-            selected_entity_id: None,
-            selected_process: None,
-            filter: String::new(),
-            sort: SortKey::GpuMemory,
-            ascending: false,
-            frame_revision: 3,
-            overview_bar: Some(dgxtop_core::tiers::BarSize::OneHour),
-            process_bar: Some(dgxtop_core::tiers::BarSize::Auto),
-        },
-    );
-    let encoded = to_value(&with_bars);
-    assert_eq!(encoded["body"]["overview_bar"], "1h");
-    assert_valid("command.schema.json", &encoded);
-    let mut wrong = encoded;
-    wrong["body"]["process_bar"] = json!("3h");
-    assert_invalid("command.schema.json", &wrong);
-    let mut config = load_json("examples/config.reference.json");
-    config["store"]["process_history_enabled"] = json!(false);
-    assert_valid("config.schema.json", &config);
-    let parsed = Config::from_json(&config.to_string()).unwrap();
-    assert_eq!(parsed.store.process_history_enabled, Some(false));
-}
-
 #[test]
 fn display_module_example_matches_schema() {
     assert_valid(
@@ -217,159 +153,6 @@ fn embedded_default_config_is_schema_valid() {
     assert_valid(
         "config.schema.json",
         &to_value(&Config::defaults().unwrap()),
-    );
-}
-
-fn every_command_body() -> Vec<CommandBody> {
-    let config = Config::defaults().unwrap();
-    vec![
-        CommandBody::SetSamplingInterval {
-            interval_ms: 2000,
-            expected_config_revision: 1,
-        },
-        CommandBody::ReplaceConfig {
-            expected_config_revision: 1,
-            candidate: Box::new(config),
-        },
-        CommandBody::UpdateViewSession {
-            view: ViewKind::Processes,
-            selected_entity_id: Some(EntityId::new("gpu:GPU-1").unwrap()),
-            selected_process: Some(process_key()),
-            filter: "python".into(),
-            sort: SortKey::GpuMemory,
-            ascending: false,
-            frame_revision: u64::MAX,
-            overview_bar: None,
-            process_bar: None,
-        },
-        CommandBody::UpdateViewSession {
-            view: ViewKind::History,
-            selected_entity_id: None,
-            selected_process: None,
-            filter: "1h".into(),
-            sort: SortKey::Pid,
-            ascending: true,
-            frame_revision: 0,
-            overview_bar: None,
-            process_bar: None,
-        },
-        CommandBody::PrepareSignal {
-            target: process_key(),
-            signal: Signal::Sigterm,
-        },
-        CommandBody::PrepareSignal {
-            target: process_key(),
-            signal: Signal::Sigkill,
-        },
-        CommandBody::ConfirmSignal {
-            confirmation_token: token(),
-        },
-        CommandBody::CancelSignal {
-            confirmation_token: token(),
-        },
-        CommandBody::DeleteRuns {
-            runs: vec![process_key(); dgxtop_core::commands::MAX_DELETE_RUNS],
-        },
-        CommandBody::DeleteAllRuns {
-            filter: "comfy".into(),
-        },
-        CommandBody::SetFolded {
-            panels: dgxtop_core::view::FOLDABLE_PANELS
-                .iter()
-                .map(|panel| (*panel).to_owned())
-                .collect(),
-        },
-        CommandBody::SetFolded { panels: Vec::new() },
-        CommandBody::SetModuleEnabled {
-            module_id: ModuleId::new("history").unwrap(),
-            enabled: false,
-            expected_config_revision: 3,
-        },
-        CommandBody::Shutdown {
-            reason: "user".into(),
-        },
-    ]
-}
-
-#[test]
-fn every_command_variant_is_schema_valid() {
-    let session = SessionId::new("session-1").unwrap();
-    for body in every_command_body() {
-        let envelope = CommandEnvelope::new(session.clone(), body);
-        envelope.validate_syntax().unwrap();
-        assert_valid("command.schema.json", &to_value(&envelope));
-    }
-}
-
-#[test]
-fn command_results_are_schema_valid() {
-    let request = Uuid::new_v4();
-    let mut prepared =
-        CommandResult::completed(request, "prepared").with_action_state(ActionState::Prepared);
-    prepared.confirmation_token = Some(token());
-    prepared.expires_boot_ns = Some(u64::MAX);
-    let mut applied = CommandResult::completed(request, "applied");
-    applied.config_revision = Some(2);
-    applied.effective_interval_ms = Some(1000);
-    let results = [
-        CommandResult::accepted(request),
-        CommandResult::in_progress(request, "sending").with_action_state(ActionState::Sending),
-        CommandResult::rejected(request, ErrorCode::StaleView, "stale frame"),
-        CommandResult::unknown(request, "audit outcome unknown")
-            .with_action_state(ActionState::Unknown),
-        CommandResult::completed(request, "sent").with_action_state(ActionState::SignalSent),
-        CommandResult::completed(request, "gone").with_action_state(ActionState::ExitObserved),
-        CommandResult::completed(request, "late").with_action_state(ActionState::NotSent),
-        prepared,
-        applied,
-    ];
-    for result in results {
-        assert_valid("command-result.schema.json", &to_value(&result));
-    }
-}
-
-#[test]
-fn every_error_code_is_a_schema_result_code() {
-    let schema = load_json("command-result.schema.json");
-    let allowed: Vec<String> = schema["properties"]["code"]["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap().to_owned())
-        .collect();
-    let codes = [
-        ErrorCode::ValidationFailed,
-        ErrorCode::Conflict,
-        ErrorCode::Unsupported,
-        ErrorCode::Unavailable,
-        ErrorCode::PermissionDenied,
-        ErrorCode::CapabilityDenied,
-        ErrorCode::Busy,
-        ErrorCode::TimedOut,
-        ErrorCode::StaleView,
-        ErrorCode::SourceConflict,
-        ErrorCode::PinnedSourceUnavailable,
-        ErrorCode::CapacityExceeded,
-        ErrorCode::PersistFailed,
-        ErrorCode::RequiresRestart,
-        ErrorCode::ProcessExited,
-        ErrorCode::ProcessIdentityChanged,
-        ErrorCode::NamespaceMismatch,
-        ErrorCode::ConfirmationExpired,
-        ErrorCode::ConfirmationUsed,
-        ErrorCode::UnknownOutcome,
-        ErrorCode::InternalError,
-        ErrorCode::QueryTooLarge,
-        ErrorCode::Cancelled,
-    ];
-    let mut rust: Vec<String> = codes.iter().map(|code| code.as_str().to_owned()).collect();
-    rust.push("Ok".to_owned());
-    rust.sort();
-    let mut schema_codes = allowed;
-    schema_codes.sort();
-    assert_eq!(
-        rust, schema_codes,
-        "ErrorCode and command-result code enum diverged"
     );
 }
 
@@ -401,50 +184,6 @@ fn canonical_units_match_schema_enum() {
         .collect();
     rust.sort();
     assert_eq!(rust, allowed);
-}
-
-#[test]
-fn view_and_sort_enums_match_command_schema() {
-    let schema = load_json("command.schema.json");
-    let update = schema["properties"]["body"]["oneOf"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|variant| variant["properties"]["type"]["const"] == "UpdateViewSession")
-        .unwrap()
-        .clone();
-    let mut views: Vec<String> = update["properties"]["view"]["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap().to_owned())
-        .collect();
-    views.sort();
-    let mut rust_views: Vec<String> = ViewKind::ALL
-        .iter()
-        .map(|view| to_value(view).as_str().unwrap().to_owned())
-        .collect();
-    rust_views.sort();
-    assert_eq!(rust_views, views);
-    let mut sorts: Vec<String> = update["properties"]["sort"]["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap().to_owned())
-        .collect();
-    sorts.sort();
-    let mut rust_sorts: Vec<String> = [
-        SortKey::GpuMemory,
-        SortKey::GpuUtil,
-        SortKey::CpuPercent,
-        SortKey::HostMemory,
-        SortKey::Pid,
-    ]
-    .iter()
-    .map(|sort| to_value(sort).as_str().unwrap().to_owned())
-    .collect();
-    rust_sorts.sort();
-    assert_eq!(rust_sorts, sorts);
 }
 
 fn selected_value() -> CanonicalValue {
@@ -536,25 +275,10 @@ fn u64_values_are_decimal_strings_up_to_max() {
 
 #[test]
 fn unknown_fields_are_rejected_by_rust_and_schema() {
-    let mut command = load_json("examples/command.prepare-signal.json");
-    command["body"]["shell"] = json!("rm -rf /");
-    assert_invalid("command.schema.json", &command);
-    assert!(serde_json::from_value::<CommandEnvelope>(command).is_err());
-
     let mut config = load_json("examples/config.reference.json");
     config["runtime"]["turbo"] = json!(true);
     assert_invalid("config.schema.json", &config);
     assert!(Config::from_json(&config.to_string()).is_err());
-}
-
-#[test]
-fn invalid_pids_are_rejected_by_rust_and_schema() {
-    for pid in [0_i64, -1, i64::from(i32::MAX) + 1] {
-        let mut command = load_json("examples/command.prepare-signal.json");
-        command["body"]["target"]["pid"] = json!(pid);
-        assert_invalid("command.schema.json", &command);
-        assert!(serde_json::from_value::<CommandEnvelope>(command).is_err());
-    }
 }
 
 #[test]
@@ -579,8 +303,6 @@ fn every_schema_compiles() {
     for name in [
         "adapter-manifest.schema.json",
         "canonical.schema.json",
-        "command-result.schema.json",
-        "command.schema.json",
         "config.schema.json",
         "display-module.schema.json",
         "ipc-request.schema.json",

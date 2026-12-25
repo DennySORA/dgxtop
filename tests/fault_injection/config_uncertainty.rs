@@ -22,7 +22,7 @@ use dgxtop_store::fs::{Failpoint, FailpointFileSystem, FileSystemOps, RealFileSy
 
 use crate::support::filesystem::FaultyFileSystem;
 use crate::support::manager_rig::{
-    Identity, ProcessTableSnapshots, RunningManager, inert_ports, ingress_gate, manager_setup,
+    EmptySnapshots, Identity, RunningManager, inert_ports, ingress_gate, manager_setup,
 };
 use crate::support::probes::{TempDir, serial};
 use crate::support::workers::{Completions, WorkerSet, spawn_config_worker};
@@ -54,7 +54,7 @@ impl ConfigRig {
             config: Box::new(config_worker),
             ..inert_ports(
                 Arc::clone(&clock),
-                ProcessTableSnapshots::with_processes(Vec::new()),
+                Arc::new(EmptySnapshots::default()),
                 &ledger,
                 ingress_gate(&saved, &ledger),
             )

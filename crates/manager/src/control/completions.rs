@@ -1,6 +1,6 @@
 //! Completion handling: data-path completions (adapter replies, collector
 //! results, state acks, host status) and control-path completions (config,
-//! audit, actions, history).
+//! stops, history).
 
 use std::sync::Arc;
 
@@ -22,11 +22,9 @@ use uuid::Uuid;
 use super::ControlCore;
 use crate::catalog::SourceKnowledge;
 use crate::config::{AppliedChange, PersistOutcome, applied_result};
-use crate::effects::Effects;
 use crate::hosts::HostStatusRejection;
 use crate::ingestion::pages::PagePush;
 use crate::ingestion::{CollectedOutcome, CommitOutcome, CycleInput};
-use crate::process::Now;
 use crate::scheduler::{ReadReply, ReplyMatch, RequestKind};
 
 /// Source ids carried by these entities are per-process and never catalog
@@ -35,33 +33,19 @@ const DYNAMIC_ENTITY_PREFIXES: [&str; 2] = ["process:", "gpupid:"];
 
 impl ControlCore {
     pub(crate) fn on_control(&mut self, completion: ControlCompletion) {
-        let now = self.now();
+        let now_ns = self.clock.now_boot_ns();
         match completion {
             ControlCompletion::Config { request_id, result } => {
-                self.on_config_result(request_id, result, now);
+                self.on_config_result(request_id, result, now_ns);
             }
-            ControlCompletion::Audit(audit) => {
-                let open = self.sessions.open_ids();
-                let mut fx = Effects::default();
-                self.process.on_audit(audit, now, &open, &mut fx);
-                self.apply(fx);
-            }
-            ControlCompletion::Action(action) => {
-                if let Some((target, signal)) = self.process.signal_sent(&action) {
-                    self.process_history.note_signal(&target, signal);
-                }
-                let open = self.sessions.open_ids();
-                let mut fx = Effects::default();
-                self.process.on_action(action, now, &open, &mut fx);
-                self.apply(fx);
-            }
+            ControlCompletion::Stop(report) => self.on_stop(&report),
             ControlCompletion::Archive {
                 revision,
                 outcome,
                 status,
             } => {
                 if self.archive.on_outcome(revision, &outcome, status) {
-                    self.sessions.mark_all_data_changed(now.boot_ns);
+                    self.sessions.mark_all_data_changed(now_ns);
                 }
             }
             ControlCompletion::History {
@@ -116,11 +100,11 @@ impl ControlCore {
         &mut self,
         request_id: Uuid,
         result: Result<PersistReceipt, PersistError>,
-        now: Now,
+        now_ns: u64,
     ) {
         match self.config.on_persist_result(request_id, result) {
             PersistOutcome::Applied(change) => {
-                self.apply_config_change(&change, now);
+                self.apply_config_change(&change, now_ns);
                 if change.reply_pending {
                     let result =
                         applied_result(&change, self.scheduler.effective_fast_interval_ms());
@@ -139,12 +123,11 @@ impl ControlCore {
     }
 
     /// The infallible part of a durable configuration change: new epoch when
-    /// scheduling changed, new policy revision when quality/periods changed,
-    /// token revocation when the action policy changed.
-    fn apply_config_change(&mut self, change: &AppliedChange, now: Now) {
+    /// scheduling changed, new policy revision when quality/periods changed.
+    fn apply_config_change(&mut self, change: &AppliedChange, now_ns: u64) {
         let effective = self.config.effective().clone();
         if change.previous.scheduling_changed(&effective) {
-            self.scheduler.reconfigure(&effective, now.boot_ns);
+            self.scheduler.reconfigure(&effective, now_ns);
             let fast = self.scheduler.effective_fast_interval_ms();
             self.history.set_raw_interval(fast);
             // A full state queue keeps the old sampling until the next
@@ -156,11 +139,6 @@ impl ControlCore {
             self.scheduler.set_config_revision(effective.revision);
         }
         self.refresh_policy();
-        let action_changed = change.previous.action_policy_changed(&effective);
-        let mut fx = Effects::default();
-        self.process
-            .apply_policy(&effective, action_changed, now, &mut fx);
-        self.apply(fx);
     }
 
     // ----- adapter replies --------------------------------------------------

@@ -5,8 +5,7 @@
 //! (`dgxtop`) wires the concrete types behind these traits.
 //!
 //! * Adapters: `TelemetryPort` (read-only, inside adapter hosts) and
-//!   `ProcessProbe` (the followed GPU processes, D-76); `ProcessActionPort`
-//!   is a separate trait that only the Manager's `ProcessService` receives.
+//!   `ProcessProbe` (the followed GPU processes, D-76).
 //! * Collectors: pure `Collector::collect` (state in, state out) and
 //!   `ProbeDeriver` (the probe readings' rates, D-79).
 //! * State: `StoreWriter` (the state actor only), `SnapshotReader` and
@@ -18,10 +17,10 @@
 //!   `ProcessHistoryReader` (to the Manager) and `ProcessMemoryReader` (to
 //!   the history's readers, which join it with the memory charts' bars,
 //!   D-99); it takes `ProcessHistoryInput`s.
-//! * Store (SQLite and files only): `ConfigRepository`, `AuditRepository`,
-//!   `ArchiveSink`, `ArchiveReader` (D-51), `HistoryTierStore` (the
-//!   Overview's sizes, D-82) and `ProcessHistoryStore` (D-76); each
-//!   executes what its owner decided (D-94, D-95, D-96).
+//! * Store (SQLite and files only): `ConfigRepository`, `ArchiveSink`,
+//!   `ArchiveReader` (D-51), `HistoryTierStore` (the Overview's sizes,
+//!   D-82) and `ProcessHistoryStore` (D-76); each executes what its owner
+//!   decided (D-94, D-95).
 //! * Runtime: `Dispatch<J>` submits jobs to fixed workers without blocking;
 //!   results come back as `IngestionCompletion` / `ControlCompletion`;
 //!   `Logger` is the bounded file log.
@@ -40,11 +39,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::action::{
-    ActionAttempt, ActionCompletion, ActionError, ActionHandle, ActionIntent, ActionOutcomeRecord,
-    AuditCompletion, AuditExpiryReport, AuditFailure, CapabilityContext, DurableReceipt,
-    ExitObservation, PersistenceStatus, PreparedProcess, RecoveredIntent, Signal, SignalOutcome,
-};
+use crate::action::{PersistenceStatus, Signal, StopReport};
 use crate::budget::{BytePermit, CapacityError};
 use crate::canonical::{
     CatalogSnapshot, CollectionBatch, CollectionPlan, CommitGuard, GapRecord, ImmutableSnapshot,
@@ -436,47 +431,6 @@ pub trait ConfigRepository: Send {
     fn status(&self) -> PersistenceStatus;
 }
 
-/// Action audit store (SQLite WAL, synchronous=FULL).
-pub trait AuditRepository: Send {
-    /// # Errors
-    ///
-    /// Returns an `AuditFailure` when the audit cannot record or read the
-    /// entry; its code says why.
-    fn append_intent(&mut self, intent: &ActionIntent) -> Result<DurableReceipt, AuditFailure>;
-    /// # Errors
-    ///
-    /// Returns an `AuditFailure` when the audit cannot record or read the
-    /// entry; its code says why.
-    fn append_outcome(&mut self, outcome: &ActionOutcomeRecord) -> Result<(), AuditFailure>;
-    /// # Errors
-    ///
-    /// Returns an `AuditFailure` when the audit cannot record or read the
-    /// entry; its code says why.
-    fn append_attempt(&mut self, attempt: &ActionAttempt) -> Result<(), AuditFailure>;
-    /// Marks intents without a provable outcome as `unknown` (never resent).
-    ///
-    /// # Errors
-    ///
-    /// Returns an `AuditFailure` when the audit cannot record or read the
-    /// entry; its code says why.
-    fn recover_unknown(
-        &mut self,
-        now_boot_ns: u64,
-        now_utc: &str,
-    ) -> Result<Vec<RecoveredIntent>, AuditFailure>;
-    /// Deletes the rows older than `before_utc` (RFC 3339 UTC), bounded per
-    /// call. The only way rows leave the audit: its owner decides the age
-    /// and when (D-96).
-    ///
-    /// # Errors
-    ///
-    /// Returns an `AuditFailure` when the audit cannot record or read the
-    /// entry; its code says why.
-    fn expire(&mut self, before_utc: &str) -> Result<AuditExpiryReport, AuditFailure>;
-    /// A read: never deletes or changes a row.
-    fn status(&mut self) -> PersistenceStatus;
-}
-
 /// One archived segment (`history.sql` `history_segments`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchivedSegment {
@@ -601,35 +555,6 @@ impl ArchiveGapCause {
             Self::WriteFailed => "write_failed",
         }
     }
-}
-
-/// The only interface able to signal user processes. Never implemented by a
-/// telemetry adapter; never visible to collectors or the viewer.
-pub trait ProcessActionPort: Send {
-    /// Opens a pidfd (flags 0), re-verifies identity, uid, namespace and
-    /// liveness against `key`, and keeps the descriptor for the confirmation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an `ActionError` when the action is refused or cannot be carried
-    /// out; every failure leaves the process untouched.
-    fn prepare(
-        &mut self,
-        key: &ProcessKey,
-        signal: Signal,
-        context: &CapabilityContext,
-    ) -> Result<PreparedProcess, ActionError>;
-    /// Exactly one `pidfd_send_signal` on the held descriptor. No PID fallback.
-    fn send(
-        &mut self,
-        handle: ActionHandle,
-        signal: Signal,
-        receipt: &DurableReceipt,
-    ) -> SignalOutcome;
-    /// Non-blocking readiness check of the held pidfd.
-    fn observe_exit(&mut self, handle: ActionHandle) -> ExitObservation;
-    /// Closes the held descriptor.
-    fn release(&mut self, handle: ActionHandle);
 }
 
 /// Reads what the process history follows of a few GPU processes (D-76):
@@ -921,8 +846,8 @@ pub enum ControlCompletion {
         request_id: Uuid,
         result: Result<PersistReceipt, PersistError>,
     },
-    Audit(AuditCompletion),
-    Action(ActionCompletion),
+    /// A step of ending a process.
+    Stop(StopReport),
     /// Fate of the archive journal of `revision` (the store
     /// acknowledgement only says "archive pending"); `status` is the archive
     /// partition after the attempt, `None` when its worker never saw it.

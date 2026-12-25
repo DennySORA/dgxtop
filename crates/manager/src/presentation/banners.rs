@@ -1,15 +1,12 @@
-//! Global banners ordered by priority: a pending confirmation first, then
-//! errors (persistence failures, quarantined hosts, unknown action
-//! outcomes), warnings (overload, conflicts, degraded hosts) and info.
+//! Global banners ordered by priority: errors (persistence failures,
+//! quarantined hosts), then warnings (overload, conflicts, degraded hosts)
+//! and info.
 
 use dgxtop_core::action::{PersistenceKind, PersistenceState, PersistenceStatus};
 use dgxtop_core::canonical::ImmutableSnapshot;
 use dgxtop_core::naming::adapters;
 use dgxtop_core::quality::SelectionState;
-use dgxtop_core::view::{
-    ActionsView, Banner, BannerLevel, ConfirmationView, HostState, HostStatus, IntervalView,
-    OverloadState,
-};
+use dgxtop_core::view::{Banner, BannerLevel, HostState, HostStatus, IntervalView, OverloadState};
 
 use super::PresentationContext;
 use super::gpu_directory::GpuDirectory;
@@ -17,7 +14,7 @@ use super::index::SnapshotLookup;
 use super::labels::{bounded_list, host_state_text, label_text, note_text};
 use super::slowdown_banner::slowdown_banner;
 
-/// Banners kept per projection; the confirmation always sorts first.
+/// Banners kept per projection, the most severe first.
 pub(crate) const MAX_BANNERS: usize = 8;
 const MAX_LISTED_PATHS: usize = 4;
 
@@ -32,15 +29,7 @@ pub(crate) fn build_banners(
     facts: &BannerFacts<'_>,
 ) -> Vec<Banner> {
     let mut banners = Vec::new();
-    if let Some(confirmation) = &context.actions.confirmation {
-        push(
-            &mut banners,
-            BannerLevel::Confirmation,
-            confirmation_text(confirmation),
-        );
-    }
     persistence_banner(context.settings.status, &mut banners);
-    persistence_banner(&context.actions.audit, &mut banners);
     if let Some(archive) = context.archive {
         persistence_banner(archive, &mut banners);
     }
@@ -49,7 +38,6 @@ pub(crate) fn build_banners(
         context.settings.effective.sampling.gpu_enabled,
         &mut banners,
     );
-    action_outcome_banner(&context.actions, &mut banners);
     slowdown_banners(context, &mut banners);
     overload_banner(
         context.overload,
@@ -115,17 +103,6 @@ pub(crate) fn push(banners: &mut Vec<Banner>, level: BannerLevel, text: String) 
     banners.push(Banner::new(level, text));
 }
 
-/// Safety text is never truncated; only the untrusted basename is sanitized.
-fn confirmation_text(confirmation: &ConfirmationView) -> String {
-    format!(
-        "Confirm {} to {} (pid {})? y = confirm · n/Esc = cancel · expires in {}s",
-        confirmation.signal.name(),
-        label_text(&confirmation.basename),
-        confirmation.target.pid,
-        confirmation.expires_in_ms.div_ceil(1000)
-    )
-}
-
 fn persistence_banner(status: &PersistenceStatus, banners: &mut Vec<Banner>) {
     let detail = status
         .detail
@@ -135,10 +112,6 @@ fn persistence_banner(status: &PersistenceStatus, banners: &mut Vec<Banner>) {
         (PersistenceState::Failed, PersistenceKind::Config) => (
             BannerLevel::Error,
             format!("settings could not be saved{detail}; previous values stay active"),
-        ),
-        (PersistenceState::Failed, PersistenceKind::Audit) => (
-            BannerLevel::Error,
-            format!("action audit unavailable{detail}; process signals are refused"),
         ),
         (PersistenceState::Failed, PersistenceKind::Archive) => (
             BannerLevel::Error,
@@ -163,7 +136,6 @@ fn persistence_banner(status: &PersistenceStatus, banners: &mut Vec<Banner>) {
 const fn kind_name(kind: PersistenceKind) -> &'static str {
     match kind {
         PersistenceKind::Config => "settings",
-        PersistenceKind::Audit => "action audit",
         PersistenceKind::Archive => "history archive",
     }
 }
@@ -184,19 +156,6 @@ fn host_banners(hosts: &[HostStatus], gpu_enabled: bool, banners: &mut Vec<Banne
         }
         let subject = format!("adapter {}", label_text(&host.adapter_id));
         push(banners, level, host_state_text(&subject, host));
-    }
-}
-
-fn action_outcome_banner(actions: &ActionsView, banners: &mut Vec<Banner>) {
-    if actions.unknown_outcomes > 0 {
-        push(
-            banners,
-            BannerLevel::Error,
-            format!(
-                "{} process action outcome(s) unknown; never retried automatically (see Actions)",
-                actions.unknown_outcomes
-            ),
-        );
     }
 }
 
@@ -238,21 +197,7 @@ pub(crate) fn count_conflicts(snapshot: &ImmutableSnapshot) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::testkit::{Fixture, host_status, process_key};
-    use dgxtop_core::action::Signal;
-    use std::sync::Arc;
-
-    fn confirmation() -> ConfirmationView {
-        ConfirmationView {
-            request_id: uuid::Uuid::nil(),
-            target: process_key(4242, 90_100),
-            uid: 1000,
-            basename: "python3\u{1b}[31m".to_owned(),
-            signal: Signal::Sigterm,
-            expires_in_ms: 8_200,
-            warning: "SIGTERM cannot be undone".to_owned(),
-        }
-    }
+    use crate::presentation::testkit::{Fixture, host_status};
 
     fn build(fixture: &Fixture, facts: &BannerFacts<'_>) -> Vec<Banner> {
         build_banners(&fixture.context(), facts)
@@ -264,12 +209,8 @@ mod tests {
     };
 
     #[test]
-    fn confirmation_sorts_first_then_errors_warnings_info() {
+    fn errors_sort_before_warnings_and_info() {
         let mut fixture = Fixture::new();
-        let mut actions = (*fixture.actions).clone();
-        actions.confirmation = Some(confirmation());
-        actions.unknown_outcomes = 2;
-        fixture.actions = Arc::new(actions);
         fixture.overload = OverloadState::Throttled;
         fixture.intervals = vec![IntervalView {
             adapter_id: "procfs".into(),
@@ -292,8 +233,6 @@ mod tests {
         assert_eq!(
             levels,
             vec![
-                BannerLevel::Confirmation,
-                BannerLevel::Error,
                 BannerLevel::Error,
                 BannerLevel::Warning,
                 BannerLevel::Warning,
@@ -304,32 +243,23 @@ mod tests {
         );
         assert_eq!(
             banners[0].text,
-            "Confirm SIGTERM to python3 (pid 4242)? y = confirm · n/Esc = cancel · expires in 9s"
-        );
-        assert_eq!(
-            banners[1].text,
             "adapter nvml quarantined (requires intervention): child not reaped"
         );
-        assert!(
-            banners[2]
-                .text
-                .starts_with("2 process action outcome(s) unknown")
-        );
-        assert_eq!(banners[3].text, "adapter hwmon circuit open: 3 timeouts");
+        assert_eq!(banners[1].text, "adapter hwmon circuit open: 3 timeouts");
         assert_eq!(
-            banners[4].text,
+            banners[2].text,
             "overload throttled: sampling every 2000 ms (configured 1000 ms)"
         );
         assert!(
-            banners[5]
+            banners[3]
                 .text
                 .starts_with("1 metric(s) in source conflict")
         );
         assert_eq!(
-            banners[6].text,
+            banners[4].text,
             "module disabled: disk (enable in Settings)"
         );
-        assert_eq!(banners[7].text, "restart required to apply: queues");
+        assert_eq!(banners[5].text, "restart required to apply: queues");
     }
 
     /// A GPU its driver slows down is told on every view (D-146, D-147):
@@ -381,9 +311,10 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.config_status.state = PersistenceState::Failed;
         fixture.config_status.detail = Some("disk full".into());
-        let mut actions = (*fixture.actions).clone();
-        actions.audit.state = PersistenceState::Degraded;
-        fixture.actions = Arc::new(actions);
+        fixture.archive_status = Some(PersistenceStatus {
+            state: PersistenceState::Degraded,
+            ..PersistenceStatus::healthy(PersistenceKind::Archive)
+        });
         let banners = build(&fixture, &NO_FACTS);
         assert_eq!(banners.len(), 2);
         assert_eq!(banners[0].level, BannerLevel::Error);
@@ -392,7 +323,7 @@ mod tests {
             "settings could not be saved: disk full; previous values stay active"
         );
         assert_eq!(banners[1].level, BannerLevel::Warning);
-        assert_eq!(banners[1].text, "action audit persistence degraded");
+        assert_eq!(banners[1].text, "history archive persistence degraded");
     }
 
     #[test]

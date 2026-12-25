@@ -755,7 +755,7 @@ fn a_corrupt_database_stops_with_its_reason() {
     assert!(store.save_recent(&recent).is_ok());
 }
 
-/// Relative paths are refused like the archive's and the audit's: the
+/// Relative paths are refused like the archive's: the
 /// database is unusable and says why, the short-term file is never
 /// written, and nothing is created anywhere.
 #[test]

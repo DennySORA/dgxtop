@@ -1,9 +1,7 @@
 //! Exclusive per-state-directory instance lock.
 //!
-//! Two dgxtop processes writing the same state directory would consume the
-//! same audit tokens and fight over the SQLite writers, so the second one must
-//! stop with `AlreadyRunning`. Two view sessions inside one process are not
-//! two writers and never take this lock twice.
+//! Two dgxtop processes writing the same state directory would fight over
+//! the SQLite writers, so the second one must stop with `AlreadyRunning`.
 
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;

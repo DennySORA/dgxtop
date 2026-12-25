@@ -46,7 +46,7 @@ htop 以 CPU 為主，nvtop 和 nvidia-smi 只在你盯著的時候顯示 GPU。
 - **一眼看完所有 GPU。** 每張 GPU 的使用率、記憶體、溫度、功耗、時脈與風扇，附即時圖表。量表、圖表的每一欄與溫度都以 100 階漸層上色：0% 綠、50% 橘、100% 紅（溫度以 0–100°C 計）。
 - **依程序區分記憶體。** 佔用 GPU 記憶體最多的八個程序各有一種顏色，記憶體長條、圖表與程序表都用同一種顏色，一眼看出哪個工作佔用多少；佔用再少，在記憶體長條上也至少保有一格自己的顏色。在 DGX Spark 上，長條下方的圖表中不到一列高的柱子會畫成一列高，依比例分給各工作與系統，兩種顏色都看得到。顏色由程序名稱決定，所以工作或 dgxtop 重開後顏色不變，除非另一個列出的程序已經佔用那個顏色。
 - **用實際執行的程式命名。** `python -m vllm.entrypoints.openai.api_server` 顯示為 `vllm.api_server`，在 `ComfyUI` 資料夾執行的 `python main.py` 顯示為 `ComfyUI/main`，而不是 `python3`。
-- **GPU 程序。** 所有使用 GPU 的程序，以及所在的 GPU、類型（運算或圖形）、GPU 使用率、GPU 記憶體、CPU 與 RAM。可依任一欄排序、依 GPU 或名稱篩選，確認後用 `K`（SIGTERM）或 `F9`（SIGKILL）結束程序。`F9` 後立刻按 `y` 也算數，程序一結束就會從列表消失。
+- **GPU 程序。** 所有使用 GPU 的程序，以及所在的 GPU、類型（運算或圖形）、GPU 使用率、GPU 記憶體、CPU 與 RAM。可依任一欄排序、依 GPU 或名稱篩選，用 `K`（SIGTERM）或 `F9`（SIGKILL）結束程序：dgxtop 會先詢問，按 `y` 立即送出訊號，程序一結束就會從列表消失。
 - **程序歷史（Process History）。** 每個 GPU 程序從開始到結束都記錄成一次執行：執行時間、GPU 記憶體與 RAM 峰值、GPU 與 CPU 使用率，以及結束方式：以結束碼結束、被訊號終止、從 dgxtop 結束、很可能是 OOM killer，或仍在執行。打開一次執行，可以看到完整命令列、工作目錄，以及 CPU、記憶體、GPU、執行緒、開啟的檔案、磁碟與網路的圖表。不再需要的執行可以刪除，可逐筆勾選或一次全選。
 - **總覽歷史（Overview History）與 GPU 歷史（GPU History）。** 兩個分頁，都以 1 分鐘到 24 小時、對齊本地時間的長條呈現；每張圖都有目前值、平均與最大值，功耗圖附耗電量。總覽歷史是整台機器：CPU、記憶體與記憶體壓力、機器回報的每個溫度（CPU、SoC、每張 GPU、磁碟）、功耗、磁碟與網路。GPU 歷史是單一 GPU：使用率與記憶體活動、記憶體、溫度與風扇、功耗；有多張 GPU 時選擇要看的那一張，頁面上每張圖都跟著換。讀得到 CPU 功耗時，機器的功耗圖是 CPU 加所有 GPU 的總功耗與 CPU 功耗，各附耗電量。
 - **完整的 GPU 細節。** 一次看一張 GPU：
@@ -114,7 +114,7 @@ htop 以 CPU 為主，nvtop 和 nvidia-smi 只在你盯著的時候顯示 GPU。
 - **輕量。** 以 Rust 撰寫。預設每秒繪製 4 次新資料，資料使用量固定在 256 MiB 以內。
 - **任何終端尺寸。** 寬版、單欄與精簡版面，最小到 40×10。支援鍵盤與滑鼠，有四種配色主題。
 - **隱私。** 不連網，也不回傳任何資料。設定與歷史是只有你能讀的檔案。程序歷史會保存 GPU 程序的命令列、工作目錄與程式；環境變數從不儲存。
-- **安全的程序操作。** 只能操作自己的程序（以 `sudo` 執行時，是執行 `sudo` 的那位使用者的程序；直接以 root 登入則不能操作），而且要在會過期的確認之後才執行。訊號經由 pidfd 送出，不會誤送到重複使用的 PID，每次操作都有紀錄。`--read-only` 可以關閉程序操作。
+- **安全的程序操作。** 只能操作自己的程序（以 `sudo` 執行時，是執行 `sudo` 的那位使用者的程序；直接以 root 登入則不能操作），而且要在確認之後才執行。訊號經由 pidfd 送給你看到並選取的那個程序，不會誤送到重複使用的 PID。`--read-only` 可以關閉程序操作。
 - **安全升級。** 安裝程式會驗證每個下載的檔案，並保留上一版，一個指令就能還原。
 
 ## 架構
@@ -133,7 +133,7 @@ flowchart LR
     history --> manager
     manager --> viewer["Viewer<br/>Ratatui"]
     viewer -. 按鍵與滑鼠 .-> manager
-    manager -. 確認後的 K 或 F9 .-> actions["程序操作<br/>pidfd、操作紀錄"]
+    manager -. 確認後的 K 或 F9 .-> actions["程序操作<br/>pidfd"]
 ```
 
 | 元件 | 功能 |
@@ -220,8 +220,8 @@ sudo -H ./target/release/dgxtop   # 從原始碼建置；在專案目錄執行
 | `s` / `r` | 下一個排序欄位／反轉順序 |
 | `g` | 循環切換 GPU 篩選（全部 → 各張 GPU） |
 | `/` | 依名稱或 PID 篩選程序或程序歷史的執行（`Enter` 套用、`Esc` 清除；`Ctrl-B`/`Ctrl-F`/`Ctrl-A`/`Ctrl-E` 移動游標） |
-| `K` / `F9` | 以 SIGTERM／SIGKILL 結束選取的程序（需要確認；確認提示出現前按的 `y` 也算數） |
-| `y`/`Enter`、`n`/`Esc` | 確認／取消待執行的程序操作或刪除 |
+| `K` / `F9` | 以 SIGTERM／SIGKILL 結束選取的程序（需要確認） |
+| `y`/`Enter`、`n`/`Esc` | 回答詢問：執行／不執行 |
 | `h`/`l`、`←`/`→` | GPU 頁面切換上一張／下一張 GPU；歷史畫面的上一個／下一個長條大小（也可用 `W` / `w`） |
 | `k`/`j`、`↑`/`↓` | GPU 頁面與打開的執行的上一頁／下一頁；程序歷史列表的上一筆／下一筆執行；GPU 歷史切換上一張／下一張 GPU；總覽歷史的圖表放不下時捲動 |
 | `PgUp`/`PgDn`、`Ctrl-U`/`Ctrl-D` | GPU 頁面與打開的執行的上一頁／下一頁；總覽歷史或 GPU 歷史的圖表放不下時捲動 |
@@ -243,10 +243,9 @@ sudo -H ./target/release/dgxtop   # 從原始碼建置；在專案目錄執行
 | 總覽歷史：各種長條（約 40 MiB） | `$XDG_STATE_HOME/dgxtop/v2/history_tiers.sqlite3`（`~/.local/state/...`） |
 | 總覽歷史：最近的每分鐘資料（7 天、最多 1 GiB） | `$XDG_STATE_HOME/dgxtop/v2/history.sqlite3` |
 | 程序歷史（約 40 MiB） | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` 與 `process_recent.json` |
-| 程序操作紀錄（30 天） | `$XDG_STATE_HOME/dgxtop/v2/audit.sqlite3` |
 | 日誌與執行個體鎖 | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`、`instance.lock` |
 
-目錄以 `0700`、檔案以 `0600` 建立。資料庫滿了時，最舊的資料先讓出空間：程序歷史中是最久沒出現的已結束執行。格式不同的舊版資料庫會重新建立為空的，不做遷移；`config.json` 一律保留。從 v1 升級不會修改 `~/.config/dgxtop/config.json`：先用 `--import-legacy <path> --dry-run` 檢查對應，再用 `--apply` 寫入 v2 設定檔。
+目錄以 `0700`、檔案以 `0600` 建立。資料庫滿了時，最舊的資料先讓出空間：程序歷史中是最久沒出現的已結束執行。格式不同的舊版資料庫會重新建立為空的，不做遷移；`config.json` 一律保留。`audit.sqlite3` 是 2.7.0 以前的程序操作紀錄，已不再使用，會留在原處。從 v1 升級不會修改 `~/.config/dgxtop/config.json`：先用 `--import-legacy <path> --dry-run` 檢查對應，再用 `--apply` 寫入 v2 設定檔。
 
 ## 授權
 

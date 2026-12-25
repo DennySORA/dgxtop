@@ -16,7 +16,7 @@ use super::deletion::{RunDeletion, RunSet};
 use super::keymap::KeyAction;
 use super::navigation::{self, Movement};
 use super::requests::RequestKind;
-use super::{CommandSink, Controller, ControllerContext, InputMode};
+use super::{Asked, CommandSink, Controller, ControllerContext, InputMode};
 use crate::format::counted;
 use crate::modules::{HISTORY_MODULE_ID, history_gpus};
 
@@ -129,10 +129,10 @@ impl Controller {
     /// `d`: asks to delete the marked runs listed, else the run under the
     /// cursor; on an opened run that run. Running runs stay (the next table
     /// would follow them again); with no ended run among them nothing is
-    /// asked, nor while a signal waits for its own confirmation.
+    /// asked.
     pub(super) fn ask_delete(&mut self, context: &ControllerContext<'_>) {
         let page = self.history_page();
-        if crate::views::is_chart_page(page) || !self.confirmation.is_idle() {
+        if crate::views::is_chart_page(page) {
             return;
         }
         if let Some(deletion) = &self.deletion {
@@ -168,10 +168,10 @@ impl Controller {
             );
             return;
         }
-        self.set_mode(InputMode::ConfirmDelete {
+        self.set_mode(InputMode::Asking(Asked::DeleteRuns {
             runs: RunSet::Listed(ended.into_iter().map(|run| run.key.clone()).collect()),
             running: running.len(),
-        });
+        }));
     }
 
     /// Asks to delete every ended run `filter` keeps (D-128): the listed
@@ -194,10 +194,10 @@ impl Controller {
             );
             return;
         }
-        self.set_mode(InputMode::ConfirmDelete {
+        self.set_mode(InputMode::Asking(Asked::DeleteRuns {
             runs: RunSet::Every { filter, count },
             running: running.len(),
-        });
+        }));
     }
 
     /// y/Enter on the deletion prompt: sends the deletion's first command

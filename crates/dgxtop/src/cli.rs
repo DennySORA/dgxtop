@@ -46,7 +46,7 @@ pub struct Cli {
     #[arg(long, value_name = "ABSOLUTE_PATH")]
     pub config: Option<PathBuf>,
 
-    /// Absolute path of the state directory (audit, archive, log, lock).
+    /// Absolute path of the state directory (history, log, lock).
     #[arg(long, value_name = "ABSOLUTE_PATH")]
     pub state_dir: Option<PathBuf>,
 

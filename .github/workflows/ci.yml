@@ -56,8 +56,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      # Unit, contract, replay, PTY, disposable-child action and fault-injection
-      # suites. Hardware suites are #[ignore] and run only on target hardware;
+      # Unit, contract, replay, PTY and fault-injection suites. Hardware
+      # suites are #[ignore] and run only on target hardware;
       # shared runners never certify GPU support or performance.
       - run: cargo test --workspace --all-features --locked
 

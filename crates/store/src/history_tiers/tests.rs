@@ -428,7 +428,7 @@ fn a_corrupt_database_stops_with_its_reason() {
     assert!(store.load().is_err());
 }
 
-/// A relative path is refused like the archive's and the audit's: the
+/// A relative path is refused like the archive's: the
 /// store is unusable and says why, and nothing is created anywhere.
 #[test]
 fn a_relative_path_is_refused() {

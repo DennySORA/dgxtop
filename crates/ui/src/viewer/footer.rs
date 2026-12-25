@@ -58,7 +58,7 @@ pub(super) const fn mode_kind(mode: &ModeView) -> ModeKind {
     match mode {
         ModeView::Normal => ModeKind::Normal,
         ModeView::Filter { .. } => ModeKind::Filter,
-        ModeView::Confirm { .. } | ModeView::ConfirmDelete { .. } => ModeKind::Confirm,
+        ModeView::Question(_) => ModeKind::Confirm,
     }
 }
 

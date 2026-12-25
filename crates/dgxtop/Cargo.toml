@@ -66,10 +66,6 @@ name = "pty"
 path = "../../tests/pty/main.rs"
 
 [[test]]
-name = "action_disposable"
-path = "../../tests/action_disposable/main.rs"
-
-[[test]]
 name = "fault_injection"
 path = "../../tests/fault_injection/main.rs"
 

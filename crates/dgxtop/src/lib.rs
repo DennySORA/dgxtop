@@ -5,7 +5,6 @@
 //! stores, the Manager, the runtime and the terminal UI (Viewer and
 //! Controller). Only this crate depends on every concrete implementation.
 
-pub mod audit_unavailable;
 pub mod cli;
 pub mod collection_ops;
 pub mod control_ops;

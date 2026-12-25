@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use dgxtop_core::action::{ActionOp, AuditOp};
+use dgxtop_core::action::StopRequest;
 use dgxtop_core::budget::{ByteLedger, QueueGate};
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::clock::TimeProvider;
@@ -36,8 +36,7 @@ pub fn inert_ports(
         trends: Arc::new(TrendBook::default()),
         history: Box::new(CapturingDispatch::<HistoryJob>::new()),
         config: Box::new(CapturingDispatch::<ConfigJob>::new()),
-        audit: Box::new(CapturingDispatch::<AuditOp>::new()),
-        actions: Box::new(CapturingDispatch::<ActionOp>::new()),
+        stops: Box::new(CapturingDispatch::<StopRequest>::new()),
         process_history: None,
         logger: Arc::new(MemoryLogger::default()),
         ledger: ledger.clone(),

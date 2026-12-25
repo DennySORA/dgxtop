@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::{PersistenceStatus, Signal};
+use crate::action::PersistenceStatus;
 use crate::budget::BytePermit;
 use crate::canonical::GpuUsageKind;
 use crate::commands::{SortKey, ViewKind};
@@ -938,24 +938,6 @@ pub struct SettingsView {
     pub hosts: Vec<HostStatus>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfirmationView {
-    pub request_id: uuid::Uuid,
-    pub target: ProcessKey,
-    pub uid: u32,
-    pub basename: String,
-    pub signal: Signal,
-    pub expires_in_ms: u64,
-    pub warning: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionsView {
-    pub confirmation: Option<ConfirmationView>,
-    pub audit: PersistenceStatus,
-    pub unknown_outcomes: u32,
-}
-
 /// Overload state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1073,7 +1055,6 @@ pub struct ModuleViews {
     /// Built beside `history`, for the Process History tab (D-76).
     pub process_history: Option<Arc<ProcessHistoryView>>,
     pub settings: Option<Arc<SettingsView>>,
-    pub actions: Option<Arc<ActionsView>>,
 }
 
 /// One immutable projection for one session.
