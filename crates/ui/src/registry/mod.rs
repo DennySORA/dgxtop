@@ -111,7 +111,6 @@ impl OverviewCell {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderOutput {
     pub hit_targets: Vec<HitTarget>,
-    pub accessibility_labels: Vec<String>,
 }
 
 /// One display module. `render` must not block, perform I/O or keep

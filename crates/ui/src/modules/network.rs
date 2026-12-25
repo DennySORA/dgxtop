@@ -10,8 +10,8 @@ use ratatui::style::{Color, Style};
 use super::ModuleBuildError;
 use super::common::{
     ColumnSpec, ManifestSpec, Output, RATE_ROWS, RateHistory, RowCursor, TableCell, build_manifest,
-    cell_label, draw_colored_header, draw_table_row, fit_columns, message, metric_table_cell,
-    no_data, panel, panel_with_keys, rate_rows, render_rate_rows,
+    draw_colored_header, draw_table_row, fit_columns, message, metric_table_cell, no_data, panel,
+    panel_with_keys, rate_rows, render_rate_rows,
 };
 use super::folds::{fold_keys, render_folded};
 use crate::format::{clean, format_compact_count, state_label_for_width};
@@ -98,7 +98,6 @@ impl DisplayModule for NetworkModule {
                 &no_data("network"),
                 context.theme.muted_style(),
             );
-            output.label("network: no data");
             return output.finish();
         };
         let title = network.interfaces.first().map_or_else(
@@ -125,7 +124,6 @@ impl DisplayModule for NetworkModule {
                 "no network interfaces reported",
                 context.theme.muted_style(),
             );
-            output.label("network: none reported");
             return output.finish();
         }
         // Receive and transmit histories of the busiest interface (D-41)
@@ -153,19 +151,6 @@ impl DisplayModule for NetworkModule {
                 },
             ];
             render_rate_rows(canvas, history, &rates, context);
-        }
-        for interface in network.interfaces.iter().take(8) {
-            let name = clean(&interface.name);
-            output.label(cell_label(
-                &format!("network {name} rx"),
-                &interface.rx_bps,
-                context,
-            ));
-            output.label(cell_label(
-                &format!("network {name} tx"),
-                &interface.tx_bps,
-                context,
-            ));
         }
         output.finish()
     }

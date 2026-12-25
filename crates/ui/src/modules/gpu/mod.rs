@@ -20,9 +20,9 @@ use self::facts::{reported, slowdown_spans};
 use self::readings::{OVERVIEW_READINGS, overview_readings, render_bar};
 use super::ModuleBuildError;
 use super::common::{
-    ManifestSpec, Output, RowCursor, build_manifest, cell_label, cell_spans, draw_line,
-    fan_speed_spans, fraction_ratio, gauge_row, labeled_cell, message, no_data, panel,
-    percent_ratio, power_icon, render_chart, separator, split_columns, temperature_spans,
+    ManifestSpec, Output, RowCursor, build_manifest, cell_spans, draw_line, fan_speed_spans,
+    fraction_ratio, gauge_row, labeled_cell, message, no_data, panel, percent_ratio, power_icon,
+    render_chart, separator, split_columns, temperature_spans,
 };
 use crate::format::{CellDetail, clean, display_width, value_text};
 use crate::num::saturate_u16;
@@ -170,7 +170,6 @@ impl DisplayModule for GpuModule {
         let Some(gpu) = model.modules.gpu.as_deref() else {
             let inner = panel(canvas, area, "GPU", context);
             message(canvas, inner, &no_data("gpu"), context.theme.muted_style());
-            output.label("gpu: no data");
             return output.finish();
         };
         if gpu.cards.is_empty() {
@@ -180,7 +179,6 @@ impl DisplayModule for GpuModule {
                 |reason| format!("GPU unavailable: {}", clean(reason)),
             );
             message(canvas, inner, &reason, context.theme.muted_style());
-            output.label(format!("gpu: {reason}"));
             return output.finish();
         }
         if context.slot == Slot::Detail {
@@ -236,7 +234,6 @@ impl GpuModule {
                 block,
                 card.entity_id.clone(),
             );
-            add_card_labels(output, card, context);
         }
     }
 
@@ -291,7 +288,6 @@ impl GpuModule {
                 card_area,
                 card.entity_id.clone(),
             );
-            add_card_labels(output, card, context);
         }
         if overflow && let Some(row) = rows.next_row() {
             let text = format!(
@@ -529,30 +525,6 @@ fn card_headline(card: &GpuCard, context: &DisplayContext) -> Line<'static> {
     spans.extend(power_spans(card, context));
     spans.extend(fan_spans(card, context));
     Line::from(spans)
-}
-
-fn add_card_labels(output: &mut Output, card: &GpuCard, context: &DisplayContext) {
-    let label = clean(&card.label);
-    output.label(cell_label(
-        &format!("gpu {label} utilization"),
-        &card.utilization,
-        context,
-    ));
-    output.label(cell_label(
-        &format!("gpu {label} temperature"),
-        &card.temperature,
-        context,
-    ));
-    output.label(cell_label(
-        &format!("gpu {label} power"),
-        &card.power_draw,
-        context,
-    ));
-    output.label(cell_label(
-        &format!("gpu {label} framebuffer used"),
-        &card.framebuffer_used,
-        context,
-    ));
 }
 
 #[cfg(test)]

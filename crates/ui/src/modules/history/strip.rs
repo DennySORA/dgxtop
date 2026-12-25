@@ -401,29 +401,6 @@ fn column_range(
     first..(last + 1).min(columns)
 }
 
-/// Accessibility text of a strip: `GPU 0: now 90.0% avg 19.2% max 98.0%`.
-pub(super) fn strip_text(strip: &Strip<'_>) -> String {
-    let series = &strip.series;
-    let value = |value: Option<f64>| {
-        value.map_or_else(
-            || NOT_AVAILABLE.to_owned(),
-            |value| format_value(value, series.unit),
-        )
-    };
-    let label = if strip.label.is_empty() {
-        String::new()
-    } else {
-        format!("{}: ", strip.label)
-    };
-    let (latest_label, latest) = series.latest;
-    format!(
-        "{label}{latest_label} {} avg {} max {}",
-        value(latest),
-        value(series.mean),
-        value(series.peak)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -87,7 +87,6 @@ impl DisplayModule for SettingsModule {
                 &no_data("settings"),
                 context.theme.muted_style(),
             );
-            output.label("settings: no data");
             return output.finish();
         };
         let inner = panel_with_keys(
@@ -99,7 +98,6 @@ impl DisplayModule for SettingsModule {
         );
         let mut rows = RowCursor::new(inner);
         for line in status_lines(settings) {
-            output.label(format!("settings {line}"));
             let Some(row) = rows.next_row() else { break };
             draw_line(
                 canvas.buffer_mut(),
@@ -115,13 +113,7 @@ impl DisplayModule for SettingsModule {
             let now_boot_ns = model
                 .generated_boot_ns
                 .saturating_add(context.projection_age_ms.saturating_mul(NANOS_PER_MILLI));
-            render_host_status(
-                canvas,
-                hosts,
-                (&settings.hosts, now_boot_ns),
-                context,
-                &mut output,
-            );
+            render_host_status(canvas, hosts, (&settings.hosts, now_boot_ns), context);
         }
         let Some(body) = rows.rest() else {
             return output.finish();
@@ -129,7 +121,7 @@ impl DisplayModule for SettingsModule {
         if body.width >= SIDE_BY_SIDE {
             let (fields, modules) =
                 split_columns(body, body.width.saturating_sub(MODULE_LIST_WIDTH + 1));
-            render_fields(canvas, fields, &settings.fields, context, &mut output);
+            render_fields(canvas, fields, &settings.fields, context);
             self.render_modules(canvas, modules, model, settings, context, &mut output);
         } else {
             let module_rows = saturate_u16(settings.modules.len() + 1).min(body.height / 2);
@@ -137,7 +129,7 @@ impl DisplayModule for SettingsModule {
             let fields = stacked
                 .take(body.height.saturating_sub(module_rows))
                 .unwrap_or_default();
-            render_fields(canvas, fields, &settings.fields, context, &mut output);
+            render_fields(canvas, fields, &settings.fields, context);
             if let Some(modules) = stacked.rest() {
                 self.render_modules(canvas, modules, model, settings, context, &mut output);
             }
@@ -202,7 +194,6 @@ fn render_fields(
     area: Rect,
     fields: &[SettingField],
     context: &DisplayContext,
-    output: &mut Output,
 ) {
     if area.is_empty() {
         return;
@@ -247,18 +238,6 @@ fn render_fields(
             ),
         ];
         draw_table_row(canvas.buffer_mut(), row, &columns, &cells, None);
-        output.label(format!(
-            "setting {}: saved {} effective {} origin {} {}{}",
-            clean(&field.path),
-            clean(&field.saved),
-            clean(&field.effective),
-            origin_word(field.origin),
-            restart,
-            field
-                .overload_note
-                .as_deref()
-                .map_or_else(String::new, |note| format!(" · {}", clean(note)))
-        ));
     }
 }
 
@@ -319,7 +298,6 @@ impl SettingsModule {
                     entity,
                 );
             }
-            output.label(format!("module {}: {state}", module_id.as_str()));
         }
     }
 }

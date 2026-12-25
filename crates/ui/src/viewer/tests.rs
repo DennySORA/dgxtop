@@ -1109,7 +1109,6 @@ impl DisplayModule for FixtureModule {
         );
         RenderOutput {
             hit_targets: Vec::new(),
-            accessibility_labels: vec!["fixture: ok".into()],
         }
     }
 }
@@ -1170,12 +1169,6 @@ fn a_further_fixture_module_is_registered_and_laid_out() {
             .report
             .rendered_modules
             .contains(&"fixture".to_owned())
-    );
-    assert!(
-        rendered
-            .report
-            .accessibility_labels
-            .contains(&"fixture: ok".to_owned())
     );
 }
 

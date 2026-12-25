@@ -27,9 +27,6 @@ use crate::scene::Canvas;
 use crate::theme::ThemePalette;
 use crate::widgets::{Chart, Gauge, Part, Tail, draw_panel, keys_fit};
 
-/// Upper bound of accessibility labels per module render.
-pub(crate) const MAX_LABELS: usize = 64;
-
 /// Static manifest description of a built-in module.
 pub(crate) struct ManifestSpec {
     pub id: &'static str,
@@ -57,20 +54,13 @@ pub(crate) fn build_manifest(
     Ok(manifest)
 }
 
-/// Bounded accessibility labels plus hit targets of one render.
+/// What of one render can be clicked.
 #[derive(Debug, Default)]
 pub(crate) struct Output {
-    labels: Vec<String>,
     targets: Vec<HitTarget>,
 }
 
 impl Output {
-    pub fn label(&mut self, label: impl Into<String>) {
-        if self.labels.len() < MAX_LABELS {
-            self.labels.push(label.into());
-        }
-    }
-
     pub fn target(
         &mut self,
         model: &ViewModel,
@@ -115,7 +105,6 @@ impl Output {
     pub fn finish(self) -> RenderOutput {
         RenderOutput {
             hit_targets: self.targets,
-            accessibility_labels: self.labels,
         }
     }
 }
@@ -311,14 +300,6 @@ pub(crate) fn labeled_cell(
     spans
 }
 
-/// Plain text of a labeled cell, for accessibility labels.
-pub(crate) fn cell_label(label: &str, cell: &MetricCell, context: &DisplayContext) -> String {
-    format!(
-        "{label}: {}",
-        describe_cell(cell, CellDetail::SOURCED, context.projection_age_ms).joined()
-    )
-}
-
 /// Separator span between items on one line.
 pub(crate) fn gap(context: &DisplayContext) -> Span<'static> {
     Span::styled("  ", context.theme.muted_style())
@@ -414,29 +395,6 @@ pub(crate) fn pressure_average_spans(
         spans.push(Span::styled(value_text(cell), theme.pressure_style(cell)));
     }
     spans
-}
-
-/// Accessibility labels of `resource`'s pressure: the 10 s average of each
-/// kind, which the line leads with.
-pub(crate) fn pressure_labels(
-    output: &mut Output,
-    resource: &str,
-    pressure: &PressureView,
-    context: &DisplayContext,
-) {
-    let kinds = [
-        ("some", Some(&pressure.some)),
-        ("full", pressure.full.as_ref()),
-    ];
-    for (kind, averages) in kinds {
-        if let Some([over_ten_seconds, ..]) = averages {
-            output.label(cell_label(
-                &format!("{resource} pressure {kind} over 10 s"),
-                over_ten_seconds,
-                context,
-            ));
-        }
-    }
 }
 
 /// Percent cell as a 0..=1 ratio.

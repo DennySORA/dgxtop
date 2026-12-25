@@ -120,7 +120,6 @@ pub(crate) fn render_folded(
     if let Ok(entity) = EntityId::new(panel) {
         output.entity_target(model, manifest, controls::PANEL_FOLD, row, entity);
     }
-    output.label(format!("{} folded", clean(title)));
 }
 
 #[cfg(test)]

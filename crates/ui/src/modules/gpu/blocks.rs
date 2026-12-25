@@ -38,7 +38,7 @@ use dgxtop_core::gpu_state::{GpuLink, GpuPeer, PeerAccess, parse_peers};
 use dgxtop_core::naming::attributes;
 use dgxtop_core::view::{GpuCard, GpuDetails, MetricCell};
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui::text::Span;
 
 use super::facts::{attribute, exact_count, has_value, reported, throttle_color, throttle_text};
 use crate::format::{
@@ -127,28 +127,6 @@ pub(super) fn blocks(card: &GpuCard, kernel: Option<&str>, context: &DisplayCont
     })
     .filter(|block| !block.rows.is_empty())
     .collect()
-}
-
-/// Plain text of a block, for accessibility labels.
-pub(super) fn block_text(block: &Block) -> String {
-    let rows: Vec<String> = block
-        .rows
-        .iter()
-        .map(|row| {
-            let cells: Vec<String> = row
-                .cells
-                .iter()
-                .map(|cell| Line::from(cell.clone()).to_string())
-                .collect();
-            let joined = cells.join(" / ");
-            if row.key.is_empty() {
-                joined
-            } else {
-                format!("{} {joined}", row.key)
-            }
-        })
-        .collect();
-    format!("{}: {}", block.title, rows.join(", "))
 }
 
 /// Rows of a block, each present when the GPU reports its value.
@@ -827,6 +805,29 @@ mod tests {
     use crate::test_fixtures::{display_context, exact, gpu_view, missing, ok};
     use dgxtop_core::metric::CanonicalUnit;
     use dgxtop_core::view::{CellState, LabeledCell};
+    use ratatui::text::Line;
+
+    /// A block in one line.
+    fn block_text(block: &Block) -> String {
+        let rows: Vec<String> = block
+            .rows
+            .iter()
+            .map(|row| {
+                let cells: Vec<String> = row
+                    .cells
+                    .iter()
+                    .map(|cell| Line::from(cell.clone()).to_string())
+                    .collect();
+                let joined = cells.join(" / ");
+                if row.key.is_empty() {
+                    joined
+                } else {
+                    format!("{} {joined}", row.key)
+                }
+            })
+            .collect();
+        format!("{}: {}", block.title, rows.join(", "))
+    }
 
     fn texts(card: &GpuCard) -> Vec<String> {
         blocks(card, None, &display_context())

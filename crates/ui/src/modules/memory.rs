@@ -18,15 +18,15 @@ use ratatui::text::{Line, Span};
 
 use super::ModuleBuildError;
 use super::common::{
-    BarRow, ManifestSpec, Output, RowCursor, after_label, build_manifest, cell_label, draw_line,
-    flow_row, fraction_ratio, has_value, labeled_cell, measuring_context, message, no_data, panel,
-    panel_with_keys, pressure_labels, pressure_line, render_bar_row, render_chart_with_parts,
-    reported, separator, short_pressure_line, telling_pressure,
+    BarRow, ManifestSpec, Output, RowCursor, after_label, build_manifest, draw_line, flow_row,
+    fraction_ratio, has_value, labeled_cell, measuring_context, message, no_data, panel,
+    panel_with_keys, pressure_line, render_bar_row, render_chart_with_parts, reported, separator,
+    short_pressure_line, telling_pressure,
 };
 use super::process_memory::{
     SWATCH, bytes_f64, legend_lines, other_points, share_segments, trend_parts,
 };
-use crate::format::{CellDetail, clean, format_bytes, format_percent, value_text};
+use crate::format::{CellDetail, format_bytes, format_percent, value_text};
 use crate::num::saturate_u16;
 use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
@@ -118,7 +118,6 @@ impl DisplayModule for MemoryModule {
                 &no_data("memory"),
                 context.theme.muted_style(),
             );
-            output.label("memory: no data");
             return output.finish();
         };
         let width = area.width.saturating_sub(2);
@@ -168,38 +167,6 @@ impl DisplayModule for MemoryModule {
         for line in footer {
             let Some(row) = rows.next_row() else { break };
             draw_line(canvas.buffer_mut(), row, &line);
-        }
-        output.label(cell_label("memory used", &memory.used, context));
-        output.label(cell_label("memory total", &memory.total, context));
-        output.label(cell_label("memory available", &memory.available, context));
-        if let Some(pressure) = &memory.pressure {
-            pressure_labels(&mut output, "memory", pressure, context);
-        }
-        if oom_line(memory, OomKills::SinceBoot, context).is_some() {
-            output.label(cell_label(
-                "processes killed by the OOM killer since boot",
-                &memory.oom_kills,
-                context,
-            ));
-        }
-        if let Some(gpu) = &memory.gpu_resident {
-            output.label(cell_label("RAM held by GPU processes", gpu, context));
-        }
-        for share in &memory.gpu_processes {
-            output.label(format!(
-                "RAM held by GPU process pid {} {}: {}",
-                share.pid,
-                clean(&share.name),
-                format_bytes(share.bytes)
-            ));
-        }
-        output.label(cell_label("swap used", &memory.swap_used, context));
-        for (label, cell) in swap_rates(memory) {
-            output.label(cell_label(
-                &format!("swapped {label} a second"),
-                cell,
-                context,
-            ));
         }
         output.finish()
     }

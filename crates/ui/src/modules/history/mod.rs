@@ -45,7 +45,7 @@ use self::axis::{Tick, clock_ticks, render_axis};
 use self::layout::{AXIS_ROWS, BAR_ROWS, HistoryLayout, plan_folded};
 use self::panels::{HistoryGpu, Page, Panel, Strip, panels, shown_gpu};
 use self::runs::render_runs;
-use self::strip::{Window, plot_width, render_strip, strip_text, tallest_column};
+use self::strip::{Window, plot_width, render_strip, tallest_column};
 use super::ModuleBuildError;
 use super::common::{
     ManifestSpec, Output, RowCursor, build_manifest, fitting_keys, gap, message, no_data,
@@ -146,7 +146,6 @@ impl DisplayModule for HistoryModule {
                     &no_data("process history"),
                     context.theme.muted_style(),
                 );
-                output.label("process history: no data");
             }
             return output.finish();
         }
@@ -157,7 +156,6 @@ impl DisplayModule for HistoryModule {
                 &no_data("history"),
                 context.theme.muted_style(),
             );
-            output.label("history: no data");
             return output.finish();
         };
         let gpu = shown_gpu(history, context.picked.as_ref());
@@ -229,10 +227,6 @@ fn render_history(
             output.entity_target(model, manifest, controls::HISTORY_GPU, place, entity);
         }
     }
-    output.label(format!(
-        "history: last {}",
-        format_span_ns(history.requested_span_ns)
-    ));
     if let Some(error) = history.error.as_deref() {
         if let Some(body) = rows.rest() {
             message(
@@ -348,9 +342,6 @@ fn render_bands(
                 continue;
             }
             render_panel(canvas, panel_area, panel, window, context);
-            for strip in &panel.strips {
-                output.label(format!("history {}: {}", panel.title, strip_text(strip)));
-            }
         }
     }
 }
@@ -1184,8 +1175,7 @@ mod tests {
         }
     }
 
-    /// The marked runs carry a mark and the warning color, and their labels
-    /// say so (D-108).
+    /// The marked runs carry a mark and the warning color (D-108).
     #[test]
     fn marked_runs_carry_a_mark() {
         let view = crate::test_fixtures::process_history_view();
@@ -1196,14 +1186,10 @@ mod tests {
         let mut model =
             crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::History, 1);
         model.modules.process_history = Some(std::sync::Arc::new(view));
-        let mut output = None;
         let (buffer, ()) = at_rest(Rect::new(0, 0, 120, 10), |canvas| {
-            output = Some(HistoryModule::new().unwrap().render(
-                &context,
-                &model,
-                canvas.area(),
-                canvas,
-            ));
+            HistoryModule::new()
+                .unwrap()
+                .render(&context, &model, canvas.area(), canvas);
         });
         let rows: Vec<String> = (0..10)
             .map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect())
@@ -1221,19 +1207,6 @@ mod tests {
             )]
                 .fg,
             context.theme.warning
-        );
-        let labels = output.unwrap().accessibility_labels;
-        assert!(
-            labels
-                .iter()
-                .any(|label| label.contains("ComfyUI/main") && label.ends_with(", marked")),
-            "{labels:?}"
-        );
-        assert!(
-            labels
-                .iter()
-                .any(|label| label.contains("acme_llm.train") && !label.contains("marked")),
-            "{labels:?}"
         );
     }
 
@@ -1353,9 +1326,6 @@ mod tests {
         assert_eq!(count(controls::HISTORY_GPU), 2);
         assert_eq!(count(controls::PAGE_ABOVE), 1);
         assert!(count(controls::PAGE_BELOW) > 0, "{text}");
-        let labels = output.accessibility_labels.join("\n");
-        assert!(labels.contains("GPU 1: "), "{labels}");
-        assert!(!labels.contains("GPU 0: "), "one GPU at a time: {labels}");
     }
 
     /// The runs' filter shows in the list's title, and a filter no run

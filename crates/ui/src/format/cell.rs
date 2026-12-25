@@ -73,10 +73,10 @@ pub struct CellText {
     pub tone: CellTone,
 }
 
+#[cfg(test)]
 impl CellText {
     /// `primary · annotation · annotation`.
-    #[must_use]
-    pub fn joined(&self) -> String {
+    fn joined(&self) -> String {
         let mut text = self.primary.clone();
         for annotation in &self.annotations {
             text.push_str(" · ");

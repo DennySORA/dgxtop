@@ -40,9 +40,6 @@ use crate::theme::ThemePalette;
 use header::Header;
 use layout::{Candidate, LayoutRequest, Placement};
 
-/// Upper bound of accessibility labels per frame.
-const MAX_FRAME_LABELS: usize = 512;
-
 /// Inputs of one frame.
 #[derive(Debug, Clone, Copy)]
 pub struct RenderInput<'a> {
@@ -59,7 +56,6 @@ pub struct FrameReport {
     pub tier: SizeTier,
     place: Option<Place>,
     pub hit_map: HitMap,
-    pub accessibility_labels: Vec<String>,
     pub rendered_modules: Vec<String>,
     pub hidden_modules: Vec<String>,
     pub module_errors: Vec<String>,
@@ -72,7 +68,6 @@ impl FrameReport {
             tier,
             place: None,
             hit_map: HitMap::new(frame_revision),
-            accessibility_labels: Vec::new(),
             rendered_modules: Vec::new(),
             hidden_modules: Vec::new(),
             module_errors: Vec::new(),
@@ -288,10 +283,6 @@ impl Viewer {
                 for target in output.hit_targets {
                     report.hit_map.push_clipped(target, placement.area);
                 }
-                let room = MAX_FRAME_LABELS.saturating_sub(report.accessibility_labels.len());
-                report
-                    .accessibility_labels
-                    .extend(output.accessibility_labels.into_iter().take(room));
                 report.rendered_modules.push(module_id);
             }
             Err(message) => {

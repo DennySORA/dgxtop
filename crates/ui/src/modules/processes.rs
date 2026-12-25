@@ -141,7 +141,6 @@ impl DisplayModule for ProcessesModule {
                 &no_data("processes"),
                 context.theme.muted_style(),
             );
-            output.label("processes: no data");
             return output.finish();
         };
         let title = title_text(view);
@@ -150,16 +149,6 @@ impl DisplayModule for ProcessesModule {
         let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
         let keys = fitting_keys(area.width, &title, &forms);
         let inner = panel_with_keys(canvas, area, &title, keys, context);
-        output.label(format!(
-            "processes: {} rows, sort {} {}",
-            view.total_rows,
-            view.sort.label(),
-            if view.ascending {
-                "ascending"
-            } else {
-                "descending"
-            }
-        ));
         if inner.is_empty() {
             return output.finish();
         }
@@ -168,7 +157,6 @@ impl DisplayModule for ProcessesModule {
             if let Some(row) = rows.next_row() {
                 message(canvas, row, &empty_text(view), context.theme.muted_style());
             }
-            output.label(empty_text(view));
         } else if let Some(window) =
             self.draw_table(canvas, &mut rows, (model, view), context, &mut output)
             && let Some(text) = status_text(view, &window)
@@ -222,7 +210,6 @@ impl ProcessesModule {
             view.video_engines_busy,
         );
         let columns = fit_table(&specs, body.width.saturating_sub(1));
-        let video = shows_video(&columns);
         let cells = canvas.buffer_mut();
         draw_table_header(cells, header, &specs, &columns, theme.header_style());
         draw_column_separators(cells, header, &columns, theme.border_style());
@@ -244,7 +231,6 @@ impl ProcessesModule {
                 controls::PROCESS_ROW
             };
             output.process_target(model, &self.manifest, control, rect, row.key.clone());
-            output.label(row_label(row, selected, filter, video));
         }
         draw_scrollbar(canvas, body, view, &window, context);
         Some(window)
@@ -512,40 +498,6 @@ fn swatch_cell(row: &ProcessRowView, context: &DisplayContext) -> TableCell {
     )
 }
 
-/// The row in words; the encoder's and decoder's shares only while the
-/// table shows them (`video`).
-fn row_label(
-    row: &ProcessRowView,
-    selected: bool,
-    filter: Option<&EntityId>,
-    video: bool,
-) -> String {
-    let gpus = gpu_entries(row, filter);
-    let video_shares = if video {
-        format!(
-            " enc {} dec {}",
-            joined(&gpus, |gpu| format_optional_percent(gpu.encoder_percent)),
-            joined(&gpus, |gpu| format_optional_percent(gpu.decoder_percent)),
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "{}process pid {} {} gpu {} type {} gpu util {}{video_shares} gpu mem {} cpu {} cpu mem {}",
-        if selected { "selected " } else { "" },
-        row.key.pid,
-        clean(&row.name),
-        joined(&gpus, |gpu| short_gpu_label(&gpu.gpu_label)),
-        joined(&gpus, |gpu| usage_code(gpu.usage).to_owned()),
-        joined(&gpus, |gpu| format_optional_percent(
-            gpu.utilization_percent
-        )),
-        joined(&gpus, |gpu| format_optional_bytes(gpu.memory_bytes)),
-        format_optional_percent(row.cpu_percent),
-        format_optional_bytes(row.rss_bytes),
-    )
-}
-
 /// What the table's `window` cannot show: that the list goes on or was cut,
 /// and that the selected process is gone; none while it shows all.
 fn status_text(view: &ProcessesView, window: &DisplayWindow) -> Option<String> {
@@ -772,24 +724,19 @@ mod tests {
         );
     }
 
-    /// The table of `view` in a terminal `width` wide: its lines and the
-    /// labels of what it drew.
-    fn drawn_table(view: ProcessesView, width: u16) -> (Vec<String>, Vec<String>) {
+    /// The lines of the table of `view` in a terminal `width` wide.
+    fn drawn_table(view: ProcessesView, width: u16) -> Vec<String> {
         let context = test_fixtures::display_context();
         let mut model = test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
         model.modules.processes = Some(std::sync::Arc::new(view));
-        let mut labels = Vec::new();
         let (buffer, ()) = at_rest(Rect::new(0, 0, width, 7), |canvas| {
-            let output =
-                ProcessesModule::new()
-                    .unwrap()
-                    .render(&context, &model, canvas.area(), canvas);
-            labels = output.accessibility_labels;
+            ProcessesModule::new()
+                .unwrap()
+                .render(&context, &model, canvas.area(), canvas);
         });
-        let lines = (0..7)
+        (0..7)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect();
-        (lines, labels)
+            .collect()
     }
 
     /// The fixture's two processes with a listed process transcoding: the
@@ -805,10 +752,10 @@ mod tests {
     /// While a listed process encodes or decodes video, each row shows the
     /// share of the GPU's encoder and decoder it used, after its GPU util
     /// (D-139): the driver's 0 % as 0 %, an unsampled share as `n/a`, one
-    /// value per GPU. The row's label says them too.
+    /// value per GPU.
     #[test]
     fn encoder_and_decoder_shares_show_while_an_engine_is_busy() {
-        let (lines, labels) = drawn_table(transcoding_view(), 150);
+        let lines = drawn_table(transcoding_view(), 150);
         let header = &lines[1];
         let at: Vec<usize> = ["GPU%", "ENC", "DEC", "GPU MEM"]
             .iter()
@@ -831,16 +778,10 @@ mod tests {
             second.contains(" │      5.0% │       n/a │      n/a │ "),
             "{second}"
         );
-        assert!(
-            labels.iter().any(
-                |label| label.contains("gpu util 45.0%,n/a enc 35.0%,n/a dec 0.0%,n/a gpu mem")
-            ),
-            "{labels:?}"
-        );
     }
 
-    /// With the video engines at rest the table and its labels are what
-    /// they were before the shares existed, whatever the rows carry.
+    /// With the video engines at rest the table is what it was before the
+    /// shares existed, whatever the rows carry.
     #[test]
     fn resting_video_engines_leave_the_table_as_it_was() {
         let plain = drawn_table(test_fixtures::processes_view(2, 0, 2), 150);
@@ -849,11 +790,6 @@ mod tests {
         view.rows[0].gpus[0].decoder_percent = Some(0.0);
         let resting = drawn_table(view, 150);
         assert_eq!(plain, resting);
-        assert!(
-            !plain.1.iter().any(|label| label.contains(" enc ")),
-            "{:?}",
-            plain.1
-        );
     }
 
     /// ENC and DEC take only the room no other column wants: at every
@@ -904,7 +840,7 @@ mod tests {
         assert!(hidden_at.iter().all(|width| *width < narrowest));
         assert!(!hidden_at.is_empty(), "{narrowest}");
         // A terminal of 120 columns has no room for them: what it draws
-        // is the resting table, labels included.
+        // is the resting table.
         let mut rested = transcoding_view();
         rested.video_engines_busy = false;
         assert_eq!(
@@ -971,6 +907,5 @@ mod tests {
             "G"
         );
         assert_eq!(usage_code(GpuUsageKind::Unknown), NOT_AVAILABLE);
-        assert!(row_label(&view.rows[0], false, None, false).contains("type C,C+G"));
     }
 }

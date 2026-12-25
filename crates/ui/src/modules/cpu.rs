@@ -18,11 +18,11 @@ use ratatui::text::{Line, Span};
 
 use super::ModuleBuildError;
 use super::common::{
-    BAR_LABEL_WIDTH, BarRow, ManifestSpec, Output, RowCursor, build_manifest, cell_label,
-    cell_spans, draw_line, fitting_keys, gap, has_value, join_if_fits, labeled_cell,
-    labeled_temperature, measuring_context, message, no_data, panel, panel_with_keys,
-    percent_ratio, power_icon, pressure_labels, pressure_line, render_bar_row, render_chart,
-    separator, telling_pressure, temperature_spans, under_bar, value_styled,
+    BAR_LABEL_WIDTH, BarRow, ManifestSpec, Output, RowCursor, build_manifest, cell_spans,
+    draw_line, fitting_keys, gap, has_value, join_if_fits, labeled_cell, labeled_temperature,
+    measuring_context, message, no_data, panel, panel_with_keys, percent_ratio, power_icon,
+    pressure_line, render_bar_row, render_chart, separator, telling_pressure, temperature_spans,
+    under_bar, value_styled,
 };
 use crate::format::{
     CellDetail, cell_tone, clean, display_width, fixed, truncate_to_width, value_text,
@@ -133,7 +133,6 @@ impl DisplayModule for CpuModule {
         let Some(cpu) = model.modules.cpu.as_deref() else {
             let inner = panel(canvas, area, "CPU", context);
             message(canvas, inner, &no_data("cpu"), context.theme.muted_style());
-            output.label("cpu: no data");
             return output.finish();
         };
         let collapsible = context.slot == Slot::Overview;
@@ -188,7 +187,6 @@ impl DisplayModule for CpuModule {
         if expanded {
             render_sensors_and_cores(canvas, &mut rows, cpu, inner.width, context);
         }
-        add_labels(&mut output, cpu, context);
         output.finish()
     }
 }
@@ -619,45 +617,6 @@ fn render_core(canvas: &mut Canvas<'_>, cell: Rect, core: &CoreView, context: &D
         );
     }
     Gauge::new(percent_ratio(&core.utilization), &label, context.theme).draw(canvas, gauge);
-}
-
-fn add_labels(output: &mut Output, cpu: &CpuView, context: &DisplayContext) {
-    output.label(cell_label("cpu total", &cpu.total, context));
-    for labeled in &cpu.package_temperatures {
-        output.label(cell_label(
-            &format!("cpu temperature {}", clean(&labeled.label)),
-            &labeled.cell,
-            context,
-        ));
-    }
-    for labeled in &cpu.soc_temperatures {
-        output.label(cell_label(
-            &format!("soc temperature {}", clean(&labeled.label)),
-            &labeled.cell,
-            context,
-        ));
-    }
-    for labeled in cpu.package_power.iter().chain(&cpu.power) {
-        output.label(cell_label(
-            &format!("cpu power {}", clean(&labeled.label)),
-            &labeled.cell,
-            context,
-        ));
-    }
-    for group in &cpu.frequencies {
-        if frequency_cap(group).is_some() {
-            output.label(cell_label(
-                &format!("cpu frequency limit of {} cores", group.cores),
-                &group.limit,
-                context,
-            ));
-        }
-    }
-    output.label(cell_label("cpu load 1m", &cpu.load[0], context));
-    if let Some(pressure) = &cpu.pressure {
-        pressure_labels(output, "cpu", pressure, context);
-    }
-    output.label(format!("cpu cores: {}", cpu.cores.len()));
 }
 
 #[cfg(test)]

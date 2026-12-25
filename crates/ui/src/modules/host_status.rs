@@ -7,7 +7,7 @@ use dgxtop_core::view::{HostState, HostStatus};
 use ratatui::layout::Rect;
 
 use super::common::{
-    ColumnSpec, Output, RowCursor, TableCell, draw_table_header, draw_table_row, fit_columns,
+    ColumnSpec, RowCursor, TableCell, draw_table_header, draw_table_row, fit_columns,
 };
 use crate::format::{clean, format_age, format_countdown_ms};
 use crate::num::saturate_u16;
@@ -40,7 +40,6 @@ pub(super) fn render_host_status(
     area: Rect,
     (hosts, now_boot_ns): (&[HostStatus], u64),
     context: &DisplayContext,
-    output: &mut Output,
 ) {
     if area.is_empty() {
         return;
@@ -76,7 +75,6 @@ pub(super) fn render_host_status(
             usize::from(row.width),
             palette.muted_style(),
         );
-        output.label("data sources: no adapter hosts reported");
     }
     for host in hosts {
         let Some(row) = rows.next_row() else { break };
@@ -90,8 +88,8 @@ pub(super) fn render_host_status(
         let cells = [
             TableCell::new(clean(&host.adapter_id), palette.text_style()),
             TableCell::new(host.state.label(), state_style),
-            TableCell::new(last_success.clone(), palette.label_style()),
-            TableCell::new(backoff.clone(), palette.label_style()),
+            TableCell::new(last_success, palette.label_style()),
+            TableCell::new(backoff, palette.label_style()),
             TableCell::new(host.consecutive_failures.to_string(), palette.label_style()),
             TableCell::new(
                 host.detail.as_deref().map_or_else(String::new, clean),
@@ -99,11 +97,6 @@ pub(super) fn render_host_status(
             ),
         ];
         draw_table_row(canvas.buffer_mut(), row, &columns, &cells, None);
-        output.label(format!(
-            "data source {}: {} · last ok {last_success} · backoff {backoff}",
-            clean(&host.adapter_id),
-            host.state.label()
-        ));
     }
 }
 

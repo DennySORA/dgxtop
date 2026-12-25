@@ -15,7 +15,7 @@ use std::ops::Range;
 use dgxtop_core::view::{GpuCard, GpuView, ViewModel};
 use ratatui::layout::Rect;
 
-use super::blocks::{Block, block_text, blocks};
+use super::blocks::{Block, blocks};
 use super::columns::{Arrangement, arrange, render_columns};
 use super::readings::{render_bar, status_readings};
 use crate::format::{clean, display_width, gpu_with_model};
@@ -91,14 +91,6 @@ pub(super) fn render_gpu_view(
     let block_height = plan.arrangement.height(shown).min(cursor.remaining());
     if let Some(area) = cursor.take(block_height) {
         render_columns(canvas, area, shown, &plan.arrangement, context);
-    }
-    let label = clean(&selected.label);
-    super::add_card_labels(output, selected, context);
-    for reading in &readings {
-        output.label(format!("gpu {label} {} {}", reading.label, reading.value));
-    }
-    for block in &blocks {
-        output.label(format!("gpu {label} {}", block_text(block)));
     }
 }
 

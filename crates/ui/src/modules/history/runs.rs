@@ -160,20 +160,10 @@ pub(super) fn render_runs(
             format!("no run's name or PID holds \"{filter}\" · / then Esc clears the filter")
         };
         message(canvas, area, &text, context.theme.muted_style());
-        output.label(format!("process history: {text}"));
         return;
     };
-    output.label(format!(
-        "process history: {} runs{}",
-        view.runs.len() + view.more_runs,
-        if view.kept_on_disk {
-            ", kept on disk"
-        } else {
-            ", while dgxtop runs"
-        }
-    ));
     if context.tab <= 1 {
-        render_list(canvas, area, view, context, output);
+        render_list(canvas, area, view, context);
         return;
     }
     let detail = view
@@ -244,7 +234,6 @@ fn render_list(
     area: Rect,
     view: &ProcessHistoryView,
     context: &DisplayContext,
-    output: &mut Output,
 ) {
     let cursor = cursor_index(view, context.scroll).unwrap_or(0);
     let rows: Vec<Vec<TableCell>> = view
@@ -306,10 +295,6 @@ fn render_list(
                 context.theme.muted_style(),
             ),
         );
-    }
-    for run in &view.runs {
-        let marked = context.marked.contains(&run.key);
-        output.label(run_label(run, view.utc_offset_s, marked));
     }
 }
 
@@ -393,21 +378,6 @@ fn gpu_cell(run: &RunRowView, marked: bool, style: Style, context: &DisplayConte
     TableCell::of_parts(parts, style)
 }
 
-/// `process history run pid 42 acme_llm.train started 10-11 14:03 on GPU 0:
-/// ran 1h 06m, SIGKILL by dgxtop`, and `, marked` for a marked run.
-fn run_label(run: &RunRowView, offset_s: i32, marked: bool) -> String {
-    format!(
-        "process history run pid {} {} started {} on {}: ran {}, {}{}",
-        run.key.pid,
-        clean(&run.name),
-        format_local_short(run.started_utc_ns, offset_s),
-        gpu_text(&run.gpus, &run.gpu_names),
-        runtime_text(run.runtime_ns),
-        status_text(run),
-        if marked { ", marked" } else { "" }
-    )
-}
-
 /// The run's page (module docs): its fixed top, the header and the bar
 /// sizes, then the divider and the page of charts shown.
 fn render_detail(
@@ -421,7 +391,6 @@ fn render_detail(
     let header = header_lines(run, detail, view.utc_offset_s, area.width, context);
     let mut rows = RowCursor::new(area);
     for line in &header {
-        output.label(line_text(line));
         if let Some(row) = rows.next_row() {
             draw_line(canvas.buffer_mut(), row, line);
         }
@@ -462,10 +431,6 @@ fn render_detail(
         layout.panels_below,
         context,
     );
-    output.label(format!(
-        "process history bars: {}",
-        bar_note(detail, view.bar)
-    ));
     draw_divider(canvas, divider, &pages.divider_forms(), context.theme);
     render_charts(
         canvas,
@@ -870,16 +835,8 @@ fn percent_text(value: Option<f64>) -> String {
 }
 
 /// `GPU 0 · RTX 5080, GPU 1 · RTX 3060`: each GPU with its model now, so a
-/// label tells which card it is (D-122).
-pub(super) fn gpu_text(gpus: &[String], names: &[String]) -> String {
-    gpu_parts(gpus, names)
-        .into_iter()
-        .map(|(text, _)| text)
-        .collect()
-}
-
-/// [`gpu_text`] in parts, each GPU's with the label whose color it takes
-/// (D-123).
+/// label tells which card it is (D-122), in parts, each GPU's with the label
+/// whose color it takes (D-123).
 pub(super) fn gpu_parts<'a>(
     gpus: &'a [String],
     names: &[String],
@@ -917,15 +874,6 @@ pub(super) const fn status_style(run: &RunRowView, context: &DisplayContext) -> 
         Some(_) => theme.muted_style(),
         None => theme.text_style(),
     }
-}
-
-fn line_text(line: &Line<'_>) -> String {
-    line.spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>()
-        .trim()
-        .to_owned()
 }
 
 #[cfg(test)]

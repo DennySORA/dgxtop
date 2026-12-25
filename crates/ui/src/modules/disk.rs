@@ -19,12 +19,11 @@ use ratatui::style::Style;
 use super::ModuleBuildError;
 use super::common::{
     ColumnSpec, ManifestSpec, Output, RATE_ROWS, RateHistory, RowCursor, TableCell, build_manifest,
-    cell_label, draw_colored_header, draw_line, draw_table_row, fit_columns, message,
-    metric_table_cell, no_data, panel, panel_with_keys, pressure_labels, pressure_line, rate_rows,
-    render_rate_rows, telling_pressure,
+    draw_colored_header, draw_line, draw_table_row, fit_columns, message, metric_table_cell,
+    no_data, panel, panel_with_keys, pressure_line, rate_rows, render_rate_rows, telling_pressure,
 };
 use super::folds::{fold_keys, render_folded};
-use crate::format::{clean, display_width, state_label_for_width, truncate_middle, value_text};
+use crate::format::{clean, display_width, state_label_for_width, truncate_middle};
 use crate::num::saturate_u16;
 use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
@@ -115,7 +114,6 @@ impl DisplayModule for DiskModule {
         let Some(disk) = model.modules.disk.as_deref() else {
             let inner = panel(canvas, area, "Disk I/O", context);
             message(canvas, inner, &no_data("disk"), context.theme.muted_style());
-            output.label("disk: no data");
             return output.finish();
         };
         let title = disk.charted.as_ref().map_or_else(
@@ -143,7 +141,6 @@ impl DisplayModule for DiskModule {
                 "no block devices or filesystems reported",
                 context.theme.muted_style(),
             );
-            output.label("disk: none reported");
             return output.finish();
         }
         // Read and write histories of the charted disk (D-41) below the
@@ -164,7 +161,6 @@ impl DisplayModule for DiskModule {
         let histories = cursor.take(history_rows);
         if let (Some(pressure), Some(row)) = (pressure, cursor.next_row()) {
             draw_line(canvas.buffer_mut(), row, &pressure_line(pressure, context));
-            pressure_labels(&mut output, "I/O", pressure, context);
         }
         if let (Some(history), Some(charted)) = (histories, charted) {
             let theme = &context.theme;
@@ -184,7 +180,6 @@ impl DisplayModule for DiskModule {
             ];
             render_rate_rows(canvas, history, &rates, context);
         }
-        add_labels(&mut output, disk, context);
         output.finish()
     }
 }
@@ -392,48 +387,10 @@ fn iops_text(device: &DiskDeviceView) -> String {
     format!("{}/{}", side(&device.read_iops), side(&device.write_iops))
 }
 
-fn add_labels(output: &mut Output, disk: &DiskView, context: &DisplayContext) {
-    // The charted disk's rates are drawn even where it is no row.
-    let unlisted_chart = disk.charted.iter().filter(|charted| {
-        disk.devices
-            .iter()
-            .all(|device| device.entity_id != charted.entity_id)
-    });
-    for device in unlisted_chart.chain(disk.devices.iter().take(8)) {
-        let name = clean(&device.name);
-        output.label(cell_label(
-            &format!("disk {name} read"),
-            &device.read_bps,
-            context,
-        ));
-        output.label(cell_label(
-            &format!("disk {name} write"),
-            &device.write_bps,
-            context,
-        ));
-        output.label(cell_label(
-            &format!("disk {name} await"),
-            &device.await_ms,
-            context,
-        ));
-        output.label(cell_label(
-            &format!("disk {name} temperature"),
-            &device.temperature,
-            context,
-        ));
-    }
-    for filesystem in disk.filesystems.iter().take(8) {
-        output.label(format!(
-            "filesystem {} use: {}",
-            clean(&filesystem.mount_point),
-            value_text(&filesystem.use_percent)
-        ));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::value_text;
     use crate::stage::at_rest;
     use crate::test_fixtures::{self, disk_view, entity};
     use dgxtop_core::commands::ViewKind;
@@ -601,16 +558,15 @@ mod tests {
         assert!(rows[1].device.is_none() && rows[2].device.is_none());
     }
 
-    fn draw(disk: DiskView) -> (ratatui::buffer::Buffer, RenderOutput) {
+    fn draw(disk: DiskView) -> ratatui::buffer::Buffer {
         let mut model = test_fixtures::view_model(ViewKind::Overview, 1);
         model.modules.disk = Some(std::sync::Arc::new(disk));
         let context = test_fixtures::display_context();
-        let mut output = None;
         let (buffer, ()) = at_rest(Rect::new(0, 0, 130, 12), |canvas| {
             let module = DiskModule::new().unwrap();
-            output = Some(module.render(&context, &model, canvas.area(), canvas));
+            module.render(&context, &model, canvas.area(), canvas);
         });
-        (buffer, output.unwrap())
+        buffer
     }
 
     fn line_text(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
@@ -632,7 +588,7 @@ mod tests {
     fn the_charted_disk_names_the_panel_and_carries_the_rates() {
         let highlight = ratatui::style::Color::from(test_fixtures::display_context().theme.raised);
         let listed = disk_view();
-        let (buffer, _) = draw(listed.clone());
+        let buffer = draw(listed.clone());
         let row = line_with(&buffer, "ext4");
         assert_eq!(buffer[(1, row)].bg, highlight, "the charted row");
 
@@ -646,7 +602,7 @@ mod tests {
         partition_only.devices = vec![partition];
         partition_only.filesystems[0].block_device = Some(entity("disk:nvme0n1p2"));
         let charted_read = value_text(&partition_only.charted.as_ref().unwrap().read_bps);
-        let (buffer, output) = draw(partition_only);
+        let buffer = draw(partition_only);
         line_with(&buffer, "Disk I/O [nvme0n1]");
         let row = line_with(&buffer, "nvme0n1p2");
         assert_ne!(buffer[(1, row)].bg, highlight, "no row is the charted disk");
@@ -654,14 +610,6 @@ mod tests {
         assert!(
             reads.contains(&charted_read) && !reads.contains(&row_read),
             "{reads}"
-        );
-        assert!(
-            output
-                .accessibility_labels
-                .iter()
-                .any(|label| label.starts_with("disk nvme0n1 read")),
-            "{:?}",
-            output.accessibility_labels
         );
     }
 
