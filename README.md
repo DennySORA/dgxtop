@@ -230,12 +230,12 @@ one, after a confirmation; a run still running is kept.
 
 ## Architecture
 
-dgxtop is one program. Adapters read the hardware in their own background processes, the readings
+dgxtop is one program. Each adapter reads its part of the hardware in a thread of its own, the readings
 flow down the data path, and the Manager turns them into the views the screen draws.
 
 ```mermaid
 flowchart LR
-    kernel["Linux kernel<br/>NVIDIA driver"] --> adapters["Adapters<br/>one process each"]
+    kernel["Linux kernel<br/>NVIDIA driver"] --> adapters["Adapters<br/>one thread each"]
     adapters --> collectors[Collectors]
     collectors --> state["State<br/>in memory"]
     state --> history[History]
@@ -250,7 +250,7 @@ flowchart LR
 
 | Component | What it does |
 |---|---|
-| Adapters | Read the hardware: `/proc`, hwmon, thermal zones, powercap, NVML for the GPUs, network and filesystems, each in its own background process. A read-only probe follows each GPU process. |
+| Adapters | Read the hardware: `/proc`, hwmon, thermal zones, powercap, NVML for the GPUs, network and filesystems, each in its own thread. NVML and the filesystems are asked in a child process, because a driver or a dead mount can hang. A read-only probe follows each GPU process. |
 | Collectors | Turn raw readings into metrics: units, the best source for each value, rates from counters, one record per process. |
 | State | Holds the live snapshot and the short trends, in memory only. |
 | History | Keeps the Overview History and the Process History, and decides what is kept and what goes. |
@@ -258,7 +258,7 @@ flowchart LR
 | Store | Reads and writes the SQLite databases and files, only as it is asked. |
 | Manager | Schedules sampling, applies settings, checks commands and process actions, and builds the views. It keeps no data itself. |
 | Viewer | Draws the screens with Ratatui from the Manager's views, and turns keys and mouse clicks into commands. |
-| Runtime | Supervises the adapter processes, their IPC and bounded queues, the log and the terminal. |
+| Runtime | Runs the adapters' threads and replaces a child process that hangs or crashes; the bounded queues, the log and the terminal. |
 
 The [technical deep dive](https://dennysora.me/en/projects/tools/dgxtop/#architecture) on the project page
 follows one sample from the kernel to the screen, then explains the adapter processes, source selection,
@@ -274,7 +274,7 @@ The code is a Rust workspace of eleven crates around one shared contract crate.
 |---|---|
 | `dgxtop` | The program: command line, modes, startup and wiring |
 | `dgxtop-core` | Shared types: metrics, commands, views and the interfaces between components |
-| `dgxtop-runtime` | Background processes, IPC, queues, the log, the terminal and the time zone |
+| `dgxtop-runtime` | The adapters' threads and child processes, queues, the log, the terminal and the time zone |
 | `dgxtop-adapters` | procfs, hwmon, thermal, powercap, NVML, network, filesystems, the process probe and process actions |
 | `dgxtop-collectors` | Metrics from readings: rates, source selection and process records |
 | `dgxtop-state` | The live snapshot and the short trends |
@@ -292,7 +292,7 @@ The code is a Rust workspace of eleven crates around one shared contract crate.
 dgxtop                       # live monitor
 dgxtop -i 0.5                # sample every 0.5 s for this run (saved settings are not changed)
 dgxtop -t amber              # color theme for this run: dark, cyan, green or amber
-dgxtop --no-gpu              # do not start the NVML host
+dgxtop --no-gpu              # leave the GPUs out
 dgxtop --read-only           # no process actions
 sudo -H dgxtop --any-user    # K / F9 reach every user's processes, as htop does as root
 dgxtop --replay fixture.json # simulated data only, read-only, separate temporary state

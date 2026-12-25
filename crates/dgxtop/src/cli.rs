@@ -22,7 +22,7 @@ pub struct Cli {
     #[arg(short = 'i', long, value_name = "SECONDS")]
     pub interval: Option<f64>,
 
-    /// Disable the NVML adapter host for this run.
+    /// Leave the GPUs out of this run.
     #[arg(long)]
     pub no_gpu: bool,
 

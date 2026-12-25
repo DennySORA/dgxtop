@@ -127,7 +127,7 @@ pub enum Refusal {
     OtherNamespace,
     #[error("PID 1 is protected")]
     Init,
-    #[error("protected target (dgxtop itself or a managed adapter host)")]
+    #[error("protected target (dgxtop itself or one of its child processes)")]
     Dgxtop,
     #[error("target belongs to another user")]
     OtherUser,

@@ -91,7 +91,7 @@ pub(super) struct Waiting<'a> {
     pub(super) interval_ms: u32,
     /// The longest period of a read group in this run.
     pub(super) slow_period_ms: u32,
-    /// An adapter host is still starting.
+    /// An adapter is still starting.
     pub(super) starting: &'a dyn Fn() -> bool,
     /// The run was asked to stop.
     pub(super) stopped: &'a dyn Fn() -> bool,

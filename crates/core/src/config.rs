@@ -1326,7 +1326,7 @@ impl LegacyImport<'_> {
             KEY,
             enabled.to_string(),
             enabled.to_string(),
-            "selects whether the NVML adapter host starts",
+            "selects whether the GPUs are read",
         );
     }
 

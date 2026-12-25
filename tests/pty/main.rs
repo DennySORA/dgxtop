@@ -252,9 +252,9 @@ const STARTUP: Duration = Duration::from_secs(10);
 
 #[test]
 #[ignore = "end-to-end PTY run (opt-in): cargo test --test pty -- --ignored"]
-fn live_mode_without_gpu_starts_isolated_hosts_and_quits() {
-    // Real read-only adapter hosts (procfs, hwmon, thermal, powercap,
-    // network, filesystem); NVML is not started (AT01, AT12: no GPU never
+fn live_mode_without_gpu_starts_and_quits() {
+    // The real adapters (procfs, hwmon, thermal, powercap, network,
+    // filesystem); NVML is not started (AT01, AT12: no GPU never
     // blocks startup and is explained instead of shown as zero).
     let mut session = PtySession::spawn("live", 160, 50, &["--no-gpu"]);
     assert!(

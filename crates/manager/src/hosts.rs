@@ -1,9 +1,8 @@
-//! Adapter host table fed by runtime `HostStatus` completions.
+//! How every adapter stands, as its reader reports it with `HostStatus`.
 //!
-//! The table is bounded to the adapters of the setup. It drives scheduling
-//! (generation and dispatchability), the header, the Settings data sources
-//! block (D-91) and the protected-pid list of the `ProcessService` (managed
-//! hosts may never be signalled by a user action).
+//! It drives scheduling (generation and dispatchability), the header, the
+//! Settings data sources block (D-91) and the list of protected pids: a
+//! child process of dgxtop is never signalled by a user action.
 
 use std::collections::BTreeMap;
 

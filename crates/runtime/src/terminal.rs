@@ -40,7 +40,7 @@ impl NonBlockingTerminal {
     ///
     /// Returns the operating system's error when the call fails.
     pub fn from_borrowed(fd: impl AsFd) -> io::Result<Self> {
-        // Close-on-exec, so adapter hosts started later never inherit it.
+        // Close-on-exec, so a child process started later never inherits it.
         let duplicate = fd.as_fd().try_clone_to_owned()?;
         let original_flags = current_flags(duplicate.as_fd())?;
         let mut terminal = Self {

@@ -4,7 +4,7 @@
 //! also on the pure `dgxtop-compression`); only the composition root
 //! (`dgxtop`) wires the concrete types behind these traits.
 //!
-//! * Adapters: `TelemetryPort` (read-only, inside adapter hosts) and
+//! * Adapters: `TelemetryPort` (read-only, in its reader's thread) and
 //!   `ProcessProbe` (the followed GPU processes, D-76).
 //! * Collectors: pure `Collector::collect` (state in, state out) and
 //!   `ProbeDeriver` (the probe readings' rates, D-79).

@@ -54,7 +54,7 @@ pub struct ReportContext<'a> {
     pub now_unix_ms: u64,
     /// The login names of the host's users (D-138).
     pub users: &'a UserNames,
-    /// The adapter hosts at that moment.
+    /// The adapters at that moment.
     pub adapters: &'a [HostStatus],
 }
 
@@ -93,12 +93,12 @@ pub struct ReportHost {
     pub kernel: Option<String>,
 }
 
-/// One adapter host and how it stands.
+/// One adapter and how it stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReportAdapter {
     pub id: String,
     pub state: HostState,
-    /// Why it is not healthy, where the supervisor says.
+    /// Why it is not healthy, where that is known.
     pub detail: Option<String>,
 }
 

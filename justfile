@@ -17,8 +17,7 @@ boundaries:
 hardware:
     cargo test --workspace --all-features --locked -- --ignored hardware_
 
-# End-to-end suites, run on request (D-53): PTY sessions, fault injection
-# and real adapter host processes.
+# End-to-end suites, run on request (D-53): PTY sessions and fault injection.
 e2e:
     cargo test --workspace --all-features --locked -- --ignored --skip hardware_
 

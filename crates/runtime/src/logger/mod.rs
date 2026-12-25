@@ -7,9 +7,6 @@
 //!   that is full. Identical `(target, message)` pairs within 30 s collapse
 //!   into one line plus a summary. Files are `0600` inside a `0700`
 //!   directory and rotate by size.
-//!
-//! Adapter hosts do not log through this module: they write bounded protocol
-//! diagnostics to their stderr, which the supervisor drains.
 
 mod coalesce;
 mod file;

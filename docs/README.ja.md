@@ -119,11 +119,11 @@ htop は CPU が中心で、nvtop や nvidia-smi は見ている間だけ GPU �
 
 ## アーキテクチャ
 
-dgxtop は 1 つのプログラムです。Adapter がそれぞれのバックグラウンドプロセスでハードウェアを読み、読み取った値はデータ経路を流れ、Manager が画面に描く表示用データにまとめます。
+dgxtop は 1 つのプログラムです。各 Adapter が自分のスレッドでハードウェアの担当部分を読み、読み取った値はデータ経路を流れ、Manager が画面に描く表示用データにまとめます。
 
 ```mermaid
 flowchart LR
-    kernel["Linux カーネル<br/>NVIDIA ドライバー"] --> adapters["Adapters<br/>それぞれ別プロセス"]
+    kernel["Linux カーネル<br/>NVIDIA ドライバー"] --> adapters["Adapters<br/>それぞれ 1 スレッド"]
     adapters --> collectors[Collectors]
     collectors --> state["State<br/>メモリ上のみ"]
     state --> history[History]
@@ -138,7 +138,7 @@ flowchart LR
 
 | 構成要素 | 役割 |
 |---|---|
-| Adapters | ハードウェアを読みます：`/proc`、hwmon、thermal zone、powercap、GPU の NVML、ネットワーク、ファイルシステム。それぞれ専用のバックグラウンドプロセスで動きます。読み取り専用のプローブが各 GPU プロセスを追跡します。 |
+| Adapters | ハードウェアを読みます：`/proc`、hwmon、thermal zone、powercap、GPU の NVML、ネットワーク、ファイルシステム。それぞれ専用のスレッドで動きます。ドライバーや応答しないマウントで止まることがあるため、NVML とファイルシステムは子プロセスで読みます。読み取り専用のプローブが各 GPU プロセスを追跡します。 |
 | Collectors | 読み取り値を指標に整えます：単位、値ごとの最適な出所、カウンターからのレート、プロセスごとに 1 件の記録。 |
 | State | ライブスナップショットと短期のトレンドを、メモリ上にだけ保持します。 |
 | History | Overview History と Process History を保持し、何を残し何を手放すかを決めます。 |
@@ -146,7 +146,7 @@ flowchart LR
 | Store | SQLite データベースとファイルを、頼まれたとおりにだけ読み書きします。 |
 | Manager | サンプリングの計画、設定の適用、コマンドとプロセス操作の確認を行い、表示用データを作ります。自身はデータを持ちません。 |
 | Viewer | Manager の表示用データから Ratatui で画面を描き、キーやマウス操作をコマンドに変換します。 |
-| Runtime | adapter プロセス、その IPC と上限付きのキュー、ログ、端末を管理します。 |
+| Runtime | 各 adapter のスレッドを動かし、止まったり落ちたりした子プロセスを新しいものに替えます。上限付きのキュー、ログ、端末も管理します。 |
 
 プロジェクトページの[技術解説](https://dennysora.me/ja/projects/tools/dgxtop/#architecture)では、1 つのサンプルをカーネルから画面まで追い、adapter プロセス、出所の選択、階層化された履歴、Process History、GPU メモリの色分け、安全なプロセス操作、上限と過負荷、ディスク上のファイルを、図とともに説明しています。
 
@@ -159,7 +159,7 @@ flowchart LR
 |---|---|
 | `dgxtop` | プログラム本体：コマンドライン、モード、起動、組み立て |
 | `dgxtop-core` | 共通の型：指標、コマンド、表示用データ、構成要素間のインターフェース |
-| `dgxtop-runtime` | バックグラウンドプロセス、IPC、キュー、ログ、端末、タイムゾーン |
+| `dgxtop-runtime` | adapter のスレッドと子プロセス、キュー、ログ、端末、タイムゾーン |
 | `dgxtop-adapters` | procfs、hwmon、thermal、powercap、NVML、ネットワーク、ファイルシステム、プロセスのプローブとプロセス操作 |
 | `dgxtop-collectors` | 読み取り値からの指標：レート、出所の選択、プロセスの記録 |
 | `dgxtop-state` | ライブスナップショットと短期のトレンド |
@@ -177,7 +177,7 @@ flowchart LR
 dgxtop                       # ライブモニター
 dgxtop -i 0.5                # この実行だけ 0.5 秒ごとにサンプリング（保存済み設定は変更しない）
 dgxtop -t amber              # この実行の配色テーマ：dark、cyan、green、amber
-dgxtop --no-gpu              # NVML host を起動しない
+dgxtop --no-gpu              # GPU を読まない
 dgxtop --read-only           # プロセス操作を無効化
 sudo -H dgxtop --any-user    # K／F9 で全ユーザーのプロセスを終了（root で動かす htop と同様）
 dgxtop --replay fixture.json # シミュレーションデータのみ、読み取り専用、別の一時状態

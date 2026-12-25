@@ -34,7 +34,7 @@ const INTERVAL_FIELD: &str = "sampling.interval_ms";
 const CAPACITY_INTERVAL_FIELD: &str = "sampling.capacity_interval_ms";
 const SLOW_HEALTH_INTERVAL_FIELD: &str = "sampling.slow_health_interval_ms";
 const ABSENT_TEXT: &str = "(absent)";
-/// Adapter hosts listed in the data sources block.
+/// Adapters listed in the data sources block.
 const MAX_HOSTS: usize = 16;
 const EMPTY_LIST_TEXT: &str = "none";
 
@@ -307,7 +307,7 @@ mod tests {
         assert!(!is_restart_only("store.max_history_points"));
     }
 
-    /// The data sources block lists each adapter host with its timing
+    /// The data sources block lists each adapter with its timing
     /// facts, bounded in count and text (D-91).
     #[test]
     fn settings_carry_bounded_host_status() {

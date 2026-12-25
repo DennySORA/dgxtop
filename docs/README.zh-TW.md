@@ -119,11 +119,11 @@ htop 以 CPU 為主，nvtop 和 nvidia-smi 只在你盯著的時候顯示 GPU。
 
 ## 架構
 
-dgxtop 是單一程式。Adapter 在各自的背景程序中讀取硬體，讀值沿著資料路徑往下流，Manager 再把它們整理成畫面要繪製的內容。
+dgxtop 是單一程式。每個 Adapter 在自己的執行緒中讀取一部分硬體，讀值沿著資料路徑往下流，Manager 再把它們整理成畫面要繪製的內容。
 
 ```mermaid
 flowchart LR
-    kernel["Linux 核心<br/>NVIDIA 驅動"] --> adapters["Adapters<br/>各自一個程序"]
+    kernel["Linux 核心<br/>NVIDIA 驅動"] --> adapters["Adapters<br/>各自一個執行緒"]
     adapters --> collectors[Collectors]
     collectors --> state["State<br/>只在記憶體"]
     state --> history[History]
@@ -138,7 +138,7 @@ flowchart LR
 
 | 元件 | 功能 |
 |---|---|
-| Adapters | 讀取硬體：`/proc`、hwmon、thermal zone、powercap、GPU 的 NVML、網路與檔案系統，各自在背景程序中執行。唯讀的探測器會追蹤每個 GPU 程序。 |
+| Adapters | 讀取硬體：`/proc`、hwmon、thermal zone、powercap、GPU 的 NVML、網路與檔案系統，各自在一個執行緒中執行。驅動程式或失效的掛載點可能卡住，因此 NVML 與檔案系統在子程序中讀取。唯讀的探測器會追蹤每個 GPU 程序。 |
 | Collectors | 把原始讀值整理成指標：單位、每個值的最佳來源、由計數器算出的速率，每個程序一筆紀錄。 |
 | State | 保存即時快照與短期趨勢，只放在記憶體中。 |
 | History | 保存總覽歷史與程序歷史，並決定保留什麼、淘汰什麼。 |
@@ -146,7 +146,7 @@ flowchart LR
 | Store | 讀寫 SQLite 資料庫與檔案，只執行收到的請求。 |
 | Manager | 排定採樣、套用設定、檢查指令與程序操作，並產生畫面資料。本身不保存資料。 |
 | Viewer | 用 Manager 產生的畫面資料，以 Ratatui 繪製畫面，並把按鍵與滑鼠點擊轉成指令。 |
-| Runtime | 管理 adapter 程序、它們的 IPC 與有上限的佇列、日誌與終端。 |
+| Runtime | 執行各個 adapter 的執行緒，子程序卡住或當掉時換一個新的；另外管理有上限的佇列、日誌與終端。 |
 
 專案頁面上的[技術深入解析](https://dennysora.me/zh-hant/projects/tools/dgxtop/#architecture)先跟著一筆資料從核心走到畫面，再說明 adapter 子程序、來源仲裁、分層歷史、程序歷史、GPU 記憶體的配色、安全的程序操作、上限與過載，以及磁碟上的檔案，每一節都附圖。
 
@@ -159,7 +159,7 @@ flowchart LR
 |---|---|
 | `dgxtop` | 主程式：命令列、模式、啟動與組裝 |
 | `dgxtop-core` | 共用型別：指標、指令、畫面資料與元件之間的介面 |
-| `dgxtop-runtime` | 背景程序、IPC、佇列、日誌、終端與時區 |
+| `dgxtop-runtime` | Adapter 的執行緒與子程序、佇列、日誌、終端與時區 |
 | `dgxtop-adapters` | procfs、hwmon、thermal、powercap、NVML、網路、檔案系統、程序探測與程序操作 |
 | `dgxtop-collectors` | 由讀值產生指標：速率、來源選擇與程序紀錄 |
 | `dgxtop-state` | 即時快照與短期趨勢 |
@@ -177,7 +177,7 @@ flowchart LR
 dgxtop                       # 即時監控
 dgxtop -i 0.5                # 本次每 0.5 秒採樣（不更改已保存的設定）
 dgxtop -t amber              # 本次的配色主題：dark、cyan、green 或 amber
-dgxtop --no-gpu              # 不啟動 NVML host
+dgxtop --no-gpu              # 不讀取 GPU
 dgxtop --read-only           # 不允許程序操作
 sudo -H dgxtop --any-user    # K／F9 可結束任何使用者的程序，如同以 root 執行的 htop
 dgxtop --replay fixture.json # 只用模擬資料、唯讀、使用獨立的暫存狀態

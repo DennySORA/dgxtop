@@ -129,8 +129,8 @@ impl Manager {
     }
 
     /// Builds the Manager on inbox channels created beforehand, so runtime
-    /// workers (and the adapter supervisor, which reports host status as
-    /// soon as it starts) can hold the senders before the Manager exists.
+    /// workers (and the adapters' readers, which report as soon as they
+    /// start) can hold the senders before the Manager exists.
     ///
     /// # Errors
     ///
