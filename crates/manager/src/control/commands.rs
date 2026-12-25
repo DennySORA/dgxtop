@@ -7,7 +7,6 @@ use dgxtop_core::view::BannerLevel;
 use super::ControlCore;
 use crate::presentation::ended_runs_kept;
 use crate::process_link::Deletion;
-use crate::settings::Told;
 
 impl ControlCore {
     pub(crate) fn on_command(&mut self, command: Command) {
@@ -75,7 +74,7 @@ impl ControlCore {
         if self.what_is_read() != read {
             self.read_as_set();
         }
-        if let Some((level, text)) = told.or_else(|| self.changed(setting)) {
+        if let Some((level, text)) = told {
             self.tell(About::Setting, level, text);
         }
         self.screen.mark_dirty();
@@ -95,24 +94,5 @@ impl ControlCore {
         self.scheduler.reconfigure(interval_ms, gpus, now_ns);
         self.ingestion.set_interval(interval_ms);
         self.refresh_policy();
-    }
-
-    /// Says what a key without a visible effect of its own did.
-    fn changed(&self, setting: &Setting) -> Option<Told> {
-        let text = match setting {
-            Setting::Interval(_) => format!(
-                "sampling interval: configured {} ms, effective {} ms",
-                self.settings.current().interval_ms,
-                self.scheduler.effective_fast_interval_ms()
-            ),
-            Setting::Module { id, shown } => {
-                format!(
-                    "module {id} {}",
-                    if *shown { "enabled" } else { "disabled" }
-                )
-            }
-            _ => return None,
-        };
-        Some((BannerLevel::Info, text))
     }
 }

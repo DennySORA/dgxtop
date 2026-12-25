@@ -6,6 +6,7 @@
 //! screen, and is never saved.
 
 use crossbeam_channel::Sender;
+use dgxtop_core::action::Stopping;
 use dgxtop_core::commands::Setting;
 use dgxtop_core::config::{HeldByCommandLine, Settings};
 use dgxtop_core::view::BannerLevel;
@@ -108,10 +109,10 @@ impl RunSettings {
         self.save(setting);
         // No key lifts what `--read-only` promised, and a replay stays
         // read-only.
-        if let Setting::ReadOnly(read_only) = setting
-            && self.held.read_only
+        if let Setting::Stopping(stopping) = setting
+            && self.held.stopping
         {
-            return (!read_only).then(|| {
+            return (*stopping != Stopping::Never).then(|| {
                 let text = "still read-only: this run was started that way";
                 (BannerLevel::Warning, text.to_owned())
             });
@@ -198,7 +199,7 @@ mod tests {
     fn an_option_counts_until_the_user_changes_it_and_is_never_saved() {
         let (mut run, written) = run_with(&[Setting::Interval(250), Setting::Theme(Theme::Amber)]);
         assert_eq!(run.current().interval_ms, 250);
-        assert!(run.held().interval_ms && run.held().theme && !run.held().read_only);
+        assert!(run.held().interval_ms && run.held().theme && !run.held().stopping);
         run.change(&Setting::Motion(Motion::Off));
         let saved = written.try_recv().unwrap();
         assert_eq!((saved.interval_ms, saved.theme), (1000, Theme::Dark));
@@ -212,12 +213,13 @@ mod tests {
     /// `--read-only` holds for the whole run; the change is for the next.
     #[test]
     fn a_run_started_read_only_stays_so() {
-        let (mut run, written) = run_with(&[Setting::ReadOnly(true)]);
-        for read_only in [true, false] {
-            let told = run.change(&Setting::ReadOnly(read_only));
-            assert_eq!(told.is_some(), !read_only, "{told:?}");
-            assert_eq!(written.try_recv().unwrap().actions.read_only, read_only);
-            assert!(run.current().actions.read_only && run.held().read_only);
+        let (mut run, written) = run_with(&[Setting::Stopping(Stopping::Never)]);
+        for stopping in [Stopping::Never, Stopping::Ask] {
+            let told = run.change(&Setting::Stopping(stopping));
+            assert_eq!(told.is_some(), stopping == Stopping::Ask, "{told:?}");
+            assert_eq!(written.try_recv().unwrap().stopping, stopping);
+            assert_eq!(run.current().stopping, Stopping::Never);
+            assert!(run.held().stopping);
         }
     }
 

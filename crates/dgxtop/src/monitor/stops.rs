@@ -84,7 +84,7 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
-    use dgxtop_core::action::{ActionRules, Actor, Signal, StopOutcome};
+    use dgxtop_core::action::{Actor, Signal, StopOutcome, Stopping};
     use dgxtop_core::identity::{Pid, ProcessKey};
     use dgxtop_core::testing::{boot_id, host_id};
     use dgxtop_runtime::clock::{current_euid, pid_namespace_of};
@@ -138,11 +138,7 @@ mod tests {
                         .unwrap(),
                 },
                 signal: Signal::Sigterm,
-                rules: ActionRules {
-                    enabled: true,
-                    read_only: false,
-                    allow_force: true,
-                },
+                stopping: Stopping::Force,
                 actor,
             }
         }

@@ -74,7 +74,7 @@ impl<D> RatePanel<'_, D> {
         cells: impl Fn(&D, &Table<'_>) -> (Vec<TableCell>, bool),
     ) {
         let theme = show.theme;
-        if show.ui.folds.contains(self.id) {
+        if show.ui.settings.folds(self.id) {
             draw_folded(canvas, area, &self.title, self.id, theme);
             return;
         }

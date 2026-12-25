@@ -20,6 +20,7 @@ mod touches;
 use std::time::Duration;
 
 use crossterm::event::KeyCode;
+use dgxtop_core::config::Motion;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -89,15 +90,14 @@ pub(crate) struct Stage {
     /// Kept for their room.
     spare: Scene,
     marks: Vec<Mark>,
-    moves: bool,
-    /// Whether the slow light may drift: somebody watches.
+    motion: Motion,
+    /// Whether somebody watches.
     watched: bool,
 }
 
 impl Stage {
-    /// An empty screen; without `moves` everything stands at its place at
-    /// once.
-    pub(crate) fn new(moves: bool) -> Self {
+    /// An empty screen on which so much moves.
+    pub(crate) fn new(motion: Motion) -> Self {
         Self {
             still: Buffer::empty(Rect::ZERO),
             redrawn: true,
@@ -114,9 +114,31 @@ impl Stage {
             frame: Frame::new(),
             spare: Scene::default(),
             marks: Vec::new(),
-            moves,
-            watched: moves,
+            motion,
+            watched: true,
         }
+    }
+
+    /// Lets so much move from now on, shown with the next drawing.
+    pub(crate) fn set_motion(&mut self, motion: Motion) {
+        if self.motion == motion {
+            return;
+        }
+        self.motion = motion;
+        if motion == Motion::Off {
+            self.sweep = None;
+            self.touches = Touches::default();
+        }
+    }
+
+    /// Whether anything glides to its place; else it stands there at once.
+    fn moves(&self) -> bool {
+        self.motion != Motion::Off
+    }
+
+    /// Whether the slow light drifts.
+    fn drifts(&self) -> bool {
+        self.watched && self.motion == Motion::Full
     }
 
     /// What was drawn last.
@@ -130,15 +152,15 @@ impl Stage {
     }
 
     /// A key was pressed: where the screen names it, it lights up.
-    pub(crate) const fn press(&mut self, key: KeyCode, now: Duration) {
-        if self.moves {
+    pub(crate) fn press(&mut self, key: KeyCode, now: Duration) {
+        if self.moves() {
             self.touches.press(key, now);
         }
     }
 
     /// New readings arrived.
-    pub(crate) const fn beat(&mut self, now: Duration) {
-        if self.moves {
+    pub(crate) fn beat(&mut self, now: Duration) {
+        if self.motion == Motion::Full {
             self.touches.beat(now);
         }
     }
@@ -161,18 +183,20 @@ impl Stage {
         let place = paint(&mut Canvas::new(&mut self.still, &mut self.scene));
         let tab = |place: Option<Place>| place.map(|place| place.tab);
         let entered = place.is_some() && tab(self.place) != tab(place);
-        if let Some(place) = place.filter(|_| entered && self.moves) {
-            self.sweep = Some(Sweep::new(
-                self.frame.cells().clone(),
-                self.place.map(|from| from.tab),
-                place,
-                now,
-            ));
+        if let Some(place) = place.filter(|_| self.moves()) {
+            let from = self.place.filter(|from| from.ground == place.ground);
+            // Another theme comes over the whole screen, as the first view
+            // does.
+            if entered || from.is_none() {
+                let old = self.frame.cells().clone();
+                self.sweep = Some(Sweep::new(old, from.map(|from| from.tab), place, now));
+            }
         }
         self.set_out(&before, &shown, entered, now);
-        self.glides.aim(&self.scene.lights, now, self.moves);
-        self.figures.aim(&self.scene.figures, now, self.moves);
-        self.layers.aim(&mut self.scene.layers, now, self.moves);
+        let moves = self.moves();
+        self.glides.aim(&self.scene.lights, now, moves);
+        self.figures.aim(&self.scene.figures, now, moves);
+        self.layers.aim(&mut self.scene.layers, now, moves);
         self.place = place;
         self.redrawn = true;
         self.spare = before;
@@ -195,7 +219,7 @@ impl Stage {
                 .or_else(|| before.parts.iter().position(|old| part.succeeds(old)))
                 .filter(|_| !entered);
             let aims = &self.scene.marks[part.marks()];
-            let began = if !self.moves {
+            let began = if !self.moves() {
                 self.from.extend_from_slice(aims);
                 None
             } else if let Some(old) = known {
@@ -263,9 +287,7 @@ impl Stage {
                 }
             }
         }
-        if self.moves {
-            need = need.max(self.paint_light(now));
-        }
+        need = need.max(self.paint_light(now));
         if self.glides.paint(&mut self.frame, now) {
             need = Need::Answer;
         }
@@ -289,20 +311,22 @@ impl Stage {
         (&self.frame, need)
     }
 
-    /// Paints what shines on its own.
+    /// Paints what shines on its own; where it does not drift, it stands
+    /// still.
     fn paint_light(&mut self, now: Duration) -> Need {
         let mut need = Need::Rest;
-        self.drift.advance(now, self.watched);
-        if let Some(sky) = &self.scene.sky
-            && self.drift.paint_sky(&mut self.frame, sky, now)
-            && self.watched
-        {
-            need = Need::Glide;
+        let drifts = self.drifts();
+        self.drift.advance(now, drifts);
+        if let Some(sky) = &self.scene.sky {
+            self.drift.paint_sky(&mut self.frame, sky, now);
+            if drifts && sky.meteors && self.drift.paint_meteor(&mut self.frame, sky) {
+                need = Need::Glide;
+            }
         }
         if let Some(brand) = &self.scene.brand {
             self.drift.paint_brand(&mut self.frame, brand);
         }
-        if self.watched && (self.scene.sky.is_some() || self.scene.brand.is_some()) {
+        if drifts && (self.scene.sky.is_some() || self.scene.brand.is_some()) {
             need = need.max(Need::Drift);
         }
         if let Some(area) = self.scene.pulse

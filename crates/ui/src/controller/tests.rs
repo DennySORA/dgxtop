@@ -5,7 +5,9 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use dgxtop_core::identity::{ModuleId, ProcessKey};
+use dgxtop_core::action::Stopping;
+use dgxtop_core::config::{Motion, OverviewPanel, Theme};
+use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::view::{Banner, BannerTopic};
 use ratatui::layout::Rect;
 
@@ -84,7 +86,8 @@ impl Desk {
         key
     }
 
-    /// Asks the Manager for what is shown, and takes its answer.
+    /// Asks the Manager for what is shown, and takes its answer: readings
+    /// made with the settings it was sent.
     fn settle(&mut self) {
         let send = |command| {
             if !self.busy {
@@ -102,15 +105,23 @@ impl Desk {
                 Command::Show(session) => Some(session.clone()),
                 _ => None,
             });
-        if let Some(session) = asked.filter(|_| !self.slow) {
-            self.model.session = session;
-            self.controller.on_projection(&self.model);
+        if self.slow {
+            return;
         }
+        for command in self.sent.borrow().iter() {
+            if let Command::Set(setting) = command {
+                self.model.settings.set(setting);
+            }
+        }
+        if let Some(session) = asked {
+            self.model.session = session;
+        }
+        self.controller.on_projection(&self.model, self.now);
     }
 
     /// New readings come.
     fn read(&mut self) {
-        self.controller.on_projection(&self.model);
+        self.controller.on_projection(&self.model, self.now);
         self.settle();
     }
 
@@ -238,7 +249,8 @@ fn every_key_a_screen_names_does_something() {
             desk.keys("Enter");
         }),
         (Tab::ProcessHistory, |desk| desk.keys("Space d")),
-        (Tab::Settings, |_| {}),
+        // A setting with values on both sides of the one it has.
+        (Tab::Settings, |desk| desk.keys("j j")),
     ];
     // At an end already, or without anything to go to from there.
     let idle = ["Up", "PageUp", "Char('k')", "Char('g')", "Home"];
@@ -527,10 +539,10 @@ fn a_click_counts_for_the_screen_it_was_made_on() {
 #[test]
 fn a_read_only_run_refuses_instead_of_asking() {
     let mut desk = Desk::new();
-    desk.model.header.read_only = true;
+    desk.model.settings.stopping = Stopping::Never;
     desk.keys("j K");
     assert_eq!(desk.ui().mode, Mode::Normal);
-    let told = format!("terminate refused: {}", Refusal::ReadOnly);
+    let told = "not ended: read-only: no process may be ended";
     assert_eq!(desk.notices(), [told]);
 }
 
@@ -615,22 +627,31 @@ fn the_live_view_comes_and_goes_and_shields_what_is_under_it() {
     assert!(desk.screen().contains("GPU utilization"));
 }
 
-/// Quick presses of `+` and `-` add up before the first one shows.
+/// Quick presses of `+` and `-` add up, and each shows with the next frame,
+/// whenever the Manager comes to answer.
 #[test]
 fn quick_presses_of_the_interval_keys_add_up() {
     let mut desk = Desk::new();
+    desk.slow = true;
     desk.keys("+ + -");
     let set = |ms| Command::Set(Setting::Interval(ms));
     assert_eq!(desk.commands(), [set(500), set(250), set(500)]);
-    // Never answered, it is asked from what holds.
+    assert!(desk.screen().contains("interval 500 ms"));
+    // Readings from before the change do not take it back, but one that is
+    // never made does not stay either.
+    desk.read();
+    assert_eq!(desk.ui().settings.interval_ms, 500);
     desk.now = Duration::from_secs(3);
-    desk.keys("+");
-    assert_eq!(desk.commands(), [set(500)]);
-    desk.model.header.configured_interval_ms = 100;
-    desk.now = Duration::from_secs(9);
-    desk.keys("+");
-    assert_eq!(desk.commands(), []);
-    let told = "sampling interval is already the fastest step";
+    desk.read();
+    assert_eq!(desk.ui().settings.interval_ms, 1000);
+    desk.slow = false;
+    desk.keys("+ + + + +");
+    assert_eq!(
+        desk.commands(),
+        [500, 250, 200, 100].map(set),
+        "and not beyond the end"
+    );
+    let told = "everything is already read as often as it can be";
     assert_eq!(desk.notices(), [told]);
 }
 
@@ -666,11 +687,10 @@ fn the_memory_legend_scrolls_by_itself() {
 /// the configuration, and a key folds the panel of the tab shown.
 #[test]
 fn panels_fold_at_once_and_are_kept() {
-    let folded = |panels: &[&str]| {
-        let panels = panels.iter().map(|panel| (*panel).to_owned());
-        Command::Set(Setting::Folded(panels.collect()))
-    };
+    let folded = |panels: &[&'static str]| Command::Set(Setting::Folded(panels.to_vec()));
     let mut desk = Desk::new();
+    desk.model.settings.folded = Vec::new();
+    desk.read();
     desk.keys("i");
     assert!(desk.screen().contains("▸ Disk I/O"));
     desk.keys("n");
@@ -683,12 +703,12 @@ fn panels_fold_at_once_and_are_kept() {
     assert_eq!(desk.commands(), [folded(&["network"]), folded(&[])]);
 
     let mut desk = Desk::new();
-    desk.model.folded = vec!["history.gpu_power".to_owned(), "disk".to_owned()];
+    desk.model.settings.folded = vec!["disk", "history.gpu_power"];
     desk.read();
     assert!(desk.screen().contains("▸ Disk I/O"), "folded at the start");
     desk.keys("4 u");
     assert!(desk.screen().contains("▸ GPU utilization"));
-    let all = ["disk", "history.gpu_utilization", "history.gpu_power"];
+    let all = ["disk", "history.gpu_power", "history.gpu_utilization"];
     assert_eq!(desk.commands(), [folded(&all)]);
     // The saved ones no longer come back over the owner's.
     desk.read();
@@ -915,26 +935,59 @@ fn esc_hides_a_known_warning_until_a_new_cause() {
     assert!(desk.screen().contains("slowed down"), "heat is new");
 }
 
-/// `Space`, or a second click, shows a module or hides it.
+/// The arrows change the setting under the cursor up to the end of its
+/// values, `Space` goes round them, and a click sets the value it hits. All
+/// of it shows with the next frame.
 #[test]
-fn a_module_is_shown_or_hidden_from_the_settings() {
+fn a_setting_changes_by_keys_and_by_clicks() {
     let mut desk = Desk::on(Tab::Settings);
-    let modules = desk.model.modules.settings.as_ref().unwrap();
-    let (id, shown) = modules.modules[1].clone();
-    desk.keys("Down Space");
-    let set = |id: &ModuleId, shown| {
-        Command::Set(Setting::Module {
-            id: id.clone(),
-            shown,
-        })
-    };
-    assert_eq!(desk.commands(), [set(&id, !shown)]);
-    desk.click_on(&Hit::Setting(1));
-    assert_eq!(desk.commands(), [set(&id, !shown)]);
+    desk.slow = true;
+    let set = Command::Set;
+    desk.keys("Right l Left");
+    let themes = [Theme::Cyan, Theme::Green, Theme::Cyan].map(Setting::Theme);
+    assert_eq!(desk.commands(), themes.map(set));
+    desk.keys("h Left");
+    assert_eq!(desk.commands(), [set(Setting::Theme(Theme::Dark))]);
+    desk.keys("Down Space Enter Space");
+    let motions = [Motion::Calm, Motion::Off, Motion::Full].map(Setting::Motion);
+    assert_eq!(desk.commands(), motions.map(set));
+
+    let hidden = Setting::Panel(OverviewPanel::Disk, false);
+    desk.click_on(&Hit::Set(hidden.clone()));
+    assert_eq!(desk.commands(), [set(hidden)]);
+    assert!(!desk.ui().settings.shows(OverviewPanel::Disk));
+    // The first click on a row chooses it, the next one changes it.
+    desk.click_on(&Hit::Setting(3));
+    assert_eq!((desk.ui().setting, desk.commands()), (3, Vec::new()));
+    desk.click_on(&Hit::Setting(3));
+    assert_eq!(desk.commands(), [set(Setting::GpuEnabled(false))]);
+
     desk.busy = true;
     desk.keys("Space");
-    let told = "command queue busy: the module was not sent; try again";
+    assert!(!desk.ui().settings.gpu_enabled, "it was not sent");
+    let told = "command queue busy: the setting was not sent; try again";
     assert_eq!(desk.notices(), [told]);
+}
+
+/// What the Manager refuses to change goes back as soon as it says so.
+#[test]
+fn a_refused_change_goes_back() {
+    let mut desk = Desk::on(Tab::Settings);
+    desk.slow = true;
+    desk.model.settings.stopping = Stopping::Never;
+    desk.read();
+    let ask = Setting::Stopping(Stopping::Ask);
+    desk.click_on(&Hit::Set(ask));
+    assert_eq!(desk.ui().settings.stopping, Stopping::Ask);
+    let refused = CommandResult {
+        about: About::Setting,
+        level: BannerLevel::Warning,
+        text: "still read-only: this run was started that way".into(),
+    };
+    desk.controller.on_result(&refused, desk.now);
+    desk.read();
+    assert_eq!(desk.ui().settings.stopping, Stopping::Never);
+    assert_eq!(desk.notices(), [refused.text]);
 }
 
 /// On a screen too small for the panels no key acts on what is not seen.

@@ -116,7 +116,7 @@ fn overload(model: &ViewModel) -> Option<Warning> {
             "overload {}: effective interval {} (configured {})",
             header.overload.label(),
             format_interval_ms(header.effective_interval_ms),
-            format_interval_ms(header.configured_interval_ms)
+            format_interval_ms(model.settings.interval_ms)
         ),
         hides: false,
     })

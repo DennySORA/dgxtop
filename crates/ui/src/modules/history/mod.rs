@@ -35,6 +35,7 @@ mod strip;
 
 pub(crate) use self::panels::history_gpus;
 
+use dgxtop_core::config::Settings;
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{DiskHistory, HISTORY_GUTTER_COLUMNS, HistoryView};
@@ -53,7 +54,6 @@ use crate::color::Rgb;
 use crate::format::{clean, counted, display_width, format_span_ns};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
-use crate::state::Folds;
 use crate::theme::ThemePalette;
 use crate::views::HistoryPage;
 use crate::widgets::{
@@ -115,13 +115,13 @@ fn render_history(
     (history, page): (&HistoryView, Page<'_>),
     show: &Show<'_>,
 ) {
-    let folds = &show.ui.folds;
+    let settings = &*show.ui.settings;
     // Folded panels keep their title row, first, and give the others
     // their rows; the others pair up as if they were not there (D-114).
     let (folded, open): (Vec<Panel<'_>>, Vec<Panel<'_>>) = panels(history, page)
         .into_iter()
-        .map(|panel| panel.with_strips_folded(folds))
-        .partition(|panel| is_folded(panel, folds));
+        .map(|panel| panel.with_strips_folded(settings))
+        .partition(|panel| is_folded(panel, settings));
     let folded_count = folded.len();
     let panels: Vec<Panel<'_>> = folded.into_iter().chain(open).collect();
     let strips: Vec<u16> = panels
@@ -228,7 +228,7 @@ fn render_bands(
             let panel_area = Rect::new(x, area.y, layout.panel_width, area.height);
             let panel = &panels[position];
             match panel.fold {
-                Some(fold) if show.ui.folds.contains(fold) => {
+                Some(fold) if show.ui.settings.folds(fold) => {
                     draw_folded(canvas, panel_area, &panel.title, fold, show.theme);
                 }
                 _ => render_panel(canvas, panel_area, panel, window, show.theme),
@@ -330,8 +330,8 @@ fn panel_keys(panel: &Panel<'_>) -> String {
 }
 
 /// Whether the user folded `panel` (D-114).
-fn is_folded(panel: &Panel<'_>, folds: &Folds) -> bool {
-    panel.fold.is_some_and(|fold| folds.contains(fold))
+fn is_folded(panel: &Panel<'_>, settings: &Settings) -> bool {
+    panel.fold.is_some_and(|fold| settings.folds(fold))
 }
 
 /// The time axis under each column of panels, `ticks` of a plot's width.

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::Event;
+use dgxtop_core::config::Motion;
 use dgxtop_core::ports::{SessionPort, TerminalTransport};
 use dgxtop_core::view::ViewModel;
 use ratatui::layout::Rect;
@@ -86,7 +87,8 @@ pub(super) struct TuiLoop {
     screen: Screen,
     stage: Stage,
     controller: Controller,
-    pace: Pace,
+    /// The terminal is reached over a network.
+    remote: bool,
     model: Option<Arc<ViewModel>>,
     received_at: Duration,
     /// Until the first view opens: when it does at the latest.
@@ -110,7 +112,7 @@ impl TuiLoop {
         transport: Box<dyn TerminalTransport>,
         input: Box<dyn InputSource>,
         clock: Box<dyn LoopClock>,
-        pace: Pace,
+        remote: bool,
         viewport: (u16, u16),
     ) -> Self {
         session.set_viewport(viewport.0, viewport.1);
@@ -120,9 +122,9 @@ impl TuiLoop {
             clock,
             output: Output::new(transport),
             screen: Screen::new(),
-            stage: Stage::new(true),
+            stage: Stage::new(Motion::Full),
             controller: Controller::default(),
-            pace,
+            remote,
             model: None,
             received_at: Duration::ZERO,
             opens_at: Some(Duration::MAX),
@@ -245,11 +247,12 @@ impl TuiLoop {
         if let Some(model) = self.session.take_projection() {
             self.received_at = now;
             self.stage.beat(now);
-            self.controller.on_projection(&model);
+            self.controller.on_projection(&model, now);
             self.model = Some(model);
             self.ask();
         }
         self.open(now);
+        self.stage.set_motion(self.motion());
         if self.next_frame(now).is_none_or(|due| due > now) {
             return Ok(());
         }
@@ -300,9 +303,17 @@ impl TuiLoop {
             .draw(area, now, |canvas| viewer::draw(canvas, &input));
     }
 
+    fn motion(&self) -> Motion {
+        self.controller.ui.settings.motion
+    }
+
+    fn pace(&self) -> Pace {
+        Pace::of(self.motion(), self.remote)
+    }
+
     /// When the frame after this one is due.
     fn next_after(&self, need: Need, now: Duration) -> Option<Duration> {
-        self.pace
+        self.pace()
             .gap(need)
             .map(|gap| next_due(self.due.unwrap_or(now), now, gap))
     }
@@ -314,7 +325,7 @@ impl TuiLoop {
             return self.due;
         }
         let soonest = if self.drawn.is_some() {
-            self.pace
+            self.pace()
                 .gap(Need::Answer)
                 .map_or(now, |gap| self.shown_at + gap)
         } else {

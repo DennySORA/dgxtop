@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::budget::BytePermit;
 use crate::canonical::GpuUsageKind;
 use crate::commands::ViewKind;
-use crate::config::{HeldByCommandLine, Settings, Theme};
-use crate::identity::{EntityId, MetricKey, ModuleId, ProcessKey};
+use crate::config::{HeldByCommandLine, Settings};
+use crate::identity::{EntityId, MetricKey, ProcessKey};
 use crate::metric::{CanonicalUnit, Scalar};
 use crate::process_history::{RunEnd, RunInfo, RunMetric};
 use crate::quality::{Quality, SampleKind};
@@ -675,28 +675,6 @@ pub struct HistoryPart {
     pub means: Vec<Option<f64>>,
 }
 
-/// The panels a frontend may fold away (D-114), saved in `viewer.folded`.
-///
-/// The Overview's disk I/O and network modules, then the Overview
-/// History's panels, the memory panel's stall pressure strips among them
-/// (D-144): folded, they leave the memory panel its `used` strip; then the
-/// GPU History's panels (D-148).
-pub const FOLDABLE_PANELS: [&str; 13] = [
-    "disk",
-    "network",
-    "history.cpu",
-    "history.memory",
-    "history.memory_pressure",
-    "history.host_temperature",
-    "history.host_power",
-    "history.disk",
-    "history.network",
-    "history.gpu_utilization",
-    "history.gpu_memory",
-    "history.gpu_thermal",
-    "history.gpu_power",
-];
-
 /// Rows of runs a Process History projection carries at most: the newest
 /// its session's filter keeps (D-113).
 pub const MAX_RUN_ROWS: usize = 200;
@@ -862,10 +840,7 @@ pub struct IntervalView {
 /// every projection ([`ViewModel::settings`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsView {
-    /// Every module, and whether it shows.
-    pub modules: Vec<(ModuleId, bool)>,
-    /// Each adapter's health, last success and backoff, for the
-    /// Settings tab's data sources block (D-91).
+    /// How the reader of each source does (D-91).
     pub hosts: Vec<HostStatus>,
 }
 
@@ -939,14 +914,9 @@ pub struct HeaderView {
     pub version: String,
     pub namespace_label: Option<String>,
     pub overload: OverloadState,
-    pub configured_interval_ms: u32,
     pub effective_interval_ms: u32,
     pub hosts_healthy: u32,
     pub hosts_total: u32,
-    pub read_only: bool,
-    /// Process actions reach every user's processes (`--any-user`, D-127).
-    pub any_user: bool,
-    pub theme: Theme,
     /// What the CPU packages and every GPU draw together
     /// (`host.power.total`, D-106); missing while any of them does not
     /// report, and then left out of the header.
@@ -1014,9 +984,6 @@ pub struct ViewModel {
     /// Why the settings' file could not be read or written, in one line,
     /// while that is so.
     pub settings_trouble: Option<String>,
-    pub enabled_modules: Vec<ModuleId>,
-    /// The panels folded away (`settings.folded`).
-    pub folded: Vec<String>,
     /// Bytes accounted in the presentation partition while this projection lives.
     #[serde(skip)]
     pub permit: Option<BytePermit>,
@@ -1111,13 +1078,9 @@ mod tests {
                 version: "0".into(),
                 namespace_label: None,
                 overload: OverloadState::Normal,
-                configured_interval_ms: 1000,
                 effective_interval_ms: 1000,
                 hosts_healthy: 0,
                 hosts_total: 0,
-                read_only: false,
-                any_user: false,
-                theme: Theme::Dark,
                 total_power: MetricCell::missing(CanonicalUnit::Watts, CellState::Unavailable),
             },
             session: SessionState::default(),
@@ -1126,8 +1089,6 @@ mod tests {
             settings: Settings::default(),
             held: HeldByCommandLine::default(),
             settings_trouble: None,
-            enabled_modules: Vec::new(),
-            folded: Vec::new(),
             permit,
         }
     }

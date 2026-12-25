@@ -14,6 +14,7 @@
 mod paint;
 
 use crossterm::event::KeyCode;
+use dgxtop_core::commands::Setting;
 use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::tiers::BarSize;
 use ratatui::buffer::Buffer;
@@ -188,6 +189,8 @@ pub(crate) enum Hit {
     Unfold(&'static str),
     /// Selects this row of the settings, or changes the selected one.
     Setting(usize),
+    /// Sets this.
+    Set(Setting),
     /// Lets this message go.
     Notice(u64),
 }

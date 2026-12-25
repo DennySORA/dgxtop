@@ -7,7 +7,6 @@ mod figures;
 pub(crate) mod folds;
 pub(crate) mod gpu;
 pub(crate) mod history;
-mod host_status;
 pub(crate) mod memory;
 pub(crate) mod network;
 mod pressure;

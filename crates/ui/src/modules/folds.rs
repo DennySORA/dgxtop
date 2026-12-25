@@ -18,7 +18,7 @@ use crate::widgets::draw_rule;
 /// One foldable panel, or the strips of a panel a key folds away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Fold {
-    /// Its id in `view::FOLDABLE_PANELS`.
+    /// Its id in `config::FOLDABLE_PANELS`.
     pub(crate) panel: &'static str,
     pub(crate) key: char,
     /// What the key is named for on the panel's title: `fold` for a
@@ -43,7 +43,7 @@ const fn panel(panel: &'static str, key: char, place: Tab) -> Fold {
     }
 }
 
-/// Every foldable panel, in the order of `view::FOLDABLE_PANELS`.
+/// Every foldable panel, in the order of `config::FOLDABLE_PANELS`.
 pub(crate) const FOLDS: [Fold; 13] = [
     panel("disk", 'i', Tab::Overview),
     panel("network", 'n', Tab::Overview),
@@ -111,7 +111,7 @@ pub(crate) fn draw_folded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dgxtop_core::view::FOLDABLE_PANELS;
+    use dgxtop_core::config::FOLDABLE_PANELS;
 
     #[test]
     fn every_foldable_panel_has_its_key_and_name_in_order() {

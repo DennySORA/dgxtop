@@ -30,7 +30,8 @@ pub(super) struct Sweep {
     place: Place,
     /// Whether it comes from the right.
     forward: bool,
-    /// Only the sky was shown before.
+    /// The whole screen is new: only the sky was shown before, or another
+    /// theme.
     opening: bool,
     began: Duration,
 }

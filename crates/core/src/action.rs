@@ -2,8 +2,8 @@
 //! signal obeys and what became of it. Beside them, how well a store on
 //! disk is kept.
 //!
-//! The rules are checked where the signal is sent, right before it. Those
-//! that hold for every process ([`ActionRules`]) are also asked before the
+//! The rules are checked where the signal is sent, right before it. The one
+//! that holds for every process ([`Stopping`]) is also asked before the
 //! question is, so nobody answers a question whose answer changes nothing.
 
 use serde::{Deserialize, Serialize};
@@ -30,24 +30,26 @@ impl Signal {
     }
 }
 
-/// What the settings allow of ending processes (`actions`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ActionRules {
-    pub enabled: bool,
-    pub read_only: bool,
-    /// SIGKILL may be sent.
-    pub allow_force: bool,
+/// How far the user may go to end a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stopping {
+    /// Not at all: this dgxtop only reads.
+    Never,
+    /// Ask it to end (SIGTERM).
+    Ask,
+    /// Or end it at once (SIGKILL).
+    Force,
 }
 
-impl ActionRules {
+impl Stopping {
     /// Why no process at all may be sent `signal`, if none may.
     #[must_use]
     pub const fn refusal(self, signal: Signal) -> Option<Refusal> {
-        match signal {
-            _ if !self.enabled => Some(Refusal::Disabled),
-            _ if self.read_only => Some(Refusal::ReadOnly),
-            Signal::Sigkill if !self.allow_force => Some(Refusal::ForceNotAllowed),
-            Signal::Sigterm | Signal::Sigkill => None,
+        match (self, signal) {
+            (Self::Never, _) => Some(Refusal::ReadOnly),
+            (Self::Ask, Signal::Sigkill) => Some(Refusal::ForceNotAllowed),
+            (Self::Ask, Signal::Sigterm) | (Self::Force, _) => None,
         }
     }
 }
@@ -85,7 +87,7 @@ pub fn acting_uid(euid: u32, sudo_uid: Option<u32>) -> Option<u32> {
 pub struct StopRequest {
     pub target: ProcessKey,
     pub signal: Signal,
-    pub rules: ActionRules,
+    pub stopping: Stopping,
     pub actor: Actor,
 }
 
@@ -113,11 +115,9 @@ pub struct StopReport {
 /// Why no signal was sent, in the words the user reads.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum Refusal {
-    #[error("process actions are disabled (actions.enabled=false)")]
-    Disabled,
-    #[error("read-only mode: process actions are not allowed")]
+    #[error("read-only: no process may be ended")]
     ReadOnly,
-    #[error("SIGKILL requires actions.allow_force")]
+    #[error("the settings allow SIGTERM only")]
     ForceNotAllowed,
     #[error("root sessions may not send process signals unless started with sudo by a user")]
     RootSession,
@@ -150,36 +150,17 @@ pub enum Refusal {
 mod tests {
     use super::*;
 
-    const ALLOWED: ActionRules = ActionRules {
-        enabled: true,
-        read_only: false,
-        allow_force: true,
-    };
-
     #[test]
     fn the_settings_refuse_before_anything_is_asked() {
-        assert_eq!(ALLOWED.refusal(Signal::Sigterm), None);
-        assert_eq!(ALLOWED.refusal(Signal::Sigkill), None);
-        let gentle = ActionRules {
-            allow_force: false,
-            ..ALLOWED
-        };
-        assert_eq!(gentle.refusal(Signal::Sigterm), None);
-        assert_eq!(
-            gentle.refusal(Signal::Sigkill),
-            Some(Refusal::ForceNotAllowed)
-        );
-        let read_only = ActionRules {
-            read_only: true,
-            ..ALLOWED
-        };
-        assert_eq!(read_only.refusal(Signal::Sigterm), Some(Refusal::ReadOnly));
-        let off = ActionRules {
-            enabled: false,
-            read_only: true,
-            ..ALLOWED
-        };
-        assert_eq!(off.refusal(Signal::Sigterm), Some(Refusal::Disabled));
+        use Refusal::{ForceNotAllowed, ReadOnly};
+        for (stopping, term, kill) in [
+            (Stopping::Never, Some(ReadOnly), Some(ReadOnly)),
+            (Stopping::Ask, None, Some(ForceNotAllowed)),
+            (Stopping::Force, None, None),
+        ] {
+            assert_eq!(stopping.refusal(Signal::Sigterm), term);
+            assert_eq!(stopping.refusal(Signal::Sigkill), kill);
+        }
     }
 
     /// Under sudo the user who ran it acts; root by itself, or through a

@@ -15,8 +15,8 @@ use dgxtop_core::canonical::{
     AckStatus, CollectionBatch, CollectionPlan, CollectorState, StoreAck,
 };
 use dgxtop_core::commands::{About, Command, CommandResult, Setting, ViewKind};
-use dgxtop_core::config::Theme;
-use dgxtop_core::identity::{ModuleId, ProcessKey};
+use dgxtop_core::config::{OverviewPanel, Theme};
+use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::naming::groups;
 use dgxtop_core::observation::{
     BatchStatus, Observation, ObservationBatch, PAGE_CONTINUES, ReadPlan, split_page,
@@ -177,14 +177,6 @@ fn a_late_reply_of_the_old_epoch_is_dropped_after_an_interval_change() {
     let mut harness = ready_harness(&HarnessOptions::default());
     let stale_plan = next_read_of(&mut harness, "memory");
     change(&mut harness, Setting::Interval(2000));
-    assert_eq!(
-        harness.results(),
-        [CommandResult {
-            about: About::Setting,
-            level: BannerLevel::Info,
-            text: "sampling interval: configured 2000 ms, effective 2000 ms".into(),
-        }]
-    );
     // The reply to the old-epoch request arrives late: dropped.
     let collectors_before = harness.ports.collectors.len();
     let now = harness.now_ns();
@@ -472,30 +464,22 @@ fn at08_a_changed_setting_counts_at_once_and_is_saved() {
     let mut harness = ready_harness(&HarnessOptions::default());
     for setting in [
         Setting::Interval(500),
-        Setting::Folded(vec!["network".into(), "disk".into()]),
-        Setting::Module {
-            id: ModuleId::new("disk").unwrap(),
-            shown: false,
-        },
+        Setting::Folded(vec!["network", "disk"]),
+        Setting::Panel(OverviewPanel::Disk, false),
         Setting::Theme(Theme::Green),
     ] {
         harness.submit(Command::Set(setting));
     }
     harness.settle();
-    assert_eq!(
-        harness.told(),
-        [
-            "sampling interval: configured 500 ms, effective 500 ms",
-            "module disk disabled"
-        ]
-    );
+    assert_eq!(harness.told(), [] as [String; 0]);
     harness.ports.clock.advance_ms(100);
     harness.settle();
     let projection = harness.session.take_projection().expect("a projection");
-    assert_eq!(projection.header.configured_interval_ms, 500);
-    assert_eq!(projection.header.theme, Theme::Green);
+    assert_eq!(projection.settings.interval_ms, 500);
+    assert_eq!(projection.settings.theme, Theme::Green);
     assert_eq!(projection.settings.folded, ["disk", "network"]);
-    assert!(!projection.settings.shows("disk"));
+    assert!(!projection.settings.shows(OverviewPanel::Disk));
+    assert!(projection.modules.disk.is_none() && projection.modules.cpu.is_some());
     let saved: Vec<_> = harness.ports.saved.try_iter().collect();
     assert_eq!(saved.len(), 4, "one for each change");
     assert_eq!(saved[3], projection.settings);

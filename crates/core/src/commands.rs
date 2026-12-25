@@ -6,9 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::Signal;
-use crate::config::{Motion, Theme};
-use crate::identity::{ModuleId, ProcessKey};
+use crate::action::{Signal, Stopping};
+use crate::config::{Motion, OverviewPanel, Theme};
+use crate::identity::ProcessKey;
 use crate::view::{BannerLevel, SessionState};
 
 /// Longest filter in bytes.
@@ -71,19 +71,13 @@ pub enum Setting {
     Interval(u32),
     GpuEnabled(bool),
     ArchiveEnabled(bool),
-    ActionsEnabled(bool),
-    ReadOnly(bool),
-    /// Whether SIGKILL may be sent.
-    AllowForce(bool),
+    Stopping(Stopping),
     Theme(Theme),
     Motion(Motion),
-    /// Whether a module shows.
-    Module {
-        id: ModuleId,
-        shown: bool,
-    },
+    /// Whether a panel shows on the Overview.
+    Panel(OverviewPanel, bool),
     /// The panels folded away, all of them.
-    Folded(Vec<String>),
+    Folded(Vec<&'static str>),
     /// Network interfaces shown at most.
     NetworkRows(u32),
 }

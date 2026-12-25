@@ -1,4 +1,4 @@
-//! Ending a process: the request goes to its worker with the rules in
+//! Ending a process: the request goes to its worker with the rule in
 //! force, and what the worker reports comes back to the user in words.
 
 use dgxtop_core::action::{Refusal, Signal, StopOutcome, StopReport, StopRequest};
@@ -13,7 +13,7 @@ impl ControlCore {
         let request = StopRequest {
             target: target.clone(),
             signal,
-            rules: self.settings.current().actions,
+            stopping: self.settings.current().stopping,
             actor: self.actor.clone(),
         };
         if self.stops.try_dispatch(request).is_err() {

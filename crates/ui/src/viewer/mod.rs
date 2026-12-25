@@ -44,9 +44,7 @@ pub(crate) struct Input<'a> {
 pub(crate) fn draw(canvas: &mut Canvas<'_>, input: &Input<'_>) -> Option<Place> {
     let area = canvas.area();
     let ui = input.ui;
-    let theme = input
-        .model
-        .map_or_else(ThemePalette::dark, ThemePalette::for_model);
+    let theme = ThemePalette::for_theme(ui.settings.theme);
     let ground = theme.text_style().bg(theme.ground.into());
     canvas.buffer_mut().set_style(area, ground);
     if !fits(area, SMALLEST) {
@@ -55,7 +53,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, input: &Input<'_>) -> Option<Place> 
     }
     let Some(model) = input.model else {
         notes::draw_waiting(canvas, area, theme);
-        footer::draw(canvas, last_row(area), (ui, None), theme);
+        footer::draw(canvas, last_row(area), ui, theme);
         return None;
     };
     let show = Show { model, ui, theme };
@@ -78,7 +76,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, input: &Input<'_>) -> Option<Place> 
         messages::draw_question(canvas, place.body, question, theme);
     }
     if !live {
-        footer::draw(canvas, last_row(area), (ui, Some(model)), theme);
+        footer::draw(canvas, last_row(area), ui, theme);
     }
     Some(place)
 }
@@ -97,8 +95,12 @@ fn draw_view(canvas: &mut Canvas<'_>, age_ms: u64, show: &Show<'_>) -> Place {
     let (model, theme) = (show.model, show.theme);
     let tab = Tab::of(model.session.view, show.ui.history.page);
     canvas.shows(tab);
-    let header = Header { model, tab, age_ms };
-    header.draw(canvas, Rect { height: 1, ..area }, theme);
+    let header = Header {
+        show: *show,
+        tab,
+        age_ms,
+    };
+    header.draw(canvas, Rect { height: 1, ..area });
     let under = Rect {
         y: area.y + 1,
         height: area.height - 2,

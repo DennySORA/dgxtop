@@ -19,7 +19,6 @@ mod labels;
 mod memory;
 mod network;
 mod ordering;
-mod plan;
 mod pressure;
 mod process_shares;
 mod processes;
@@ -31,19 +30,18 @@ mod slowdown_banner;
 mod testkit;
 #[cfg(test)]
 mod tests;
+mod viewport;
 
 pub use crate::slowdown::GpuSlowdown;
 pub use cell::build_metric_cell;
 pub(crate) use history_charts::history_charts;
-pub use plan::visible_modules;
 pub(crate) use run_history::{ended_runs_kept, run_request};
 
 use std::sync::Arc;
 
 use dgxtop_core::canonical::{CatalogSnapshot, ImmutableSnapshot};
 use dgxtop_core::commands::ViewKind;
-use dgxtop_core::config::{HeldByCommandLine, Settings};
-use dgxtop_core::identity::ModuleId;
+use dgxtop_core::config::{HeldByCommandLine, OverviewPanel, Settings};
 use dgxtop_core::metric::ids;
 use dgxtop_core::naming::{adapters, entity};
 use dgxtop_core::ports::TrendReader;
@@ -51,16 +49,15 @@ use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::{
     DiskHistory, GpuView, HeaderView, HistoryView, HostStatus, IntervalView, ModuleViews,
-    OverloadState, SessionState, ViewModel,
+    OverloadState, ProcessHistoryView, SessionState, ViewModel,
 };
 
-use banners::BannerFacts;
 use gpu::{CardDetail, GpuEnvironment};
 use gpu_directory::GpuDirectory;
 use labels::note_text;
-use plan::{ViewPlan, ViewportLayout};
 use reader::MetricReader;
 use settings::build_settings_view;
+use viewport::ViewportLayout;
 
 /// Static host facts shown in the header.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -74,9 +71,6 @@ pub struct HostFacts {
     /// Local time's offset from UTC at startup, seconds east, for the
     /// times of the Process History (D-76).
     pub utc_offset_s: i32,
-    /// Process actions reach every user's processes this run
-    /// (`--any-user`, D-127), which the header says.
-    pub any_user: bool,
     /// The login names of the host's users, by which process owners are
     /// named (D-138); empty where none is read, and owners keep their uids.
     pub users: UserNames,
@@ -134,7 +128,6 @@ impl std::fmt::Debug for PresentationContext<'_> {
 
 /// Builds the header shown on every view.
 fn build_header(context: &PresentationContext<'_>, reader: &MetricReader<'_>) -> HeaderView {
-    let settings = context.settings.current;
     let healthy = context
         .hosts
         .iter()
@@ -147,32 +140,26 @@ fn build_header(context: &PresentationContext<'_>, reader: &MetricReader<'_>) ->
         version: context.facts.version.clone(),
         namespace_label: context.facts.namespace_label.clone(),
         overload: context.overload,
-        configured_interval_ms: settings.interval_ms,
         effective_interval_ms: context
             .intervals
             .iter()
             .map(|interval| interval.effective_ms)
             .min()
-            .unwrap_or(settings.interval_ms),
+            .unwrap_or(context.settings.current.interval_ms),
         hosts_healthy: u32::try_from(healthy).unwrap_or(u32::MAX),
         hosts_total: u32::try_from(context.hosts.len()).unwrap_or(u32::MAX),
-        read_only: settings.actions.read_only || !settings.actions.enabled,
-        any_user: context.facts.any_user,
-        theme: settings.theme,
         total_power: reader.cell(ids::HOST_POWER_TOTAL, entity::HOST, entity::SCOPE_HOST),
     }
 }
 
 /// Builds one immutable projection for one session.
 ///
-/// Only the modules visible in the session's view (and enabled) are filled,
-/// and the result is kept within `max_bytes`. Returns it with the size it is
+/// Only what the session's view shows is built, and the result is kept
+/// within `max_bytes`. Returns it with the size it is
 /// accounted at ([`ViewModel::accounted_bytes`]), so the caller can size its
 /// byte permit without measuring the projection a second time.
 #[must_use]
 pub fn build_view_model_measured(context: &PresentationContext<'_>) -> (ViewModel, usize) {
-    let settings = context.settings.current;
-    let plan = ViewPlan::new(context.session.view, &settings.enabled_modules);
     let layout = ViewportLayout::new(context.viewport);
     let reader = MetricReader::new(context.snapshot, context.catalog, context.now_boot_ns)
         .with_trends(context.trends);
@@ -183,27 +170,17 @@ pub fn build_view_model_measured(context: &PresentationContext<'_>) -> (ViewMode
         processes: context.processes,
         layout,
     };
-    let facts = BannerFacts {
-        disabled_in_view: plan.disabled(),
-        conflict_count: banners::count_conflicts(context.snapshot),
-    };
     let mut model = ViewModel {
         frame_revision: context.frame_revision,
         snapshot_revision: context.snapshot.revision,
         generated_boot_ns: context.now_boot_ns,
         header: build_header(context, &reader),
         session: context.session.clone(),
-        modules: build_modules(context, &plan, &inputs),
-        banners: banners::build_banners(context, &facts),
-        settings: settings.clone(),
+        modules: build_modules(context, &inputs),
+        banners: banners::build_banners(context),
+        settings: context.settings.current.clone(),
         held: context.settings.held,
         settings_trouble: context.settings.trouble.map(note_text),
-        enabled_modules: settings
-            .enabled_modules
-            .iter()
-            .filter_map(|module| ModuleId::new(module.as_str()).ok())
-            .collect(),
-        folded: settings.folded.clone(),
         permit: None,
     };
     let max_bytes = usize::try_from(context.max_bytes).unwrap_or(usize::MAX);
@@ -220,16 +197,32 @@ struct ModuleInputs<'a> {
     layout: ViewportLayout,
 }
 
-fn build_modules(
-    context: &PresentationContext<'_>,
-    plan: &ViewPlan,
-    inputs: &ModuleInputs<'_>,
-) -> ModuleViews {
+fn build_modules(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> ModuleViews {
+    match context.session.view {
+        ViewKind::Overview => build_overview(context, inputs),
+        ViewKind::GpuDetail => ModuleViews {
+            gpu: Some(Arc::new(build_gpu(context, inputs))),
+            ..ModuleViews::default()
+        },
+        ViewKind::History => ModuleViews {
+            history: context.history.clone(),
+            process_history: Some(Arc::new(build_runs(context, inputs))),
+            ..ModuleViews::default()
+        },
+        ViewKind::Settings => ModuleViews {
+            settings: Some(Arc::new(build_settings_view(context.hosts))),
+            ..ModuleViews::default()
+        },
+    }
+}
+
+/// The panels the owner lets the Overview show.
+fn build_overview(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> ModuleViews {
     let reader = inputs.reader;
     let layout = inputs.layout;
     let settings = context.settings.current;
     let mut modules = ModuleViews::default();
-    if plan.shows(plan::CPU) {
+    if settings.shows(OverviewPanel::Cpu) {
         let model = context.facts.cpu_model.as_deref();
         modules.cpu = Some(Arc::new(cpu::build_cpu_view(
             reader,
@@ -237,10 +230,10 @@ fn build_modules(
             layout.chart_points(),
         )));
     }
-    if plan.shows(plan::GPU) {
+    if settings.shows(OverviewPanel::Gpu) {
         modules.gpu = Some(Arc::new(build_gpu(context, inputs)));
     }
-    if plan.shows(plan::MEMORY) {
+    if settings.shows(OverviewPanel::Memory) {
         // The used chart spans the wider top panel (D-43).
         modules.memory = Some(Arc::new(memory::build_memory_view(
             reader,
@@ -249,20 +242,20 @@ fn build_modules(
             layout.chart_points(),
         )));
     }
-    if plan.shows(plan::DISK) {
+    if settings.shows(OverviewPanel::Disk) {
         modules.disk = Some(Arc::new(disk::build_disk_view(
             reader,
             layout.half_chart_points(),
         )));
     }
-    if plan.shows(plan::NETWORK) {
+    if settings.shows(OverviewPanel::Network) {
         modules.network = Some(Arc::new(network::build_network_view(
             reader,
             settings.network_max_visible,
             layout.half_chart_points(),
         )));
     }
-    if plan.shows(plan::PROCESSES) {
+    if settings.shows(OverviewPanel::Processes) {
         modules.processes = Some(Arc::new(processes::build_processes_view(
             &context.snapshot.process_table,
             &processes::RowNames {
@@ -272,26 +265,21 @@ fn build_modules(
             },
         )));
     }
-    if plan.shows(plan::HISTORY) {
-        modules.history.clone_from(&context.history);
-        let opened = run_request(context.session, context.viewport);
-        modules.process_history = Some(Arc::new(run_history::build_process_history_view(
-            &run_history::RunHistoryInputs {
-                model: inputs.processes,
-                opened: opened.as_ref(),
-                utc_offset_s: context.facts.utc_offset_s,
-                bar: context.session.process_bar,
-                scales: &run_history::RunScales::read(reader, inputs.directory),
-                gpu_names: &run_history::gpu_names(inputs.directory),
-                users: &context.facts.users,
-                filter: &context.session.filter,
-            },
-        )));
-    }
-    if plan.shows(plan::SETTINGS) {
-        modules.settings = Some(Arc::new(build_settings_view(settings, context.hosts)));
-    }
     modules
+}
+
+fn build_runs(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> ProcessHistoryView {
+    let opened = run_request(context.session, context.viewport);
+    run_history::build_process_history_view(&run_history::RunHistoryInputs {
+        model: inputs.processes,
+        opened: opened.as_ref(),
+        utc_offset_s: context.facts.utc_offset_s,
+        bar: context.session.process_bar,
+        scales: &run_history::RunScales::read(inputs.reader, inputs.directory),
+        gpu_names: &run_history::gpu_names(inputs.directory),
+        users: &context.facts.users,
+        filter: &context.session.filter,
+    })
 }
 
 /// The Overview charts each card's utilization; the GPU view tells

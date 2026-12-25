@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use dgxtop_adapters::process_action::stop;
-use dgxtop_core::action::{ActionRules, Actor, Refusal, Signal, StopOutcome, StopRequest};
+use dgxtop_core::action::{Actor, Refusal, Signal, StopOutcome, StopRequest, Stopping};
 use dgxtop_core::identity::{BootId, HostId, Pid, PidNamespace, ProcessKey};
 
 /// Long enough for a child to end on a busy machine.
@@ -93,11 +93,7 @@ fn request(pid: i32) -> StopRequest {
             start_time_ticks: start_time_ticks(pid),
         },
         signal: Signal::Sigterm,
-        rules: ActionRules {
-            enabled: true,
-            read_only: false,
-            allow_force: true,
-        },
+        stopping: Stopping::Force,
         actor: Actor {
             host_id,
             boot_id,
@@ -147,7 +143,7 @@ fn a_process_that_ignores_sigterm_is_told_running_and_sigkill_ends_it() {
 #[test]
 fn a_refused_target_gets_no_signal() {
     type Change = fn(&mut StopRequest);
-    let refused: [(&str, Change, Refusal); 14] = [
+    let refused: [(&str, Change, Refusal); 13] = [
         (
             "its PID was given to a new process",
             |request| request.target.start_time_ticks += 1,
@@ -206,20 +202,15 @@ fn a_refused_target_gets_no_signal() {
         ),
         ("in a container", in_a_container, Refusal::OtherNamespace),
         (
-            "actions are off",
-            |request| request.rules.enabled = false,
-            Refusal::Disabled,
-        ),
-        (
             "read-only",
-            |request| request.rules.read_only = true,
+            |request| request.stopping = Stopping::Never,
             Refusal::ReadOnly,
         ),
         (
             "SIGKILL is not allowed",
             |request| {
                 request.signal = Signal::Sigkill;
-                request.rules.allow_force = false;
+                request.stopping = Stopping::Ask;
             },
             Refusal::ForceNotAllowed,
         ),

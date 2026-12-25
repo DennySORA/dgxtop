@@ -5,17 +5,17 @@
 //! least it can be read in, then what it wants, one after the other; the
 //! processes take what is left. A folded panel keeps one row (D-114).
 
+use dgxtop_core::config::OverviewPanel;
 use ratatui::layout::{Rect, Size};
 
 use super::isolation;
 use crate::modules::{Show, cpu, disk, gpu, memory, network, processes};
 use crate::scene::Canvas;
+use crate::views::panel_title;
 
 /// A panel of the grid.
 struct Panel {
-    /// Its name in the configuration, and where it is folded.
-    id: &'static str,
-    title: &'static str,
+    id: OverviewPanel,
     /// Rows with a lower rank get what they want first, and stay when the
     /// screen has no room for all.
     rank: u8,
@@ -30,8 +30,7 @@ struct Panel {
 }
 
 const PROCESSES: Panel = Panel {
-    id: "processes",
-    title: "GPU Processes",
+    id: OverviewPanel::Processes,
     rank: 4,
     share: 100,
     columns: 40,
@@ -44,8 +43,7 @@ const PROCESSES: Panel = Panel {
 const GRID: [&[Panel]; 4] = [
     &[
         Panel {
-            id: "cpu",
-            title: "CPU",
+            id: OverviewPanel::Cpu,
             rank: 2,
             share: 42,
             columns: 36,
@@ -56,8 +54,7 @@ const GRID: [&[Panel]; 4] = [
         // Wider than the CPU: on unified memory it carries the GPU's RAM
         // (D-40).
         Panel {
-            id: "memory",
-            title: "Memory",
+            id: OverviewPanel::Memory,
             rank: 3,
             share: 58,
             columns: 30,
@@ -67,8 +64,7 @@ const GRID: [&[Panel]; 4] = [
         },
     ],
     &[Panel {
-        id: "gpu",
-        title: "GPUs",
+        id: OverviewPanel::Gpu,
         rank: 1,
         share: 100,
         columns: 36,
@@ -78,8 +74,7 @@ const GRID: [&[Panel]; 4] = [
     }],
     &[
         Panel {
-            id: "disk",
-            title: "Disk I/O",
+            id: OverviewPanel::Disk,
             rank: 5,
             share: 50,
             columns: 36,
@@ -88,8 +83,7 @@ const GRID: [&[Panel]; 4] = [
             draw: disk::draw,
         },
         Panel {
-            id: "network",
-            title: "Network",
+            id: OverviewPanel::Network,
             rank: 6,
             share: 50,
             columns: 36,
@@ -126,7 +120,7 @@ impl Row {
 
     fn rank(&self, show: &Show<'_>) -> u8 {
         let ranks = self.panels.iter().map(|(panel, _)| {
-            if show.ui.cpu_open && panel.id == "cpu" {
+            if show.ui.cpu_open && panel.id == OverviewPanel::Cpu {
                 OPENED
             } else {
                 panel.rank
@@ -135,7 +129,7 @@ impl Row {
         ranks.min().unwrap_or(u8::MAX)
     }
 
-    fn holds(&self, id: &str) -> bool {
+    fn holds(&self, id: OverviewPanel) -> bool {
         self.panels.iter().any(|(panel, _)| panel.id == id)
     }
 
@@ -159,7 +153,7 @@ impl Row {
 
 pub(super) fn draw(canvas: &mut Canvas<'_>, body: Rect, show: &Show<'_>) {
     place(body, show, |panel, area| {
-        isolation::draw(canvas, area, panel.title, show.theme, |canvas| {
+        isolation::draw(canvas, area, panel_title(panel.id), show.theme, |canvas| {
             (panel.draw)(canvas, area, show);
         });
     });
@@ -168,7 +162,7 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, body: Rect, show: &Show<'_>) {
 /// Gives each panel its part of `body`.
 fn place(body: Rect, show: &Show<'_>, mut put: impl FnMut(&'static Panel, Rect)) {
     // The processes alone (`z`, D-121).
-    if show.ui.zoomed && is_enabled(&PROCESSES, show) {
+    if show.ui.zoomed && show.ui.settings.shows(PROCESSES.id) {
         put(&PROCESSES, body);
         return;
     }
@@ -190,22 +184,17 @@ fn place(body: Rect, show: &Show<'_>, mut put: impl FnMut(&'static Panel, Rect))
     }
 }
 
-/// Whether the configuration shows it; before it is known, all are shown.
-fn is_enabled(panel: &Panel, show: &Show<'_>) -> bool {
-    let enabled = &show.model.enabled_modules;
-    enabled.is_empty() || enabled.iter().any(|module| module.as_str() == panel.id)
-}
-
 /// The panels a screen this wide shows, row by row. The folded ones of a
 /// row stand above the open ones, which share its width.
 fn rows(width: u16, show: &Show<'_>) -> Vec<Row> {
+    let settings = &show.ui.settings;
     let mut rows = Vec::new();
     for members in GRID {
         let members = members
             .iter()
-            .filter(|panel| panel.columns <= width && is_enabled(panel, show));
+            .filter(|panel| panel.columns <= width && settings.shows(panel.id));
         let (folded, open): (Vec<_>, Vec<_>) =
-            members.partition(|panel| show.ui.folds.contains(panel.id));
+            members.partition(|panel| settings.folds(panel.id.name()));
         for (panels, folded) in [(folded, true), (open, false)] {
             let needed = total(panels.iter().map(|panel| panel.columns));
             let together = if needed <= width { panels.len() } else { 1 };

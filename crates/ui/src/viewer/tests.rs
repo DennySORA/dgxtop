@@ -1,9 +1,10 @@
 //! Whole screens, drawn from readings and a state as the program draws them.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use dgxtop_core::action::Signal;
-use dgxtop_core::commands::ViewKind;
+use dgxtop_core::action::{Signal, Stopping};
+use dgxtop_core::commands::{Setting, ViewKind};
 use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::quality::SampleKind;
 use dgxtop_core::view::{Banner, BannerLevel, CellState, ModuleViews, OverloadState, ViewModel};
@@ -283,7 +284,7 @@ fn the_header_says_what_is_not_as_usual() {
     let mut model = overview();
     model.header.effective_interval_ms = 2000;
     model.header.overload = OverloadState::Throttled;
-    model.header.any_user = true;
+    model.held.any_user = true;
     let first = screen(&model, &UiState::default(), WIDE);
     let header = first.row(0);
     for text in [
@@ -296,10 +297,12 @@ fn the_header_says_what_is_not_as_usual() {
         assert!(header.contains(text), "{text}: {header}");
     }
     assert!(first.contains("overload throttled: effective interval 2 s"));
-    assert!(first.row(40).contains(" +/-  interval 1 s (effective 2 s)"));
+    assert!(first.row(40).contains(" +/-  interval 1 s "));
     // No action is there to reach anyone.
-    model.header.read_only = true;
-    let header = screen(&model, &UiState::default(), WIDE).row(0);
+    let mut ui = UiState::default();
+    ui.settings
+        .change(&Setting::Stopping(Stopping::Never), Duration::ZERO);
+    let header = screen(&model, &ui, WIDE).row(0);
     assert!(header.contains("READ-ONLY") && !header.contains("ANY-USER"));
 }
 
@@ -361,9 +364,14 @@ fn the_pressure_strips_fold_apart_from_their_panel() {
         let y = screen.row_of(words);
         y.map_or_else(|| panic!("{}", screen.text()), |y| screen.row(y))
     };
+    let fold = |ui: &mut UiState, panels: &[&'static str]| {
+        let folded = Setting::Folded(panels.to_vec());
+        ui.settings.change(&folded, Duration::ZERO);
+    };
+    fold(&mut ui, &[]);
     let shown = title(&ui, "Memory used and pressure");
     assert!(shown.contains(" m fold · s pressure "), "{shown}");
-    ui.folds.toggle("history.memory_pressure");
+    fold(&mut ui, &["history.memory_pressure"]);
     let folded = title(&ui, "Memory used ·");
     assert!(folded.contains(" m fold · s pressure "), "{folded}");
     assert!(!folded.contains('▸'), "the panel stays open: {folded}");

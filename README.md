@@ -115,8 +115,10 @@ of the whole machine.
   pressure where other tools print a VRAM size the GPU does not have. dgxtop also reads the
   GB10's CPU cluster temperatures, naming the hottest cluster, and its NVLink-C2C links, and
   ships a native aarch64 build.
-- **Settings in the app.** Change the sampling interval and the display modules, and see each data
-  source's state. A change counts at once and is saved for the next start.
+- **Settings in the app.** One page with every setting, what it can be and what that does: theme,
+  motion, how often it reads, which panels it shows, whether `K` / `F9` may end processes. Choose
+  with the arrows or click a value; a change shows at once and is kept for the next start. Below
+  stand the data sources and how each is doing.
 
 ## Screens
 
@@ -366,7 +368,8 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | `s` | Hide / show the pressure strips (`some`, `full`) of the Overview History's memory panel (kept after a restart) |
 | `Enter` | Open or close the selected run in Process History |
 | `e` / `y` | Show the whole command line of the opened run / copy it (OSC 52) |
-| `Space` | Mark or unmark the selected run in Process History; turn the selected display module on or off in Settings |
+| `Space` | Mark or unmark the selected run in Process History |
+| `h`/`l`, `←`/`→`, `Space` | In Settings: the value before / after the one the selected setting has; the next one, round and round |
 | `a` | Mark every ended run in Process History, or unmark them all (`Esc` drops the marks) |
 | `d`, `Delete` | Delete the marked runs, else the selected run, from Process History (asks for confirmation; a running run is kept) |
 

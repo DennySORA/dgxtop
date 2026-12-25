@@ -1,15 +1,9 @@
-//! Where a key or the wheel leads: along a list, from page to page, and to
-//! the next sampling interval.
+//! Where a key or the wheel leads: along a list, or from page to page.
 
 use crossterm::event::KeyCode;
 
 use crate::num::saturate_u16;
 use crate::scene::Pages;
-
-/// How often readings may be taken, in milliseconds.
-const INTERVALS_MS: [u32; 11] = [
-    100, 200, 250, 500, 1000, 2000, 3000, 5000, 10_000, 30_000, 60_000,
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
@@ -60,16 +54,6 @@ impl Step {
     }
 }
 
-/// The interval beside `now_ms`; none beyond the ends.
-pub(super) fn next_interval(now_ms: u32, faster: bool) -> Option<u32> {
-    let mut steps = INTERVALS_MS.into_iter();
-    if faster {
-        steps.rfind(|step| *step < now_ms)
-    } else {
-        steps.find(|step| *step > now_ms)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,14 +87,5 @@ mod tests {
         assert_eq!(Step::Up.page(9, pages(2, 0)), 1);
         assert_eq!(Step::Last.page(0, pages(0, 4)), 4);
         assert_eq!(Step::Down.page(0, pages(0, 0)), 0);
-    }
-
-    #[test]
-    fn intervals_end_at_both_ends() {
-        assert_eq!(next_interval(1000, true), Some(500));
-        assert_eq!(next_interval(1500, true), Some(1000));
-        assert_eq!(next_interval(1500, false), Some(2000));
-        assert_eq!(next_interval(100, true), None);
-        assert_eq!(next_interval(60_000, false), None);
     }
 }

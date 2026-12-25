@@ -39,10 +39,10 @@ fn send(request: &StopRequest) -> Result<OwnedFd, Refusal> {
     let StopRequest {
         target,
         signal,
-        rules,
+        stopping,
         actor,
     } = request;
-    if let Some(refusal) = rules.refusal(*signal) {
+    if let Some(refusal) = stopping.refusal(*signal) {
         return Err(refusal);
     }
     if actor.uid.is_none() && !actor.any_user {

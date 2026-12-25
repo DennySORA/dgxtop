@@ -23,8 +23,8 @@ use super::cpu::logical_cpu_count;
 use super::gpu_directory::GpuDirectory;
 use super::history_charts::{gpu_memory_scale, ram_total};
 use super::labels::label_text;
-use super::plan::ViewportLayout;
 use super::reader::MetricReader;
+use super::viewport::ViewportLayout;
 use dgxtop_core::num::ToF64Lossy;
 
 const PERCENT_SCALE: f64 = 100.0;

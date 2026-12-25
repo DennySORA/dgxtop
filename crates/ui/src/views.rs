@@ -1,4 +1,5 @@
-//! The tabs of the interface, in the order of their digits (D-36, D-91).
+//! The tabs of the interface, in the order of their digits (D-36, D-91),
+//! and the names of the Overview's panels.
 //!
 //! The three history tabs are one view on pages of its own: the whole
 //! machine, one GPU (D-148), and the GPU processes with the run opened from
@@ -7,6 +8,7 @@
 
 use crossterm::event::KeyCode;
 use dgxtop_core::commands::ViewKind;
+use dgxtop_core::config::OverviewPanel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Tab {
@@ -36,6 +38,18 @@ impl HistoryPage {
     /// Whether it charts the history's series rather than runs.
     pub(crate) const fn is_charts(self) -> bool {
         matches!(self, Self::Machine | Self::Gpu)
+    }
+}
+
+/// What a panel of the Overview is called.
+pub(crate) const fn panel_title(panel: OverviewPanel) -> &'static str {
+    match panel {
+        OverviewPanel::Cpu => "CPU",
+        OverviewPanel::Gpu => "GPUs",
+        OverviewPanel::Memory => "Memory",
+        OverviewPanel::Disk => "Disk I/O",
+        OverviewPanel::Network => "Network",
+        OverviewPanel::Processes => "GPU Processes",
     }
 }
 

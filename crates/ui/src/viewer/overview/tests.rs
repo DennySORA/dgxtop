@@ -1,5 +1,6 @@
-use dgxtop_core::commands::ViewKind;
-use dgxtop_core::identity::ModuleId;
+use std::time::Duration;
+
+use dgxtop_core::commands::{Setting, ViewKind};
 use dgxtop_core::view::ViewModel;
 
 use super::*;
@@ -16,7 +17,7 @@ fn places(model: &ViewModel, ui: &UiState, size: (u16, u16)) -> Vec<(&'static st
     };
     let mut places = Vec::new();
     place(Rect::new(0, 0, size.0, size.1), &show, |panel, area| {
-        places.push((panel.id, area));
+        places.push((panel.id.name(), area));
     });
     places
 }
@@ -27,9 +28,8 @@ fn overview() -> ViewModel {
 
 fn folded(panels: &[&'static str]) -> UiState {
     let mut ui = UiState::default();
-    for panel in panels {
-        ui.folds.toggle(panel);
-    }
+    ui.settings
+        .change(&Setting::Folded(panels.to_vec()), Duration::ZERO);
     ui
 }
 
@@ -127,20 +127,25 @@ fn the_open_cpu_panel_comes_first() {
     assert!(rows(&open) > rows(&UiState::default()));
 }
 
-/// `z` leaves the whole body to the processes (D-121), and a module hidden
+/// `z` leaves the whole body to the processes (D-121), and a panel hidden
 /// in the settings leaves its room to the others.
 #[test]
-fn the_processes_alone_and_hidden_modules() {
-    let mut model = overview();
-    let zoomed = UiState {
+fn the_processes_alone_and_hidden_panels() {
+    let model = overview();
+    let mut ui = UiState {
         zoomed: true,
         ..UiState::default()
     };
-    let alone = places(&model, &zoomed, (100, 30));
+    let alone = places(&model, &ui, (100, 30));
     assert_eq!(alone, [("processes", Rect::new(0, 0, 100, 30))]);
-    model.enabled_modules = ["cpu", "gpu"].map(|id| ModuleId::new(id).unwrap()).into();
-    let two = places(&model, &UiState::default(), (100, 30));
+    for panel in OverviewPanel::ALL {
+        let shown = matches!(panel, OverviewPanel::Cpu | OverviewPanel::Gpu);
+        ui.settings
+            .change(&Setting::Panel(panel, shown), Duration::ZERO);
+    }
+    assert_eq!(names(&places(&model, &ui, (100, 30))), ["cpu", "gpu"]);
+    ui.zoomed = false;
+    let two = places(&model, &ui, (100, 30));
     assert_eq!(names(&two), ["cpu", "gpu"]);
     assert_eq!(of(&two, 1).bottom(), 30);
-    assert_eq!(names(&places(&model, &zoomed, (100, 30))), ["cpu", "gpu"]);
 }

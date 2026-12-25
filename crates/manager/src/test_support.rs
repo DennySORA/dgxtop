@@ -12,7 +12,7 @@ use dgxtop_core::action::{Actor, StopRequest};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, CollectorState, ImmutableSnapshot};
 use dgxtop_core::commands::{Command, CommandResult};
-use dgxtop_core::config::{HeldByCommandLine, Settings, Theme};
+use dgxtop_core::config::{HeldByCommandLine, Settings};
 use dgxtop_core::identity::PidNamespace;
 use dgxtop_core::identity::{AdapterId, CollectorId};
 use dgxtop_core::identity::{MetricKey, OriginIdentity};
@@ -197,13 +197,9 @@ pub(crate) fn empty_model(frame_revision: u64) -> ViewModel {
             version: "0".into(),
             namespace_label: None,
             overload: OverloadState::Normal,
-            configured_interval_ms: 1000,
             effective_interval_ms: 1000,
             hosts_healthy: 0,
             hosts_total: 0,
-            read_only: false,
-            any_user: false,
-            theme: Theme::Dark,
             total_power: MetricCell::missing(CanonicalUnit::Watts, CellState::Unavailable),
         },
         session: SessionState::default(),
@@ -212,8 +208,6 @@ pub(crate) fn empty_model(frame_revision: u64) -> ViewModel {
         settings: Settings::default(),
         held: HeldByCommandLine::default(),
         settings_trouble: None,
-        enabled_modules: Vec::new(),
-        folded: Vec::new(),
         permit: None,
     }
 }

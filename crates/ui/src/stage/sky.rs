@@ -92,11 +92,11 @@ impl Drift {
     }
 
     /// Paints the northern lights over the blank cells of `sky` and behind
-    /// what stands before them; whether a meteor falls.
-    pub(super) fn paint_sky(&mut self, frame: &mut Frame, sky: &Sky, now: Duration) -> bool {
+    /// what stands before them.
+    pub(super) fn paint_sky(&mut self, frame: &mut Frame, sky: &Sky, now: Duration) {
         let load = self.load.follow(sky.load.clamp(0.0, 1.0), now);
         if sky.area.height < LOWEST {
-            return false;
+            return;
         }
         let strength = CALM + (BUSY - CALM) * load;
         let height = (f32::from(sky.area.height) * 0.92).min(f32::from(sky.reach));
@@ -116,7 +116,6 @@ impl Drift {
                 }
             }
         }
-        sky.meteors && self.paint_meteor(frame, sky)
     }
 
     fn paint_cell(&self, frame: &mut Frame, sky: &Sky, (x, y): (u16, u16), hue: Rgb, shade: f32) {
@@ -146,7 +145,10 @@ impl Drift {
 
     /// Lets a meteor fall through the upper sky now and then; whether one
     /// is seen.
-    fn paint_meteor(&self, frame: &mut Frame, sky: &Sky) -> bool {
+    pub(super) fn paint_meteor(&self, frame: &mut Frame, sky: &Sky) -> bool {
+        if sky.area.height < LOWEST {
+            return false;
+        }
         let turn = (self.seconds / METEOR_EVERY).floor();
         let since = self.seconds - turn * METEOR_EVERY;
         if turn < 1.0 || since > METEOR_LASTS {

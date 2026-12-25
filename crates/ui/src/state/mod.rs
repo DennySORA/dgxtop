@@ -7,10 +7,10 @@
 //! that changes what the Manager reads.
 
 mod filter;
-mod folds;
 mod hidden_banners;
 mod notices;
 mod processes;
+mod settings;
 
 use std::collections::BTreeSet;
 
@@ -21,10 +21,10 @@ use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{RunRowView, SessionState};
 
 pub(crate) use filter::FilterText;
-pub(crate) use folds::Folds;
 pub(crate) use hidden_banners::HiddenBanners;
 pub(crate) use notices::Notices;
 pub(crate) use processes::ProcessList;
+pub(crate) use settings::ShownSettings;
 
 use crate::views::{HistoryPage, Tab};
 
@@ -48,9 +48,9 @@ pub(crate) struct UiState {
     /// The page of its sections (D-110).
     pub gpu_page: u16,
     pub history: HistoryState,
-    /// The row under the cursor of the settings.
+    pub settings: ShownSettings,
+    /// The row under the cursor of their form.
     pub setting: usize,
-    pub folds: Folds,
     /// The banners hidden with `Esc` once known (D-147).
     pub hidden_banners: HiddenBanners,
 }

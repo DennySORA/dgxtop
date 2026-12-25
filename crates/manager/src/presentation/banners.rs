@@ -18,16 +18,7 @@ use super::slowdown_banner::slowdown_banner;
 /// Banners kept per projection, the most severe first.
 pub(crate) const MAX_BANNERS: usize = 8;
 
-/// Facts computed while building the module views.
-pub(crate) struct BannerFacts<'a> {
-    pub(crate) disabled_in_view: &'a [&'static str],
-    pub(crate) conflict_count: usize,
-}
-
-pub(crate) fn build_banners(
-    context: &PresentationContext<'_>,
-    facts: &BannerFacts<'_>,
-) -> Vec<Banner> {
+pub(crate) fn build_banners(context: &PresentationContext<'_>) -> Vec<Banner> {
     let mut banners = Vec::new();
     if let DiskHistory::Failed(issue) = context.disk_history {
         let text = format!("history archive failed: {issue}; only in-memory history is kept");
@@ -41,24 +32,12 @@ pub(crate) fn build_banners(
         context.settings.current.interval_ms,
         &mut banners,
     );
-    if facts.conflict_count > 0 {
+    let conflicts = count_conflicts(context.snapshot);
+    if conflicts > 0 {
         push(
             &mut banners,
             BannerLevel::Warning,
-            format!(
-                "{} metric(s) in source conflict: values withheld (see Sources)",
-                facts.conflict_count
-            ),
-        );
-    }
-    if !facts.disabled_in_view.is_empty() {
-        push(
-            &mut banners,
-            BannerLevel::Info,
-            format!(
-                "module disabled: {} (enable in Settings)",
-                facts.disabled_in_view.join(", ")
-            ),
+            format!("{conflicts} metric(s) in source conflict: values withheld"),
         );
     }
     order_and_bound(banners)
@@ -144,16 +123,11 @@ pub(crate) fn count_conflicts(snapshot: &ImmutableSnapshot) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::testkit::{Fixture, host_status};
+    use crate::presentation::testkit::{Fixture, host_status, sample};
 
-    fn build(fixture: &Fixture, facts: &BannerFacts<'_>) -> Vec<Banner> {
-        build_banners(&fixture.context(), facts)
+    fn build(fixture: &Fixture) -> Vec<Banner> {
+        build_banners(&fixture.context())
     }
-
-    const NO_FACTS: BannerFacts<'static> = BannerFacts {
-        disabled_in_view: &[],
-        conflict_count: 0,
-    };
 
     #[test]
     fn errors_sort_before_warnings_and_info() {
@@ -170,20 +144,17 @@ mod tests {
             host_status("hwmon", HostState::CircuitOpen, Some("3 timeouts")),
             host_status("nvml", HostState::Quarantined, Some("child not reaped")),
         ];
-        let facts = BannerFacts {
-            disabled_in_view: &["disk"],
-            conflict_count: 1,
-        };
-        let banners = build(&fixture, &facts);
+        let conflicting = sample("cpu.temperature.package", "cpu:0", "package");
+        fixture.add("cpu", conflicting.state(SelectionState::Conflict));
+        let banners = build(&fixture);
         let levels: Vec<BannerLevel> = banners.iter().map(|banner| banner.level).collect();
         assert_eq!(
             levels,
-            vec![
+            [
                 BannerLevel::Error,
                 BannerLevel::Warning,
                 BannerLevel::Warning,
                 BannerLevel::Warning,
-                BannerLevel::Info,
             ]
         );
         assert_eq!(
@@ -199,10 +170,6 @@ mod tests {
             banners[3]
                 .text
                 .starts_with("1 metric(s) in source conflict")
-        );
-        assert_eq!(
-            banners[4].text,
-            "module disabled: disk (enable in Settings)"
         );
     }
 
@@ -226,7 +193,7 @@ mod tests {
             slowed("gpu:GPU-aaaa1111", 0x4),
             slowed("gpu:GPU-bbbb2222", 0x20 | 0x4),
         ];
-        let banners = build(&fixture, &NO_FACTS);
+        let banners = build(&fixture);
         assert_eq!(banners.len(), 2);
         assert_eq!(banners[0].level, BannerLevel::Error);
         assert!(
@@ -255,10 +222,10 @@ mod tests {
         let mut fixture = Fixture::new();
         for disk in [DiskHistory::On, DiskHistory::Off] {
             fixture.disk_history = disk;
-            assert_eq!(build(&fixture, &NO_FACTS).len(), 0);
+            assert_eq!(build(&fixture).len(), 0);
         }
         fixture.disk_history = DiskHistory::Failed("no space left on the device".into());
-        let banners = build(&fixture, &NO_FACTS);
+        let banners = build(&fixture);
         assert_eq!(banners.len(), 1);
         assert_eq!(banners[0].level, BannerLevel::Error);
         assert_eq!(
@@ -276,14 +243,14 @@ mod tests {
             Some("no driver"),
         )];
         assert_eq!(
-            build(&fixture, &NO_FACTS)[0].text,
+            build(&fixture)[0].text,
             "adapter nvml circuit open: no driver"
         );
         fixture.settings.gpu_enabled = false;
-        assert_eq!(build(&fixture, &NO_FACTS).len(), 0);
+        assert_eq!(build(&fixture).len(), 0);
         fixture.hosts = (0..20)
             .map(|index| host_status(&format!("host{index}"), HostState::Degraded, None))
             .collect();
-        assert_eq!(build(&fixture, &NO_FACTS).len(), MAX_BANNERS);
+        assert_eq!(build(&fixture).len(), MAX_BANNERS);
     }
 }

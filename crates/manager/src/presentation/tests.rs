@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use dgxtop_core::commands::ViewKind;
-use dgxtop_core::config::BUILTIN_MODULES;
+use dgxtop_core::config::OverviewPanel;
 use dgxtop_core::metric::{CanonicalUnit, ids};
 use dgxtop_core::naming::attributes;
 use dgxtop_core::observation::EntityKind;
@@ -13,11 +13,11 @@ use dgxtop_core::view::{
     CellState, DiskHistory, HistoryChartKind, HistoryPointView, HistoryView, ViewModel,
 };
 
+use super::build_view_model_measured;
 use super::testkit::{
     Fixture, NOW, candidate, entity_record, explanation_for, gpu_link, history_chart, process_row,
     sample,
 };
-use super::{build_view_model_measured, visible_modules};
 use dgxtop_core::canonical::CandidateDisposition;
 
 const ONE_MIB: usize = 1024 * 1024;
@@ -235,11 +235,24 @@ fn the_header_carries_the_total_power() {
 #[test]
 fn each_view_fills_only_its_visible_topics() {
     let fixture_base = Fixture::new();
-    for view in ViewKind::ALL {
+    // A panel the Overview hides is not built for it; the GPU view has its
+    // GPUs all the same.
+    let overview = [
+        OverviewPanel::Cpu,
+        OverviewPanel::Memory,
+        OverviewPanel::Disk,
+    ];
+    for (view, shown) in [
+        (ViewKind::Overview, &["cpu", "memory", "disk"][..]),
+        (ViewKind::GpuDetail, &["gpu"]),
+        (ViewKind::History, &["history"]),
+        (ViewKind::Settings, &["settings"]),
+    ] {
         let mut fixture = Fixture::new();
+        fixture.settings.panels = overview.to_vec();
         fixture.session.view = view;
         let model = build_view_model_measured(&fixture.context()).0;
-        assert_eq!(filled(&model), visible_modules(view), "{view:?}");
+        assert_eq!(filled(&model), shown, "{view:?}");
     }
     let model = build_view_model_measured(&fixture_base.context()).0;
     assert_eq!(model.frame_revision, 3);
@@ -248,12 +261,7 @@ fn each_view_fills_only_its_visible_topics() {
     assert_eq!(model.header.host_name, "dgx-test");
     assert_eq!(model.session, fixture_base.session);
     assert!(model.permit.is_none());
-    let enabled: Vec<&str> = model
-        .enabled_modules
-        .iter()
-        .map(dgxtop_core::identity::ModuleId::as_str)
-        .collect();
-    assert_eq!(enabled, BUILTIN_MODULES.to_vec());
+    assert_eq!(filled(&model).len(), OverviewPanel::ALL.len());
     assert_eq!(model.banners.len(), 0);
 }
 

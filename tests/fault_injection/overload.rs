@@ -255,7 +255,7 @@ fn at30_overload_escalates_recovers_one_level_per_30s_and_keeps_control_flowing(
         "only {pushed} telemetry completions"
     );
     let model = rig.tick();
-    assert_eq!(model.header.configured_interval_ms, 2_000);
+    assert_eq!(model.settings.interval_ms, 2_000);
     assert_eq!(level(&model), (OverloadState::Throttled, 8_000));
 
     // 4. Healthy again: one level per 30 s of healthy samples, never faster.

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser};
+use dgxtop_core::action::Stopping;
 use dgxtop_core::commands::Setting;
 use dgxtop_core::config::{INTERVAL_MS, NETWORK_ROWS, Theme};
 use thiserror::Error;
@@ -141,7 +142,7 @@ impl Cli {
             overrides.push(Setting::NetworkRows(rows));
         }
         if self.read_only || self.keeps_private_state() {
-            overrides.push(Setting::ReadOnly(true));
+            overrides.push(Setting::Stopping(Stopping::Never));
         }
         Ok(overrides)
     }
@@ -204,7 +205,7 @@ mod tests {
                 Setting::GpuEnabled(false),
                 Setting::Theme(Theme::Amber),
                 Setting::NetworkRows(5),
-                Setting::ReadOnly(true),
+                Setting::Stopping(Stopping::Never),
             ]
         );
     }
@@ -240,7 +241,10 @@ mod tests {
     #[test]
     fn replay_forces_read_only() {
         let replay = parse(&["--replay", "/tmp/fixture.json"]);
-        assert_eq!(replay.overrides().unwrap(), [Setting::ReadOnly(true)]);
+        assert_eq!(
+            replay.overrides().unwrap(),
+            [Setting::Stopping(Stopping::Never)]
+        );
     }
 
     /// A snapshot starts no process action and keeps a state of its own
@@ -255,7 +259,7 @@ mod tests {
             [
                 Setting::Interval(500),
                 Setting::GpuEnabled(false),
-                Setting::ReadOnly(true),
+                Setting::Stopping(Stopping::Never),
             ]
         );
         assert!(parse(&["--snapshot-json", "--replay", "/tmp/fixture.json"]).snapshot_json);

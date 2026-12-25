@@ -154,7 +154,7 @@ impl Wiring {
             .map(|file| self.save_settings(file, inboxes.control.clone(), &mut workers))
             .transpose()?;
         let (stops, unsent_signals) = Stops::new(inboxes.control);
-        let facts = host_facts(self.namespace, cli.any_user);
+        let facts = host_facts(self.namespace);
         let process_history = self.spawn_process_history_parts(
             disk,
             (boot_id.clone(), facts.utc_offset_s),
@@ -241,7 +241,7 @@ impl Wiring {
     }
 }
 
-fn host_facts(namespace: Namespace, any_user: bool) -> HostFacts {
+fn host_facts(namespace: Namespace) -> HostFacts {
     HostFacts {
         host_name: host_name().unwrap_or_else(|_| "unknown host".to_owned()),
         kernel: kernel_release().ok(),
@@ -250,7 +250,6 @@ fn host_facts(namespace: Namespace, any_user: bool) -> HostFacts {
         namespace_label: (namespace == Namespace::Replay)
             .then(|| "replay (simulated data)".to_owned()),
         utc_offset_s: local_utc_offset_s(),
-        any_user,
         // A replay's owners are simulated: this host's names are not theirs.
         users: if namespace == Namespace::Replay {
             UserNames::default()

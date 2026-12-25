@@ -26,8 +26,8 @@ use crate::scene::{Canvas, Hit, Sky};
 use crate::state::ProcessList;
 use crate::theme::ThemePalette;
 use crate::widgets::{
-    Column, RowCursor, Table, TableCell, draw_empty_panel, draw_panel, light_row, note_on_border,
-    say,
+    Column, RowCursor, Table, TableCell, Window, draw_empty_panel, draw_panel, draw_scrollbar,
+    light_row, note_on_border, say,
 };
 use std::fmt::Write as _;
 
@@ -169,28 +169,6 @@ fn uses_video(list: &ProcessList, row: &ProcessRowView) -> bool {
     let busy = |share: Option<f64>| share.is_some_and(|share| share > 0.0);
     list.gpus_of(row)
         .any(|gpu| busy(gpu.encoder_percent) || busy(gpu.decoder_percent))
-}
-
-/// Which rows of the list are drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Window {
-    first: usize,
-    shown: usize,
-    /// All the rows there are.
-    count: usize,
-}
-
-impl Window {
-    /// The `room` rows around the selected one, `at`, which stays in the
-    /// middle but at both ends of the list.
-    fn around(at: Option<usize>, count: usize, room: usize) -> Self {
-        let first = at.map_or(0, |at| at.saturating_sub(room / 2));
-        Self {
-            first: first.min(count.saturating_sub(room)),
-            shown: count.min(room),
-            count,
-        }
-    }
 }
 
 fn title_text(list: &ProcessList) -> String {
@@ -365,27 +343,6 @@ fn status_text(view: &ProcessesView, list: &ProcessList, window: Window) -> Stri
         parts.push(format!("the selected pid {} has ended", key.pid));
     }
     parts.join(" · ")
-}
-
-/// Where the window lies in a list longer than it, on the right border of
-/// `body`.
-fn draw_scrollbar(canvas: &mut Canvas<'_>, body: Rect, window: Window, theme: &ThemePalette) {
-    if body.is_empty() || window.count <= window.shown {
-        return;
-    }
-    let height = usize::from(body.height);
-    let start = window.first * height / window.count;
-    let length = (window.shown * height / window.count).max(1);
-    for (index, y) in (body.top()..body.bottom()).enumerate() {
-        let (symbol, style) = if (start..start + length).contains(&index) {
-            ("┃", theme.title_style())
-        } else {
-            ("│", theme.muted_style())
-        };
-        canvas
-            .buffer_mut()
-            .set_string(body.right() - 1, y, symbol, style);
-    }
 }
 
 #[cfg(test)]

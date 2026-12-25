@@ -11,9 +11,9 @@ use std::ops::RangeInclusive;
 
 use serde_json::{Map, Value};
 
-use super::{BUILTIN_MODULES, INTERVAL_MS, Motion, NETWORK_ROWS, Settings, Theme, known_names};
+use super::{INTERVAL_MS, Motion, NETWORK_ROWS, OverviewPanel, Settings, Theme, foldable};
+use crate::action::Stopping;
 use crate::text::sanitize_display;
-use crate::view::FOLDABLE_PANELS;
 
 /// Longest value repeated in a notice about it.
 const MAX_VALUE_CHARS: usize = 60;
@@ -127,35 +127,45 @@ static KEYS: [Key; 11] = [
         },
         write: |settings| settings.archive_enabled.into(),
     },
+    // The file has three switches for the one answer of `Stopping`; read in
+    // this order, one that forbids has the last word.
+    Key {
+        section: "actions",
+        name: "allow_force",
+        accepts: SWITCH,
+        read: |value, settings| {
+            settings.stopping = if value.as_bool()? {
+                Stopping::Force
+            } else {
+                Stopping::Ask
+            };
+            Some(())
+        },
+        write: |settings| (settings.stopping == Stopping::Force).into(),
+    },
     Key {
         section: "actions",
         name: "enabled",
         accepts: SWITCH,
         read: |value, settings| {
-            settings.actions.enabled = value.as_bool()?;
+            if !value.as_bool()? {
+                settings.stopping = Stopping::Never;
+            }
             Some(())
         },
-        write: |settings| settings.actions.enabled.into(),
+        write: |settings| (settings.stopping != Stopping::Never).into(),
     },
     Key {
         section: "actions",
         name: "read_only",
         accepts: SWITCH,
         read: |value, settings| {
-            settings.actions.read_only = value.as_bool()?;
+            if value.as_bool()? {
+                settings.stopping = Stopping::Never;
+            }
             Some(())
         },
-        write: |settings| settings.actions.read_only.into(),
-    },
-    Key {
-        section: "actions",
-        name: "allow_force",
-        accepts: SWITCH,
-        read: |value, settings| {
-            settings.actions.allow_force = value.as_bool()?;
-            Some(())
-        },
-        write: |settings| settings.actions.allow_force.into(),
+        write: |settings| (settings.stopping == Stopping::Never).into(),
     },
     Key {
         section: "viewer",
@@ -180,19 +190,27 @@ static KEYS: [Key; 11] = [
     Key {
         section: "viewer",
         name: "enabled_modules",
-        accepts: "a list of module names",
+        accepts: "a list of the Overview's panels",
         read: |value, settings| {
-            settings.enabled_modules = names(value, &BUILTIN_MODULES)?;
+            let given = names(value)?;
+            settings.panels = OverviewPanel::ALL
+                .into_iter()
+                .filter(|panel| given.contains(&panel.name()))
+                .collect();
             Some(())
         },
-        write: |settings| settings.enabled_modules.clone().into(),
+        write: |settings| {
+            let names = settings.panels.iter().map(|panel| panel.name());
+            names.collect()
+        },
     },
     Key {
         section: "viewer",
         name: "folded",
         accepts: "a list of panel names",
         read: |value, settings| {
-            settings.folded = names(value, &FOLDABLE_PANELS)?;
+            let given = names(value)?;
+            settings.folded = foldable(|name| given.contains(&name));
             Some(())
         },
         write: |settings| settings.folded.clone().into(),
@@ -240,14 +258,8 @@ fn number(value: &Value, range: &RangeInclusive<u32>) -> Option<u32> {
     range.contains(&number).then_some(number)
 }
 
-/// The names of the list `value` that are `known`.
-fn names(value: &Value, known: &[&str]) -> Option<Vec<String>> {
-    let given: Vec<&str> = value
-        .as_array()?
-        .iter()
-        .map(Value::as_str)
-        .collect::<Option<_>>()?;
-    Some(known_names(known, |name| given.contains(&name)))
+fn names(value: &Value) -> Option<Vec<&str>> {
+    value.as_array()?.iter().map(Value::as_str).collect()
 }
 
 /// A value as a person writes it: `dark`, `cpu, gpu`, `none` for an empty
@@ -303,12 +315,13 @@ mod tests {
             Settings {
                 interval_ms: 2000,
                 theme: Theme::Amber,
-                enabled_modules: ["cpu", "gpu", "memory", "processes", "history", "settings"]
-                    .map(str::to_owned)
-                    .to_vec(),
-                folded: ["history.memory_pressure", "history.host_temperature"]
-                    .map(str::to_owned)
-                    .to_vec(),
+                panels: vec![
+                    OverviewPanel::Cpu,
+                    OverviewPanel::Gpu,
+                    OverviewPanel::Memory,
+                    OverviewPanel::Processes,
+                ],
+                folded: vec!["history.memory_pressure", "history.host_temperature"],
                 network_max_visible: 5,
                 ..Settings::default()
             }
@@ -337,6 +350,26 @@ mod tests {
         );
     }
 
+    /// Whatever forbids has the last word, as it had when each was a
+    /// setting of its own.
+    #[test]
+    fn three_switches_of_the_file_say_how_a_process_may_be_ended() {
+        for (enabled, read_only, allow_force, expected) in [
+            (true, false, true, Stopping::Force),
+            (true, false, false, Stopping::Ask),
+            (true, true, true, Stopping::Never),
+            (false, false, true, Stopping::Never),
+        ] {
+            let file = serde_json::json!({"actions": {
+                "enabled": enabled, "read_only": read_only, "allow_force": allow_force,
+            }});
+            let read = Settings::from_json(&file.to_string()).unwrap();
+            assert_eq!(read.settings.stopping, expected, "{file}");
+            let saved = Settings::from_json(&read.settings.to_json()).unwrap();
+            assert_eq!(saved.settings.stopping, expected);
+        }
+    }
+
     #[test]
     fn a_value_that_does_not_fit_is_told_and_its_default_holds() {
         let read = Settings::from_json(
@@ -362,8 +395,8 @@ mod tests {
                 "sampling.gpu_enabled: \"no\" is not true or false, so true holds",
                 "store.archive_enabled: null is not true or false, so true holds",
                 "viewer.theme: \"neon\" is not dark, cyan, green or amber, so dark holds",
-                "viewer.enabled_modules: [1] is not a list of module names, so cpu, gpu, memory, \
-                 disk, network, processes, history, settings holds",
+                "viewer.enabled_modules: [1] is not a list of the Overview's panels, so cpu, gpu, \
+                 memory, disk, network, processes holds",
                 "viewer.network_max_visible: 21 is not a number from 1 to 20, so 3 holds",
             ]
         );
@@ -388,12 +421,12 @@ mod tests {
                 "sampling.interval_ms = 1000",
                 "sampling.gpu_enabled = true",
                 "store.archive_enabled = true",
+                "actions.allow_force = true",
                 "actions.enabled = true",
                 "actions.read_only = false",
-                "actions.allow_force = true",
                 "viewer.theme = dark",
                 "viewer.motion = full",
-                "viewer.enabled_modules = cpu, gpu, memory, disk, network, processes, history, settings",
+                "viewer.enabled_modules = cpu, gpu, memory, disk, network, processes",
                 "viewer.folded = history.memory_pressure",
                 "viewer.network_max_visible = 3",
             ]

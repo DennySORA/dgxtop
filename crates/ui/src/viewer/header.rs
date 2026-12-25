@@ -1,14 +1,14 @@
 //! The header: the brand, the tabs and, at the right, the machine watched
 //! and what is not as usual about it.
 
-use dgxtop_core::view::{MetricCell, OverloadState, ViewModel};
+use dgxtop_core::action::Stopping;
+use dgxtop_core::view::{MetricCell, OverloadState};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
-use crate::format::{
-    cell_tone, clean, format_age, format_interval_ms, format_span_seconds, value_text,
-};
+use crate::format::{cell_tone, clean, format_age, format_span_seconds, value_text};
+use crate::modules::Show;
 use crate::modules::gpu::busiest_gpu;
 use crate::num::saturate_u16;
 use crate::scene::{Brand, Canvas, Hit, Light};
@@ -34,7 +34,7 @@ const TOTAL_POWER_RANK: u8 = 90;
 /// What the header tells.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Header<'a> {
-    pub model: &'a ViewModel,
+    pub show: Show<'a>,
     /// The tab shown.
     pub tab: Tab,
     /// How long ago the readings came.
@@ -42,8 +42,9 @@ pub(super) struct Header<'a> {
 }
 
 impl Header<'_> {
-    pub(super) fn draw(&self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) {
-        let busiest = Style::new().fg(theme.level_color(busiest_gpu(self.model)));
+    pub(super) fn draw(&self, canvas: &mut Canvas<'_>, area: Rect) {
+        let theme = self.show.theme;
+        let busiest = Style::new().fg(theme.level_color(busiest_gpu(self.show.model)));
         let after_brand = draw_brand(canvas, area, busiest, theme);
         let facts = self.facts(theme);
         let kept: usize = facts
@@ -105,7 +106,8 @@ impl Header<'_> {
     }
 
     fn facts(&self, theme: &ThemePalette) -> Vec<Fact> {
-        let header = &self.model.header;
+        let Show { model, ui, .. } = self.show;
+        let header = &model.header;
         let warning = Style::new().fg(theme.warning).add_modifier(Modifier::BOLD);
         let mut facts = Vec::new();
         if let Some(namespace) = header.namespace_label.as_deref() {
@@ -113,9 +115,9 @@ impl Header<'_> {
             let style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
             facts.push(Fact::new(text, style, 99));
         }
-        if header.read_only {
+        if ui.settings.stopping == Stopping::Never {
             facts.push(Fact::new("READ-ONLY", warning, 98));
-        } else if header.any_user {
+        } else if model.held.any_user {
             // K/F9 reach every user's processes this run (D-127).
             facts.push(Fact::new("ANY-USER", warning, 98));
         }
@@ -140,12 +142,8 @@ impl Header<'_> {
             HOST_RANK,
         ));
         facts.extend(total_power(&header.total_power, theme));
-        let cards = self
-            .model
-            .modules
-            .gpu
-            .as_deref()
-            .map_or(&[][..], |gpu| gpu.cards.as_slice());
+        let gpu = model.modules.gpu.as_deref();
+        let cards = gpu.map_or(&[][..], |gpu| &gpu.cards);
         if !cards.is_empty() {
             let text = format!("{}x GPU", cards.len());
             facts.push(Fact::new(text, theme.label_style(), 60));
@@ -273,15 +271,4 @@ fn total_power(cell: &MetricCell, theme: &ThemePalette) -> Option<Fact> {
 /// Whether the readings are older than a few sampling intervals.
 fn is_old(age_ms: u64, interval_ms: u32) -> bool {
     age_ms > (u64::from(interval_ms) * OLD_INTERVALS).max(OLD_MS)
-}
-
-/// `1 s`, or `2 s (effective 4 s)` while the overload control stretches it.
-pub(super) fn interval_text(model: &ViewModel) -> String {
-    let header = &model.header;
-    let configured = format_interval_ms(header.configured_interval_ms);
-    if header.configured_interval_ms == header.effective_interval_ms {
-        return configured;
-    }
-    let effective = format_interval_ms(header.effective_interval_ms);
-    format!("{configured} (effective {effective})")
 }

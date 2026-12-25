@@ -15,7 +15,7 @@ use dgxtop_core::ports::{InputGate, SessionPort, TerminalTransport};
 use super::clock::SystemClock;
 use super::error::TuiError;
 use super::input::GatedInput;
-use super::pace::Pace;
+use super::pace::is_remote;
 use super::runner::{TuiExit, TuiLoop};
 
 /// Fallback size when the terminal size cannot be read.
@@ -90,7 +90,7 @@ pub fn run_tui(
         transport,
         Box::new(GatedInput::crossterm(input_gate)),
         Box::new(SystemClock::new()),
-        Pace::of_terminal(),
+        is_remote(),
         size,
     );
     let result = tui.run();

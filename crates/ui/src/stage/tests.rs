@@ -6,7 +6,7 @@ use ratatui::style::{Color, Style};
 
 use super::*;
 use crate::color::Rgb;
-use crate::scene::{Above, BAR, Light, Paint};
+use crate::scene::{Above, BAR, Brand, Light, Paint};
 
 const GROUND: Rgb = Rgb(0, 0, 0);
 const TRACK: Rgb = Rgb(40, 40, 40);
@@ -52,7 +52,7 @@ fn filled(frame: &Buffer) -> f32 {
 
 /// A stage nobody watches, so only what changes moves.
 fn stage() -> Stage {
-    let mut stage = Stage::new(true);
+    let mut stage = Stage::new(Motion::Full);
     stage.set_watched(false);
     stage
 }
@@ -206,6 +206,81 @@ fn a_pressed_key_lights_up_where_it_is_named() {
     let (frame, need) = stage.frame(ms(500));
     assert_eq!(frame.cells()[(3, 2)].bg, Color::Reset);
     assert_eq!(need, Need::Rest);
+}
+
+/// What the slow light and a pressed key do at each motion that can be set,
+/// and whether a value glides.
+#[test]
+fn the_motion_that_is_set_says_what_moves() {
+    let draw = |canvas: &mut Canvas<'_>, cells: f32| {
+        bar(canvas, cells);
+        canvas.brand(Brand {
+            area: Rect::new(0, 3, 6, 1),
+            hues: [FILL, TRACK, FILL],
+        });
+        canvas.key(Rect::new(8, 3, 3, 1), KeyCode::Char('q'), FILL);
+        Some(place(1))
+    };
+    for (motion, at_rest, glides) in [
+        (Motion::Full, Need::Drift, true),
+        (Motion::Calm, Need::Rest, true),
+        (Motion::Off, Need::Rest, false),
+    ] {
+        let mut stage = Stage::new(motion);
+        stage.draw(AREA, ms(0), |canvas| draw(canvas, 4.0));
+        let opens = stage.frame(ms(0)).1 == Need::Answer;
+        assert_eq!(opens, glides, "{motion:?}: the view uncovers itself");
+        assert_eq!(stage.frame(ms(5000)).1, at_rest, "{motion:?}");
+
+        stage.draw(AREA, ms(6000), |canvas| draw(canvas, 12.0));
+        let (frame, need) = stage.frame(ms(6000));
+        let stands = (filled(frame.cells()) - 12.0).abs() < 0.05;
+        assert_eq!(stands, !glides, "{motion:?}");
+        assert_eq!(need, if glides { Need::Glide } else { at_rest });
+
+        stage.press(KeyCode::Char('q'), ms(9000));
+        let lit = stage.frame(ms(9000)).0.cells()[(9, 3)].bg == Color::from(FILL);
+        assert_eq!(lit, glides, "{motion:?}: the key");
+    }
+}
+
+/// The bar on its way stands at its place as soon as motion is switched
+/// off.
+#[test]
+fn motion_switched_off_stops_what_moves() {
+    let mut stage = stage();
+    for (at, cells) in [(0, 4.0), (1000, 12.0)] {
+        stage.draw(AREA, ms(at), |canvas| {
+            bar(canvas, cells);
+            Some(place(1))
+        });
+    }
+    assert_eq!(stage.frame(ms(1010)).1, Need::Glide);
+    stage.set_motion(Motion::Off);
+    stage.draw(AREA, ms(1020), |canvas| {
+        bar(canvas, 12.0);
+        Some(place(1))
+    });
+    let (frame, need) = stage.frame(ms(1020));
+    assert!((filled(frame.cells()) - 12.0).abs() < 0.05);
+    assert_eq!(need, Need::Rest);
+}
+
+/// Another theme crosses the screen as the first view does; the same view
+/// in the same colors stays where it is.
+#[test]
+fn another_theme_comes_over_the_whole_screen() {
+    let mut stage = stage();
+    let mut shown = |ground, at| {
+        stage.draw(AREA, ms(at), |_| Some(Place { ground, ..place(1) }));
+        let need = stage.frame(ms(at)).1;
+        stage.frame(ms(at + 2000));
+        need
+    };
+    assert_eq!(shown(GROUND, 0), Need::Answer);
+    assert_eq!(shown(GROUND, 3000), Need::Rest);
+    assert_eq!(shown(TRACK, 6000), Need::Answer);
+    assert_eq!(shown(TRACK, 9000), Need::Rest);
 }
 
 /// A frame is composed from the rows that were painted on; it must look as

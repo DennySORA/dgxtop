@@ -14,24 +14,19 @@ use std::time::Duration;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use dgxtop_core::action::{Refusal, Signal};
+use dgxtop_core::action::Signal;
 use dgxtop_core::commands::{About, Command, CommandResult, Setting, ViewKind};
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::tiers::BarSize;
-use dgxtop_core::view::{
-    BannerLevel, ProcessHistoryView, ProcessesView, SessionState, SettingsView, ViewModel,
-};
+use dgxtop_core::view::{BannerLevel, ProcessHistoryView, ProcessesView, SessionState, ViewModel};
 
 use crate::modules::folds::{fold_at, fold_of};
 use crate::modules::history::history_gpus;
+use crate::modules::settings::Field;
 use crate::scene::{Hit, Scene};
 use crate::state::{FilterText, Live, Mode, Question, RunSet, UiState};
 use crate::views::{HistoryPage, Tab};
-use steps::{Step, next_interval};
-
-/// An interval asked for is taken to be on its way for this long: the next
-/// press goes on from it.
-const INTERVAL_TTL: Duration = Duration::from_secs(2);
+use steps::Step;
 
 /// What was on the screen when an event came, and where commands go.
 #[derive(Clone, Copy)]
@@ -51,10 +46,6 @@ impl<'a> Seen<'a> {
     fn runs(&self) -> Option<&'a ProcessHistoryView> {
         self.model?.modules.process_history.as_deref()
     }
-
-    fn settings(&self) -> Option<&'a SettingsView> {
-        self.model?.modules.settings.as_deref()
-    }
 }
 
 /// The state of the interface and everything that changes it.
@@ -63,8 +54,6 @@ pub(crate) struct Controller {
     pub(crate) ui: UiState,
     /// What the Manager was asked to read last.
     asked: SessionState,
-    /// The interval asked for and when, until it shows.
-    interval: Option<(u32, Duration)>,
     /// The filter whose ended runs are all marked, listed or not (D-128).
     every: Option<String>,
     /// The runs being deleted: their marks stay until they are gone
@@ -113,10 +102,8 @@ impl Controller {
     }
 
     /// New readings came.
-    pub(crate) fn on_projection(&mut self, model: &ViewModel) {
-        self.interval
-            .take_if(|(asked, _)| *asked == model.header.configured_interval_ms);
-        self.ui.folds.adopt(&model.folded);
+    pub(crate) fn on_projection(&mut self, model: &ViewModel, now: Duration) {
+        self.ui.settings.follow(&model.settings, now);
         if self.ui.live == Live::Leaving && model.session.view == self.ui.view {
             self.ui.live = Live::Off;
         }
@@ -125,8 +112,10 @@ impl Controller {
 
     /// What became of a command, in the Manager's words.
     pub(crate) fn on_result(&mut self, result: &CommandResult, now: Duration) {
-        if result.about == About::Deletion {
-            self.runs_left(result.level == BannerLevel::Info);
+        match result.about {
+            About::Deletion => self.runs_left(result.level == BannerLevel::Info),
+            About::Setting => self.ui.settings.answered(),
+            About::Stop(_) => {}
         }
         self.ui.notices.tell(result, now);
         self.version += 1;
@@ -205,10 +194,7 @@ impl Controller {
             },
             Tab::OverviewHistory | Tab::GpuHistory => self.key_on_charts(key, seen),
             Tab::ProcessHistory => self.key_on_runs(key, seen),
-            Tab::Settings => match key {
-                KeyCode::Char(' ') | KeyCode::Enter => self.change_setting(seen),
-                _ => self.step_or_fold(key, seen),
-            },
+            Tab::Settings => self.key_on_settings(key, seen),
         }
     }
 
@@ -256,10 +242,8 @@ impl Controller {
                 self.toggle_fold(fold.panel, seen);
                 return true;
             }
-            let here = |panel: &str| fold_of(panel).is_some_and(|fold| fold.place == tab);
-            if letter == 'o' && self.ui.folds.unfold(here) {
-                self.save_folds(seen);
-                return true;
+            if letter == 'o' {
+                return self.unfold_all(tab, seen);
             }
         }
         Step::of(key).is_some_and(|step| self.go(step, seen))
@@ -272,7 +256,7 @@ impl Controller {
         let page = match (self.ui.tab(), self.ui.history.page) {
             (Tab::Overview, _) => return self.go_to_process(step, seen),
             (Tab::ProcessHistory, HistoryPage::Runs) => return self.go_to_run(step, seen),
-            (Tab::Settings, _) => return self.go_to_setting(step, seen),
+            (Tab::Settings, _) => return self.go_to_setting(step),
             (Tab::Gpu, _) => &mut self.ui.gpu_page,
             _ => &mut self.ui.history.first,
         };
@@ -296,8 +280,8 @@ impl Controller {
         true
     }
 
-    fn go_to_setting(&mut self, step: Step, seen: &Seen<'_>) -> bool {
-        let count = seen.settings().map_or(0, |view| view.modules.len());
+    fn go_to_setting(&mut self, step: Step) -> bool {
+        let count = Field::all().count();
         let row = step.row(Some(self.ui.setting), count, count);
         self.ui.setting = row.unwrap_or(0);
         row.is_some()
@@ -396,9 +380,12 @@ impl Controller {
             Hit::MemoryProcesses => return None,
             Hit::Unfold(panel) => self.toggle_fold(panel, seen),
             Hit::Setting(row) if self.ui.setting == *row => {
-                self.change_setting(seen);
+                self.press(KeyCode::Enter, seen);
             }
             Hit::Setting(row) => self.ui.setting = *row,
+            Hit::Set(setting) => {
+                self.set(setting, seen);
+            }
             Hit::Notice(id) => self.ui.notices.dismiss(*id),
         }
         self.version += 1;
@@ -545,53 +532,73 @@ impl Controller {
 
     /// Folds `panel` away, or unfolds it (D-114).
     fn toggle_fold(&mut self, panel: &'static str, seen: &Seen<'_>) {
-        self.ui.folds.toggle(panel);
-        self.save_folds(seen);
+        let mut folded = self.ui.settings.folded.clone();
+        if self.ui.settings.folds(panel) {
+            folded.retain(|other| *other != panel);
+        } else {
+            folded.push(panel);
+        }
+        self.fold(folded, seen);
     }
 
-    /// The folds show with the next frame and are kept for the next start.
-    fn save_folds(&mut self, seen: &Seen<'_>) {
+    /// Unfolds every panel of `tab`; whether any was folded.
+    fn unfold_all(&mut self, tab: Tab, seen: &Seen<'_>) -> bool {
+        let mut folded = self.ui.settings.folded.clone();
+        folded.retain(|panel| fold_of(panel).is_none_or(|fold| fold.place != tab));
+        let unfolds = folded.len() != self.ui.settings.folded.len();
+        if unfolds {
+            self.fold(folded, seen);
+        }
+        unfolds
+    }
+
+    fn fold(&mut self, folded: Vec<&'static str>, seen: &Seen<'_>) {
         self.ui.zoomed = false;
-        let command = Command::Set(Setting::Folded(self.ui.folds.panels()));
-        self.send(command, "the fold", seen);
+        self.set(&Setting::Folded(folded), seen);
     }
 
-    /// `+`/`-`: the interval beside the one asked for last, so quick
-    /// presses add up before the first shows.
+    /// `+`/`-`: how often readings are taken.
     fn change_interval(&mut self, faster: bool, seen: &Seen<'_>) {
-        let Some(model) = seen.model else { return };
-        let coming = self
-            .interval
-            .filter(|(_, at)| seen.now.saturating_sub(*at) < INTERVAL_TTL);
-        let now_ms = coming.map_or(model.header.configured_interval_ms, |(asked, _)| asked);
-        let Some(next) = next_interval(now_ms, faster) else {
-            let end = if faster { "fastest" } else { "slowest" };
-            let text = format!("sampling interval is already the {end} step");
+        if let Some(interval) = Field::Interval.beside(&self.ui.settings, !faster) {
+            self.set(&interval, seen);
+        } else {
+            let end = if faster { "often" } else { "seldom" };
+            let text = format!("everything is already read as {end} as it can be");
             self.say(BannerLevel::Info, text, seen);
-            return;
-        };
-        if self.send(Command::Set(Setting::Interval(next)), "the interval", seen) {
-            self.interval = Some((next, seen.now));
         }
     }
 
-    fn change_setting(&mut self, seen: &Seen<'_>) -> bool {
-        let module = seen
-            .settings()
-            .and_then(|view| view.modules.get(self.ui.setting));
-        let Some((id, shown)) = module.cloned() else {
-            return false;
+    /// The setting under the cursor: `←`/`→` for the value beside the one it
+    /// has, `Space` for the next, the first after the last.
+    fn key_on_settings(&mut self, key: KeyCode, seen: &Seen<'_>) -> bool {
+        let field = Field::all().nth(self.ui.setting);
+        let settings = &self.ui.settings;
+        let change = match (key, sideways(key)) {
+            (_, Some(forward)) => field.and_then(|field| field.beside(settings, forward)),
+            (KeyCode::Char(' ') | KeyCode::Enter, _) => {
+                field.and_then(|field| field.next(settings))
+            }
+            _ => return Step::of(key).is_some_and(|step| self.go(step, seen)),
         };
-        let command = Command::Set(Setting::Module { id, shown: !shown });
-        self.send(command, "the module", seen)
+        change.is_some_and(|setting| self.set(&setting, seen))
+    }
+
+    /// Shows `setting` with the next frame and hands it to the Manager,
+    /// which keeps it. Before the first readings nobody knows what is set.
+    fn set(&mut self, setting: &Setting, seen: &Seen<'_>) -> bool {
+        let sent =
+            seen.model.is_some() && self.send(Command::Set(setting.clone()), "the setting", seen);
+        if sent {
+            self.ui.settings.change(setting, seen.now);
+        }
+        sent
     }
 
     /// `K` (SIGTERM) and `F9` (SIGKILL, D-70): asks to end the selected
     /// process, if its row is in sight.
     fn ask_signal(&mut self, signal: Signal, seen: &Seen<'_>) {
-        if seen.model.is_some_and(|model| model.header.read_only) {
-            let text = format!("terminate refused: {}", Refusal::ReadOnly);
-            self.say(BannerLevel::Error, text, seen);
+        if let Some(refusal) = self.ui.settings.stopping.refusal(signal) {
+            self.say(BannerLevel::Error, format!("not ended: {refusal}"), seen);
             return;
         }
         let selected = self.ui.processes.selected.as_ref();

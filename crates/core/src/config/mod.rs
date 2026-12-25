@@ -5,24 +5,32 @@ use std::ops::RangeInclusive;
 
 use serde::Serialize;
 
-use crate::action::ActionRules;
+use crate::action::Stopping;
 use crate::commands::Setting;
-use crate::view::FOLDABLE_PANELS;
 
 mod file;
 
 pub use file::FileContents;
 
-/// The modules of the screen, in their order.
-pub const BUILTIN_MODULES: [&str; 8] = [
-    "cpu",
-    "gpu",
-    "memory",
+/// The panels that can be folded away (D-114).
+///
+/// The Overview's two that stand side by side, the Overview History's, the
+/// memory panel's stall pressure strips among them (D-144), and the GPU
+/// History's (D-148).
+pub const FOLDABLE_PANELS: [&str; 13] = [
     "disk",
     "network",
-    "processes",
-    "history",
-    "settings",
+    "history.cpu",
+    "history.memory",
+    "history.memory_pressure",
+    "history.host_temperature",
+    "history.host_power",
+    "history.disk",
+    "history.network",
+    "history.gpu_utilization",
+    "history.gpu_memory",
+    "history.gpu_thermal",
+    "history.gpu_power",
 ];
 
 /// Milliseconds between two readings.
@@ -55,6 +63,41 @@ impl Theme {
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|theme| theme.name() == name)
+    }
+}
+
+/// A panel of the Overview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewPanel {
+    Cpu,
+    Gpu,
+    Memory,
+    Disk,
+    Network,
+    Processes,
+}
+
+impl OverviewPanel {
+    pub const ALL: [Self; 6] = [
+        Self::Cpu,
+        Self::Gpu,
+        Self::Memory,
+        Self::Disk,
+        Self::Network,
+        Self::Processes,
+    ];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+            Self::Network => "network",
+            Self::Processes => "processes",
+        }
     }
 }
 
@@ -95,13 +138,14 @@ pub struct Settings {
     pub gpu_enabled: bool,
     /// The histories are kept on disk.
     pub archive_enabled: bool,
-    pub actions: ActionRules,
+    pub stopping: Stopping,
     pub theme: Theme,
     pub motion: Motion,
-    /// The modules that show: names of [`BUILTIN_MODULES`], in their order.
-    pub enabled_modules: Vec<String>,
+    /// The panels the Overview shows, in the order of
+    /// [`OverviewPanel::ALL`].
+    pub panels: Vec<OverviewPanel>,
     /// The panels folded away: names of [`FOLDABLE_PANELS`], in their order.
-    pub folded: Vec<String>,
+    pub folded: Vec<&'static str>,
     /// Network interfaces shown at most.
     pub network_max_visible: u32,
 }
@@ -112,26 +156,28 @@ impl Default for Settings {
             interval_ms: 1000,
             gpu_enabled: true,
             archive_enabled: true,
-            actions: ActionRules {
-                enabled: true,
-                read_only: false,
-                allow_force: true,
-            },
+            stopping: Stopping::Force,
             theme: Theme::Dark,
             motion: Motion::Full,
-            enabled_modules: BUILTIN_MODULES.map(str::to_owned).to_vec(),
+            panels: OverviewPanel::ALL.to_vec(),
             // Flat lines on a host with memory to spare, a key away.
-            folded: vec!["history.memory_pressure".to_owned()],
+            folded: vec!["history.memory_pressure"],
             network_max_visible: 3,
         }
     }
 }
 
 impl Settings {
-    /// Whether the module `name` shows.
+    /// Whether the Overview shows `panel`.
     #[must_use]
-    pub fn shows(&self, name: &str) -> bool {
-        self.enabled_modules.iter().any(|module| module == name)
+    pub fn shows(&self, panel: OverviewPanel) -> bool {
+        self.panels.contains(&panel)
+    }
+
+    /// Whether the panel `name` is folded away.
+    #[must_use]
+    pub fn folds(&self, name: &str) -> bool {
+        self.folded.contains(&name)
     }
 
     /// Changes one setting. A number beyond its range stops at the end of
@@ -143,24 +189,22 @@ impl Settings {
             }
             Setting::GpuEnabled(enabled) => self.gpu_enabled = *enabled,
             Setting::ArchiveEnabled(enabled) => self.archive_enabled = *enabled,
-            Setting::ActionsEnabled(enabled) => self.actions.enabled = *enabled,
-            Setting::ReadOnly(read_only) => self.actions.read_only = *read_only,
-            Setting::AllowForce(allowed) => self.actions.allow_force = *allowed,
+            Setting::Stopping(stopping) => self.stopping = *stopping,
             Setting::Theme(theme) => self.theme = *theme,
             Setting::Motion(motion) => self.motion = *motion,
-            Setting::Module { id, shown } => {
-                self.enabled_modules = known_names(&BUILTIN_MODULES, |name| {
-                    if name == id.as_str() {
-                        *shown
+            Setting::Panel(changed, on) => {
+                let mut panels = OverviewPanel::ALL.to_vec();
+                panels.retain(|panel| {
+                    if panel == changed {
+                        *on
                     } else {
-                        self.shows(name)
+                        self.shows(*panel)
                     }
                 });
+                self.panels = panels;
             }
             Setting::Folded(panels) => {
-                self.folded = known_names(&FOLDABLE_PANELS, |name| {
-                    panels.iter().any(|panel| panel == name)
-                });
+                self.folded = foldable(|name| panels.contains(&name));
             }
             Setting::NetworkRows(rows) => {
                 self.network_max_visible = within(*rows, &NETWORK_ROWS);
@@ -181,7 +225,7 @@ pub struct HeldByCommandLine {
     pub gpu_enabled: bool,
     pub theme: bool,
     pub network_max_visible: bool,
-    pub read_only: bool,
+    pub stopping: bool,
     /// Signals reach every user's processes: a choice of the run that no
     /// file keeps.
     pub any_user: bool,
@@ -195,12 +239,10 @@ impl HeldByCommandLine {
             Setting::GpuEnabled(_) => Some(&mut self.gpu_enabled),
             Setting::Theme(_) => Some(&mut self.theme),
             Setting::NetworkRows(_) => Some(&mut self.network_max_visible),
-            Setting::ReadOnly(_) => Some(&mut self.read_only),
+            Setting::Stopping(_) => Some(&mut self.stopping),
             Setting::ArchiveEnabled(_)
-            | Setting::ActionsEnabled(_)
-            | Setting::AllowForce(_)
             | Setting::Motion(_)
-            | Setting::Module { .. }
+            | Setting::Panel(..)
             | Setting::Folded(_) => None,
         }
     }
@@ -210,42 +252,31 @@ fn within(number: u32, range: &RangeInclusive<u32>) -> u32 {
     number.clamp(*range.start(), *range.end())
 }
 
-/// The `wanted` ones of `known`, in the order of `known`.
-fn known_names(known: &[&str], wanted: impl Fn(&str) -> bool) -> Vec<String> {
-    known
-        .iter()
-        .filter(|name| wanted(name))
-        .map(|name| (*name).to_owned())
-        .collect()
+/// The `wanted` ones of [`FOLDABLE_PANELS`], in their order.
+fn foldable(wanted: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    let panels = FOLDABLE_PANELS.into_iter();
+    panels.filter(|name| wanted(name)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::ModuleId;
 
     #[test]
     fn a_changed_setting_stays_in_its_range_and_its_list_in_order() {
-        let module = |id: &str, shown| Setting::Module {
-            id: ModuleId::new(id).unwrap(),
-            shown,
-        };
         let mut settings = Settings::default();
         for setting in [
             Setting::Interval(10),
             Setting::NetworkRows(0),
             Setting::GpuEnabled(false),
             Setting::ArchiveEnabled(false),
-            Setting::ActionsEnabled(false),
-            Setting::ReadOnly(true),
-            Setting::AllowForce(false),
+            Setting::Stopping(Stopping::Ask),
             Setting::Theme(Theme::Green),
             Setting::Motion(Motion::Off),
-            Setting::Folded(vec!["network".into(), "disk".into(), "acme".into()]),
-            module("gpu", false),
-            module("cpu", false),
-            module("cpu", true),
-            module("acme", true),
+            Setting::Folded(vec!["network", "disk", "acme"]),
+            Setting::Panel(OverviewPanel::Gpu, false),
+            Setting::Panel(OverviewPanel::Cpu, false),
+            Setting::Panel(OverviewPanel::Cpu, true),
         ] {
             settings.set(&setting);
         }
@@ -255,25 +286,17 @@ mod tests {
                 interval_ms: 100,
                 gpu_enabled: false,
                 archive_enabled: false,
-                actions: ActionRules {
-                    enabled: false,
-                    read_only: true,
-                    allow_force: false,
-                },
+                stopping: Stopping::Ask,
                 theme: Theme::Green,
                 motion: Motion::Off,
-                enabled_modules: [
-                    "cpu",
-                    "memory",
-                    "disk",
-                    "network",
-                    "processes",
-                    "history",
-                    "settings"
-                ]
-                .map(str::to_owned)
-                .to_vec(),
-                folded: vec!["disk".to_owned(), "network".to_owned()],
+                panels: vec![
+                    OverviewPanel::Cpu,
+                    OverviewPanel::Memory,
+                    OverviewPanel::Disk,
+                    OverviewPanel::Network,
+                    OverviewPanel::Processes,
+                ],
+                folded: vec!["disk", "network"],
                 network_max_visible: 1,
             }
         );

@@ -5,7 +5,7 @@
 // fails loudly (`allow-*-in-tests` reaches the whole crate).
 #![cfg(test)]
 
-use dgxtop_core::action::{ActionRules, Refusal, Signal, StopOutcome, StopReport};
+use dgxtop_core::action::{Refusal, Signal, StopOutcome, StopReport, Stopping};
 use dgxtop_core::ports::ProcessHistoryInput;
 use dgxtop_core::testing::test_process_key;
 
@@ -54,10 +54,10 @@ fn reads(harness: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// The worker gets the target, the rules in force and who asks, and the
+/// The worker gets the target, the rule in force and who asks, and the
 /// signal it sent is noted for the run's end in the process history.
 #[test]
-fn a_stop_goes_to_its_worker_with_the_rules_in_force() {
+fn a_stop_goes_to_its_worker_with_the_rule_in_force() {
     let mut harness = harness();
     let target = test_process_key(4242);
     harness.ports.process_inputs.take();
@@ -68,14 +68,7 @@ fn a_stop_goes_to_its_worker_with_the_rules_in_force() {
         (&sent[0].target, sent[0].signal),
         (&target, Signal::Sigkill)
     );
-    assert_eq!(
-        sent[0].rules,
-        ActionRules {
-            enabled: true,
-            read_only: false,
-            allow_force: true
-        }
-    );
+    assert_eq!(sent[0].stopping, Stopping::Force);
     assert_eq!(sent[0].actor, harness_actor());
     report(&mut harness, &target, StopOutcome::Sent);
     assert_eq!(

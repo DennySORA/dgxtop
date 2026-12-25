@@ -2,7 +2,7 @@
 //! light stands behind the one that is chosen and glides to the next.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 
 use crate::color::Rgb;
 use crate::format::display_width;
@@ -15,7 +15,7 @@ use crate::theme::ThemePalette;
 pub(crate) struct Choice {
     pub text: String,
     pub chosen: bool,
-    pub color: Option<ratatui::style::Color>,
+    pub color: Option<Color>,
 }
 
 /// Draws `choices` from the left end of `row`, as far as they fit, the
@@ -42,13 +42,7 @@ pub(crate) fn draw_choices(
         };
         canvas.buffer_mut().set_string(x, row.y, &text, style);
         if choice.chosen {
-            let hue = Rgb::from(choice.color.unwrap_or(theme.primary));
-            canvas.light(Light {
-                of,
-                area: place,
-                fill: (theme.surface.mix(hue, 0.36), theme.surface.mix(hue, 0.24)),
-                ink: None,
-            });
+            light_box(canvas, place, of, choice.color, theme);
         }
         places.push(place);
         x = place.right();
@@ -62,6 +56,23 @@ const fn bold_if(style: Style, chosen: bool) -> Style {
     } else {
         style
     }
+}
+
+/// The light `of` behind what is chosen, in its color if it has one.
+pub(crate) fn light_box(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    of: &'static str,
+    color: Option<Color>,
+    theme: &ThemePalette,
+) {
+    let hue = Rgb::from(color.unwrap_or(theme.primary));
+    canvas.light(Light {
+        of,
+        area,
+        fill: (theme.surface.mix(hue, 0.36), theme.surface.mix(hue, 0.24)),
+        ink: None,
+    });
 }
 
 /// Lights the chosen row of a list, brightest at its left end.

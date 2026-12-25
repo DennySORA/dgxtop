@@ -137,7 +137,7 @@ impl ControlCore {
     ) -> Self {
         let now = ports.clock.now_boot_ns();
         let settings =
-            RunSettings::new(setup.settings.clone(), setup.facts.any_user, ports.settings);
+            RunSettings::new(setup.settings.clone(), setup.actor.any_user, ports.settings);
         let scheduler = SamplingScheduler::new(
             ports.adapters,
             &setup.adapters,

@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use dgxtop_core::config::Theme;
 use dgxtop_core::num::ToF64Lossy;
-use dgxtop_core::view::{BannerLevel, MetricCell, ViewModel};
+use dgxtop_core::view::{BannerLevel, MetricCell};
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::color::{Rgb, mix_oklab};
@@ -60,14 +60,9 @@ impl ThemePalette {
         }
     }
 
-    /// The theme used until the configuration is known.
+    #[cfg(test)]
     pub(crate) fn dark() -> &'static Self {
         Self::for_theme(Theme::Dark)
-    }
-
-    /// The theme a projection asks for.
-    pub(crate) fn for_model(model: &ViewModel) -> &'static Self {
-        Self::for_theme(model.header.theme)
     }
 
     /// The color of a fill of `ratio`, 0 to 1 (D-104): one of a hundred
@@ -473,18 +468,6 @@ mod tests {
         assert_eq!(pressure(10.5), Some(palette.warning));
         assert_eq!(pressure(20.0), Some(palette.danger));
         assert_eq!(pressure(80.0), Some(palette.danger));
-    }
-
-    /// The viewer's palette takes the projection's theme, so an applied
-    /// configuration recolors the next frame.
-    #[test]
-    fn the_palette_follows_the_projections_theme() {
-        let mut model = test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
-        assert_eq!(ThemePalette::for_model(&model), ThemePalette::dark());
-        model.header.theme = Theme::Green;
-        let palette = ThemePalette::for_model(&model);
-        assert_eq!(palette, ThemePalette::for_theme(Theme::Green));
-        assert_eq!(palette.level_color(1.0), palette.danger);
     }
 
     /// A resource's titles share one fixed bright color on every page and

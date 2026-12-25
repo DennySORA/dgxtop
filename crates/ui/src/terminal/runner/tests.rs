@@ -238,7 +238,7 @@ impl Rig {
                 polls: Arc::clone(&polls),
             }),
             Box::new(FakeClock(time.clone())),
-            Pace::LOCAL,
+            false,
             viewport,
         );
         Self {

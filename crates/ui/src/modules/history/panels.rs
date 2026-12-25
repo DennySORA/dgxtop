@@ -20,6 +20,7 @@
 //! never turned, GB10's memory activity) is left out: no chart stands
 //! empty.
 
+use dgxtop_core::config::Settings;
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::view::{
@@ -29,7 +30,6 @@ use dgxtop_core::view::{
 use super::nanos_to_seconds;
 use crate::format::{clean, format_value, gpu_with_model};
 use crate::modules::folds::MEMORY_PRESSURE_STRIPS;
-use crate::state::Folds;
 
 /// How a strip colors its columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +128,7 @@ pub(super) struct Panel<'a> {
     /// (D-123); empty for a title naming none.
     pub(super) title_parts: Vec<(String, Option<String>)>,
     pub(super) strips: Vec<Strip<'a>>,
-    /// The id that folds the panel away (`view::FOLDABLE_PANELS`, D-114);
+    /// The id that folds the panel away (`config::FOLDABLE_PANELS`, D-114);
     /// none for a panel that stays.
     pub(super) fold: Option<&'static str>,
     /// The strips a key of their own folds away (D-144); none for a panel
@@ -140,7 +140,7 @@ pub(super) struct Panel<'a> {
 /// panel is without them.
 #[derive(Debug, Clone)]
 pub(super) struct StripsFold<'a> {
-    /// The id that folds them (`view::FOLDABLE_PANELS`).
+    /// The id that folds them (`config::FOLDABLE_PANELS`).
     pub(super) id: &'static str,
     /// The panel's title without them.
     title: String,
@@ -149,13 +149,13 @@ pub(super) struct StripsFold<'a> {
 }
 
 impl Panel<'_> {
-    /// The panel as `folds` leave it: without the strips a key of their
+    /// The panel as `settings` leave it: without the strips a key of their
     /// own folded away (D-144), under the title it has without them.
-    pub(super) fn with_strips_folded(mut self, folds: &Folds) -> Self {
+    pub(super) fn with_strips_folded(mut self, settings: &Settings) -> Self {
         let fold = self
             .strips_fold
             .as_mut()
-            .filter(|fold| folds.contains(fold.id));
+            .filter(|fold| settings.folds(fold.id));
         if let Some(fold) = fold {
             std::mem::swap(&mut self.title, &mut fold.title);
             std::mem::swap(&mut self.strips, &mut fold.strips);
@@ -1078,10 +1078,9 @@ mod tests {
         assert!(!memory.is_rate());
         // A key of their own folds the two away (D-144): what is left is
         // the panel of a kernel without PSI, which still names that key.
-        let folded = |ids: &[&str]| {
-            let mut folds = Folds::default();
-            folds.adopt(&ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>());
-            folds
+        let folded = |ids: &[&'static str]| Settings {
+            folded: ids.to_vec(),
+            ..Settings::default()
         };
         let alone = machine(&history)
             .swap_remove(1)

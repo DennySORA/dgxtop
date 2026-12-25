@@ -1,58 +1,12 @@
-//! Which module views a projection fills (only visible, enabled topics) and
-//! the viewport-derived sizes used to bound them.
+//! How many points and bars the terminal has room for.
 
-use dgxtop_core::commands::ViewKind;
 use dgxtop_core::view::history_plot_columns;
-
-pub(crate) const CPU: &str = "cpu";
-pub(crate) const GPU: &str = "gpu";
-pub(crate) const MEMORY: &str = "memory";
-pub(crate) const DISK: &str = "disk";
-pub(crate) const NETWORK: &str = "network";
-pub(crate) const PROCESSES: &str = "processes";
-pub(crate) const HISTORY: &str = "history";
-pub(crate) const SETTINGS: &str = "settings";
 
 /// Upper bound of copied trend points (`TrendBook` capacity bounds it too).
 const MAX_TREND_POINTS: usize = 512;
 const MIN_TREND_POINTS: usize = 16;
 /// Trend points the overview GPUs share: eight GPUs still get 256 each.
 const GPU_OVERVIEW_POINT_BUDGET: usize = 2048;
-
-/// Module ids (from `config::BUILTIN_MODULES`) shown by each view.
-#[must_use]
-pub const fn visible_modules(view: ViewKind) -> &'static [&'static str] {
-    match view {
-        ViewKind::Overview => &[CPU, GPU, MEMORY, DISK, NETWORK, PROCESSES],
-        ViewKind::GpuDetail => &[GPU],
-        ViewKind::History => &[HISTORY],
-        ViewKind::Settings => &[SETTINGS],
-    }
-}
-
-/// Visible modules split into those to fill and those disabled by config.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ViewPlan {
-    shown: Vec<&'static str>,
-    disabled: Vec<&'static str>,
-}
-
-impl ViewPlan {
-    pub(crate) fn new(view: ViewKind, enabled: &[String]) -> Self {
-        let (shown, disabled) = visible_modules(view)
-            .iter()
-            .partition(|module| enabled.iter().any(|entry| entry == *module));
-        Self { shown, disabled }
-    }
-
-    pub(crate) fn shows(&self, module: &str) -> bool {
-        self.shown.contains(&module)
-    }
-
-    pub(crate) fn disabled(&self) -> &[&'static str] {
-        &self.disabled
-    }
-}
 
 /// Sizes derived from the session's terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,25 +50,6 @@ impl ViewportLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dgxtop_core::config::BUILTIN_MODULES;
-
-    #[test]
-    fn every_view_shows_registered_modules_only() {
-        for view in ViewKind::ALL {
-            for module in visible_modules(view) {
-                assert!(BUILTIN_MODULES.contains(module), "{module}");
-            }
-        }
-        assert_eq!(visible_modules(ViewKind::Overview).len(), 6);
-    }
-
-    #[test]
-    fn a_plan_shows_the_enabled_modules_of_its_view_and_names_the_others() {
-        let plan = ViewPlan::new(ViewKind::Overview, &[GPU.to_owned(), HISTORY.to_owned()]);
-        assert!(plan.shows(GPU));
-        assert!(!plan.shows(HISTORY), "another view's");
-        assert_eq!(plan.disabled(), [CPU, MEMORY, DISK, NETWORK, PROCESSES]);
-    }
 
     #[test]
     fn charts_follow_the_width_of_the_terminal() {

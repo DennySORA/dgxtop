@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use dgxtop_core::canonical::GpuUsageKind;
 use dgxtop_core::commands::ViewKind;
-use dgxtop_core::config::{HeldByCommandLine, Settings, Theme};
-use dgxtop_core::identity::{ModuleId, ProcessKey};
+use dgxtop_core::config::{HeldByCommandLine, Settings};
+use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::metric::{CanonicalUnit, Scalar};
 use dgxtop_core::quality::{Quality, SampleKind};
 pub(crate) use dgxtop_core::testing::entity_id as entity;
@@ -782,10 +782,6 @@ pub(crate) fn host_statuses() -> Vec<HostStatus> {
 
 pub(crate) fn settings_view() -> SettingsView {
     SettingsView {
-        modules: dgxtop_core::config::BUILTIN_MODULES
-            .iter()
-            .map(|id| (ModuleId::new(*id).unwrap(), *id != "history"))
-            .collect(),
         hosts: host_statuses(),
     }
 }
@@ -798,13 +794,9 @@ pub(crate) fn header() -> HeaderView {
         version: "0.2.0".into(),
         namespace_label: None,
         overload: OverloadState::Normal,
-        configured_interval_ms: 1000,
         effective_interval_ms: 1000,
         hosts_healthy: 6,
         hosts_total: 7,
-        read_only: false,
-        any_user: false,
-        theme: Theme::Dark,
         total_power: missing(CanonicalUnit::Watts, CellState::Unavailable),
     }
 }
@@ -838,8 +830,6 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
         settings: Settings::default(),
         held: HeldByCommandLine::default(),
         settings_trouble: None,
-        enabled_modules: Vec::new(),
-        folded: Vec::new(),
         permit: None,
     }
 }

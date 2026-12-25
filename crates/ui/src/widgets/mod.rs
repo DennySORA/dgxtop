@@ -14,11 +14,12 @@ mod meter;
 mod panel;
 mod rows;
 mod rule;
+mod scroll;
 mod table;
 
-pub(crate) use bar::Segment;
+pub(crate) use bar::{Fill, Segment, draw_bar};
 pub(crate) use chart::{Chart, Part};
-pub(crate) use choices::{Choice, draw_choices, light_row};
+pub(crate) use choices::{Choice, draw_choices, light_box, light_row};
 pub(crate) use keys::Caps;
 pub(crate) use meter::Meter;
 pub(crate) use panel::{
@@ -27,4 +28,5 @@ pub(crate) use panel::{
 };
 pub(crate) use rows::{RowCursor, split_columns};
 pub(crate) use rule::{Tail, draw_divider, draw_rule, page_tails};
+pub(crate) use scroll::{Window, draw_scrollbar};
 pub(crate) use table::{Column, Table, TableCell};

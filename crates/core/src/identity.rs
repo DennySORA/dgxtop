@@ -251,13 +251,6 @@ bounded_identity!(
     256
 );
 bounded_identity!(
-    /// Display module identity from the compile-time registry.
-    ModuleId,
-    "module_id",
-    1,
-    64
-);
-bounded_identity!(
     /// Read group of one adapter (`fast`, `capacity`, `process`, ...).
     ReadGroup,
     "read_group",
