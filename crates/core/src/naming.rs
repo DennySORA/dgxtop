@@ -18,8 +18,10 @@
 //! | hwmon | `disk` | 1 s | `disk.temperature` (mdegC): an NVMe controller's `Composite` or a `drivetemp` disk's `temp1` on every whole block device of that drive (entity `blockdev:MAJ:MIN`, scope `device`), mapped through the hwmon `device` link (D-92) |
 //! | thermal | `fast` | 1 s | zone temperatures (mdegC): `cpu.temperature.package` only when the profile proves the package, `soc.temperature` for SoC zones, GB10's `acpitz` zones by ACPI path (`cpu.temperature.cluster` scopes `cluster:0e`…`cluster:1p`, `soc.temperature`, D-68); other zones are not read (D-92) |
 //! | powercap | `fast` | 1 s | `cpu.energy.package` / `cpu.energy.platform` (uJ counters with declared modulus); subdomains are not read (D-92) |
-//! | nvml | `fast` | 1 s | GPU utilization/temperature/power/clocks/fan/framebuffer/PCIe/encoder/decoder/process_allocated (entity `gpu:UUID`) |
-//! | nvml | `slow_health` | 5 s | `gpu.energy.total` (mJ counter), ECC, retired pages, `gpu.nvlink.active`, `gpu.power.limit`, `gpu.clock.maximum`, framebuffer total/reserved |
+//! | nvml | `fast` | 1 s | GPU utilization/temperature/power/clocks/fan/framebuffer/encoder/decoder/process_allocated (entity `gpu:UUID`) |
+//! | nvml | `slow_health` | 5 s | ECC, retired pages, `gpu.nvlink.active`, `gpu.power.limit`, `gpu.clock.maximum`, framebuffer total/reserved |
+//! | nvml | `counters` | 5 s, on demand | `gpu.energy.total` (mJ counter), `gpu.throttle.time` (D-152) |
+//! | nvml | `pcie` | 1 s, on demand | `gpu.pcie.{tx,rx}`: the driver measures each for 20 ms (D-152) |
 //! | nvml | `process` | 1 s | `process.gpu.memory_allocated` (bytes), `process.gpu.utilization`, `process.gpu.encoder` and `process.gpu.decoder` (percent, the three read from one sample, D-139): entity `gpupid:UUID:PID`, scope `gpu:UUID` (the PID is joined to a ProcessKey by the process collector) |
 //! | network | `fast` | 1 s | `network.{rx,tx}.bytes` (bytes counters), `network.{rx,tx}.{packets,errors,drops}` (count counters): entity `netif:NETNS:IFINDEX`, scope `interface` |
 //! | filesystem | `capacity` | 5 s | `filesystem.{total,free,available}` (bytes): entity `fs:MNTNS:MOUNT_ID`, scope `filesystem` |
@@ -90,6 +92,8 @@ pub mod groups {
     pub const PROCESS: &str = "process";
     pub const FAST: &str = "fast";
     pub const SLOW_HEALTH: &str = "slow_health";
+    pub const PCIE: &str = "pcie";
+    pub const COUNTERS: &str = "counters";
     pub const CAPACITY: &str = "capacity";
 }
 
@@ -104,24 +108,38 @@ pub enum PeriodClass {
     SlowHealth,
 }
 
+/// When a read group is read at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Demand {
+    /// On each of its slots.
+    Always,
+    /// Only while the GPU view shows what it reads, or for the one-shot
+    /// snapshot: the driver takes milliseconds for each of its values.
+    GpuDetails,
+}
+
 /// One schedulable read group of one adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadGroupSpec {
     pub adapter: &'static str,
     pub group: &'static str,
     pub period: PeriodClass,
+    pub demand: Demand,
     /// Whether the group may return several pages per cycle.
     pub paged: bool,
     /// Collectors fed by this group.
     pub collectors: &'static [&'static str],
 }
 
-/// Every scheduled read group of the live adapters.
+/// Every scheduled read group of the live adapters. The groups of one
+/// adapter that are due together are read in this order: what every view
+/// shows first.
 pub const READ_GROUPS: &[ReadGroupSpec] = &[
     ReadGroupSpec {
         adapter: adapters::PROCFS,
         group: groups::CPU,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: true,
         collectors: &[collectors::CPU],
     },
@@ -129,6 +147,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::PROCFS,
         group: groups::MEMORY,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: false,
         collectors: &[collectors::MEMORY],
     },
@@ -136,6 +155,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::PROCFS,
         group: groups::DISK,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: true,
         collectors: &[collectors::DISK],
     },
@@ -143,6 +163,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::PROCFS,
         group: groups::PROCESS,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: true,
         collectors: &[collectors::PROCESS],
     },
@@ -150,6 +171,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::HWMON,
         group: groups::FAST,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: true,
         collectors: &[collectors::CPU],
     },
@@ -157,6 +179,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::HWMON,
         group: groups::DISK,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: true,
         collectors: &[collectors::DISK],
     },
@@ -164,6 +187,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::THERMAL,
         group: groups::FAST,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: false,
         collectors: &[collectors::CPU],
     },
@@ -171,6 +195,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::POWERCAP,
         group: groups::FAST,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: false,
         collectors: &[collectors::CPU],
     },
@@ -178,13 +203,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::NVML,
         group: groups::FAST,
         period: PeriodClass::Fast,
-        paged: true,
-        collectors: &[collectors::GPU],
-    },
-    ReadGroupSpec {
-        adapter: adapters::NVML,
-        group: groups::SLOW_HEALTH,
-        period: PeriodClass::SlowHealth,
+        demand: Demand::Always,
         paged: true,
         collectors: &[collectors::GPU],
     },
@@ -192,13 +211,39 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::NVML,
         group: groups::PROCESS,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: true,
         collectors: &[collectors::PROCESS, collectors::GPU],
+    },
+    ReadGroupSpec {
+        adapter: adapters::NVML,
+        group: groups::SLOW_HEALTH,
+        period: PeriodClass::SlowHealth,
+        demand: Demand::Always,
+        paged: true,
+        collectors: &[collectors::GPU],
+    },
+    ReadGroupSpec {
+        adapter: adapters::NVML,
+        group: groups::COUNTERS,
+        period: PeriodClass::SlowHealth,
+        demand: Demand::GpuDetails,
+        paged: true,
+        collectors: &[collectors::GPU],
+    },
+    ReadGroupSpec {
+        adapter: adapters::NVML,
+        group: groups::PCIE,
+        period: PeriodClass::Fast,
+        demand: Demand::GpuDetails,
+        paged: true,
+        collectors: &[collectors::GPU],
     },
     ReadGroupSpec {
         adapter: adapters::NETWORK,
         group: groups::FAST,
         period: PeriodClass::Fast,
+        demand: Demand::Always,
         paged: true,
         collectors: &[collectors::NETWORK],
     },
@@ -206,6 +251,7 @@ pub const READ_GROUPS: &[ReadGroupSpec] = &[
         adapter: adapters::FILESYSTEM,
         group: groups::CAPACITY,
         period: PeriodClass::Capacity,
+        demand: Demand::Always,
         paged: true,
         collectors: &[collectors::DISK],
     },

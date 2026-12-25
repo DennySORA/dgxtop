@@ -550,7 +550,7 @@ fn at23_command_flood_is_busy_without_blocking_timers_and_shutdown_still_run() {
                 }
             }
         }
-        harness.ports.clock.advance_ms(10);
+        harness.ports.clock.advance_ms(20);
         harness.step();
         for result in harness.results() {
             assert!(accepted.contains(&result.request_id));

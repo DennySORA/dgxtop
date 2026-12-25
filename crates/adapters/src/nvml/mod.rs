@@ -1,5 +1,5 @@
-//! NVML telemetry adapter (`nvml`; read groups `fast`, `slow_health`,
-//! `process`, all pageable).
+//! NVML telemetry adapter (`nvml`; read groups `fast`, `process`,
+//! `slow_health`, `counters` and `pcie`, all pageable).
 //!
 //! * `NvmlAdapter::new` never fails: the library is opened lazily on the
 //!   first `discover`. A failed open reports the adapter unavailable (or
@@ -407,7 +407,10 @@ impl NvmlAdapter {
         };
         let requested: BTreeSet<u32> = plan.source_slots.iter().copied().collect();
         let (records, session_lost, partial) = match group {
-            ChannelGroup::Fast | ChannelGroup::SlowHealth => {
+            ChannelGroup::Fast
+            | ChannelGroup::SlowHealth
+            | ChannelGroup::Pcie
+            | ChannelGroup::Counters => {
                 let mut read = TelemetryRead {
                     plan,
                     clock: self.clock.as_ref(),

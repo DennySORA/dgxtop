@@ -142,6 +142,13 @@ impl ViewSessionService {
         self.sessions.get(session_id).map(|record| &record.state)
     }
 
+    /// Whether some session shows `view`.
+    pub(crate) fn shows(&self, view: ViewKind) -> bool {
+        self.sessions
+            .values()
+            .any(|record| record.state.view == view)
+    }
+
     pub(crate) fn open_ids(&self) -> BTreeSet<SessionId> {
         self.sessions.keys().cloned().collect()
     }

@@ -331,7 +331,8 @@ impl ControlCore {
                 fps,
             ),
             data_interval_ns: crate::projection::frame_interval_ns(fps),
-            cycle_settling: self.ingestion.is_collecting() || self.scheduler.has_read_in_flight(),
+            cycle_settling: self.ingestion.is_collecting()
+                || self.scheduler.awaited_reads().next().is_some(),
         }
     }
 

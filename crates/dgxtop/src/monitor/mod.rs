@@ -225,6 +225,7 @@ impl Application {
     /// Waits until the readings are complete (every rate, every read
     /// group, every host) and takes the document of that moment (D-140).
     fn take_snapshot(&self) -> Result<SnapshotReport, WaitError> {
+        snapshot::look_at_the_gpus(&self.session);
         let readers = &self.readers;
         let stopped = || self.session.shutdown_requested() || self.fail_stop.reason().is_some();
         let starting = || {

@@ -4,6 +4,7 @@
 
 use dgxtop_core::canonical::{CatalogSnapshot, GapRecord, ImmutableSnapshot};
 use dgxtop_core::clock::ms_to_ns;
+use dgxtop_core::commands::ViewKind;
 use dgxtop_core::identity::SessionId;
 use dgxtop_core::ports::LogLevel;
 use dgxtop_core::process_model::ProcessHistoryModel;
@@ -73,7 +74,11 @@ impl ControlCore {
             return;
         }
         let context = PumpContext {
-            busy_adapters: self.scheduler.busy_adapters(),
+            awaited: self
+                .scheduler
+                .awaited_reads()
+                .map(|(adapter, group)| (adapter.clone(), group.to_owned()))
+                .collect(),
             epoch: self.scheduler.epoch(),
             config_revision: self.config.effective().revision,
             catalog: self.catalog.snapshot(),
@@ -101,6 +106,8 @@ impl ControlCore {
     }
 
     fn tick_scheduler(&mut self, now_ns: u64) {
+        self.scheduler
+            .show_gpu_details(self.sessions.shows(ViewKind::GpuDetail), now_ns);
         let context = DispatchContext {
             catalog_revision: self.catalog.revision(),
             defer_metadata: self.overload.defer_metadata(),

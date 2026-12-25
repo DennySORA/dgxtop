@@ -6,17 +6,21 @@
 //!   `slow_health_interval_ms`). `effective = max(configured, manifest
 //!   minimum) × overload multiplier` where the multiplier only applies to
 //!   throttleable fast groups and is capped at 60 s.
-//! * Slots are absolute on the boot clock: `phase + k × period` with a stable
-//!   per-adapter phase (`clock::stable_phase` of the adapter id). Adapters are
-//!   spread over the period while the groups of one adapter share its slot, so
-//!   a collector fed by several groups of one host runs once per cycle; a
-//!   period that is a multiple of another lands on the shorter one's slots.
+//! * One beat (D-152): slots are absolute on the boot clock, `k × period`, for
+//!   every group of every adapter. All adapters read at the same moment, so
+//!   the values of one beat reach the screen in one frame and the machine is
+//!   woken once a beat; a longer period lands on the shorter one's slots.
 //!   Missed slots are never replayed (`clock::next_due_after`), so a clock
-//!   jump schedules exactly the next future slot.
+//!   jump schedules exactly the next future slot. Discovery keeps a phase of
+//!   its own per adapter, away from the beat.
+//! * A group the GPU view alone shows (`naming::Demand::GpuDetails`) has slots
+//!   only while [`SamplingScheduler::show_gpu_details`] says someone looks,
+//!   and is read at once when they start to.
 //! * One request per host. Due groups wait for the host and are dispatched by
-//!   earliest due time with round-robin ties; a slot that arrives while the same
-//!   group is still in flight or still waiting is recorded as `skipped_due` and
-//!   never becomes a second request.
+//!   earliest due time, groups due together in the order of
+//!   `naming::READ_GROUPS`; a slot that arrives while the same group is still
+//!   in flight or still waiting is recorded as `skipped_due` and never becomes
+//!   a second request.
 //! * Paged groups continue with the next page of the same cycle immediately.
 //! * A group can be read early, outside its slots (rate limited): when a
 //!   process dgxtop signaled exits, the process groups are read again so the
@@ -41,7 +45,7 @@ use dgxtop_core::clock::{
 };
 use dgxtop_core::config::Config;
 use dgxtop_core::identity::{AdapterId, ReadGroup};
-use dgxtop_core::naming::{self, PeriodClass, adapters, groups};
+use dgxtop_core::naming::{self, Demand, PeriodClass, adapters, groups};
 use dgxtop_core::observation::{AdapterManifest, DiscoverRequest, ReadPlan, paged_group};
 use dgxtop_core::ports::{AdapterJob, Dispatch, DispatchError};
 use dgxtop_core::quality::Availability;
@@ -168,15 +172,24 @@ fn compute_period(class: PeriodClass, inputs: PeriodInputs<'_>) -> (u32, u32, St
     (configured, effective, reason)
 }
 
+/// What a group is scheduled by.
+#[derive(Debug, Clone)]
+struct WantedGroup {
+    name: String,
+    class: PeriodClass,
+    demand: Demand,
+    paged: bool,
+}
+
 #[derive(Debug, Clone)]
 struct GroupSchedule {
     name: String,
     class: PeriodClass,
+    demand: Demand,
     paged: bool,
     configured_ms: u32,
     effective_ms: u32,
     reason: String,
-    phase_ns: u64,
     next_due_ns: u64,
     pending_since_ns: Option<u64>,
     skipped_due: u64,
@@ -185,38 +198,40 @@ struct GroupSchedule {
 }
 
 impl GroupSchedule {
-    fn new(
-        adapter: &str,
-        spec: (String, PeriodClass, bool),
-        inputs: PeriodInputs<'_>,
-        now_ns: u64,
-    ) -> Self {
-        let (name, class, paged) = spec;
+    fn new(wanted: WantedGroup, inputs: PeriodInputs<'_>, now_ns: u64) -> Self {
         let mut group = Self {
-            name,
-            class,
-            paged,
+            name: wanted.name,
+            class: wanted.class,
+            demand: wanted.demand,
+            paged: wanted.paged,
             configured_ms: 0,
             effective_ms: 0,
             reason: String::new(),
-            phase_ns: 0,
             next_due_ns: 0,
             pending_since_ns: None,
             skipped_due: 0,
             early_since_ns: None,
         };
-        group.replan(adapter, inputs, now_ns);
+        group.replan(inputs, now_ns);
         group
     }
 
-    fn replan(&mut self, adapter: &str, inputs: PeriodInputs<'_>, now_ns: u64) {
+    fn replan(&mut self, inputs: PeriodInputs<'_>, now_ns: u64) {
         let (configured, effective, reason) = compute_period(self.class, inputs);
         self.configured_ms = configured;
         self.effective_ms = effective;
         self.reason = reason;
-        let period_ns = ms_to_ns(u64::from(effective));
-        self.phase_ns = stable_phase(adapter, period_ns);
-        self.next_due_ns = next_due_after(self.phase_ns, period_ns, now_ns);
+        self.next_due_ns = self.beat_after(now_ns);
+    }
+
+    /// The group's first slot after `now_ns`.
+    fn beat_after(&self, now_ns: u64) -> u64 {
+        next_due_after(0, self.period_ns(), now_ns)
+    }
+
+    /// Whether the group has slots now.
+    fn wanted(&self, gpu_details: bool) -> bool {
+        gpu_details || self.demand == Demand::Always
     }
 
     fn period_ns(&self) -> u64 {
@@ -317,7 +332,8 @@ struct HostSchedule {
     inflight: Option<Inflight>,
     retry_at_ns: Option<u64>,
     next_cycle_id: u64,
-    rr_cursor: usize,
+    /// Someone looks at what the on-demand groups read.
+    gpu_details: bool,
     generation: Option<u32>,
     dispatchable: bool,
     support: Support,
@@ -337,11 +353,38 @@ enum Support {
 }
 
 impl HostSchedule {
-    /// A read request is in flight: more groups of its cycle may arrive.
-    fn reads(&self) -> bool {
-        self.inflight
-            .as_ref()
-            .is_some_and(|inflight| matches!(inflight.kind, RequestKind::Read { .. }))
+    /// The groups this host is asked for or will be as soon as it is free.
+    /// Nothing waits for the slow GPU details.
+    fn awaited_groups(&self) -> impl Iterator<Item = &str> {
+        let asked = match &self.inflight {
+            Some(Inflight {
+                kind: RequestKind::Read { group, .. },
+                ..
+            }) => Some(group.as_str()),
+            _ => None,
+        };
+        self.groups
+            .iter()
+            .filter(|_| self.enabled && self.dispatchable && self.reads_active())
+            .filter(move |group| {
+                group.demand == Demand::Always
+                    && (group.pending_since_ns.is_some() || asked == Some(group.name.as_str()))
+            })
+            .map(|group| group.name.as_str())
+    }
+
+    fn show_gpu_details(&mut self, shown: bool, now_ns: u64) {
+        if self.gpu_details == shown {
+            return;
+        }
+        self.gpu_details = shown;
+        for group in &mut self.groups {
+            if group.demand != Demand::GpuDetails {
+                continue;
+            }
+            group.next_due_ns = group.beat_after(now_ns);
+            group.pending_since_ns = shown.then_some(now_ns);
+        }
     }
 
     fn new(manifest: &AdapterManifest, settings: &SchedulerSettings, now_ns: u64) -> Self {
@@ -356,7 +399,7 @@ impl HostSchedule {
             inflight: None,
             retry_at_ns: None,
             next_cycle_id: 1,
-            rr_cursor: 0,
+            gpu_details: false,
             generation: None,
             dispatchable: false,
             support: Support::Unknown,
@@ -380,12 +423,17 @@ impl HostSchedule {
         }
     }
 
-    /// The `(name, class, paged)` groups this host should schedule now.
-    fn wanted_groups(&self, settings: &SchedulerSettings) -> Vec<(String, PeriodClass, bool)> {
+    /// The groups this host should schedule.
+    fn wanted_groups(&self, settings: &SchedulerSettings) -> Vec<WantedGroup> {
         let adapter = self.adapter_id.as_str();
         match self.kind {
             AdapterKind::Live => naming::read_groups_of(adapter)
-                .map(|spec| (spec.group.to_owned(), spec.period, spec.paged))
+                .map(|spec| WantedGroup {
+                    name: spec.group.to_owned(),
+                    class: spec.period,
+                    demand: spec.demand,
+                    paged: spec.paged,
+                })
                 .collect(),
             AdapterKind::Replay => self
                 .catalog_groups
@@ -395,7 +443,12 @@ impl HostSchedule {
             AdapterKind::Custom => self
                 .catalog_groups
                 .iter()
-                .map(|group| (group.clone(), PeriodClass::Fast, true))
+                .map(|group| WantedGroup {
+                    name: group.clone(),
+                    class: PeriodClass::Fast,
+                    demand: Demand::Always,
+                    paged: true,
+                })
                 .collect(),
         }
     }
@@ -405,7 +458,6 @@ impl HostSchedule {
             && self.adapter_id.as_str() == adapters::NVML
             && !settings.gpu_enabled);
         let inputs = self.inputs(settings, multiplier);
-        let adapter = self.adapter_id.to_string();
         let mut previous: BTreeMap<String, GroupSchedule> = self
             .groups
             .drain(..)
@@ -414,13 +466,12 @@ impl HostSchedule {
         let wanted = self.wanted_groups(settings);
         self.groups = wanted
             .into_iter()
-            .map(|spec| {
+            .map(|group| {
                 previous
-                    .remove(&spec.0)
-                    .unwrap_or_else(|| GroupSchedule::new(&adapter, spec, inputs, now_ns))
+                    .remove(&group.name)
+                    .unwrap_or_else(|| GroupSchedule::new(group, inputs, now_ns))
             })
             .collect();
-        self.rr_cursor %= self.groups.len() + 1;
     }
 
     fn replan(
@@ -434,7 +485,7 @@ impl HostSchedule {
         let inputs = self.inputs(settings, multiplier);
         let adapter = self.adapter_id.to_string();
         for group in &mut self.groups {
-            group.replan(&adapter, inputs, now_ns);
+            group.replan(inputs, now_ns);
             if new_epoch {
                 group.pending_since_ns = None;
             }
@@ -477,12 +528,13 @@ impl HostSchedule {
             }) => Some(group.clone()),
             _ => None,
         };
+        let gpu_details = self.gpu_details;
         for group in &mut self.groups {
-            if now_ns < group.next_due_ns {
+            if now_ns < group.next_due_ns || !group.wanted(gpu_details) {
                 continue;
             }
             let slot_ns = group.next_due_ns;
-            group.next_due_ns = next_due_after(group.phase_ns, group.period_ns(), now_ns);
+            group.next_due_ns = group.beat_after(now_ns);
             if !reads_active {
                 continue;
             }
@@ -518,31 +570,26 @@ impl HostSchedule {
         }
     }
 
-    /// Earliest pending work, round-robin among equal due times.
+    /// Earliest pending work; of what is due together the first group, and
+    /// discovery last.
     fn pick(&self, defer_metadata: bool) -> Option<Work> {
-        let slots = self.groups.len() + 1;
-        let cursor = self.rr_cursor % slots;
-        let rank = |index: usize| (index + slots - cursor) % slots;
-        let mut best: Option<((u64, usize), Work)> = None;
-        let mut consider = |since: u64, index: usize, work: Work| {
-            let key = (since, rank(index));
-            if best.as_ref().is_none_or(|(current, _)| key < *current) {
-                best = Some((key, work));
-            }
-        };
-        if self.reads_active() {
-            for (index, group) in self.groups.iter().enumerate() {
-                if let Some(since) = group.pending_since_ns {
-                    consider(since, index, Work::Read(index));
-                }
-            }
-        }
+        let reads = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|_| self.reads_active())
+            .filter_map(|(index, group)| Some((group.pending_since_ns?, Work::Read(index))));
         // Metadata is deferred under overload once a first catalog exists.
-        let discovery_allowed = !(defer_metadata && self.support != Support::Unknown);
-        if discovery_allowed && let Some(since) = self.discovery.pending_since_ns {
-            consider(since, self.groups.len(), Work::Discover);
-        }
-        best.map(|(_, work)| work)
+        let deferred = defer_metadata && self.support != Support::Unknown;
+        let discovery = self
+            .discovery
+            .pending_since_ns
+            .filter(|_| !deferred)
+            .map(|since| (since, Work::Discover));
+        reads
+            .chain(discovery)
+            .min_by_key(|(since, _)| *since)
+            .map(|(_, work)| work)
     }
 
     fn dispatch(
@@ -578,11 +625,6 @@ impl HostSchedule {
             Ok(()) => {
                 report.dispatched = report.dispatched.saturating_add(1);
                 self.retry_at_ns = None;
-                let index = match work {
-                    Work::Read(index) => index,
-                    Work::Discover => self.groups.len(),
-                };
-                self.rr_cursor = (index + 1) % (self.groups.len() + 1);
             }
             Err(error) => {
                 report.deferred = report.deferred.saturating_add(1);
@@ -750,7 +792,11 @@ impl HostSchedule {
     }
 
     fn deadlines(&self) -> impl Iterator<Item = u64> + '_ {
-        let groups = self.groups.iter().map(|group| group.next_due_ns);
+        let groups = self
+            .groups
+            .iter()
+            .filter(|group| group.wanted(self.gpu_details))
+            .map(|group| group.next_due_ns);
         let inflight = self
             .inflight
             .as_ref()
@@ -763,7 +809,7 @@ impl HostSchedule {
 }
 
 /// The live group a replay group mirrors: `<live adapter>.<group>`.
-fn mirrored_spec(group: &str, gpu_enabled: bool) -> Option<(String, PeriodClass, bool)> {
+fn mirrored_spec(group: &str, gpu_enabled: bool) -> Option<WantedGroup> {
     let (live_adapter, live_group) = group.split_once('.')?;
     if live_adapter == adapters::NVML && !gpu_enabled {
         return None;
@@ -771,7 +817,12 @@ fn mirrored_spec(group: &str, gpu_enabled: bool) -> Option<(String, PeriodClass,
     naming::READ_GROUPS
         .iter()
         .find(|spec| spec.adapter == live_adapter && spec.group == live_group)
-        .map(|spec| (group.to_owned(), spec.period, spec.paged))
+        .map(|spec| WantedGroup {
+            name: group.to_owned(),
+            class: spec.period,
+            demand: spec.demand,
+            paged: spec.paged,
+        })
 }
 
 /// Outcome of matching an adapter reply against the outstanding request.
@@ -883,19 +934,20 @@ pub(crate) struct SamplingScheduler {
 }
 
 impl SamplingScheduler {
-    /// Adapters with a read request in flight: more groups of their current
-    /// cycle may still arrive.
-    pub(crate) fn busy_adapters(&self) -> BTreeSet<AdapterId> {
+    /// The groups of this beat that have not arrived yet: in flight, or due
+    /// and waiting for their host.
+    pub(crate) fn awaited_reads(&self) -> impl Iterator<Item = (&AdapterId, &str)> {
         self.hosts
             .iter()
-            .filter(|host| host.reads())
-            .map(|host| host.adapter_id.clone())
-            .collect()
+            .flat_map(|host| host.awaited_groups().map(|group| (&host.adapter_id, group)))
     }
 
-    /// Whether some adapter has a read in flight.
-    pub(crate) fn has_read_in_flight(&self) -> bool {
-        self.hosts.iter().any(HostSchedule::reads)
+    /// Whether someone looks at the GPU's details (module docs). A start
+    /// reads them at once instead of on the next slot.
+    pub(crate) fn show_gpu_details(&mut self, shown: bool, now_ns: u64) {
+        for host in &mut self.hosts {
+            host.show_gpu_details(shown, now_ns);
+        }
     }
 
     pub(crate) fn new(
@@ -1760,7 +1812,7 @@ mod tests {
     }
 
     #[test]
-    fn round_robin_keeps_every_group_served_on_one_host() {
+    fn a_slow_host_still_serves_every_group() {
         let config = Config::defaults().unwrap();
         let mut bench = bench(&[manifest("procfs", 100)], &config);
         bench.host_up("procfs");
@@ -1791,55 +1843,91 @@ mod tests {
         assert!(served.values().all(|count| *count >= 8), "{served:?}");
     }
 
-    /// Smallest arc of the `period_ns` circle that holds every instant.
-    fn circular_spread_ns(instants: &[u64], period_ns: u64) -> u64 {
-        let mut offsets: Vec<u64> = instants.iter().map(|ns| ns % period_ns).collect();
-        offsets.sort_unstable();
-        let wrap_gap = offsets[0] + period_ns - offsets[offsets.len() - 1];
-        let largest_gap = offsets
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .fold(wrap_gap, u64::max);
-        period_ns - largest_gap
-    }
-
-    #[test]
-    fn groups_of_one_adapter_share_its_phase_and_adapters_stay_spread() {
-        let config = Config::defaults().unwrap();
-        let mut bench = bench(&[manifest("procfs", 100), manifest("nvml", 100)], &config);
-        for adapter in ["procfs", "nvml"] {
-            bench.host_up(adapter);
-        }
-        let mut instants: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    /// The groups every adapter was asked for, with the instant.
+    fn asked(bench: &mut Bench, duration_ms: u64) -> Vec<(u64, String)> {
+        let mut asked = Vec::new();
         let mut counts = Counts::default();
-        let end = bench.now + 10_000 * MS;
+        let end = bench.now + duration_ms * MS;
         while bench.now < end {
             bench.scheduler.tick(bench.now, context());
             for job in bench.port.take() {
                 if let AdapterJob::Read(plan) = &job {
-                    instants
-                        .entry(plan.adapter_id.to_string())
-                        .or_default()
-                        .push(bench.now);
+                    asked.push((
+                        bench.now,
+                        format!("{}/{}", plan.adapter_id, plan.read_group),
+                    ));
                 }
                 bench.observe(job, true, &mut counts);
             }
             bench.now += MS;
         }
-        // One shared slot per adapter: its due groups go out
-        // back to back, one per 1 ms tick, so a collector fed by several
-        // groups of one host sees one burst per cycle. 5 s slow_health slots
-        // land on 1 s fast slots.
-        let second = NANOS_PER_SECOND;
-        assert_eq!(reads(&counts, "nvml", "slow_health"), 2, "{counts:?}");
+        asked
+    }
+
+    #[test]
+    fn every_adapter_reads_on_one_beat() {
+        let config = Config::defaults().unwrap();
+        let mut bench = bench(&[manifest("procfs", 100), manifest("nvml", 100)], &config);
         for adapter in ["procfs", "nvml"] {
-            let spread = circular_spread_ns(&instants[adapter], second);
-            assert!(spread <= 5 * MS, "{adapter}: spread {spread} ns");
+            bench.host_up(adapter);
         }
-        let mut both = instants["procfs"].clone();
-        both.extend(&instants["nvml"]);
-        let spread = circular_spread_ns(&both, second);
-        assert!(spread > 50 * MS, "adapters share a phase: {spread} ns");
+        let asked = asked(&mut bench, 10_000);
+        // Each adapter's due groups go out back to back, one a tick of 1 ms
+        // here, and those due together in the order they are listed in; the
+        // 5 s group lands on a beat of the 1 s ones.
+        assert!(
+            asked.iter().all(|(at, _)| at % NANOS_PER_SECOND <= 5 * MS),
+            "{asked:?}"
+        );
+        let beat_of_five = |group: &str| {
+            let (at, _) = asked
+                .iter()
+                .find(|(at, name)| {
+                    name == group
+                        && (at / NANOS_PER_SECOND).is_multiple_of(5)
+                        && *at > START_NS + MS
+                })
+                .unwrap();
+            at % NANOS_PER_SECOND / MS
+        };
+        assert_eq!(
+            ["nvml/fast", "nvml/process", "nvml/slow_health"].map(beat_of_five),
+            [0, 1, 2]
+        );
+    }
+
+    /// The slow GPU details have slots only while someone looks at them and
+    /// are read at once when that starts (D-152).
+    #[test]
+    fn gpu_details_are_read_only_while_shown() {
+        let config = Config::defaults().unwrap();
+        let mut bench = bench(&[manifest("nvml", 100)], &config);
+        bench.host_up("nvml");
+        let details = |asked: &[(u64, String)]| {
+            asked
+                .iter()
+                .filter(|(_, name)| name == "nvml/pcie" || name == "nvml/counters")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let hidden = asked(&mut bench, 6_300);
+        assert!(
+            hidden.len() > 10 && details(&hidden).is_empty(),
+            "{hidden:?}"
+        );
+
+        let opened = bench.now;
+        bench.scheduler.show_gpu_details(true, opened);
+        let shown = details(&asked(&mut bench, 5_000));
+        assert_eq!(shown[0], (opened, "nvml/counters".to_owned()));
+        assert_eq!(shown[1], (opened + MS, "nvml/pcie".to_owned()));
+        // Then on their slots: PCIe on each beat, the counters on one.
+        assert_eq!(shown.len(), 2 + 5 + 1, "{shown:?}");
+
+        bench.scheduler.show_gpu_details(false, bench.now);
+        assert_eq!(details(&asked(&mut bench, 6_000)), []);
+        // Nothing hidden keeps the control loop awake.
+        assert!(bench.scheduler.next_deadline().unwrap() > bench.now);
     }
 
     #[test]

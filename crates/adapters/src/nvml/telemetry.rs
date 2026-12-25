@@ -1,4 +1,4 @@
-//! Reads the `fast` and `slow_health` groups of every device.
+//! Reads every group of every device but the processes'.
 //!
 //! Each channel yields exactly one record: a native value, or `None` with a
 //! status and reason. A lost GPU only turns its own remaining channels into

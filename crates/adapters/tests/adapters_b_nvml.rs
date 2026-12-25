@@ -729,8 +729,9 @@ fn healthy_gpu_reports_native_values_with_uuid_identity() {
     // One utilization call serves both utilization channels.
     assert_eq!(harness.gpu.device_calls("utilization", "GPU-a"), 1);
 
+    let counters = harness.read("counters");
+    let energy = find(&counters.records, "gpu:GPU-a", ids::GPU_ENERGY_TOTAL, "gpu");
     let slow = harness.read("slow_health");
-    let energy = find(&slow.records, "gpu:GPU-a", ids::GPU_ENERGY_TOTAL, "gpu");
     assert_eq!(energy.native_unit.as_str(), native::MILLI_JOULE);
     assert_eq!(energy.value.unwrap().as_u64(), Some(987_654_321));
     for scope in ["volatile", "aggregate"] {
@@ -812,8 +813,14 @@ fn capabilities_and_slow_health_values_are_reported_in_native_units() {
     let mut harness = Harness::new(vec![device]);
     harness.discover();
     let slow = harness.read("slow_health");
+    let counters = harness.read("counters");
     let value = |metric: &str, scope: &str| {
-        let record = find(&slow.records, "gpu:GPU-a", metric, scope);
+        let batch = if metric == ids::GPU_THROTTLE_TIME {
+            &counters
+        } else {
+            &slow
+        };
+        let record = find(&batch.records, "gpu:GPU-a", metric, scope);
         (
             record.value.and_then(dgxtop_core::metric::Scalar::as_u64),
             record.native_unit.as_str().to_owned(),
@@ -865,7 +872,11 @@ fn capabilities_and_slow_health_values_are_reported_in_native_units() {
     // except the unsupported replay counter, re-probed once a minute.
     harness.read("slow_health");
     assert_eq!(harness.gpu.device_calls("static_fact", "GPU-a"), 7);
-    assert_eq!(harness.gpu.device_calls("health_value", "GPU-a"), 10 + 9);
+    assert_eq!(
+        harness.gpu.device_calls("health_value", "GPU-a"),
+        (5 + 5) + 4,
+        "five causes of throttling in the counters, five values here"
+    );
 }
 
 #[test]
@@ -955,9 +966,11 @@ fn unsupported_metrics_are_unsupported_records_never_zero() {
             .all(|record| record.key.metric_id.as_str() != ids::GPU_FAN_SPEED),
         "a GPU without fans must not report a fan value"
     );
-    let slow = harness.read("slow_health");
-    let energy = find(&slow.records, "gpu:GPU-a", ids::GPU_ENERGY_TOTAL, "gpu");
+    let counters = harness.read("counters");
+    let energy = find(&counters.records, "gpu:GPU-a", ids::GPU_ENERGY_TOTAL, "gpu");
     assert_eq!(energy.read_status, ReadStatus::Unsupported);
+    assert_never_zero_substitute(&counters.records);
+    let slow = harness.read("slow_health");
     for scope in ["volatile", "aggregate"] {
         let ecc = find(&slow.records, "gpu:GPU-a", ids::GPU_ECC_UNCORRECTED, scope);
         assert_eq!(
@@ -1530,8 +1543,8 @@ fn paging_serves_one_consistent_snapshot() {
     second.validate_against(&second_plan, 256).unwrap();
     assert!(!second.continues());
     // Per GPU: 4 load, instant power, P-state, throttle reasons, 4 clocks,
-    // 4 fans, 2 framebuffer, 2 PCIe and the encoder and decoder.
-    assert_eq!(first.records.len() + second.records.len(), 16 * 21);
+    // 4 fans, 2 framebuffer and the encoder and decoder.
+    assert_eq!(first.records.len() + second.records.len(), 16 * 19);
     assert_eq!(
         harness.gpu.calls("temperature"),
         calls,
@@ -1611,7 +1624,7 @@ fn catalog_discovery_is_paged_and_complete_only_at_the_end() {
 fn pcie_throughput_is_marked_unverified() {
     let mut harness = Harness::new(vec![FakeDevice::healthy("GPU-a")]);
     harness.discover();
-    let batch = harness.read("fast");
+    let batch = harness.read("pcie");
     for metric in [ids::GPU_PCIE_TX, ids::GPU_PCIE_RX] {
         let record = find(&batch.records, "gpu:GPU-a", metric, "gpu");
         assert_eq!(
@@ -1814,7 +1827,7 @@ fn hardware_nvml_smoke() {
             entity.entity_id, entity.display_name, entity.attributes
         );
     }
-    for group in ["fast", "slow_health", "process"] {
+    for group in ["fast", "process", "slow_health", "counters", "pcie"] {
         let plan = ReadPlan {
             request_id: Uuid::new_v4(),
             adapter_id: adapter_id("nvml"),

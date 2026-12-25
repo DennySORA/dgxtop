@@ -23,6 +23,10 @@ pub enum ChannelGroup {
     Fast,
     SlowHealth,
     Process,
+    /// The throughput the driver measures for 20 ms a value.
+    Pcie,
+    /// Totals since the driver loaded, slow to answer.
+    Counters,
 }
 
 impl ChannelGroup {
@@ -31,6 +35,8 @@ impl ChannelGroup {
             Self::Fast => groups::FAST,
             Self::SlowHealth => groups::SLOW_HEALTH,
             Self::Process => groups::PROCESS,
+            Self::Pcie => groups::PCIE,
+            Self::Counters => groups::COUNTERS,
         }
     }
 
@@ -39,6 +45,8 @@ impl ChannelGroup {
             groups::FAST => Some(Self::Fast),
             groups::SLOW_HEALTH => Some(Self::SlowHealth),
             groups::PROCESS => Some(Self::Process),
+            groups::PCIE => Some(Self::Pcie),
+            groups::COUNTERS => Some(Self::Counters),
             _ => None,
         }
     }
@@ -418,8 +426,11 @@ impl Channel {
 
     pub const fn group(self) -> ChannelGroup {
         match self {
-            Self::EnergyTotal
-            | Self::Ecc(_, _)
+            Self::PcieThroughput(_) => ChannelGroup::Pcie,
+            Self::EnergyTotal | Self::Health(HealthValue::ThrottleTime(_)) => {
+                ChannelGroup::Counters
+            }
+            Self::Ecc(_, _)
             | Self::RetiredPages(_)
             | Self::NvlinkActive
             | Self::PowerLimit
@@ -595,7 +606,11 @@ mod tests {
             .filter(|channel| matches!(channel, Channel::FanSpeed(_)))
             .count();
         assert_eq!(fans, usize::try_from(MAX_FANS_PER_GPU).unwrap());
-        assert_eq!(Channel::EnergyTotal.group(), ChannelGroup::SlowHealth);
+        assert_eq!(Channel::EnergyTotal.group(), ChannelGroup::Counters);
+        assert_eq!(
+            Channel::PcieThroughput(PcieDirectionKey::Receive).group(),
+            ChannelGroup::Pcie
+        );
         assert_eq!(Channel::ProcessUtilization.group(), ChannelGroup::Process);
         assert_eq!(Channel::PowerDraw.group(), ChannelGroup::Fast);
         assert_eq!(

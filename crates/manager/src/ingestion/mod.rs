@@ -11,15 +11,14 @@
 //!   commit. A stale-base/epoch rejection re-queues the inputs so they are
 //!   collected again on the fresh base (bounded retries).
 //! * Lost jobs/acks time out so a collector can never stay blocked.
-//! * The groups of one host arrive back to back within a few milliseconds;
-//!   inputs from a host that is still reading wait at most
-//!   [`COALESCE_HOLD_NS`] so the rest of its cycle joins the same job
-//!   (one collection instead of one per group) without delaying the data of
-//!   a slow or hung host beyond that bound.
+//! * The groups of one beat arrive within a few milliseconds of each other;
+//!   a collector's inputs wait at most [`COALESCE_HOLD_NS`] for the others it
+//!   reads, so one beat is one collection and one commit, and a slow or hung
+//!   host delays nothing beyond that bound.
 
 pub(crate) mod pages;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use dgxtop_core::canonical::{
@@ -43,7 +42,7 @@ const DISPATCH_RETRY_NS: u64 = 20 * NANOS_PER_MILLI;
 const MIN_JOB_TIMEOUT_NS: u64 = 10 * NANOS_PER_SECOND;
 /// Collection service samples kept for the overload p95.
 const SERVICE_SAMPLES: usize = 32;
-/// Longest wait of an input for the rest of its host's cycle.
+/// Longest wait of an input for the rest of its beat.
 pub(crate) const COALESCE_HOLD_NS: u64 = 25 * NANOS_PER_MILLI;
 /// One completed read cycle (every page) of one adapter group.
 #[derive(Debug, Clone)]
@@ -156,22 +155,22 @@ impl CollectorSlot {
             .map(|oldest| oldest.saturating_add(COALESCE_HOLD_NS))
     }
 
-    /// Whether the backlog waits for more groups of a host still reading.
-    fn holds_for(&self, busy_adapters: &BTreeSet<AdapterId>, now_ns: u64) -> bool {
+    /// Whether the backlog waits for another group of this beat that the
+    /// collector reads as well.
+    fn holds_for(&self, awaited: &[(AdapterId, String)], now_ns: u64) -> bool {
         self.hold_deadline()
             .is_some_and(|deadline| now_ns < deadline)
-            && self
-                .pending
+            && awaited
                 .iter()
-                .any(|input| busy_adapters.contains(&input.adapter_id))
+                .any(|(adapter, group)| self.collector.consumes(adapter, group))
     }
 }
 
 /// Per-pump inputs owned by other services.
 #[derive(Debug, Clone)]
 pub(crate) struct PumpContext {
-    /// Adapters with a read in flight (more of their cycle may follow).
-    pub(crate) busy_adapters: BTreeSet<AdapterId>,
+    /// The read groups of this beat that have not arrived yet.
+    pub(crate) awaited: Vec<(AdapterId, String)>,
     pub(crate) epoch: u64,
     pub(crate) config_revision: u32,
     pub(crate) catalog: Arc<CatalogSnapshot>,
@@ -324,7 +323,7 @@ impl IngestionService {
             };
             if !slot.is_idle()
                 || slot.pending.is_empty()
-                || slot.holds_for(&context.busy_adapters, now_ns)
+                || slot.holds_for(&context.awaited, now_ns)
             {
                 continue;
             }
@@ -724,13 +723,16 @@ mod tests {
     }
 
     fn context(epoch: u64) -> PumpContext {
-        context_with_busy(epoch, &[])
+        context_awaiting(epoch, &[])
     }
 
-    fn context_with_busy(epoch: u64, busy: &[&str]) -> PumpContext {
+    fn context_awaiting(epoch: u64, awaited: &[(&str, &str)]) -> PumpContext {
         let config = Config::defaults().unwrap();
         PumpContext {
-            busy_adapters: busy.iter().map(|adapter| adapter_id(adapter)).collect(),
+            awaited: awaited
+                .iter()
+                .map(|(adapter, group)| (adapter_id(adapter), (*group).to_owned()))
+                .collect(),
             epoch,
             config_revision: 1,
             catalog: Arc::new(CatalogSnapshot::default()),
@@ -812,31 +814,43 @@ mod tests {
         input
     }
 
+    /// A collector's inputs wait for the other groups of the beat it reads,
+    /// of whichever adapter, and for nothing else.
     #[test]
-    fn the_wait_for_a_busy_adapter_is_bounded() {
+    fn a_collector_waits_a_bounded_time_for_the_rest_of_its_beat() {
         const MS: u64 = NANOS_PER_MILLI;
+        let awaited = context_awaiting(1, &[("hwmon", "fast")]);
         let mut held = bench(8);
         held.service
             .route(&arriving(cycle("procfs", "cpu", 1, 1, 1), SECOND));
-        let busy = context_with_busy(1, &["procfs"]);
         assert_eq!(
             held.service
-                .pump(SECOND + COALESCE_HOLD_NS - 1, &busy)
+                .pump(SECOND + COALESCE_HOLD_NS - 1, &awaited)
                 .dispatched,
             0
         );
         // A slow or hung adapter never holds other data past the bound.
         assert_eq!(
             held.service
-                .pump(SECOND + COALESCE_HOLD_NS, &busy)
+                .pump(SECOND + COALESCE_HOLD_NS, &awaited)
                 .dispatched,
             1
         );
-        // Inputs of idle adapters are never held.
-        let mut idle = bench(8);
-        idle.service
-            .route(&arriving(cycle("hwmon", "fast", 1, 1, 1), SECOND));
-        assert_eq!(idle.service.pump(SECOND + MS, &busy).dispatched, 1);
+        // The group arrived: both go into one job.
+        let mut whole = bench(8);
+        whole
+            .service
+            .route(&arriving(cycle("procfs", "cpu", 1, 1, 1), SECOND));
+        whole
+            .service
+            .route(&arriving(cycle("hwmon", "fast", 1, 1, 1), SECOND + MS));
+        let process_awaited = context_awaiting(1, &[("procfs", "process")]);
+        assert_eq!(
+            whole.service.pump(SECOND + MS, &process_awaited).dispatched,
+            1,
+            "another collector's group holds nothing"
+        );
+        assert_eq!(whole.plans.take()[0].inputs.len(), 2);
     }
 
     #[test]

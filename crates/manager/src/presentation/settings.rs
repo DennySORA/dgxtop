@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use dgxtop_core::config::{BUILTIN_MODULES, Config, ValueOrigin};
 use dgxtop_core::identity::ModuleId;
-use dgxtop_core::naming::groups;
+use dgxtop_core::naming::{self, PeriodClass};
 use dgxtop_core::observation::split_page;
 use dgxtop_core::view::{HostStatus, IntervalView, OverloadState, SettingField, SettingsView};
 use serde_json::Value;
@@ -196,11 +196,16 @@ fn overload_notes(
 /// Replay groups mirror live ones as `<adapter>.<group>`; pages are `group:N`.
 fn interval_field(interval: &IntervalView) -> &'static str {
     let (group, _) = split_page(&interval.read_group);
-    let live_group = group.rsplit_once('.').map_or(group, |(_, live)| live);
-    match live_group {
-        groups::CAPACITY => CAPACITY_INTERVAL_FIELD,
-        groups::SLOW_HEALTH => SLOW_HEALTH_INTERVAL_FIELD,
-        _ => INTERVAL_FIELD,
+    let (adapter, live_group) = group
+        .split_once('.')
+        .unwrap_or((interval.adapter_id.as_str(), group));
+    let period = naming::read_groups_of(adapter)
+        .find(|spec| spec.group == live_group)
+        .map(|spec| spec.period);
+    match period {
+        Some(PeriodClass::Capacity) => CAPACITY_INTERVAL_FIELD,
+        Some(PeriodClass::SlowHealth) => SLOW_HEALTH_INTERVAL_FIELD,
+        Some(PeriodClass::Fast) | None => INTERVAL_FIELD,
     }
 }
 
