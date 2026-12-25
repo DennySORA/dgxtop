@@ -674,7 +674,7 @@ fn ratio(used: usize, limit: usize) -> f64 {
 mod tests {
     use super::*;
     use crate::test_support::{FakeCollector, FakeSnapshots, ingress_page};
-    use dgxtop_core::canonical::{ArchiveState, CollectorState};
+    use dgxtop_core::canonical::CollectorState;
     use dgxtop_core::quality::Namespace;
     use dgxtop_core::testing::{CapturingDispatch, adapter_id, boot_id, host_id};
     use std::collections::BTreeMap;
@@ -771,7 +771,6 @@ mod tests {
             state_base_revision: plan.state_revision,
             canonical: Vec::new(),
             explanations: Vec::new(),
-            counter_intervals: Vec::new(),
             inputs: plan.inputs.clone(),
             process_table: None,
             next_state: CollectorState::default(),
@@ -786,7 +785,6 @@ mod tests {
             status,
             committed_revision: 9,
             state_revision,
-            archive: ArchiveState::Disabled,
             reason: None,
         }
     }

@@ -19,9 +19,7 @@ impl ControlCore {
         let now_ns = self.clock.now_boot_ns();
         match command {
             Command::Show(state) => {
-                if self.screen.show(state) {
-                    self.sync_history(now_ns);
-                }
+                self.screen.show(state);
             }
             Command::StopProcess { target, signal } => self.stop_process(target, signal),
             Command::Set(setting) => {
@@ -138,13 +136,5 @@ impl ControlCore {
             BannerLevel::Error
         };
         self.tell(About::Setting, level, text);
-    }
-
-    /// Re-derives what the history reads from the view and its columns.
-    pub(super) fn sync_history(&mut self, now_ns: u64) {
-        let columns = self.screen.viewport().0;
-        if self.history.show(self.screen.state(), columns, now_ns) {
-            self.screen.mark_dirty();
-        }
     }
 }

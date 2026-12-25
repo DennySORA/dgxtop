@@ -146,15 +146,7 @@ pub enum Refusal {
     Unreadable(&'static str),
 }
 
-/// Which store a status describes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersistenceKind {
-    Config,
-    Archive,
-}
-
-/// How well a store on disk is kept.
+/// How well a file on disk is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PersistenceState {
@@ -168,10 +160,9 @@ pub enum PersistenceState {
     ReadOnlyDiagnostic,
 }
 
-/// The status of one store on disk.
+/// The status of the configuration file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistenceStatus {
-    pub kind: PersistenceKind,
     pub state: PersistenceState,
     pub detail: Option<String>,
     pub bytes_used: u64,
@@ -181,9 +172,8 @@ pub struct PersistenceStatus {
 
 impl PersistenceStatus {
     #[must_use]
-    pub const fn healthy(kind: PersistenceKind) -> Self {
+    pub const fn healthy() -> Self {
         Self {
-            kind,
             state: PersistenceState::Healthy,
             detail: None,
             bytes_used: 0,

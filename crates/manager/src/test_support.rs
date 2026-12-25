@@ -6,7 +6,7 @@ use crate::presentation::HostFacts;
 use crate::session::SessionHandle;
 use crate::setup::{ManagerInboxes, ManagerPorts, ManagerSetup, ProcessHistoryHandles};
 use crate::testing::inert_ports;
-use dgxtop_core::action::{Actor, PersistenceKind, PersistenceStatus, StopRequest};
+use dgxtop_core::action::{Actor, PersistenceStatus, StopRequest};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, CollectorState, ImmutableSnapshot};
 use dgxtop_core::commands::{Command, CommandResult};
@@ -19,7 +19,7 @@ use dgxtop_core::naming::is_replay_adapter;
 use dgxtop_core::observation::CatalogDelta;
 use dgxtop_core::observation::{AdapterManifest, AdapterOperation, Isolation, SourceDescriptor};
 use dgxtop_core::ports::{
-    AdapterJob, ConfigJob, ControlCompletion, HistoryJob, IngestionCompletion, ProcessHistoryInput,
+    AdapterJob, ConfigJob, ControlCompletion, IngestionCompletion, ProcessHistoryInput,
     ProcessHistoryReader, SessionPort, StateJob,
 };
 use dgxtop_core::ports::{Collector, IngressBatch, SnapshotReader};
@@ -27,7 +27,8 @@ use dgxtop_core::quality::Availability;
 use dgxtop_core::quality::{Namespace, RawKind, SampleKind};
 pub(crate) use dgxtop_core::testing::entity_id;
 use dgxtop_core::testing::{
-    CapturingDispatch, FakeClock, MemoryLogger, StaticProcessHistory, boot_id, host_id,
+    CapturingDispatch, FakeClock, MemoryLogger, StaticOverview, StaticProcessHistory, boot_id,
+    host_id,
 };
 use dgxtop_core::testing::{ObservationBuilder, batch_of, metric_key};
 use dgxtop_core::testing::{adapter_id, read_group, source_id};
@@ -187,7 +188,6 @@ impl Collector for FakeCollector {
             state_base_revision: plan.state_revision,
             canonical: Vec::new(),
             explanations: Vec::new(),
-            counter_intervals: Vec::new(),
             inputs: plan.inputs.clone(),
             process_table: None,
             next_state: (*plan.state).clone(),
@@ -266,7 +266,7 @@ pub(crate) struct Ports {
     pub(crate) adapters: CapturingDispatch<AdapterJob>,
     pub(crate) collectors: CapturingDispatch<CollectionPlan>,
     pub(crate) state: CapturingDispatch<StateJob>,
-    pub(crate) history: CapturingDispatch<HistoryJob>,
+    pub(crate) overview: Arc<StaticOverview>,
     pub(crate) config: CapturingDispatch<ConfigJob>,
     pub(crate) stops: CapturingDispatch<StopRequest>,
     /// The history's process actor, wired with
@@ -325,7 +325,7 @@ pub(crate) fn harness_setup(options: &HarnessOptions) -> ManagerSetup {
         saved_config: options.saved.clone(),
         effective_config: options.effective.clone(),
         value_origins: options.origins.clone(),
-        config_file: PersistenceStatus::healthy(PersistenceKind::Config),
+        config_file: PersistenceStatus::healthy(),
         host_id: host_id("test-host"),
         boot_id: boot_id("fake-boot"),
         actor: harness_actor(),
@@ -347,7 +347,7 @@ pub(crate) fn harness_ports(options: &HarnessOptions) -> (ManagerPorts, Ports) {
         adapters: CapturingDispatch::new(),
         collectors: CapturingDispatch::new(),
         state: CapturingDispatch::new(),
-        history: CapturingDispatch::new(),
+        overview: Arc::default(),
         config: CapturingDispatch::new(),
         stops: CapturingDispatch::new(),
         process_inputs: CapturingDispatch::new(),
@@ -370,7 +370,7 @@ pub(crate) fn harness_ports(options: &HarnessOptions) -> (ManagerPorts, Ports) {
         collectors: Box::new(ports.collectors.clone()),
         collector_registry: options.collectors.clone(),
         state: Box::new(ports.state.clone()),
-        history: Box::new(ports.history.clone()),
+        overview: ports.overview.clone(),
         config: Box::new(ports.config.clone()),
         stops: Box::new(ports.stops.clone()),
         process_history: options.process_history.then(|| ProcessHistoryHandles {

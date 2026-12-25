@@ -10,10 +10,10 @@ use dgxtop_collectors::registry::default_collectors;
 use dgxtop_core::action::{Actor, acting_uid};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::config::Config;
-use dgxtop_core::ports::{ConfigRepository, Logger, SnapshotReader};
+use dgxtop_core::ports::{ConfigRepository, Logger};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::users::UserNames;
+use dgxtop_history::OverviewHistory;
 use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::{Manager, ManagerChannels, ManagerPorts, ManagerSetup};
 use dgxtop_runtime::clock::{
@@ -23,6 +23,7 @@ use dgxtop_runtime::logger::FileLogger;
 use dgxtop_runtime::supervisor::{Supervisor, SupervisorConfig};
 use dgxtop_runtime::timezone::local_utc_offset_s;
 use dgxtop_runtime::users::local_user_names;
+use dgxtop_state::LiveState;
 use dgxtop_store::config::FileConfigRepository;
 use dgxtop_store::lock::InstanceLock;
 use dgxtop_store::paths::StatePaths;
@@ -57,8 +58,6 @@ pub(super) struct Wiring {
     pub(super) ingress: QueueGate,
     pub(super) namespace: Namespace,
     pub(super) fail_stop: FailStop,
-    /// The SQLite gate passed; without it nothing is written to SQLite.
-    pub(super) sqlite_ok: bool,
 }
 
 impl Wiring {
@@ -66,7 +65,6 @@ impl Wiring {
         loaded: &LoadedConfiguration,
         (clock, logger): (Arc<dyn TimeProvider>, Arc<dyn Logger>),
         namespace: Namespace,
-        sqlite_ok: bool,
     ) -> Self {
         let effective = &loaded.effective;
         let ledger = ByteLedger::new(effective.partition_limits());
@@ -84,13 +82,7 @@ impl Wiring {
             ledger,
             ingress,
             namespace,
-            sqlite_ok,
         }
-    }
-
-    /// The archive (and the Overview's sizes kept beside it) is on.
-    pub(super) const fn archive_on(&self, effective: &Config) -> bool {
-        effective.store.archive_enabled && self.sqlite_ok
     }
 
     #[expect(
@@ -122,41 +114,30 @@ impl Wiring {
         };
         let mut workers = Workers::default();
 
-        let (writer, snapshots, history_index) = crate::live_store::LiveStore::new(
+        let (writer, snapshots) = LiveState::new(
             &effective.store,
             &effective.sampling,
             self.ledger.clone(),
             self.namespace,
-            self.archive_on(effective),
         )
         .into_parts();
-        let snapshots: Arc<dyn SnapshotReader> = Arc::new(snapshots);
         // The state fills the trends at commit; the Manager only reads them
         // (D-99).
         let trends = Arc::new(writer.trends());
-        // The Overview's sizes follow the local clock and are kept with the
-        // archive (D-82); both before the state feeds them.
-        history_index
-            .overview()
-            .set_utc_offset(local_utc_offset_s());
-        // The archive opens first: a file it recreates (D-85) is gone before
-        // the tiers' reader of it opens.
-        let archive = self.spawn_archive(effective, paths, completions.clone(), &mut workers)?;
-        self.spawn_history_tiers(
-            effective,
-            paths,
-            (history_index.overview().clone(), host_id.clone()),
-            &mut workers,
-        )?;
+        let kept_on_disk = effective.store.archive_enabled;
+        // Its bars follow the local clock (D-82).
+        let overview =
+            OverviewHistory::new(Arc::clone(&self.clock), local_utc_offset_s(), kept_on_disk);
         let state = self.spawn_state(
             writer,
-            archive,
-            (
-                completions.clone(),
-                u64::from(effective.queues.archive_bytes),
-            ),
+            (snapshots.clone(), overview.clone()),
+            completions.clone(),
             &mut workers,
         )?;
+        if kept_on_disk {
+            self.keep_overview(overview.clone(), paths, &mut workers)?;
+        }
+        let snapshots = Arc::new(snapshots);
         let collector_registry = default_collectors();
         let collectors = Self::spawn_collectors(
             effective,
@@ -166,20 +147,12 @@ impl Wiring {
         )?;
         let config_file = config_repository.status();
         let config = Self::spawn_config(config_repository, completions.clone(), &mut workers)?;
-        let (stops, unsent_signals) = Stops::new(completions.control.clone());
+        let (stops, unsent_signals) = Stops::new(completions.control);
         let facts = host_facts(self.namespace, cli.any_user);
         let process_history = self.spawn_process_history_parts(
             effective,
             paths,
             (boot_id.clone(), facts.utc_offset_s),
-            &mut workers,
-        )?;
-        // The history's readers join the memory charts' bars with the
-        // process actor's memory record (D-99).
-        let history = self.spawn_history(
-            effective,
-            Arc::new(history_index.with_process_memory(process_history.memory)),
-            completions,
             &mut workers,
         )?;
 
@@ -219,12 +192,12 @@ impl Wiring {
             collectors: Box::new(collectors),
             collector_registry,
             state: Box::new(state),
-            snapshots: Arc::clone(&snapshots),
+            snapshots: snapshots.clone(),
             trends,
-            history: Box::new(history),
+            overview: Arc::new(overview),
             config: Box::new(config),
             stops: Box::new(stops),
-            process_history: Some(process_history.handles),
+            process_history: Some(process_history),
             logger: Arc::clone(&self.logger),
             ledger: self.ledger.clone(),
             ingress: self.ingress.clone(),

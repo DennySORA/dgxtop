@@ -202,7 +202,9 @@ mod tests {
     fn an_overview_bucket_is_a_bucket() {
         let mut hour = <OverviewBucket as Bucket>::new(0);
         assert!(Bucket::is_empty(&hour));
-        let minute = OverviewBucket::gauge(60, 30, 300.0, (5.0, 15.0), 2);
+        let mut minute = OverviewBucket::new(60);
+        minute.hold(5.0, 15);
+        minute.hold(15.0, 15);
         Bucket::merge(&mut hour, &minute);
         assert_eq!(Bucket::start_utc_ns(&hour), 0);
         assert_eq!(hour.mean(), Some(10.0));

@@ -5,21 +5,20 @@
 //! followed by the next; the run the screen shows is asked for until the
 //! model answers it.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dgxtop_core::action::Signal;
 use dgxtop_core::canonical::ProcessTable;
-use dgxtop_core::identity::ProcessKey;
+use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::ports::{Dispatch, ProcessHistoryInput, ProcessHistoryReader};
-use dgxtop_core::process_model::{ProcessHistoryModel, ProcessTableSample, RunRequest};
+use dgxtop_core::process_model::{MemoryPart, ProcessHistoryModel, ProcessTableSample, RunRequest};
 
 /// A request the model does not answer yet is asked again after this long
 /// (the actor's queue may have been full).
 const ASK_AGAIN_NS: u64 = 1_000_000_000;
 
-/// The ports of the process actor (the composition root wires them; its
-/// memory record reaches the Manager joined with the history's bars,
-/// D-99).
+/// The ports of the process actor (the composition root wires them).
 pub struct ProcessHistoryHandles {
     pub inputs: Box<dyn Dispatch<ProcessHistoryInput>>,
     pub runs: Arc<dyn ProcessHistoryReader>,
@@ -78,6 +77,11 @@ impl ProcessHistoryLink {
             flush_owed: false,
             seen_revision: 0,
         }
+    }
+
+    /// What the actor publishes, for the history's memory charts.
+    pub(crate) fn reader(&self) -> Arc<dyn ProcessHistoryReader> {
+        Arc::clone(&self.runs)
     }
 
     /// The model published last.
@@ -201,6 +205,15 @@ struct NoProcessHistory {
 impl ProcessHistoryReader for NoProcessHistory {
     fn latest(&self) -> Arc<ProcessHistoryModel> {
         Arc::clone(&self.model)
+    }
+
+    fn memory_parts(
+        &self,
+        _gpus: &BTreeSet<EntityId>,
+        _window: (u64, u64),
+        _cells: usize,
+    ) -> Vec<MemoryPart> {
+        Vec::new()
     }
 }
 

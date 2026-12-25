@@ -1,19 +1,16 @@
 //! # dgxtop-store
 //!
-//! Storage mechanics, SQLite and files only (D-79): the versioned atomic
-//! configuration repository, the optional SQLite history archive, the
-//! Overview History tiers database (D-82), the GPU process history
-//! database, the leftovers no build needs any more (D-85), the instance
-//! lock and the private state paths. The store never chooses sensors, runs
-//! commands or keeps live or history data in memory: the live state and the
-//! history are their own crates.
+//! The files of dgxtop, and nothing but their mechanics (D-79): the
+//! configuration, the Overview History's bars and the GPU process runs in
+//! SQLite, the lock of the running instance and where all of them lie. What
+//! is kept and for how long is the history's decision.
 
-pub mod archive;
 pub mod config;
 pub mod fs;
-pub mod history_tiers;
-pub mod leftovers;
 pub mod lock;
+pub mod overview_history;
 pub mod paths;
 pub mod process_history;
+#[cfg(test)]
+mod scratch;
 pub mod sqlite;

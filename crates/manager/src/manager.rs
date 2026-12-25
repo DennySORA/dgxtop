@@ -4,7 +4,7 @@
 //! One iteration, within `runtime.control_slice_ms`:
 //! 1. the out-of-band shutdown flag, and with it every command sent
 //!    before it;
-//! 2. ≤ 8 control completions (config, stops, history);
+//! 2. ≤ 8 control completions (config, stops);
 //! 3. ≤ 8 commands;
 //! 4. ≤ 4 ingestion completions;
 //! 5. due timers.

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dgxtop_core::action::{PersistenceKind, PersistenceState, PersistenceStatus};
+use dgxtop_core::action::{PersistenceState, PersistenceStatus};
 use dgxtop_core::config::{Config, MAX_CONFIG_REVISION, ValidationIssue};
 use dgxtop_core::digest::sha256_hex;
 use dgxtop_core::errors::InfraError;
@@ -405,7 +405,6 @@ impl ConfigRepository for FileConfigRepository {
 
     fn status(&self) -> PersistenceStatus {
         PersistenceStatus {
-            kind: PersistenceKind::Config,
             state: self.state,
             detail: self.detail.clone(),
             bytes_used: self.file_bytes,

@@ -17,8 +17,8 @@ use dgxtop_core::config::{Config, ValueOrigin};
 use dgxtop_core::identity::{BootId, HostId};
 use dgxtop_core::observation::AdapterManifest;
 use dgxtop_core::ports::{
-    AdapterJob, Collector, ConfigJob, ControlCompletion, Dispatch, HistoryJob, IngestionCompletion,
-    Logger, SnapshotReader, StateJob, TrendReader,
+    AdapterJob, Collector, ConfigJob, ControlCompletion, Dispatch, IngestionCompletion, Logger,
+    OverviewReader, SnapshotReader, StateJob, TrendReader,
 };
 use dgxtop_core::quality::Namespace;
 
@@ -30,7 +30,7 @@ pub use crate::process_link::ProcessHistoryHandles;
 /// results, state acks, host status). Payload bytes are bounded separately by
 /// the ingress `QueueGate` permits the batches carry.
 pub const INGESTION_INBOX_CAPACITY: usize = 256;
-/// Capacity of the control completion inbox (config, stops, history).
+/// Capacity of the control completion inbox (config, stops).
 ///
 /// The Manager bounds its outstanding control jobs far below this, so workers
 /// may use a blocking send without ever waiting long: control completions are
@@ -48,8 +48,8 @@ pub struct ManagerPorts {
     pub snapshots: Arc<dyn SnapshotReader>,
     /// The state's short trends (D-99).
     pub trends: Arc<dyn TrendReader>,
-    /// The Overview History's reads (D-82).
-    pub history: Box<dyn Dispatch<HistoryJob>>,
+    /// The Overview History's bars.
+    pub overview: Arc<dyn OverviewReader>,
     pub config: Box<dyn Dispatch<ConfigJob>>,
     /// Ends processes; its reports come back as
     /// [`ControlCompletion::Stop`].

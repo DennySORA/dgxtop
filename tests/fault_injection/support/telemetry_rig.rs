@@ -5,7 +5,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dgxtop::live_store::LiveStore;
 use dgxtop_collectors::registry::default_collectors;
 use dgxtop_core::budget::ByteLedger;
 use dgxtop_core::clock::TimeProvider;
@@ -22,12 +21,10 @@ use dgxtop_runtime::supervisor::{
     HostLauncher, HostSpec, ShutdownReport, StandardLauncher, Supervisor, SupervisorConfig,
     SupervisorHandle,
 };
-use dgxtop_state::SharedSnapshot;
+use dgxtop_state::{LiveState, SharedSnapshot};
 
 use super::manager_rig::{Identity, RunningManager, inert_ports, ingress_gate, manager_setup};
-use super::workers::{
-    Completions, WorkerSet, spawn_collector_pool, spawn_history_pool, spawn_state_worker,
-};
+use super::workers::{Completions, WorkerSet, spawn_collector_pool, spawn_state_worker};
 
 /// Bound of the Manager's own shutdown wait plus slack.
 const MANAGER_SHUTDOWN_BOUND: Duration = Duration::from_millis(3_500);
@@ -116,30 +113,20 @@ impl TelemetryRig {
         let channels = ManagerChannels::create();
         let inboxes = channels.inboxes();
         let completions = Completions::from_inboxes(&inboxes);
-        let (writer, snapshots, history) = LiveStore::new(
+        let (writer, snapshots) = LiveState::new(
             &config.store,
             &config.sampling,
             ledger.clone(),
             Namespace::Replay,
-            false,
         )
         .into_parts();
         let trends = Arc::new(writer.trends());
         let mut workers = WorkerSet::default();
-        let state = spawn_state_worker(
-            writer,
-            None,
-            Arc::clone(&clock),
-            completions.clone(),
-            u64::from(config.queues.archive_bytes),
-        );
+        let state = spawn_state_worker(writer, Arc::clone(&clock), completions.clone());
         workers.track(&state);
         let registry = default_collectors();
-        let collectors = spawn_collector_pool(config, registry.clone(), completions.clone());
+        let collectors = spawn_collector_pool(config, registry.clone(), completions);
         workers.track(&collectors);
-        let history_pool =
-            spawn_history_pool(config, Arc::new(history), Arc::clone(&clock), completions);
-        workers.track(&history_pool);
         let supervisor_config = SupervisorConfig {
             hello_timeout_ms: TEST_HELLO_TIMEOUT_MS,
             ..SupervisorConfig::from_config(config)
@@ -162,7 +149,6 @@ impl TelemetryRig {
             collectors: Box::new(collectors),
             collector_registry: registry,
             state: Box::new(state),
-            history: Box::new(history_pool),
             logger,
             trends,
             ..inert_ports(

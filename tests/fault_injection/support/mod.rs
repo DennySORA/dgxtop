@@ -1,7 +1,7 @@
 //! Test rig shared by the fault-injection scenarios.
 //!
-//! * [`probes`]: serial lock, temp dirs, free-space double, storage gate,
-//!   bounded polling and `/proc` leak counters.
+//! * [`probes`]: serial lock, temp dirs, bounded polling and `/proc` leak
+//!   counters.
 //! * [`workers`]: real workers wired like the composition root.
 //! * [`manager_rig`]: a real Manager on its own control thread.
 //! * [`hosts`]: replay fixtures split per backend, `dgxtop --adapter-host`

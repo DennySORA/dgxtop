@@ -26,11 +26,10 @@ use dgxtop_core::identity::AdapterId;
 use dgxtop_core::naming::{self, adapters, groups};
 use dgxtop_core::ports::{CatalogReader, Dispatch, LogLevel, Logger, TrendReader};
 
-use crate::archive::ArchiveTracker;
 use crate::catalog::DeviceCatalog;
 use crate::config::ConfigurationService;
 use crate::followed::FollowedProcesses;
-use crate::history::{HistoryService, HistorySettings};
+use crate::history::HistoryService;
 use crate::hosts::HostTable;
 use crate::ingestion::{IngestionPorts, IngestionService, IngestionSettings, collection_limits};
 use crate::overload::OverloadController;
@@ -108,7 +107,6 @@ pub(crate) struct ControlCore {
     stops: Box<dyn Dispatch<StopRequest>>,
     screen: Screen,
     presentation: PresentationService,
-    archive: ArchiveTracker,
     overload: OverloadController,
     /// The GPUs their driver slows down, held past each reading (D-146).
     slowdowns: GpuSlowdowns,
@@ -130,17 +128,6 @@ fn ingestion_settings(setup: &ManagerSetup, effective: &Config, fast_ms: u32) ->
         max_pending_per_collector: usize::try_from(effective.queues.collection_batches)
             .unwrap_or(1),
         job_timeout_ns: ms_to_ns(u64::from(fast_ms)).saturating_mul(JOB_TIMEOUT_PERIODS),
-    }
-}
-
-/// The history reads' bounds, from the configuration in effect.
-fn history_settings(setup: &ManagerSetup, effective: &Config) -> HistorySettings {
-    HistorySettings {
-        max_inflight: usize::try_from(effective.queues.history_requests).unwrap_or(1),
-        deadline_ms: effective.runtime.history_deadline_ms,
-        max_points: effective.store.max_history_points,
-        utc_offset_s: setup.facts.utc_offset_s,
-        kept_on_disk: effective.store.archive_enabled,
     }
 }
 
@@ -167,13 +154,13 @@ impl ControlCore {
             },
             ingestion_settings(&setup, &effective, fast_ms),
         );
-        let history = HistoryService::new(
-            ports.history,
-            Arc::clone(&ports.clock),
-            &history_settings(&setup, &effective),
-            fast_ms,
-        );
         let process_history = ProcessHistoryLink::new(ports.process_history);
+        let history = HistoryService::new(
+            ports.overview,
+            process_history.reader(),
+            Arc::clone(&ports.clock),
+            setup.facts.utc_offset_s,
+        );
         let catalog = DeviceCatalog::new(setup.host_id, setup.boot_id, effective.store.max_sources);
         let config = ConfigurationService::new(
             ports.config,
@@ -193,7 +180,6 @@ impl ControlCore {
                 ports.ledger.clone(),
                 effective.runtime.max_projection_bytes,
             ),
-            archive: ArchiveTracker::default(),
             overload: OverloadController::new(&effective.runtime, now),
             slowdowns: GpuSlowdowns::default(),
             slice: Duration::from_millis(u64::from(effective.runtime.control_slice_ms)),
@@ -280,7 +266,6 @@ impl ControlCore {
         [
             running.then(|| self.scheduler.next_deadline()).flatten(),
             running.then(|| self.ingestion.next_deadline()).flatten(),
-            running.then(|| self.history.next_deadline()).flatten(),
             running.then_some(self.timers.next_overload_ns),
             running.then_some(self.timers.next_maintain_ns),
             running.then_some(frame),

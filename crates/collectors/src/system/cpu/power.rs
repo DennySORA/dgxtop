@@ -3,9 +3,8 @@
 //! Candidates per power key, arbitrated together (origin de-duplication,
 //! conflict, hysteresis):
 //! * powercap energy counters: `ΔµJ` / dt = W over the actual interval
-//!   (`derived`, with an exact joule `CounterInterval`); the derived
-//!   candidate is retained under its energy source so other batches still
-//!   see it;
+//!   (`derived`); the derived candidate is retained under its energy source
+//!   so other batches still see it;
 //! * hwmon power channels mapped to `cpu.power.package` / `.platform`;
 //! * GB10 profile formula: `cluster:p` + `cluster:e` when both are valid and
 //!   time-aligned (`derived`, `FORMULA_GB10_CLUSTER_SUM`, both inputs
@@ -139,7 +138,6 @@ fn energy_step<'a>(
             delta,
             conversion: Some(conversion),
         } => {
-            counter_inputs::emit_interval(session, power_key, record, &delta, conversion);
             let wrapped = delta.wrapped.then_some(reasons::COUNTER_WRAPPED);
             let watts = delta
                 .rate_per_second(conversion)

@@ -27,7 +27,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::cli::Cli;
-use crate::modes::{EXIT_FAILURE, fail, sqlite_facts};
+use crate::modes::{EXIT_FAILURE, fail};
 use crate::startup;
 use crate::version::BuildInfo;
 
@@ -83,7 +83,6 @@ pub fn run(cli: &Cli) -> ExitCode {
 
 fn collect(cli: &Cli) -> Result<DiagnosticsReport, String> {
     let build = BuildInfo::current();
-    let sqlite = sqlite_facts();
     let paths = startup::resolve_paths(cli).map_err(|error| error.to_string())?;
     let loaded = startup::load_configuration(cli, &paths, startup::real_filesystem());
     let (effective, config_error) = match &loaded {
@@ -108,8 +107,9 @@ fn collect(cli: &Cli) -> Result<DiagnosticsReport, String> {
         toolchain: build.rustc.to_owned(),
         target: build.target.to_owned(),
         profile: build.profile.to_owned(),
-        sqlite: sqlite.sqlite_version,
-        sqlite_gate_ok: sqlite.sqlite_gate_ok,
+        sqlite: dgxtop_store::sqlite::version().to_owned(),
+        // The store does not compile with an older SQLite.
+        sqlite_gate_ok: true,
         host_id: host_id.to_string(),
         host_name: host_name().ok(),
         kernel: kernel_release().ok(),

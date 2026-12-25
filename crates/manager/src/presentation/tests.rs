@@ -463,6 +463,5 @@ fn history_is_shared_as_the_service_built_it() {
     let large = build_view_model_measured(&fixture.context()).0;
     let history = large.modules.history.as_ref().unwrap();
     assert!(Arc::ptr_eq(history, &fixture.history));
-    assert!(!history.charts[0].display_downsampled);
     assert_eq!(history.charts[0].points.len(), 2000);
 }

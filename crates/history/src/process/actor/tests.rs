@@ -6,7 +6,7 @@ use dgxtop_core::errors::InfraError;
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::naming::{attributes, entity};
 use dgxtop_core::observation::EntityKind;
-use dgxtop_core::ports::{ProcessHistoryCompletion, ProcessHistoryReader, ProcessMemoryReader};
+use dgxtop_core::ports::{ProcessHistoryCompletion, ProcessHistoryReader};
 use dgxtop_core::process_history::{
     EndCause, ProcessHistoryLoad, RunDetails, RunEnd, RunInfo, RunMetric, StoreUsage,
 };
@@ -299,15 +299,15 @@ fn the_memory_record_answers_the_parts_of_a_window() {
     let offset = u64::try_from(rig.clock.now_utc_ns()).unwrap() - rig.clock.now_boot_ns();
     let window = (offset + 10 * SECOND, offset + 20 * SECOND);
     let gpus = std::collections::BTreeSet::from([EntityId::new(GPU).unwrap()]);
-    let parts = rig.published.parts(&gpus, window, 2);
+    let parts = rig.published.memory_parts(&gpus, window, 2);
     assert_eq!(parts.len(), 1);
     let held = (2 * GIB).to_f64_lossy();
     assert_eq!(parts[0].means, vec![Some(held), Some(held)]);
     let other = std::collections::BTreeSet::from([EntityId::new("gpu:GPU-bbbb").unwrap()]);
-    assert_eq!(rig.published.parts(&other, window, 2).len(), 0);
+    assert_eq!(rig.published.memory_parts(&other, window, 2).len(), 0);
     assert!(
         rig.published
-            .parts(&gpus, (10 * SECOND, 20 * SECOND), 2)
+            .memory_parts(&gpus, (10 * SECOND, 20 * SECOND), 2)
             .is_empty(),
         "the boot clock's times are not the window's"
     );

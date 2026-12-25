@@ -208,7 +208,6 @@ fn halve_history(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
         let length = chart.points.len();
         if length > MIN_HISTORY_POINTS {
             chart.points = downsample(&chart.points, length / 2);
-            chart.display_downsampled = true;
             changed |= chart.points.len() < length;
         }
         for part in &mut chart.parts {

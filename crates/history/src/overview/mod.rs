@@ -1,296 +1,266 @@
-//! The Overview History in the history (D-82): every Overview series in
-//! every bar size, on the same compression as the Process History, with
-//! no age limit from the archive.
+//! The Overview History (D-82): the bars of the series the charts show.
 //!
-//! * Fed by the minutes the history finalizes (the same ones the archive
-//!   queue journals), each on the wall clock ([`rows`]).
-//! * Its own in-memory cache ([`book`]) answers every chart and statistics
-//!   read ([`reader`]); the store is read once, at startup.
-//! * Kept on disk through the store port (`HistoryTierJob`, [`link`]),
-//!   when the archive is on: at startup it loads what the store kept, lists
-//!   the series earlier runs left in the archive and compresses each one's
-//!   minutes the sizes do not hold yet (a bounded page a read, one series
-//!   at a time); from then on it hands the store every closed bucket and
-//!   asks the archive, through its journals, to delete the minutes the
-//!   minutes size let go — the coarser sizes hold them.
-//!
-//! The archive is pruned only while nothing it would lose is unwritten:
-//! the startup is over, every closed bucket was written and no write
-//! failed this run. A series the cache lets go is not shown and not read
-//! back: the store deletes it with the next journal, the archive its
-//! minutes with the next archive journal (whatever the store's state),
-//! and its archived minutes are not compressed if the startup is still
-//! reading them. The history alone decides which series go (D-95): the
-//! cache and the store each have a byte budget ([`budget`]), and the store
-//! never deletes a series on its own.
+//! [`OverviewHistory::record`] takes each committed snapshot; a reading
+//! holds until the next one ([`HeldSeries`]) and fills the bars of every
+//! size directly, which is all that is kept. The Manager reads the bars
+//! through `OverviewReader`; an [`OverviewKeeper`] keeps them in a file.
 
-mod book;
-mod budget;
-mod issues;
-mod link;
-mod reader;
-pub(crate) mod rows;
+mod keeper;
+#[cfg(test)]
+mod tests;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use dgxtop_core::history::SeriesInEveryBoot;
-use dgxtop_core::identity::{HostId, MetricKey};
+use dgxtop_compression::BarSeries;
+use dgxtop_core::canonical::{DomainSnapshot, ImmutableSnapshot, SnapshotEntry};
+use dgxtop_core::clock::TimeProvider;
+use dgxtop_core::identity::CollectorId;
 use dgxtop_core::overview_history::{
-    ArchivePrune, ArchivedMinutes, ArchivedMinutesRead, HistoryTierCompletion, HistoryTierJob,
-    OverviewBars, OverviewBucket,
+    MAX_OVERVIEW_SERIES, OverviewBucket, SeriesInEveryBoot, StoredSeries, is_overview_series,
 };
-use dgxtop_core::ports::{Dispatch, Logger};
+use dgxtop_core::ports::OverviewReader;
 use dgxtop_core::tiers::Tier;
+use dgxtop_core::view::DiskHistory;
 
-use self::book::{TierBook, TierMinute};
-#[cfg(test)]
-use self::link::{ARCHIVE_PAGE_MINUTES, PRUNE_EVERY_NS};
-use self::link::{PageRead, StoreLink, appended, archived_read, listed, loaded, settle};
+use crate::held::HeldSeries;
 
-/// Archived minutes compressed under one hold of the lock (a day): feeds
-/// from the state's commit path and readers wait for a chunk at most,
-/// never for a whole page.
-const ARCHIVE_CHUNK_MINUTES: usize = 1_440;
+pub use keeper::OverviewKeeper;
 
-/// The history's Overview series in every size; cheap to clone, shared by
-/// the recorder (feeds), the store actor (completions) and the readers.
+/// A wall clock set back further than this starts over from there; within
+/// it the readings go on in the minute they were in.
+const CLOCK_SET_BACK_NS: i64 = 60_000_000_000;
+
+/// The one Overview History: cheap to clone, shared by the thread that
+/// commits, the readers and the keeper.
 #[derive(Clone)]
-pub struct OverviewTiers {
-    inner: Arc<Mutex<Inner>>,
+pub struct OverviewHistory {
+    clock: Arc<dyn TimeProvider>,
+    book: Arc<Mutex<Book>>,
 }
 
-impl fmt::Debug for OverviewTiers {
+impl fmt::Debug for OverviewHistory {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let inner = self.lock();
         formatter
-            .debug_struct("OverviewTiers")
-            .field("series", &inner.book.len())
-            .field("store", &inner.link.is_some())
+            .debug_struct("OverviewHistory")
+            .field("series", &self.book().series.len())
             .finish_non_exhaustive()
     }
 }
 
-struct Inner {
-    book: TierBook,
-    link: Option<StoreLink>,
-    /// The most archived minutes compressed under one hold of the lock.
-    #[cfg(test)]
-    most_archived_under_one_lock: usize,
+struct Book {
+    /// The local clock's offset from UTC, which the bars follow.
+    shift_ns: i64,
+    series: BTreeMap<SeriesInEveryBoot, HeldSeries>,
+    /// The revision of each domain last recorded.
+    recorded: BTreeMap<CollectorId, u64>,
+    /// The latest wall clock time seen.
+    latest_utc_ns: i64,
+    /// Its file is not read yet: recording starts on top of what it holds.
+    opening: bool,
+    disk: DiskHistory,
 }
 
-impl Inner {
-    const fn new(book: TierBook) -> Self {
-        Self {
-            book,
-            link: None,
-            #[cfg(test)]
-            most_archived_under_one_lock: 0,
-        }
-    }
-}
-
-impl Default for OverviewTiers {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl OverviewTiers {
+impl OverviewHistory {
+    /// `kept_on_disk`: an [`OverviewKeeper`] reads the file first, and the
+    /// recording starts when it has.
     #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Inner::new(TierBook::new()))),
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Buckets follow the local clock, `utc_offset_s` east of UTC (a day's
-    /// bucket is a local day, D-77). Set at composition, before any data.
-    pub fn set_utc_offset(&self, utc_offset_s: i32) {
-        let shift_ns = i64::from(utc_offset_s).saturating_mul(1_000_000_000);
-        self.lock().book.set_shift(shift_ns);
-    }
-
-    /// Keeps the sizes in a store from now on: loads what it kept, then
-    /// compresses the archive's minutes from before `run_start_utc_ns` of
-    /// `host_id`'s series. Live minutes wait until each series' earlier
-    /// history is in. The store's issues are logged to `logger`.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lock is held for the whole step: what follows borrows the book and the link from it"
-    )]
-    pub fn attach_store(
-        &self,
-        port: Box<dyn Dispatch<HistoryTierJob>>,
-        host_id: HostId,
-        run_start_utc_ns: i64,
-        logger: Arc<dyn Logger>,
-    ) {
-        let mut inner = self.lock();
-        let Inner {
-            book, link: slot, ..
-        } = &mut *inner;
-        book.keep_on_disk();
-        *slot = Some(StoreLink::start(
-            book,
-            port,
-            (host_id, run_start_utc_ns),
-            logger,
-        ));
-    }
-
-    /// What a store job did.
-    pub fn on_store(&self, completion: HistoryTierCompletion) {
-        match completion {
-            HistoryTierCompletion::Loaded(result) => {
-                self.with_link(|book, link| loaded(book, link, result));
-            }
-            HistoryTierCompletion::Listed(result) => {
-                self.with_link(|book, link| listed(book, link, result));
-            }
-            HistoryTierCompletion::ArchivedRead { read, result } => {
-                let result = result.map(|page| self.compress_archived(&read, &page));
-                self.with_link(|book, link| archived_read(book, link, &read, result));
-            }
-            HistoryTierCompletion::Appended(result) => {
-                self.with_link(|book, link| appended(book, link, result));
-            }
-        }
-    }
-
-    /// Runs `step` under the lock while a store is kept, then lets what
-    /// the budget asks go and hands the store what is due.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lock is held for the whole step: what follows borrows the book and the link from it"
-    )]
-    fn with_link(&self, step: impl FnOnce(&mut TierBook, &mut StoreLink)) {
-        let mut inner = self.lock();
-        let Inner { book, link, .. } = &mut *inner;
-        let Some(link) = link.as_mut() else {
-            return;
+    pub fn new(clock: Arc<dyn TimeProvider>, utc_offset_s: i32, kept_on_disk: bool) -> Self {
+        let book = Book {
+            shift_ns: i64::from(utc_offset_s).saturating_mul(1_000_000_000),
+            series: BTreeMap::new(),
+            recorded: BTreeMap::new(),
+            latest_utc_ns: i64::MIN,
+            opening: kept_on_disk,
+            disk: if kept_on_disk {
+                DiskHistory::On
+            } else {
+                DiskHistory::Off
+            },
         };
-        step(book, link);
-        settle(book, link);
+        Self {
+            clock,
+            book: Arc::new(Mutex::new(book)),
+        }
     }
 
-    /// The archived minutes of the series being read into its sizes, a
-    /// chunk under each hold of the lock; stops when the series was let go
-    /// meanwhile.
-    fn compress_archived(&self, read: &ArchivedMinutesRead, page: &ArchivedMinutes) -> PageRead {
-        for chunk in page.minutes.chunks(ARCHIVE_CHUNK_MINUTES) {
-            let mut wanted = false;
-            self.with_link(|book, link| wanted = link.add_archived(book, &read.series, chunk));
-            if !wanted {
-                break;
+    /// Takes the readings `snapshot` committed since the last one recorded.
+    pub fn record(&self, snapshot: &ImmutableSnapshot) {
+        let now = self.now_utc_ns();
+        let since_boot = i64::try_from(self.clock.now_boot_ns()).unwrap_or(i64::MAX);
+        let mut book = self.book();
+        if book.opening {
+            return;
+        }
+        book.follow_clock(now);
+        for (collector, domain) in &snapshot.domains {
+            let recorded = book.recorded.get(collector).copied().unwrap_or_default();
+            if domain.revision > recorded {
+                book.record(domain, recorded, now.saturating_sub(since_boot));
+                book.recorded.insert(collector.clone(), domain.revision);
             }
-            #[cfg(test)]
+        }
+    }
+
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn now_utc_ns(&self) -> i64 {
+        i64::try_from(self.clock.now_utc_ns()).unwrap_or(i64::MAX)
+    }
+
+    /// Starts recording on top of what the file held. What lies ahead of
+    /// the clock is left out: it would keep new readings from their time.
+    fn open(&self, stored: Vec<StoredSeries>, disk: DiskHistory) {
+        let now = self.now_utc_ns();
+        let shift_ns = self.book().shift_ns;
+        let series = stored
+            .into_iter()
+            .map(|stored| {
+                let past = stored
+                    .buckets
+                    .into_iter()
+                    .filter(|(_, bucket)| bucket.start_utc_ns <= now);
+                let bars = BarSeries::restored(shift_ns, past);
+                (stored.series, HeldSeries::new(bars))
+            })
+            .collect();
+        let mut book = self.book();
+        book.series = series;
+        book.disk = disk;
+        book.opening = false;
+    }
+
+    /// The bars of every size whose time ended after `after` and by
+    /// `until`, with what the readings held until then.
+    fn ended(&self, after: i64, until: i64) -> Vec<StoredSeries> {
+        self.stored(until, |series| {
+            series.bars().ended((after, until)).collect()
+        })
+    }
+
+    /// The bars that ended after `after`, and the minute each series is in.
+    fn unsaved(&self, after: i64, now: i64) -> Vec<StoredSeries> {
+        self.stored(now, |series| {
+            let ended = series.bars().ended((after, now));
+            let minute = series.bars().buckets(Tier::OneMinute).back().copied();
+            let is_unfinished = |minute: &OverviewBucket| {
+                minute
+                    .start_utc_ns
+                    .saturating_add(Tier::OneMinute.step_i64())
+                    > now
+            };
+            ended
+                .chain(
+                    minute
+                        .filter(is_unfinished)
+                        .map(|minute| (Tier::OneMinute, minute)),
+                )
+                .collect()
+        })
+    }
+
+    fn stored(
+        &self,
+        until: i64,
+        buckets: impl Fn(&HeldSeries) -> Vec<(Tier, OverviewBucket)>,
+    ) -> Vec<StoredSeries> {
+        let mut book = self.book();
+        book.series
+            .iter_mut()
+            .filter_map(|(series, held)| {
+                held.record_until(until);
+                let buckets = buckets(held);
+                (!buckets.is_empty()).then(|| StoredSeries {
+                    series: series.clone(),
+                    buckets,
+                })
+            })
+            .collect()
+    }
+
+    fn set_disk(&self, disk: DiskHistory) {
+        self.book().disk = disk;
+    }
+}
+
+impl Book {
+    /// Starts over from `now` when the wall clock was set back.
+    fn follow_clock(&mut self, now: i64) {
+        if now < self.latest_utc_ns.saturating_sub(CLOCK_SET_BACK_NS) {
+            for series in self.series.values_mut() {
+                series.forget_after(now);
+            }
+        }
+        self.latest_utc_ns = now;
+    }
+
+    /// Takes the Overview readings of `domain` committed after revision
+    /// `recorded`; the host booted at `boot_utc_ns`.
+    fn record(&mut self, domain: &DomainSnapshot, recorded: u64, boot_utc_ns: i64) {
+        let utc = |boot_ns: u64| {
+            i64::try_from(boot_ns)
+                .unwrap_or(i64::MAX)
+                .saturating_add(boot_utc_ns)
+        };
+        for (key, entry) in &domain.samples {
+            if is_overview_series(key.metric_id.as_str(), key.entity_id.as_str())
+                && entry.sample.snapshot_revision > recorded
             {
-                let mut inner = self.lock();
-                inner.most_archived_under_one_lock =
-                    inner.most_archived_under_one_lock.max(chunk.len());
+                let reading = held_value(entry).map(|(value, until)| (value, utc(until)));
+                self.series_of(SeriesInEveryBoot::from(key))
+                    .read(utc(entry.sample.sample_time_boot_ns()), reading);
             }
         }
-        PageRead {
-            next_from_utc_ns: page
-                .minutes
-                .last()
-                .filter(|_| page.more)
-                .map(|last| last.start_utc_ns.saturating_add(1)),
-        }
     }
 
-    /// Finalized minutes, into the sizes; their closed buckets go to the
-    /// store.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lock is held for the whole step: what follows borrows the book and the link from it"
-    )]
-    pub(crate) fn feed(&self, minutes: Vec<TierMinute>) {
-        let mut inner = self.lock();
-        let Inner { book, link, .. } = &mut *inner;
-        for minute in minutes {
-            book.feed(minute);
+    /// The series, started when it is new; past [`MAX_OVERVIEW_SERIES`] the
+    /// one whose data ended first gives way.
+    fn series_of(&mut self, series: SeriesInEveryBoot) -> &mut HeldSeries {
+        if self.series.len() >= MAX_OVERVIEW_SERIES
+            && !self.series.contains_key(&series)
+            && let Some(oldest) = self
+                .series
+                .iter()
+                .min_by_key(|(_, held)| held.latest_time())
+                .map(|(series, _)| series.clone())
+        {
+            self.series.remove(&oldest);
         }
-        if let Some(link) = link.as_mut() {
-            settle(book, link);
-        } else {
-            book.keep_within_budget();
-            drop(book.take_unsent());
-        }
+        let shift_ns = self.shift_ns;
+        self.series
+            .entry(series)
+            .or_insert_with(|| HeldSeries::new(BarSeries::new(shift_ns)))
     }
+}
 
-    /// The deletions the archive may make now: every series the cache let
-    /// go, and the minutes the sizes hold (at most every ten minutes, only
-    /// while everything they would lose is written).
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lock is held for the whole step: what follows borrows the book and the link from it"
-    )]
-    pub(crate) fn take_prunes(&self, now_boot_ns: u64) -> Vec<ArchivePrune> {
-        let mut inner = self.lock();
-        let Inner { book, link, .. } = &mut *inner;
-        link.as_mut()
-            .map_or_else(Vec::new, |link| link.take_prunes(book, now_boot_ns))
-    }
+/// The value `entry` holds and the boot time it holds until; `None` for a
+/// reading without one, or one that is not the history's (a replay).
+fn held_value(entry: &SnapshotEntry) -> Option<(f64, u64)> {
+    let value = entry
+        .sample
+        .value
+        .filter(|_| entry.sample.eligible_for_history)?;
+    Some((value.to_f64_lossy(), entry.stale_after_boot_ns?))
+}
 
-    /// The bars of `tier` starting in `window`, with `extra` minutes (not
-    /// finalized yet) merged in.
-    pub(crate) fn bars(
+impl OverviewReader for OverviewHistory {
+    fn bars(
         &self,
         series: &SeriesInEveryBoot,
         tier: Tier,
         window: (i64, i64),
-        extra: &[OverviewBucket],
-    ) -> OverviewBars {
-        let inner = self.lock();
-        let mut bars = inner.book.bars(series, tier, window, extra);
-        bars.kept_on_disk = inner.link.is_some();
-        bars.store_issue = inner
-            .link
-            .as_ref()
-            .and_then(|link| link.latest_issue().map(str::to_owned));
-        bars
-    }
-
-    /// Each span ending at `end` as one bucket.
-    pub(crate) fn windows(
-        &self,
-        series: &SeriesInEveryBoot,
-        spans_ns: &[u64],
-        end: i64,
-        extra: &[OverviewBucket],
     ) -> Vec<OverviewBucket> {
-        self.lock().book.windows(series, spans_ns, end, extra)
+        let now = self.now_utc_ns();
+        self.book()
+            .series
+            .get(series)
+            .map_or_else(Vec::new, |held| held.window(tier, window, now))
     }
 
-    /// This boot's key of a series.
-    pub(crate) fn key_of(&self, series: &SeriesInEveryBoot) -> Option<MetricKey> {
-        self.lock().book.key_of(series)
-    }
-
-    /// Without a store, with a cache of `budget_bytes`.
-    #[cfg(test)]
-    fn with_cache_budget(budget_bytes: usize) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Inner::new(TierBook::with_budget(budget_bytes)))),
-        }
-    }
-
-    #[cfg(test)]
-    fn most_archived_under_one_lock(&self) -> usize {
-        self.lock().most_archived_under_one_lock
-    }
-
-    #[cfg(test)]
-    fn with_book<R>(&self, read: impl FnOnce(&TierBook) -> R) -> R {
-        read(&self.lock().book)
+    fn disk(&self) -> DiskHistory {
+        self.book().disk.clone()
     }
 }
-
-#[cfg(test)]
-mod tests;

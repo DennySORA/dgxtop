@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use dgxtop_core::action::{PersistenceKind, PersistenceStatus};
+use dgxtop_core::action::PersistenceStatus;
 use dgxtop_core::canonical::GpuUsageKind;
 use dgxtop_core::commands::{SortKey, ViewKind};
 use dgxtop_core::config::{Theme, ValueOrigin};
@@ -609,7 +609,6 @@ pub(crate) fn history_view() -> HistoryView {
             mean: Some(mean),
             peak: Some(peak),
             covered_ns: Some(60 * MINUTE),
-            display_downsampled: true,
             pending: false,
             error: None,
             parts: Vec::new(),
@@ -853,7 +852,7 @@ pub(crate) fn settings_view() -> SettingsView {
             .iter()
             .map(|id| (ModuleId::new(*id).unwrap(), *id != "history"))
             .collect(),
-        config_status: PersistenceStatus::healthy(PersistenceKind::Config),
+        config_status: PersistenceStatus::healthy(),
         hosts: host_statuses(),
     }
 }

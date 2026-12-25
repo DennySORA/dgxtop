@@ -739,10 +739,6 @@ fn package_power_from_energy_counter_rate() {
             .reason_codes
             .contains(&reasons::FORMULA_ENERGY_DELTA.to_owned())
     );
-    let interval = &batches[1].counter_intervals[0];
-    assert_eq!(interval.key, package_power());
-    assert_eq!(interval.unit, CanonicalUnit::Joules);
-    assert_close(interval.delta.to_f64_lossy(), 30.0);
 }
 
 #[test]

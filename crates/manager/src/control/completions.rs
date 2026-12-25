@@ -1,6 +1,6 @@
 //! Completion handling: data-path completions (adapter replies, collector
 //! results, state acks, host status) and control-path completions (config,
-//! stops, history).
+//! stops).
 
 use std::sync::Arc;
 
@@ -39,20 +39,6 @@ impl ControlCore {
                 self.on_config_result(request_id, result, now_ns);
             }
             ControlCompletion::Stop(report) => self.on_stop(report),
-            ControlCompletion::Archive {
-                revision,
-                outcome,
-                status,
-            } => {
-                if self.archive.on_outcome(revision, &outcome, status) {
-                    self.screen.mark_data_changed(now_ns);
-                }
-            }
-            ControlCompletion::History { request_id, result } => {
-                if self.history.on_result(request_id, result) {
-                    self.screen.mark_dirty();
-                }
-            }
         }
     }
 
@@ -119,8 +105,6 @@ impl ControlCore {
         let effective = self.config.effective().clone();
         if change.previous.scheduling_changed(&effective) {
             self.scheduler.reconfigure(&effective, now_ns);
-            let fast = self.scheduler.effective_fast_interval_ms();
-            self.history.set_raw_interval(fast);
             // A full state queue keeps the old sampling until the next
             // periodic retry.
             self.ingestion

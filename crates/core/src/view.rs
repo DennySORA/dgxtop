@@ -680,9 +680,6 @@ pub struct HistoryChartView {
     /// recorded (D-50, D-82), of the view's
     /// [`HistoryView::requested_span_ns`].
     pub covered_ns: Option<u64>,
-    /// Set when points were merged to fit the chart's width: the mark of
-    /// a display-only compression.
-    pub display_downsampled: bool,
     pub pending: bool,
     pub error: Option<String>,
     /// The tracked processes' parts of a memory chart, in slot order

@@ -511,7 +511,6 @@ mod tests {
             mean: None,
             peak: Some(80.0),
             covered_ns: None,
-            display_downsampled: false,
             pending: false,
             error: error.map(str::to_owned),
             parts: Vec::new(),

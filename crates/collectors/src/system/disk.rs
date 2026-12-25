@@ -2,12 +2,11 @@
 //! mounted filesystem capacity.
 //!
 //! Per block device scope (`device` and `partition` are separate scopes and
-//! never summed): bytes/s = Δsectors × 512 / dt (intervals in bytes), IOPS =
-//! Δcompleted / dt (intervals in counts), await = (`Δread_ms` + `Δwrite_ms`) /
-//! (Δreads + Δwrites), unavailable when nothing completed. A drive's
-//! temperature (hwmon `disk` group, D-92) passes through arbitration per
-//! disk. Filesystems: used = total − free, use% = used / (used +
-//! available) × 100 (df).
+//! never summed): bytes/s = Δsectors × 512 / dt, IOPS = Δcompleted / dt,
+//! await = (`Δread_ms` + `Δwrite_ms`) / (Δreads + Δwrites), unavailable when
+//! nothing completed. A drive's temperature (hwmon `disk` group, D-92)
+//! passes through arbitration per disk. Filesystems: used = total − free,
+//! use% = used / (used + available) × 100 (df).
 
 use std::collections::BTreeMap;
 
@@ -415,20 +414,6 @@ mod tests {
         assert_eq!(number(&batch, &key(ids::DISK_READ_IOPS)), Some(10.0));
         assert_eq!(number(&batch, &key(ids::DISK_WRITE_IOPS)), Some(5.0));
         assert_eq!(number(&batch, &key(ids::DISK_AWAIT)), Some(150.0 / 30.0));
-        let bytes = batch
-            .counter_intervals
-            .iter()
-            .find(|interval| interval.key == key(ids::DISK_READ_BPS))
-            .unwrap();
-        assert_eq!(bytes.delta.as_u64(), Some(2048 * 512));
-        assert_eq!(bytes.unit, CanonicalUnit::Bytes);
-        let operations = batch
-            .counter_intervals
-            .iter()
-            .find(|interval| interval.key == key(ids::DISK_READ_IOPS))
-            .unwrap();
-        assert_eq!(operations.delta.as_u64(), Some(20));
-        assert_eq!(operations.unit, CanonicalUnit::Count);
     }
 
     #[test]

@@ -11,15 +11,12 @@
 //! * State: `StoreWriter` (the state actor only), `SnapshotReader` and
 //!   `TrendReader` (the short trends it fills at commit, D-99); the
 //!   Manager reaches the actor with `StateJob`s.
-//! * History: `HistoryIngest`, through which the state hands each commit
-//!   to the history, `OverviewReader` (D-82, D-90), through which the
-//!   Manager reads it, and, from the history's process actor,
-//!   `ProcessHistoryReader` (to the Manager) and `ProcessMemoryReader` (to
-//!   the history's readers, which join it with the memory charts' bars,
-//!   D-99); it takes `ProcessHistoryInput`s.
-//! * Store (SQLite and files only): `ConfigRepository`, `ArchiveSink`,
-//!   `ArchiveReader` (D-51), `HistoryTierStore` (the Overview's sizes,
-//!   D-82) and `ProcessHistoryStore` (D-76); each executes what its owner
+//! * History: `OverviewReader` (the charts' bars, D-82),
+//!   `ProcessHistoryReader` (the GPU process runs) and
+//!   `ProcessMemoryReader` (their parts of the memory charts), all read by
+//!   the Manager; its process actor takes `ProcessHistoryInput`s.
+//! * Store (SQLite and files only): `ConfigRepository`, `OverviewStore`
+//!   (D-82) and `ProcessHistoryStore` (D-76); each executes what its owner
 //!   decided (D-94, D-95).
 //! * Runtime: `Dispatch<J>` submits jobs to fixed workers without blocking;
 //!   results come back as `IngestionCompletion` / `ControlCompletion`;
@@ -29,10 +26,8 @@
 //!   the runtime).
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -45,25 +40,22 @@ use crate::canonical::{
     CatalogSnapshot, CollectionBatch, CollectionPlan, CommitGuard, GapRecord, ImmutableSnapshot,
     StoreAck,
 };
-use crate::clock::TimeProvider;
 use crate::commands::{Command, CommandResult};
 use crate::config::{Config, ConfigError, SamplingConfig, ValidationIssue};
-use crate::errors::{ErrorDetail, InfraError};
-use crate::identity::{AdapterId, CollectorId, EntityId, MetricKey, ProcessKey, SourceId};
+use crate::errors::InfraError;
+use crate::identity::{AdapterId, CollectorId, EntityId, MetricKey, ProcessKey};
 use crate::observation::{
     AdapterManifest, CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan,
 };
-use crate::overview_history::{
-    ArchivePrune, ArchivedMinutes, ArchivedMinutesRead, ArchivedSeriesList, OverviewAnswer,
-    OverviewRequest, StoredTierSeries, TierJournal, TierStoreUsage,
-};
+use crate::overview_history::{OverviewBucket, SeriesInEveryBoot, StoredSeries};
 use crate::process_history::{
     BucketRequest, ProcessHistoryJournal, ProcessHistoryLoad, ProcessHistoryLoadRequest,
     RecentHistory, RunBucketRow, StoreUsage,
 };
 use crate::process_model::{MemoryPart, ProcessHistoryModel, ProcessTableSample, RunRequest};
 use crate::process_probe::{ProbeReading, ProbeReport, ProbeState, ProbeTarget};
-use crate::view::{HostStatus, Trend, ViewModel};
+use crate::tiers::Tier;
+use crate::view::{DiskHistory, HostStatus, Trend, ViewModel};
 
 /// Read-only telemetry adapter. Owns its driver handles; returns native values
 /// with provenance; never writes stores, never renders, never signals.
@@ -92,7 +84,7 @@ pub trait Collector: Send + Sync {
 
 /// Single writer of the live state (the state actor only).
 pub trait StoreWriter: Send {
-    /// Validates epoch/base/namespace/units, then commits samples, history and
+    /// Validates epoch/base/namespace/units, then commits samples and
     /// collector state atomically, or rejects the whole batch.
     fn commit_collection(
         &mut self,
@@ -101,7 +93,7 @@ pub trait StoreWriter: Send {
         now_boot_ns: u64,
     ) -> StoreAck;
     fn record_gap(&mut self, gap: GapRecord);
-    /// Retention and quota enforcement (minute rollover, eviction).
+    /// Lets what was not committed for long leave the snapshot.
     fn maintain(&mut self, now_boot_ns: u64);
 }
 
@@ -141,210 +133,46 @@ pub trait TrendReader: Send + Sync {
     ) -> Trend;
 }
 
-/// Cooperative cancellation flag shared with a running job.
-#[derive(Clone, Default)]
-pub struct CancelFlag(Arc<AtomicBool>);
-
-impl CancelFlag {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-impl fmt::Debug for CancelFlag {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "CancelFlag({})", self.is_cancelled())
-    }
-}
-
-/// The Overview History's reads (D-82): the bars of a size and the window
-/// statistics of one series, answered from the history's own sizes.
-///
-/// Bounded: `TimedOut` past the deadline, `Cancelled` when the flag is
-/// set; a series the history does not hold answers with no bars.
+/// The Overview History's bars (D-82), answered from memory.
 pub trait OverviewReader: Send + Sync {
-    /// # Errors
-    ///
-    /// Returns an `ErrorDetail` when the request cannot be answered; its code
-    /// says why.
-    fn read(
+    /// The bars of `tier` of `series` that start in `window`, `[start,
+    /// end)` in UTC, oldest first, the last one with everything until now;
+    /// a time without data has no bar.
+    fn bars(
         &self,
-        request: &OverviewRequest,
-        deadline_boot_ns: u64,
-        cancel: &CancelFlag,
-        clock: &dyn TimeProvider,
-    ) -> Result<OverviewAnswer, ErrorDetail>;
+        series: &SeriesInEveryBoot,
+        tier: Tier,
+        window: (i64, i64),
+    ) -> Vec<OverviewBucket>;
+    /// Whether it is kept on disk, and why not when that failed.
+    fn disk(&self) -> DiskHistory;
 }
 
-/// Everything whose change cuts a history segment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SegmentIdentity {
-    pub source_id: SourceId,
-    pub source_generation: u32,
-    pub policy_revision: u32,
-    pub sample_kind: crate::quality::SampleKind,
-    pub method: crate::history::HistoryMethod,
-}
-
-/// One committed gauge value entering history.
-#[derive(Debug, Clone)]
-pub struct GaugeAppend {
-    pub key: MetricKey,
-    pub identity: SegmentIdentity,
-    pub unit: crate::metric::CanonicalUnit,
-    pub time_ns: u64,
-    pub stale_deadline_ns: u64,
-    pub value: crate::metric::Scalar,
-}
-
-/// A history-eligible key committed without a value at `time_ns`.
-#[derive(Debug, Clone)]
-pub struct CutAppend {
-    pub key: MetricKey,
-    pub time_ns: u64,
-    /// End of the visible gap recorded for the missing value.
-    pub gap_end_ns: u64,
-    pub reason: String,
-}
-
-/// One committed exact counter interval entering history.
-#[derive(Debug, Clone)]
-pub struct IntervalAppend {
-    pub key: MetricKey,
-    pub identity: SegmentIdentity,
-    pub unit: crate::metric::CanonicalUnit,
-    pub start_ns: u64,
-    pub end_ns: u64,
-    pub delta: crate::metric::Scalar,
-}
-
-/// Everything one committed batch adds to history.
-#[derive(Debug, Clone, Default)]
-pub struct HistoryAppends {
-    pub gauges: Vec<GaugeAppend>,
-    pub cuts: Vec<CutAppend>,
-    pub intervals: Vec<IntervalAppend>,
-}
-
-/// What one history mutation means for the live state: the counters, the
-/// health and the recent gaps of the snapshot it publishes next.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HistoryOutcome {
-    /// Gauge values that did not enter history (any reason).
-    pub values_dropped: u64,
-    /// Counter intervals that did not enter history (any reason).
-    pub intervals_dropped: u64,
-    /// New series refused because `store.max_series` series exist.
-    pub series_rejected: u64,
-    /// Records removed because a partition was full (not normal retention).
-    pub evicted_records: u64,
-    /// Gaps that became visible (new or extended) in this mutation.
-    pub new_gaps: Vec<GapRecord>,
-    /// Distinct gap entries created (extensions of a merged gap excluded).
-    pub gaps_added: u64,
-    pub series_count: u32,
-    pub truncated: bool,
-    /// Finished rows the archive queue could not hold.
-    pub archive_rows_dropped: u64,
-}
-
-impl HistoryOutcome {
-    /// Whether the mutation changed what a snapshot shows (evictions, gaps).
-    #[must_use]
-    pub const fn changed_visible_state(&self) -> bool {
-        self.evicted_records > 0 || !self.new_gaps.is_empty()
-    }
-}
-
-/// The history's side of the live state's commits (D-79).
-///
-/// The state calls it on its own actor thread inside each commit, gap and
-/// maintenance step, before it publishes the snapshot, so a committed batch
-/// is in history by the time its ack and snapshot are visible (the
-/// single-writer atomicity of `StoreWriter` holds across the two crates).
-/// The finished rows it queues for the archive are drained on the same
-/// thread through [`HistoryIngest::take_archive_journal`].
-pub trait HistoryIngest: Send {
-    /// Applies one committed batch at snapshot `revision`.
-    fn ingest(
-        &mut self,
-        appends: HistoryAppends,
-        now_boot_ns: u64,
-        revision: u64,
-    ) -> HistoryOutcome;
-    /// Records a gap reported from outside the history (Manager or state).
-    fn record_gap(&mut self, gap: GapRecord) -> HistoryOutcome;
-    /// Retention, finalization, eviction and gap settlement.
-    fn maintain(&mut self, now_boot_ns: u64) -> HistoryOutcome;
-    /// The snapshot revision queries and journals report; follows every publish.
-    fn set_revision(&mut self, revision: u64);
-    /// Applies a new finalization horizon to future minutes only.
-    fn set_finalize_grace(&mut self, grace_ns: u64);
-    /// Records the boot-to-UTC relation; a wall clock step becomes a clock
-    /// discontinuity, and archive rows need at least one observation.
-    fn observe_wall_clock(&mut self, boot_ns: u64, utc_ns: i128);
-    /// Finished rows queued since the last call, at most about `max_bytes`;
-    /// `None` when the archive is off, nothing is queued or no UTC mapping is known.
-    fn take_archive_journal(&mut self, max_bytes: u64) -> Option<ArchiveJournal>;
-}
-
-/// Reader of the history archive (D-51, D-82).
-///
-/// The minutes earlier runs and boots left on disk, which the history
-/// compresses into the Overview's sizes at startup: which series earlier
-/// runs left, and their minutes oldest first, a bounded page at a time. An
-/// archive that does not exist yet holds none.
-pub trait ArchiveReader: Send {
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when the system underneath fails: the
-    /// filesystem, a pipe, the database or a driver, or when it does not answer
-    /// in time.
-    fn archived_series(
-        &mut self,
-        list: &ArchivedSeriesList,
-    ) -> Result<Vec<crate::history::SeriesInEveryBoot>, InfraError>;
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when the system underneath fails: the
-    /// filesystem, a pipe, the database or a driver, or when it does not answer
-    /// in time.
-    fn archived_minutes(
-        &mut self,
-        read: &ArchivedMinutesRead,
-    ) -> Result<ArchivedMinutes, InfraError>;
-}
-
-/// The history's own store of the Overview series' buckets of every size
-/// (D-82): it executes what the history asks, nothing more.
-pub trait HistoryTierStore: Send {
-    /// Every series' kept buckets, read once at startup.
+/// The file the Overview History is kept in (D-82).
+pub trait OverviewStore: Send {
+    /// Opens the file and reads everything it holds, each size of a series
+    /// oldest first.
     ///
     /// # Errors
     ///
-    /// Returns an `InfraError` when the system underneath fails: the
-    /// filesystem, a pipe, the database or a driver, or when it does not answer
-    /// in time.
-    fn load(&mut self) -> Result<Vec<StoredTierSeries>, InfraError>;
-    /// Deletes the series the journal forgets, writes closed buckets and
-    /// keeps the latest of each (series, size); returns what it holds then.
+    /// Returns an `InfraError` when the file cannot be opened or read.
+    fn load(&mut self) -> Result<Vec<StoredSeries>, InfraError>;
+    /// Writes the buckets in one transaction, over the ones it holds of the
+    /// same start.
     ///
     /// # Errors
     ///
-    /// Returns an `InfraError` when the system underneath fails: the
-    /// filesystem, a pipe, the database or a driver, or when it does not answer
-    /// in time.
-    fn append(&mut self, journal: &TierJournal) -> Result<TierStoreUsage, InfraError>;
+    /// Returns an `InfraError` when nothing was written.
+    fn save(&mut self, buckets: &[StoredSeries]) -> Result<(), InfraError>;
+    /// Deletes what the history no longer shows: the buckets of a size past
+    /// its latest [`TIER_BUCKETS`](crate::tiers::TIER_BUCKETS) and the
+    /// series past
+    /// [`MAX_OVERVIEW_SERIES`](crate::overview_history::MAX_OVERVIEW_SERIES).
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` when nothing was deleted.
+    fn prune(&mut self) -> Result<(), InfraError>;
 }
 
 /// Where the effective configuration came from at load.
@@ -427,132 +255,6 @@ pub trait ConfigRepository: Send {
         candidate: &Config,
     ) -> Result<PersistReceipt, PersistError>;
     fn status(&self) -> PersistenceStatus;
-}
-
-/// One archived segment (`history.sql` `history_segments`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchivedSegment {
-    pub segment_id: String,
-    pub key: MetricKey,
-    pub source_id: SourceId,
-    pub source_generation: u32,
-    pub policy_revision: u32,
-    pub unit: crate::metric::CanonicalUnit,
-    pub sample_kind: crate::quality::SampleKind,
-    pub started_utc: String,
-}
-
-/// One finished minute bucket (`history_buckets`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ArchivedBucket {
-    pub segment_id: String,
-    pub start_boot_ns: u64,
-    pub end_boot_ns: u64,
-    pub start_utc: String,
-    pub end_utc: String,
-    pub covered_ns: u64,
-    pub weighted_sum: Option<f64>,
-    pub minimum: Option<f64>,
-    pub maximum: Option<f64>,
-    /// Exact counter total inside the bucket (u128 decimal text in SQL).
-    pub counter_delta: Option<u128>,
-    pub sample_count: u32,
-    pub method: crate::history::HistoryMethod,
-    pub reason_code: Option<String>,
-}
-
-/// One cross-bucket counter interval (`counter_bridges`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchivedBridge {
-    pub segment_id: String,
-    pub start_boot_ns: u64,
-    pub end_boot_ns: u64,
-    pub delta: u128,
-}
-
-/// Bounded archive journal copy of one revision (≤ `queues.archive_bytes`).
-#[derive(Debug)]
-pub struct ArchiveJournal {
-    pub revision: u64,
-    pub host_id: String,
-    pub boot_id: String,
-    pub segments: Vec<ArchivedSegment>,
-    pub buckets: Vec<ArchivedBucket>,
-    pub bridges: Vec<ArchivedBridge>,
-    pub gaps: Vec<GapRecord>,
-    /// Minutes the history's compression holds in its coarser sizes, to be
-    /// deleted (D-82).
-    pub prunes: Vec<ArchivePrune>,
-    /// Rows the history no longer keeps by age, to be deleted (D-96). A
-    /// journal over the archive's budget always lets the oldest whole
-    /// minutes give way: the newest are what the next start compresses.
-    pub expire: Option<ArchiveExpiry>,
-    pub permit: Option<BytePermit>,
-}
-
-/// Archive rows past the age the history keeps them (D-96): the store
-/// deletes exactly these, then the rows that only existed for them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArchiveExpiry {
-    /// Minutes that ended before this UTC time (and the segments left
-    /// without minutes that started before it).
-    pub before_utc_ns: i64,
-    /// The current boot's gaps that ended before this boot time.
-    pub current_boot_before_ns: u64,
-}
-
-/// Archive commit receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchiveReceipt {
-    pub revision: u64,
-    pub rows: u64,
-    /// The deletions the journal asked for failed after its rows were
-    /// committed: the rows stay durable, the deletions wait for the next
-    /// request (D-96).
-    pub deletion_failure: Option<InfraError>,
-}
-
-/// Optional history archive (SQLite WAL, synchronous=NORMAL, off by default).
-pub trait ArchiveSink: Send {
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when the system underneath fails: the
-    /// filesystem, a pipe, the database or a driver, or when it does not answer
-    /// in time.
-    fn append(&mut self, journal: ArchiveJournal) -> Result<ArchiveReceipt, InfraError>;
-    fn status(&mut self) -> PersistenceStatus;
-}
-
-/// What became of one archive journal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArchiveOutcome {
-    /// The journal's rows are durable in the archive.
-    Committed { rows: u64 },
-    /// The journal was not archived: those rows are an archive gap.
-    Gap {
-        cause: ArchiveGapCause,
-        detail: String,
-    },
-}
-
-/// Bounded cause of an archive gap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArchiveGapCause {
-    /// The archive worker's mailbox was full; the journal was dropped.
-    WorkerBusy,
-    /// The archive refused or failed the write (disk low, WAL cap, I/O).
-    WriteFailed,
-}
-
-impl ArchiveGapCause {
-    /// Bounded diagnostics label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::WorkerBusy => "worker_busy",
-            Self::WriteFailed => "write_failed",
-        }
-    }
 }
 
 /// Reads what the process history follows of a few GPU processes (D-76):
@@ -684,21 +386,20 @@ pub enum ProcessHistoryInput {
     Flush,
 }
 
-/// The read model of the GPU process runs and colors (D-79), published by
-/// the history's process actor.
+/// What the history's process actor publishes: the GPU process runs with
+/// their colors, and what each of them held over time.
 pub trait ProcessHistoryReader: Send + Sync {
     fn latest(&self) -> Arc<ProcessHistoryModel>;
-}
-
-/// What each tracked GPU process held over time (D-64), for the parts of
-/// the history's memory charts.
-pub trait ProcessMemoryReader: Send + Sync {
-    /// Each tracked process's part of a chart of the GPUs in `gpus`, in
-    /// each of `cells` even cells of `window` (wall clock; a chart asks
+    /// Each tracked process's part of a memory chart of the GPUs in `gpus`,
+    /// in each of `cells` even cells of `window` (wall clock; a chart asks
     /// for its bars, D-97), in color order; a process that held nothing
     /// there is left out.
-    fn parts(&self, gpus: &BTreeSet<EntityId>, window: (u64, u64), cells: usize)
-    -> Vec<MemoryPart>;
+    fn memory_parts(
+        &self,
+        gpus: &BTreeSet<EntityId>,
+        window: (u64, u64),
+        cells: usize,
+    ) -> Vec<MemoryPart>;
 }
 
 /// Non-blocking job submission to a fixed worker.
@@ -737,18 +438,9 @@ pub enum StateJob {
     },
     Gap(GapRecord),
     Maintain,
-    /// A durable sampling change: future samples use its periods and the
-    /// history its finalize grace (stored deadlines never change).
+    /// A durable sampling change: future samples use its periods (stored
+    /// deadlines never change).
     ApplySampling(SamplingConfig),
-}
-
-/// One Overview History read of the history view (D-82).
-#[derive(Debug, Clone)]
-pub struct HistoryJob {
-    pub request_id: Uuid,
-    pub request: OverviewRequest,
-    pub deadline_boot_ns: u64,
-    pub cancel: CancelFlag,
 }
 
 /// Config worker work.
@@ -843,19 +535,6 @@ pub enum ControlCompletion {
     },
     /// A step of ending a process.
     Stop(StopReport),
-    /// Fate of the archive journal of `revision` (the store
-    /// acknowledgement only says "archive pending"); `status` is the archive
-    /// partition after the attempt, `None` when its worker never saw it.
-    Archive {
-        revision: u64,
-        outcome: ArchiveOutcome,
-        status: Option<PersistenceStatus>,
-    },
-    /// An Overview History read for the history view (D-82).
-    History {
-        request_id: Uuid,
-        result: Result<OverviewAnswer, ErrorDetail>,
-    },
 }
 
 /// Ends a frontend's wait for input: something for it arrived.

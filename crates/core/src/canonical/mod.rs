@@ -294,21 +294,6 @@ pub struct Explanation {
     pub reason_codes: Vec<String>,
 }
 
-/// Exact counter movement over a complete measured interval `[start, end)`.
-/// Totals are only exact for intervals fully inside a query window.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CounterInterval {
-    /// Series the total belongs to (the derived rate metric's key).
-    pub key: MetricKey,
-    pub source_id: SourceId,
-    pub source_generation: u32,
-    pub start_boot_ns: u64,
-    pub end_boot_ns: u64,
-    /// Delta in canonical units; `u64` whenever the conversion is integral.
-    pub delta: Scalar,
-    pub unit: CanonicalUnit,
-}
-
 /// How a process uses one GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -704,7 +689,6 @@ pub struct CollectionBatch {
     pub state_base_revision: u64,
     pub canonical: Vec<CanonicalValue>,
     pub explanations: Vec<Explanation>,
-    pub counter_intervals: Vec<CounterInterval>,
     /// Raw batches consumed (shared, not copied): the state reads their
     /// source periods and drops them at commit (D-84).
     pub inputs: Vec<Arc<IngressBatch>>,
@@ -750,7 +734,6 @@ impl CollectionBatch {
         self.epoch.hash(hasher);
         self.state_base_revision.hash(hasher);
         self.canonical.len().hash(hasher);
-        self.counter_intervals.len().hash(hasher);
         for value in &self.canonical {
             value.key.metric_id.as_str().hash(hasher);
             value.key.scope.as_str().hash(hasher);
@@ -800,16 +783,6 @@ impl AckStatus {
     }
 }
 
-/// Durability of the optional archive for a committed revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArchiveState {
-    Disabled,
-    Pending,
-    Committed,
-    Gap,
-}
-
 /// Store acknowledgement; collectors advance their base only on commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreAck {
@@ -818,7 +791,6 @@ pub struct StoreAck {
     pub status: AckStatus,
     pub committed_revision: u64,
     pub state_revision: u64,
-    pub archive: ArchiveState,
     pub reason: Option<String>,
 }
 
@@ -860,11 +832,8 @@ pub struct DomainSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StoreHealth {
     pub ledger: Option<LedgerSnapshot>,
-    pub series: u32,
     pub gaps_total: u64,
-    pub evicted_total: u64,
     pub rejected_batches_total: u64,
-    pub truncated_history: bool,
 }
 
 /// One consistent Manager commit view. Asynchronous sources keep their own
@@ -1062,7 +1031,6 @@ mod tests {
             state_base_revision: 3,
             canonical: values,
             explanations: vec![],
-            counter_intervals: vec![],
             inputs: vec![],
             process_table: None,
             next_state: CollectorState::default(),

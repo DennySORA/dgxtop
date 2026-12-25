@@ -29,7 +29,7 @@ use super::gpu::gpu_name;
 use super::gpu_directory::{GpuDirectory, GpuIdentity};
 use super::network::ranked_interfaces;
 use super::reader::MetricReader;
-use crate::history::{ChartRequest, HistoryChartSpec, HistoryPicks, MAX_CHARTS};
+use crate::history::{ChartRequest, HistoryChartSpec, MAX_CHARTS};
 
 /// CPU packages whose power and temperature are charted, the first ones by
 /// number: a host has one or two.
@@ -55,13 +55,12 @@ pub(crate) fn history_charts(
     catalog: &CatalogSnapshot,
     now_boot_ns: u64,
     request: &ChartRequest<'_>,
-) -> HistoryPicks {
+) -> Vec<HistoryChartSpec> {
     let reader = MetricReader::new(snapshot, catalog, now_boot_ns);
-    let charts = match request.view {
+    match request.view {
         ViewKind::GpuDetail => unlimited_power(&reader, catalog),
         _ => dashboard(&reader, catalog, request.shown),
-    };
-    HistoryPicks { charts }
+    }
 }
 
 /// The power of each GPU that reports no power limit (GB10), whose highest
@@ -429,11 +428,7 @@ mod tests {
     const GPU_A: &str = "gpu:GPU-aaaa1111";
     const GPU_B: &str = "gpu:GPU-bbbb2222";
 
-    fn charts(fixture: &Fixture, previous: &[HistoryChartSpec]) -> Vec<HistoryChartSpec> {
-        pick(fixture, previous).charts
-    }
-
-    fn pick(fixture: &Fixture, shown: &[HistoryChartSpec]) -> HistoryPicks {
+    fn charts(fixture: &Fixture, shown: &[HistoryChartSpec]) -> Vec<HistoryChartSpec> {
         history_charts(
             &fixture.snapshot,
             &fixture.catalog,
@@ -535,7 +530,7 @@ mod tests {
             view: ViewKind::GpuDetail,
             shown: &[],
         };
-        let power = history_charts(&fixture.snapshot, &fixture.catalog, NOW, &request).charts;
+        let power = history_charts(&fixture.snapshot, &fixture.catalog, NOW, &request);
         assert_eq!(kinds(&power), vec![HistoryChartKind::GpuPower], "{power:?}");
         assert_eq!(power[0].key.entity_id.as_str(), GPU_B);
         assert_eq!(power[0].key.metric_id.as_str(), ids::GPU_POWER_DRAW);
@@ -628,9 +623,9 @@ mod tests {
         ] {
             fixture.add("gpu", sample(metric, GPU_A, scope).f64(30.0));
         }
-        let picked = pick(&fixture, &[]);
-        assert_eq!(picked.charts.len(), 14, "{:?}", kinds(&picked.charts));
-        for spec in &picked.charts {
+        let picked = charts(&fixture, &[]);
+        assert_eq!(picked.len(), 14, "{:?}", kinds(&picked));
+        for spec in &picked {
             assert!(
                 is_overview_metric(spec.key.metric_id.as_str()),
                 "{}",
@@ -793,7 +788,7 @@ mod tests {
 
     #[test]
     fn nothing_reported_gives_no_charts() {
-        assert_eq!(pick(&Fixture::new(), &[]), HistoryPicks::default());
+        assert_eq!(charts(&Fixture::new(), &[]), vec![]);
     }
 
     /// The drive whose rates are charted adds its temperature against

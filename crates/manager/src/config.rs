@@ -674,7 +674,6 @@ fn set_at(root: &mut Value, path: &str, value: Value) {
 mod tests {
     use super::*;
     use crate::test_support::source_descriptor;
-    use dgxtop_core::action::PersistenceKind;
     use dgxtop_core::config::{PinnedSource, Theme};
     use dgxtop_core::ports::PersistReceipt;
     use dgxtop_core::testing::{CapturingDispatch, metric_key, source_id};
@@ -722,7 +721,7 @@ mod tests {
         PersistenceStatus {
             bytes_used: 1_024,
             bytes_limit: 1_048_576,
-            ..PersistenceStatus::healthy(PersistenceKind::Config)
+            ..PersistenceStatus::healthy()
         }
     }
 

@@ -2,7 +2,7 @@
 
 use dgxtop_core::canonical::CollectionBatch;
 use dgxtop_core::identity::MetricKey;
-use dgxtop_core::metric::{CanonicalUnit, ids, native};
+use dgxtop_core::metric::{ids, native};
 use dgxtop_core::observation::BatchStatus;
 use dgxtop_core::observation::Observation;
 use dgxtop_core::quality::{Quality, ReadStatus, SelectionState};
@@ -333,7 +333,7 @@ fn slow_health_policy() -> dgxtop_core::canonical::PolicySnapshot {
 }
 
 #[test]
-fn energy_is_cumulative_joules_with_exact_intervals_and_reset_warmup() {
+fn energy_is_cumulative_joules_across_a_reset() {
     let collector = GpuCollector::new().unwrap();
     let energy = |millijoules: u64, at: u64| {
         gauge(
@@ -356,7 +356,6 @@ fn energy_is_cumulative_joules_with_exact_intervals_and_reset_warmup() {
         number(&first, &gpu_key(GPU_A, ids::GPU_ENERGY_TOTAL)),
         Some(5000.0)
     );
-    assert!(first.counter_intervals.is_empty(), "warmup");
     let second = collect(
         &collector,
         &PlanBuilder::new("gpu")
@@ -366,10 +365,10 @@ fn energy_is_cumulative_joules_with_exact_intervals_and_reset_warmup() {
             .batch("nvml", "slow_health", vec![energy(6_250_000, 6 * SECOND)])
             .build(),
     );
-    let interval = &second.counter_intervals[0];
-    assert_eq!(interval.key, gpu_key(GPU_A, ids::GPU_ENERGY_TOTAL));
-    assert_eq!(interval.unit, CanonicalUnit::Joules);
-    assert_close(interval.delta.to_f64_lossy(), 1250.0);
+    assert_eq!(
+        number(&second, &gpu_key(GPU_A, ids::GPU_ENERGY_TOTAL)),
+        Some(6250.0)
+    );
     let reset = collect(
         &collector,
         &PlanBuilder::new("gpu")
@@ -378,10 +377,6 @@ fn energy_is_cumulative_joules_with_exact_intervals_and_reset_warmup() {
             .at(11 * SECOND + 1)
             .batch("nvml", "slow_health", vec![energy(10, 11 * SECOND)])
             .build(),
-    );
-    assert!(
-        reset.counter_intervals.is_empty(),
-        "backend reset is warmup, never negative"
     );
     assert_eq!(
         number(&reset, &gpu_key(GPU_A, ids::GPU_ENERGY_TOTAL)),

@@ -1,0 +1,192 @@
+//! The file across restarts, its bounds, and the archive it takes over.
+
+use dgxtop_core::metric::ids;
+use dgxtop_core::testing::{MemoryLogger, metric_key};
+use dgxtop_core::tiers::TIER_BUCKETS;
+
+use super::*;
+use crate::scratch::Scratch;
+
+const MINUTE: i64 = 60 * 1_000_000_000;
+/// 2026-11-07T11:50:00Z.
+const START: i64 = 1_794_052_200 * 1_000_000_000;
+
+fn open(folder: &Scratch) -> (OverviewDatabase, Arc<MemoryLogger>) {
+    let logger = Arc::new(MemoryLogger::default());
+    let path = folder.path("history_tiers.sqlite3");
+    (OverviewDatabase::new(path, logger.clone()), logger)
+}
+
+fn power(entity: &str) -> SeriesInEveryBoot {
+    SeriesInEveryBoot::from(&metric_key(entity, ids::GPU_POWER_DRAW, "gpu"))
+}
+
+fn bar(start: i64, value: f64) -> OverviewBucket {
+    let mut bar = OverviewBucket::new(start);
+    bar.hold(value, 30_000_000_000);
+    bar.hold(value / 3.0, 11);
+    bar
+}
+
+fn stored(entity: &str, buckets: Vec<(Tier, OverviewBucket)>) -> StoredSeries {
+    StoredSeries {
+        series: power(entity),
+        buckets,
+    }
+}
+
+/// Bars come back at the next start bit for bit, each size oldest first; one
+/// written again replaces the earlier and one that holds nothing is left out.
+#[test]
+fn bars_survive_a_restart_exactly() {
+    let folder = Scratch::new();
+    let (mut database, _) = open(&folder);
+    assert_eq!(database.load().unwrap(), vec![]);
+    let minutes = [bar(START + MINUTE, 40.0), bar(START, 30.0)];
+    let first = stored(
+        "gpu:0",
+        vec![
+            (Tier::OneMinute, minutes[0]),
+            (Tier::OneMinute, minutes[1]),
+            (Tier::OneHour, bar(START, 35.0)),
+            (Tier::OneDay, OverviewBucket::new(START)),
+        ],
+    );
+    let other = stored("gpu:1", vec![(Tier::FiveMinutes, bar(START, 1.0))]);
+    database.save(&[first, other.clone()]).unwrap();
+    let again = stored("gpu:0", vec![(Tier::OneMinute, bar(START + MINUTE, 50.0))]);
+    database.save(&[again]).unwrap();
+    drop(database);
+    let expected = stored(
+        "gpu:0",
+        vec![
+            (Tier::OneMinute, minutes[1]),
+            (Tier::OneMinute, bar(START + MINUTE, 50.0)),
+            (Tier::OneHour, bar(START, 35.0)),
+        ],
+    );
+    assert_eq!(open(&folder).0.load().unwrap(), vec![expected, other]);
+}
+
+/// The file keeps the latest bars of each size and the series read last.
+#[test]
+fn the_file_keeps_as_much_as_the_charts_show() {
+    let folder = Scratch::new();
+    let (mut database, _) = open(&folder);
+    database.load().unwrap();
+    let kept = i64::try_from(TIER_BUCKETS).unwrap();
+    let minutes = (0..kept + 60)
+        .map(|minute| (Tier::OneMinute, bar(START + minute * MINUTE, 1.0)))
+        .collect();
+    let mut all = vec![stored("gpu:0", minutes)];
+    for container in 0..MAX_OVERVIEW_SERIES {
+        let seen = i64::try_from(container).unwrap() * MINUTE;
+        let name = format!("netif:{container}");
+        all.push(stored(
+            &name,
+            vec![(Tier::OneMinute, bar(START + seen, 1.0))],
+        ));
+    }
+    database.save(&all).unwrap();
+    database.prune().unwrap();
+    let left = read(database.0.connection().unwrap()).unwrap();
+    assert_eq!(left.len(), MAX_OVERVIEW_SERIES);
+    assert_eq!(left[0].buckets.len(), TIER_BUCKETS);
+    assert_eq!(left[0].buckets[0].1.start_utc_ns, START + 60 * MINUTE);
+    assert_eq!(
+        left[1].series,
+        power("netif:1"),
+        "the first to end gives way"
+    );
+}
+
+/// What versions up to 2.7 wrote beside the bars. Their minutes began some
+/// nanoseconds beside the full minute.
+fn write_archive(folder: &Scratch) {
+    let archive = Connection::open(folder.path("history.sqlite3")).unwrap();
+    archive
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE history_segments (segment_id TEXT PRIMARY KEY, host_id TEXT,
+                 entity_id TEXT, metric_id TEXT, scope TEXT);
+             CREATE TABLE history_buckets (segment_id TEXT, start_utc TEXT, covered_ns TEXT,
+                 weighted_sum REAL, minimum REAL, maximum REAL);",
+        )
+        .unwrap();
+    let series = power("gpu:0");
+    for (segment, entity) in [("a", "gpu:0"), ("b", "gpu:0"), ("c", "never:charted")] {
+        archive
+            .execute(
+                "INSERT INTO history_segments VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    segment,
+                    series.host_id.as_str(),
+                    entity,
+                    series.metric_id.as_str(),
+                    series.scope.as_str()
+                ],
+            )
+            .unwrap();
+    }
+    let rows: [(&str, &str, i64, Option<f64>); 6] = [
+        ("a", "2026-11-07T11:49:59.999999969Z", 30, Some(9e10)),
+        ("a", "2026-11-07T11:51:00.000000031Z", 40, Some(8e10)),
+        ("b", "2026-11-07T11:51:40.000000000Z", 20, Some(1e10)),
+        ("a", "2026-11-07T11:52:00.000000000Z", 60, None),
+        ("c", "2026-11-07T11:51:00.000000000Z", 60, Some(6e10)),
+        ("a", "2026-11-07T06:00:00.000000000Z", 60, Some(6e10)),
+    ];
+    for (segment, start, seconds, sum) in rows {
+        let covered = format!("{:020}", seconds * 1_000_000_000);
+        archive
+            .execute(
+                "INSERT INTO history_buckets VALUES (?1, ?2, ?3, ?4, 1.0, 2.0)",
+                params![segment, start, covered, sum],
+            )
+            .unwrap();
+    }
+}
+
+/// The minutes only the archive of an earlier version holds become bars, one
+/// the file has stays as it is, and the archive goes.
+#[test]
+fn the_archive_of_an_earlier_version_is_taken_over_once() {
+    let folder = Scratch::new();
+    let (mut database, _) = open(&folder);
+    database.load().unwrap();
+    let kept = bar(START, 3.0);
+    database
+        .save(&[stored("gpu:0", vec![(Tier::OneMinute, kept)])])
+        .unwrap();
+    drop(database);
+    write_archive(&folder);
+    let (mut database, logger) = open(&folder);
+    let loaded = database.load().unwrap();
+    assert_eq!(loaded.len(), 1);
+    let taken = OverviewBucket {
+        start_utc_ns: START + MINUTE,
+        covered_ns: 60_000_000_000,
+        weighted_sum: 9e10,
+        minimum: 1.0,
+        maximum: 2.0,
+    };
+    assert_eq!(
+        loaded[0].buckets,
+        vec![(Tier::OneMinute, kept), (Tier::OneMinute, taken)]
+    );
+    assert_eq!(logger.records().len(), 1, "{:?}", logger.records());
+    drop(database);
+    assert_eq!(folder.names(), ["history_tiers.sqlite3"]);
+}
+
+/// An archive nobody can read goes too, and the bars stay.
+#[test]
+fn an_unreadable_archive_is_deleted() {
+    let folder = Scratch::new();
+    std::fs::write(folder.path("history.sqlite3"), [7; 9_000]).unwrap();
+    let (mut database, logger) = open(&folder);
+    assert_eq!(database.load().unwrap(), vec![]);
+    assert!(logger.records()[0].2.contains("cannot be read"));
+    drop(database);
+    assert_eq!(folder.names(), ["history_tiers.sqlite3"]);
+}

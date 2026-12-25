@@ -26,37 +26,25 @@ impl BuildInfo {
     }
 }
 
-/// Runtime facts that need the storage layer (SQLite gate).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeFacts {
-    pub sqlite_version: String,
-    pub sqlite_gate_ok: bool,
-}
-
 /// One-line version (`dgxtop 2.0.0`).
 #[must_use]
 pub fn short(build: &BuildInfo) -> String {
     format!("dgxtop {}", build.version)
 }
 
-/// Multi-line verbose report.
+/// Multi-line verbose report. The store does not compile with an SQLite
+/// older than its gate, so the gate is ok wherever this runs.
 #[must_use]
-pub fn verbose(build: &BuildInfo, runtime: &RuntimeFacts) -> String {
+pub fn verbose(build: &BuildInfo, sqlite_version: &str) -> String {
     let mut text = short(build);
     text.push('\n');
-    let gate = if runtime.sqlite_gate_ok {
-        "ok"
-    } else {
-        "FAILED"
-    };
     writeln!(text, "commit: {}", build.commit).unwrap_or_default();
     writeln!(text, "toolchain: {}", build.rustc).unwrap_or_default();
     writeln!(text, "target: {}", build.target).unwrap_or_default();
     writeln!(text, "profile: {}", build.profile).unwrap_or_default();
     writeln!(
         text,
-        "sqlite: {} (runtime gate >= 3.51.3: {gate})",
-        runtime.sqlite_version
+        "sqlite: {sqlite_version} (runtime gate >= 3.51.3: ok)"
     )
     .unwrap_or_default();
     writeln!(
@@ -75,13 +63,7 @@ mod tests {
     #[test]
     fn verbose_report_contains_installer_markers() {
         let build = BuildInfo::current();
-        let report = verbose(
-            &build,
-            &RuntimeFacts {
-                sqlite_version: "3.53.2".into(),
-                sqlite_gate_ok: true,
-            },
-        );
+        let report = verbose(&build, "3.53.2");
         assert!(report.starts_with(&format!("dgxtop {}\n", env!("CARGO_PKG_VERSION"))));
         assert!(report.contains(&format!("target: {}", build.target)));
         assert!(report.contains("sqlite: 3.53.2 (runtime gate >= 3.51.3: ok)"));

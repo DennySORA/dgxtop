@@ -7,12 +7,11 @@
 
 use dgxtop_core::canonical::RejectReason;
 use dgxtop_core::metric::{CanonicalUnit, Conversion, Scalar, conversion_for};
-use dgxtop_core::quality::{Freshness, Namespace};
+use dgxtop_core::quality::Freshness;
 
 use crate::shared::arbitration::check_admission;
 use crate::shared::context::{Record, Session};
 use crate::shared::counter::{self, CounterDelta, CounterGap, CounterReading};
-use crate::shared::output::Subject;
 use crate::shared::reasons;
 use crate::shared::values::{self, Evidence};
 
@@ -170,7 +169,7 @@ pub(crate) fn read_freshness(session: &Session<'_>, record: Record<'_>) -> Fresh
 }
 
 /// Publishes the `rate_metric` value of one step (value, unavailable with
-/// reason, or nothing when unchanged) and its exact interval for live data.
+/// reason, or nothing when unchanged).
 pub(crate) fn publish_rate(session: &mut Session<'_>, step: &Step<'_>, rate_metric: &str) {
     let Some(record) = step.record() else {
         return;
@@ -186,10 +185,7 @@ pub(crate) fn publish_rate(session: &mut Session<'_>, step: &Step<'_>, rate_metr
             delta,
             conversion: Some(conversion),
             ..
-        } => {
-            emit_interval(session, &key, record, delta, conversion);
-            rate_value(session, key, record, delta, conversion, &evidence)
-        }
+        } => rate_value(session, key, record, delta, conversion, &evidence),
         Step::Delta { .. } => {
             values::unavailable(context, key, &evidence, &[reasons::UNKNOWN_UNIT], freshness)
         }
@@ -231,37 +227,6 @@ fn rate_value(
             evidence,
             &[reasons::VALUE_OVERFLOW],
             Freshness::Fresh,
-        ),
-    }
-}
-
-/// Exact interval for the history's window totals; live data only (replay
-/// never feeds live history).
-pub(crate) fn emit_interval(
-    session: &mut Session<'_>,
-    key: &dgxtop_core::identity::MetricKey,
-    record: Record<'_>,
-    delta: &CounterDelta,
-    conversion: &Conversion,
-) {
-    let live = session.policy().namespace == Namespace::Live
-        && record.observation.sample_kind.namespace() == Namespace::Live;
-    if !live {
-        return;
-    }
-    let source = record.source_id().clone();
-    match counter::interval(
-        key.clone(),
-        source.clone(),
-        record.observation.provenance.generation,
-        delta,
-        conversion,
-    ) {
-        Some(interval) => session.interval(interval),
-        None => session.failure(
-            reasons::COUNTER_DELTA_OVERFLOW,
-            &format!("{}: exact delta exceeds u64", key.series_selector()),
-            Subject::source(&source),
         ),
     }
 }

@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dgxtop_core::canonical::{
-    CollectionBatch, CollectionPlan, CounterBase, CounterInterval, LastGood, PolicySnapshot,
-    ProcessBase, ProcessTable, SelectionMemo,
+    CollectionBatch, CollectionPlan, CounterBase, LastGood, PolicySnapshot, ProcessBase,
+    ProcessTable, SelectionMemo,
 };
 use dgxtop_core::identity::{AdapterId, MetricKey, ProcessKey, SourceId};
 use dgxtop_core::metric::{self, MetricDescriptor, MetricRole, Scalar};
@@ -775,10 +775,6 @@ impl<'a> Session<'a> {
 
     // ----- outputs ----------------------------------------------------------
 
-    pub fn interval(&mut self, interval: CounterInterval) {
-        self.output.intervals.push(interval);
-    }
-
     pub fn failure(&mut self, code: &str, message: &str, subject: Subject) {
         self.output.failure(code, message, subject);
     }
@@ -798,13 +794,6 @@ impl<'a> Session<'a> {
         output
             .explanations
             .sort_by(|left, right| left.key.cmp(&right.key));
-        output.intervals.sort_by(|left, right| {
-            (&left.key, left.start_boot_ns, &left.source_id).cmp(&(
-                &right.key,
-                right.start_boot_ns,
-                &right.source_id,
-            ))
-        });
         CollectionBatch {
             batch_id: plan.batch_id,
             collector_id: plan.collector_id.clone(),
@@ -816,7 +805,6 @@ impl<'a> Session<'a> {
             state_base_revision: plan.state_revision,
             canonical: output.canonical,
             explanations: output.explanations,
-            counter_intervals: output.intervals,
             inputs: plan.inputs.clone(),
             process_table: output.process_table,
             next_state: self.next_state,

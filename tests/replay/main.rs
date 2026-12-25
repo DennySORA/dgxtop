@@ -314,13 +314,4 @@ fn replay_values_are_never_live_or_history_eligible() {
             value.key
         );
     }
-    let intervals: usize = pipeline
-        .all_batches
-        .iter()
-        .map(|batch| batch.counter_intervals.len())
-        .sum();
-    assert_eq!(
-        intervals, 0,
-        "replay counter intervals must not reach live history"
-    );
 }

@@ -11,7 +11,6 @@
 //! implementing `dgxtop_core::ports::SessionPort`),
 //! [`Manager::shutdown_trigger`] and [`Manager::run`].
 
-mod archive;
 mod catalog;
 mod config;
 mod control;

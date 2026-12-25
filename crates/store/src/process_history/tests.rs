@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use dgxtop_core::action::Signal;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::{Pid, PidNamespace};
@@ -7,48 +5,20 @@ use dgxtop_core::process_history::{
     EndCause, KeepLatest, MAX_LISTED_RUNS, ProcessHistoryJournal, RUN_METRICS, RecentHistory,
     RecentRun, RunBucket, RunBucketRow, RunDetails, RunEnd, RunInfo, RunMetric,
 };
-use dgxtop_core::testing::{FakeClock, boot_id, host_id};
+use dgxtop_core::testing::{FakeClock, MemoryLogger, boot_id, host_id};
 use dgxtop_core::tiers::Tier;
 
 use super::*;
-use crate::sqlite::{
-    PROCESS_HISTORY_DDL, SchemaKind, SqliteGateError, SqliteVersion, format_stamp,
-};
+use crate::scratch::Scratch;
 
 const MINUTE: i64 = 60 * 1_000_000_000;
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "dgxtop-process-history-{label}-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Like the real state directory: a file is recreated only in a
-        // private one (D-85).
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
-        Self(dir)
-    }
-
-    fn open(&self) -> ProcessHistoryFiles {
-        ProcessHistoryFiles::open(
-            &self.0.join("process_history.sqlite3"),
-            &self.0.join("process_recent.json"),
-        )
-    }
+fn open(folder: &Scratch) -> ProcessHistoryFiles {
+    let path = folder.path("process_history.sqlite3");
+    ProcessHistoryFiles::new(path, Arc::new(MemoryLogger::default()))
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap_or_default();
-    }
-}
-
-fn clock() -> std::sync::Arc<FakeClock> {
+fn clock() -> Arc<FakeClock> {
     FakeClock::new(1_000_000_000)
 }
 
@@ -128,10 +98,10 @@ fn row(pid: i64, tier: Tier, bucket: &RunBucket) -> RunBucketRow {
 /// causes, and a run written again is updated in place.
 #[test]
 fn runs_and_buckets_survive_a_restart() {
-    let scratch = Scratch::new("restart");
+    let scratch = Scratch::new();
     let clock = clock();
     let now = now_utc(&clock);
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     let killed = RunEnd {
         utc_ns: now - MINUTE,
         cause: EndCause::SignaledByDgxtop(Signal::Sigkill),
@@ -156,7 +126,7 @@ fn runs_and_buckets_survive_a_restart() {
         })
         .unwrap();
     drop(store);
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     let load = store.load(&startup()).unwrap();
     assert_eq!(load.runs.len(), 2);
     assert_eq!(load.runs[0].key, key(2), "the last seen first");
@@ -196,7 +166,7 @@ fn runs_and_buckets_survive_a_restart() {
 /// Every end cause round-trips through its columns.
 #[test]
 fn every_end_cause_is_stored() {
-    let scratch = Scratch::new("causes");
+    let scratch = Scratch::new();
     let clock = clock();
     let now = now_utc(&clock);
     let causes = [
@@ -209,7 +179,7 @@ fn every_end_cause_is_stored() {
         EndCause::WhileAway,
         EndCause::HostRestarted,
     ];
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     let runs: Vec<RunInfo> = causes
         .iter()
         .zip(1..)
@@ -245,11 +215,11 @@ fn every_end_cause_is_stored() {
 /// bucket written stay until a journal names them.
 #[test]
 fn nothing_is_deleted_unless_a_journal_says_so() {
-    let scratch = Scratch::new("no-policy");
+    let scratch = Scratch::new();
     let clock = clock();
     let now = now_utc(&clock);
     let day = 24 * 60 * MINUTE;
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     let minutes = i64::try_from(Tier::OneMinute.capacity()).unwrap() + 5;
     let buckets: Vec<RunBucketRow> = (0..minutes)
         .map(|minute| {
@@ -287,7 +257,7 @@ fn nothing_is_deleted_unless_a_journal_says_so() {
     let held = store.read_run(&key(1), &everything).unwrap();
     assert_eq!(held.len(), usize::try_from(minutes).unwrap(), "all kept");
     drop(store);
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     assert_eq!(store.load(&startup()).unwrap().runs.len(), 60);
 }
 
@@ -297,10 +267,10 @@ fn nothing_is_deleted_unless_a_journal_says_so() {
 /// returns counts what is left.
 #[test]
 fn a_journal_deletes_what_it_names() {
-    let scratch = Scratch::new("journal-deletes");
+    let scratch = Scratch::new();
     let clock = clock();
     let now = now_utc(&clock);
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     let runs: Vec<RunInfo> = (1..=5)
         .map(|pid| run(pid, now - pid * MINUTE, None))
         .collect();
@@ -358,10 +328,10 @@ fn a_journal_deletes_what_it_names() {
 /// for, of the sizes it names and as many of each.
 #[test]
 fn the_load_reads_what_its_request_asks() {
-    let scratch = Scratch::new("load-request");
+    let scratch = Scratch::new();
     let clock = clock();
     let now = now_utc(&clock);
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     let ended = |pid: i64| {
         run(
             pid,
@@ -417,9 +387,9 @@ fn the_load_reads_what_its_request_asks() {
 /// one is no load failure.
 #[test]
 fn the_short_term_file_is_replaced_atomically_and_read_back() {
-    let scratch = Scratch::new("recent");
+    let scratch = Scratch::new();
     let clock = clock();
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     assert!(
         store.load(&startup()).unwrap().recent.is_none(),
         "no file yet"
@@ -435,11 +405,11 @@ fn the_short_term_file_is_replaced_atomically_and_read_back() {
     };
     store.save_recent(&recent).unwrap();
     store.save_recent(&recent).unwrap();
-    let path = scratch.0.join("process_recent.json");
+    let path = scratch.path("process_recent.json");
     let mode =
         std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o600);
-    let leftovers = std::fs::read_dir(&scratch.0)
+    let leftovers = std::fs::read_dir(&scratch)
         .unwrap()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
@@ -479,132 +449,16 @@ fn buckets_pack_twelve_bytes_a_metric_and_back() {
     assert!(database::unpack(MINUTE, &longer).is_none());
 }
 
-/// Writes a database of this schema holding one run, stamped with
-/// `application_id` (0: written before format versions existed).
-fn write_database_of_format(path: &Path, application_id: i32, clock: &FakeClock) {
-    let now = now_utc(clock);
-    let connection = Connection::open(path).unwrap();
-    connection.execute_batch(PROCESS_HISTORY_DDL).unwrap();
-    connection
-        .pragma_update(None, "application_id", application_id)
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO process_runs (host_id, boot_id, pid_namespace, pid, \
-             start_time_ticks, name, command, cwd, uid, gpus, started_utc_ns, \
-             last_seen_utc_ns) VALUES ('host-a', 'boot-a', 'pid:[4026531836]', 1, 700, \
-             'acme_llm.train', 'python -m acme_llm.train', '/srv', 1000, 'GPU 0', ?1, ?2)",
-            rusqlite::params![now - 30 * MINUTE, now - MINUTE],
-        )
-        .unwrap();
-    drop(connection);
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-}
-
-/// A database of another format version, older, newer or none (one
-/// written before D-85), is deleted and created afresh, empty, without a
-/// backup; one of this format keeps its runs (D-85).
-#[test]
-fn a_database_of_another_format_is_replaced_by_an_empty_one() {
-    let clock = clock();
-    let current = SchemaKind::ProcessHistory.format_version();
-    for (label, application_id, kept) in [
-        ("same", format_stamp(current), true),
-        ("older", format_stamp(current - 1), false),
-        ("newer", format_stamp(current + 1), false),
-        ("missing", 0, false),
-    ] {
-        let scratch = Scratch::new(label);
-        let path = scratch.0.join("process_history.sqlite3");
-        write_database_of_format(&path, application_id, &clock);
-        let mut store = scratch.open();
-        assert_eq!(
-            store.load(&startup()).unwrap().runs.len(),
-            usize::from(kept),
-            "{label}"
-        );
-        assert_eq!(store.recreated().is_none(), kept, "{label}");
-        drop(store);
-        let stamp: i32 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA application_id", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(stamp, format_stamp(current), "{label}");
-        let others: Vec<String> = std::fs::read_dir(&scratch.0)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".bak"))
-            .collect();
-        assert!(others.is_empty(), "no backup: {others:?}");
-    }
-}
-
-/// A file that is no database at all is deleted and created afresh, and
-/// the store works at once.
-#[test]
-fn an_unreadable_database_is_replaced() {
-    let scratch = Scratch::new("garbage");
-    let clock = clock();
-    let path = scratch.0.join("process_history.sqlite3");
-    std::fs::write(&path, vec![0x42u8; 8192]).unwrap();
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let mut store = scratch.open();
-    assert!(
-        store.recreated().unwrap().contains("schema inspection"),
-        "{:?}",
-        store.recreated()
-    );
-    let now = now_utc(&clock);
-    store
-        .append(&ProcessHistoryJournal {
-            runs: vec![run(1, now, None)],
-            buckets: vec![row(1, Tier::OneMinute, &bucket(now - MINUTE, 10.0))],
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    assert_eq!(store.load(&startup()).unwrap().runs.len(), 1);
-}
-
-fn failing_gate() -> Result<SqliteVersion, SqliteGateError> {
-    Err(SqliteGateError::TooOld {
-        found: 3_000_000,
-        required: 3_051_003,
-    })
-}
-
-/// An unusable database fails every call with its reason; the short-term
-/// file still works.
-#[test]
-fn an_unusable_database_reports_why() {
-    let scratch = Scratch::new("unusable");
-    let mut store = ProcessHistoryFiles::open_with(
-        &scratch.0.join("process_history.sqlite3"),
-        &scratch.0.join("process_recent.json"),
-        Box::new(RealFileSystem),
-        failing_gate,
-    );
-    let error = store.load(&startup()).unwrap_err().to_string();
-    assert!(error.contains("process history database"), "{error}");
-    assert!(store.append(&ProcessHistoryJournal::default()).is_err());
-    let recent = RecentHistory {
-        boot_id: boot_id("boot-a"),
-        saved_utc_ns: 0,
-        runs: Vec::new(),
-    };
-    assert!(store.save_recent(&recent).is_ok());
-}
-
 /// A short-term file of another format is ignored at load and simply
 /// replaced by the next save (D-85): no migration, nothing kept aside.
 #[test]
 fn a_short_term_file_of_another_format_is_replaced() {
-    let scratch = Scratch::new("recent-format");
+    let scratch = Scratch::new();
     let clock = clock();
-    let path = scratch.0.join("process_recent.json");
+    let path = scratch.path("process_recent.json");
     std::fs::write(&path, br#"{"version":1,"runs":[["an","older","layout"]]}"#).unwrap();
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     assert!(store.load(&startup()).unwrap().recent.is_none());
     let recent = RecentHistory {
         boot_id: boot_id("boot-a"),
@@ -613,7 +467,7 @@ fn a_short_term_file_of_another_format_is_replaced() {
     };
     store.save_recent(&recent).unwrap();
     assert_eq!(store.load(&startup()).unwrap().recent, Some(recent));
-    let names: Vec<String> = std::fs::read_dir(&scratch.0)
+    let names: Vec<String> = std::fs::read_dir(&scratch)
         .unwrap()
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -626,61 +480,14 @@ fn a_short_term_file_of_another_format_is_replaced() {
     );
 }
 
-/// Caps the database at the pages it has, so the next growth is
-/// `SQLITE_FULL`.
-fn fill_up(connection: &Connection) {
-    let _cap: i64 = connection
-        .query_row("PRAGMA max_page_count = 1", [], |row| row.get(0))
-        .unwrap();
-}
-
-/// A full database is a full disk to the history, like the archive's
-/// (one SQLite mapping for every partition): the page cap is the store's
-/// only bound, and reaching it deletes nothing (D-94).
-#[test]
-fn a_full_database_reports_disk_full() {
-    let scratch = Scratch::new("disk-full");
-    let clock = clock();
-    let now = now_utc(&clock);
-    let mut store = scratch.open();
-    let ended = RunEnd {
-        utc_ns: now - MINUTE,
-        cause: EndCause::Exit(0),
-    };
-    store
-        .append(&ProcessHistoryJournal {
-            runs: vec![run(500, now - MINUTE, Some(ended))],
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    fill_up(store.connection().unwrap());
-    let runs = (1..=200).map(|pid| run(pid, now, None)).collect();
-    let error = store
-        .append(&ProcessHistoryJournal {
-            runs,
-            buckets: Vec::new(),
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap_err();
-    assert!(matches!(error, InfraError::DiskFull { .. }), "{error:?}");
-    let kept: Vec<i32> = store
-        .load(&startup())
-        .unwrap()
-        .runs
-        .iter()
-        .map(|run| run.key.pid.get())
-        .collect();
-    assert_eq!(kept, vec![500], "the ended run did not give way");
-}
-
 /// A stored bucket this format never writes is reported, not dropped: the
 /// load fails with what is wrong, and the database keeps working.
 #[test]
 fn an_undecodable_bucket_fails_the_load() {
-    let scratch = Scratch::new("bad-bucket");
+    let scratch = Scratch::new();
     let clock = clock();
     let now = now_utc(&clock);
-    let mut store = scratch.open();
+    let mut store = open(&scratch);
     store
         .append(&ProcessHistoryJournal {
             runs: vec![run(1, now, None)],
@@ -691,6 +498,7 @@ fn an_undecodable_bucket_fails_the_load() {
     // One metric more than this version knows: a newer version's bucket.
     let newer = 12 * (RUN_METRICS + 1);
     store
+        .database
         .connection()
         .unwrap()
         .execute(
@@ -721,61 +529,4 @@ fn an_undecodable_bucket_fails_the_load() {
         1,
         "rewritten, read again"
     );
-}
-
-/// Corruption stops the database like every partition's (`sqlite::Writer)`:
-/// later calls say why, and the short-term file still works.
-#[test]
-fn a_corrupt_database_stops_with_its_reason() {
-    let scratch = Scratch::new("corrupt");
-    let mut store = scratch.open();
-    let corrupt = store
-        .with_database(|_| -> Result<(), DatabaseFailure> {
-            Err(DatabaseFailure::Statement {
-                operation: "process_history.load",
-                error: rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
-                    None,
-                ),
-            })
-        })
-        .unwrap_err();
-    assert!(matches!(corrupt, InfraError::Database(_)), "{corrupt:?}");
-    let error = store.load(&startup()).unwrap_err();
-    assert!(matches!(error, InfraError::Unavailable(_)), "{error:?}");
-    assert!(
-        error.to_string().contains("process history stopped"),
-        "{error}"
-    );
-    let recent = RecentHistory {
-        boot_id: boot_id("boot-a"),
-        saved_utc_ns: 0,
-        runs: Vec::new(),
-    };
-    assert!(store.save_recent(&recent).is_ok());
-}
-
-/// Relative paths are refused like the archive's: the
-/// database is unusable and says why, the short-term file is never
-/// written, and nothing is created anywhere.
-#[test]
-fn relative_paths_are_refused() {
-    let scratch = Scratch::new("relative");
-    let missing = format!("dgxtop-relative-{}", uuid::Uuid::new_v4().simple());
-    let relative_database = PathBuf::from(&missing).join("process_history.sqlite3");
-    let mut store =
-        ProcessHistoryFiles::open(&relative_database, &scratch.0.join("process_recent.json"));
-    let error = store.load(&startup()).unwrap_err().to_string();
-    assert!(error.contains("must be absolute"), "{error}");
-    let relative_recent = PathBuf::from(&missing).join("process_recent.json");
-    let mut store =
-        ProcessHistoryFiles::open(&scratch.0.join("process_history.sqlite3"), &relative_recent);
-    let recent = RecentHistory {
-        boot_id: boot_id("boot-a"),
-        saved_utc_ns: 0,
-        runs: Vec::new(),
-    };
-    let error = store.save_recent(&recent).unwrap_err().to_string();
-    assert!(error.contains("must be absolute"), "{error}");
-    assert!(!PathBuf::from(&missing).exists(), "nothing is created");
 }

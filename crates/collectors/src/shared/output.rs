@@ -4,9 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use dgxtop_core::canonical::{
-    CanonicalValue, CollectionFailure, CounterInterval, Explanation, ProcessTable,
-};
+use dgxtop_core::canonical::{CanonicalValue, CollectionFailure, Explanation, ProcessTable};
 use dgxtop_core::identity::{MetricKey, SourceId};
 
 use crate::shared::reasons;
@@ -18,7 +16,6 @@ pub(crate) const MAX_FAILURES: usize = 256;
 pub(crate) struct Output {
     pub canonical: Vec<CanonicalValue>,
     pub explanations: Vec<Explanation>,
-    pub intervals: Vec<CounterInterval>,
     pub failures: Vec<CollectionFailure>,
     pub process_table: Option<ProcessTable>,
     reported: BTreeSet<(String, String)>,

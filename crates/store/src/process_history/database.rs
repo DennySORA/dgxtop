@@ -4,9 +4,8 @@
 //! run as its requests say (D-94: no policy here). Only prepared
 //! statements with bound parameters.
 
-use std::time::Duration;
-
 use dgxtop_core::action::Signal;
+use dgxtop_core::errors::InfraError;
 use dgxtop_core::identity::{BootId, HostId, Pid, PidNamespace, ProcessKey};
 use dgxtop_core::process_history::{
     Aggregate, BucketRequest, EndCause, KeepLatest, ProcessHistoryJournal,
@@ -15,14 +14,8 @@ use dgxtop_core::process_history::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::sqlite::{BucketTable, DatabaseFailure, checkpoint, immediate_transaction, used_bytes};
+use crate::sqlite::{Database, failure};
 
-/// A transaction waits this long for the write lock at most.
-const BUSY_DEADLINE: Duration = Duration::from_millis(500);
-const PROCESS_BUCKETS: BucketTable = BucketTable {
-    table: "process_buckets",
-    owner_column: "run_id",
-};
 const AGGREGATE_BYTES: usize = 12;
 const PACKED_BYTES: usize = AGGREGATE_BYTES * RUN_METRICS;
 
@@ -36,10 +29,10 @@ const RUN_COLUMNS: &str = "run_id, host_id, boot_id, pid_namespace, pid, start_t
 /// runs it forgets and those beyond the runs it keeps. Returns what the
 /// database holds then.
 pub(super) fn append(
-    connection: &mut Connection,
+    database: &mut Database,
     journal: &ProcessHistoryJournal,
-) -> Result<StoreUsage, DatabaseFailure> {
-    let usage = immediate_transaction(connection, BUSY_DEADLINE, |transaction| {
+) -> Result<StoreUsage, InfraError> {
+    database.transaction("saving the process history", |transaction| {
         for run in &journal.runs {
             upsert_run(transaction, run)?;
         }
@@ -57,9 +50,6 @@ pub(super) fn append(
         }
         usage(transaction)
     })
-    .map_err(DatabaseFailure::transaction("process_history.append"))?;
-    checkpoint(connection).map_err(DatabaseFailure::statement("process_history.checkpoint"))?;
-    Ok(usage)
 }
 
 fn insert_bucket(transaction: &Transaction<'_>, row: &RunBucketRow) -> rusqlite::Result<()> {
@@ -84,8 +74,15 @@ fn keep_latest(transaction: &Transaction<'_>, keep: &KeepLatest) -> rusqlite::Re
     let Some(run_id) = run_id(transaction, &keep.key)? else {
         return Ok(());
     };
-    let buckets = u64::try_from(keep.buckets).unwrap_or(u64::MAX);
-    PROCESS_BUCKETS.keep_latest(transaction, run_id, keep.tier.code(), buckets)
+    let offset = i64::try_from(keep.buckets.max(1) - 1).unwrap_or(i64::MAX);
+    transaction
+        .prepare_cached(
+            "DELETE FROM process_buckets WHERE run_id = ?1 AND tier = ?2 AND start_utc_ns < (
+                 SELECT start_utc_ns FROM process_buckets WHERE run_id = ?1 AND tier = ?2
+                 ORDER BY start_utc_ns DESC LIMIT 1 OFFSET ?3)",
+        )?
+        .execute(params![run_id, keep.tier.code(), offset])?;
+    Ok(())
 }
 
 /// Deletes a run; its buckets go with it (`ON DELETE CASCADE`).
@@ -114,8 +111,14 @@ fn usage(transaction: &Transaction<'_>) -> rusqlite::Result<StoreUsage> {
     let runs: i64 = transaction
         .prepare_cached("SELECT count(*) FROM process_runs")?
         .query_row([], |row| row.get(0))?;
+    let used_bytes: i64 = transaction.query_row(
+        "SELECT (page_count - freelist_count) * page_size
+         FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+        [],
+        |row| row.get(0),
+    )?;
     Ok(StoreUsage {
-        used_bytes: used_bytes(transaction)?,
+        used_bytes: u64::try_from(used_bytes).unwrap_or(0),
         runs: u64::try_from(runs).unwrap_or(0),
     })
 }
@@ -125,14 +128,14 @@ fn usage(transaction: &Transaction<'_>) -> rusqlite::Result<StoreUsage> {
 pub(super) fn load(
     connection: &Connection,
     request: &ProcessHistoryLoadRequest,
-) -> Result<(Vec<RunInfo>, Vec<RunBucketRow>), DatabaseFailure> {
+) -> Result<(Vec<RunInfo>, Vec<RunBucketRow>), InfraError> {
     let limit = i64::try_from(request.runs).unwrap_or(i64::MAX);
     let mut statement = connection
         .prepare(&format!(
             "SELECT {RUN_COLUMNS} FROM process_runs ORDER BY last_seen_utc_ns DESC LIMIT ?1"
         ))
-        .map_err(DatabaseFailure::statement("process_history.load"))?;
-    let failed = DatabaseFailure::statement("process_history.load");
+        .map_err(failure("reading the process history"))?;
+    let failed = failure("reading the process history");
     let runs: Vec<(i64, RunInfo)> = statement
         .query_map(params![limit], run_of)
         .map_err(&failed)?
@@ -165,7 +168,7 @@ pub(super) fn read_run(
     connection: &Connection,
     key: &ProcessKey,
     request: &BucketRequest,
-) -> Result<Vec<RunBucketRow>, DatabaseFailure> {
+) -> Result<Vec<RunBucketRow>, InfraError> {
     let found = connection
         .prepare_cached(
             "SELECT run_id FROM process_runs WHERE host_id = ?1 AND boot_id = ?2 \
@@ -176,7 +179,7 @@ pub(super) fn read_run(
                 .query_row(key_params(key), |row| row.get::<_, i64>(0))
                 .optional()
         })
-        .map_err(DatabaseFailure::statement("process_history.read_run"))?;
+        .map_err(failure("reading a run"))?;
     found.map_or_else(
         || Ok(Vec::new()),
         |run_id| buckets_of(connection, (run_id, key), request),
@@ -190,8 +193,8 @@ fn buckets_of(
     connection: &Connection,
     (run_id, key): (i64, &ProcessKey),
     request: &BucketRequest,
-) -> Result<Vec<RunBucketRow>, DatabaseFailure> {
-    let failed = DatabaseFailure::statement("process_history.buckets");
+) -> Result<Vec<RunBucketRow>, InfraError> {
+    let failed = failure("reading a run");
     let mut statement = connection
         .prepare_cached(
             "SELECT start_utc_ns, aggregates FROM process_buckets \
@@ -209,13 +212,12 @@ fn buckets_of(
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(&failed)?;
         for (start, packed) in latest.into_iter().rev() {
-            let bucket = unpack(start, &packed).ok_or_else(|| DatabaseFailure::Row {
-                operation: "process_history.buckets",
-                detail: format!(
+            let bucket = unpack(start, &packed).ok_or_else(|| {
+                InfraError::Database(format!(
                     "run {run_id} holds a {tier:?} bucket of {} bytes, not a whole number of \
                      metrics up to {PACKED_BYTES}",
                     packed.len()
-                ),
+                ))
             })?;
             rows.push(RunBucketRow {
                 key: key.clone(),

@@ -1,37 +1,32 @@
-//! The workers beside the Manager: the live state's actor and the archive
-//! it feeds, the history's tier store and read pool, the collector pool and
-//! the configuration actor. Each is spawned through
-//! [`Workers`], which keeps it for the bounded stop at shutdown.
+//! The workers beside the Manager: the live state's actor, which records
+//! the Overview History too, the thread that keeps that history in its
+//! file, the collector pool and the configuration actor. Each is spawned
+//! through [`Workers`], which keeps it for the bounded stop at shutdown.
 
-use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::config::Config;
-use dgxtop_core::identity::HostId;
-use dgxtop_core::overview_history::{HistoryTierCompletion, HistoryTierJob};
 use dgxtop_core::ports::{
-    ArchiveGapCause, ArchiveJournal, ArchiveOutcome, ArchiveReader, ArchiveReceipt, ArchiveSink,
-    Collector, ConfigJob, ControlCompletion, Dispatch, HistoryJob, HistoryTierStore,
-    IngestionCompletion, LogLevel, Logger, OverviewReader, StateJob,
+    Collector, ConfigJob, ControlCompletion, IngestionCompletion, LogLevel, Logger, SnapshotReader,
+    StateJob,
 };
-use dgxtop_history::OverviewTiers;
+use dgxtop_history::{OverviewHistory, OverviewKeeper};
 use dgxtop_runtime::queues::{PoolHandle, spawn_actor, spawn_pool};
-use dgxtop_state::StateWriter;
-use dgxtop_store::archive::{ArchiveLimits, SqliteArchive, SqliteArchiveReader};
+use dgxtop_state::{SharedSnapshot, StateWriter};
 use dgxtop_store::config::FileConfigRepository;
-use dgxtop_store::history_tiers::SqliteHistoryTiers;
+use dgxtop_store::overview_history::OverviewDatabase;
 use dgxtop_store::paths::StatePaths;
-use dgxtop_store::sqlite::StatvfsFreeSpace;
 
 use super::StartError;
 use super::assemble::Wiring;
 use crate::collection_ops::run_collection;
-use crate::control_ops::{run_config_job, run_history_job};
+use crate::control_ops::run_config_job;
 use crate::state_actor::run_state_job;
-use crate::worker_queues::{ARCHIVE_QUEUE, CONFIG_QUEUE, HISTORY_TIERS_QUEUE, STATE_QUEUE};
+use crate::worker_queues::{CONFIG_QUEUE, STATE_QUEUE};
 
 /// Bounded wait for a worker to hand a completion to the Manager.
 pub(super) const COMPLETION_SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -44,14 +39,28 @@ trait StopOnShutdown {
 impl<J: Send + 'static> StopOnShutdown for PoolHandle<J> {
     fn stop_within(&self, timeout: Duration) -> Option<String> {
         let report = self.stop(timeout);
-        (report.detached > 0).then(|| {
-            format!(
-                "worker {} still busy at shutdown ({} detached)",
-                self.name(),
-                report.detached
-            )
-        })
+        (report.detached > 0).then(|| still_busy(self.name(), report.detached))
     }
+}
+
+/// A thread with its own loop, told to stop and waited for.
+struct LoopThread {
+    name: &'static str,
+    stop: mpsc::Sender<()>,
+    /// Closed when the thread has ended.
+    ended: mpsc::Receiver<()>,
+}
+
+impl StopOnShutdown for LoopThread {
+    fn stop_within(&self, timeout: Duration) -> Option<String> {
+        self.stop.send(()).unwrap_or_default();
+        let waited = self.ended.recv_timeout(timeout);
+        (waited == Err(mpsc::RecvTimeoutError::Timeout)).then(|| still_busy(self.name, 1))
+    }
+}
+
+fn still_busy(name: &str, threads: usize) -> String {
+    format!("worker {name} still busy at shutdown ({threads} detached)")
 }
 
 /// Every worker spawned for this run, in spawn order: each one spawned
@@ -95,6 +104,26 @@ impl Workers {
         )?;
         self.spawned.push(Box::new(handle.clone()));
         Ok(handle)
+    }
+
+    /// Spawns a thread that runs `work` until the receiver it gets says
+    /// stop, and tracks it.
+    fn looping(
+        &mut self,
+        name: &'static str,
+        work: impl FnOnce(&mpsc::Receiver<()>) + Send + 'static,
+    ) -> Result<(), StartError> {
+        let (stop, told) = mpsc::channel();
+        let (running, ended) = mpsc::channel();
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let _running: mpsc::Sender<()> = running;
+                work(&told);
+            })?;
+        self.spawned
+            .push(Box::new(LoopThread { name, stop, ended }));
+        Ok(())
     }
 
     /// Stops every worker in spawn order, each within the time `timeout`
@@ -146,68 +175,13 @@ impl Completions {
 }
 
 impl Wiring {
-    pub(super) fn spawn_archive(
-        &self,
-        effective: &Config,
-        paths: &StatePaths,
-        completions: Completions,
-        workers: &mut Workers,
-    ) -> Result<Option<PoolHandle<ArchiveJournal>>, StartError> {
-        if !self.archive_on(effective) {
-            return Ok(None);
-        }
-        let archive = SqliteArchive::open(
-            &paths.history_database,
-            ArchiveLimits::from_config(effective),
-            Arc::clone(&self.clock),
-            Arc::new(StatvfsFreeSpace),
-        )?;
-        log_recreated(
-            self.logger.as_ref(),
-            &paths.history_database,
-            archive.recreated(),
-        );
-        let logger = Arc::clone(&self.logger);
-        let handle = workers.actor(
-            "archive",
-            ARCHIVE_QUEUE,
-            archive,
-            move |archive: &mut SqliteArchive, journal: ArchiveJournal| {
-                let revision = journal.revision;
-                let outcome = match archive.append(journal) {
-                    Ok(receipt) => {
-                        log_archive_deletion_failure(logger.as_ref(), &receipt);
-                        ArchiveOutcome::Committed { rows: receipt.rows }
-                    }
-                    Err(error) => {
-                        logger.log(
-                            LogLevel::Warn,
-                            "archive",
-                            &format!(
-                                "archive append failed (in-memory history continues): {error}"
-                            ),
-                        );
-                        ArchiveOutcome::Gap {
-                            cause: ArchiveGapCause::WriteFailed,
-                            detail: error.to_string(),
-                        }
-                    }
-                };
-                completions.control(ControlCompletion::Archive {
-                    revision,
-                    outcome,
-                    status: Some(archive.status()),
-                });
-            },
-        )?;
-        Ok(Some(handle))
-    }
-
+    /// The state's actor: each commit is recorded in the Overview History
+    /// before the Manager hears of it.
     pub(super) fn spawn_state(
         &self,
         writer: StateWriter,
-        archive: Option<PoolHandle<ArchiveJournal>>,
-        (completions, archive_bytes): (Completions, u64),
+        (snapshots, history): (SharedSnapshot, OverviewHistory),
+        completions: Completions,
         workers: &mut Workers,
     ) -> Result<PoolHandle<StateJob>, StartError> {
         let clock = Arc::clone(&self.clock);
@@ -223,83 +197,28 @@ impl Wiring {
                 }
                 fail_stop.guard("state", || {
                     if let Some(ack) = run_state_job(writer, job, clock.as_ref()) {
+                        history.record(&snapshots.latest());
                         completions.ingestion(IngestionCompletion::Committed(ack));
                     }
                 });
-                if fail_stop.is_halted() {
-                    return;
-                }
-                if let Some(archive) = &archive
-                    && let Some(journal) = writer.take_archive_journal(archive_bytes)
-                {
-                    offer_archive_journal(archive, journal, &completions);
-                }
             },
         )
     }
 
-    /// The history's store of the Overview's sizes (D-82), on with the
-    /// archive: one actor with the tiers database and a read-only reader of
-    /// the archive, answering the history directly (the Manager never sees
-    /// these jobs). Attached before the state starts, so live minutes
-    /// wait for the startup load.
-    pub(super) fn spawn_history_tiers(
+    /// Keeps `history` in its file (D-82). It is spawned after the state's
+    /// actor, so its last write holds everything that was recorded.
+    pub(super) fn keep_overview(
         &self,
-        effective: &Config,
+        history: OverviewHistory,
         paths: &StatePaths,
-        (overview, host_id): (OverviewTiers, HostId),
         workers: &mut Workers,
     ) -> Result<(), StartError> {
-        if !self.archive_on(effective) {
-            return Ok(());
-        }
-        let tiers = SqliteHistoryTiers::open(&paths.history_tiers_database);
-        log_recreated(
-            self.logger.as_ref(),
-            &paths.history_tiers_database,
-            tiers.recreated(),
-        );
-        let files = HistoryTierFiles {
-            tiers,
-            archive: SqliteArchiveReader::new(&paths.history_database),
-        };
-        let answer = overview.clone();
-        let handle = workers.actor(
-            "history-tiers",
-            HISTORY_TIERS_QUEUE,
-            files,
-            move |files: &mut HistoryTierFiles, job: HistoryTierJob| {
-                answer.on_store(files.run(job));
-            },
-        )?;
-        let run_start_utc_ns = i64::try_from(self.clock.now_utc_ns()).unwrap_or(i64::MAX);
-        overview.attach_store(
-            Box::new(handle),
-            host_id,
-            run_start_utc_ns,
-            Arc::clone(&self.logger),
-        );
-        Ok(())
-    }
-
-    pub(super) fn spawn_history(
-        &self,
-        effective: &Config,
-        history: Arc<dyn OverviewReader>,
-        completions: Completions,
-        workers: &mut Workers,
-    ) -> Result<PoolHandle<HistoryJob>, StartError> {
-        let clock = Arc::clone(&self.clock);
-        workers.pool(
-            "history",
-            (
-                effective.runtime.history_workers,
-                effective.queues.history_requests,
-            ),
-            move |job: HistoryJob| {
-                completions.control(run_history_job(history.as_ref(), &job, clock.as_ref()));
-            },
-        )
+        let logger = Arc::clone(&self.logger);
+        let database =
+            OverviewDatabase::new(paths.history_tiers_database.clone(), Arc::clone(&logger));
+        workers.looping("history", move |stop| {
+            OverviewKeeper::new(history, Box::new(database), logger).run(stop);
+        })
     }
 
     pub(super) fn spawn_collectors(
@@ -336,143 +255,17 @@ impl Wiring {
     }
 }
 
-/// Hands `journal` to the archive without waiting: a busy archive turns it
-/// into an archive gap the Manager shows, never a stall of the state.
-fn offer_archive_journal(
-    archive: &PoolHandle<ArchiveJournal>,
-    journal: ArchiveJournal,
-    completions: &Completions,
-) {
-    let revision = journal.revision;
-    if archive.try_dispatch(journal).is_ok() {
-        return;
-    }
-    completions.logger.log(
-        LogLevel::Warn,
-        "archive",
-        "archive worker busy; journal dropped and reported as an archive gap",
-    );
-    completions.control(ControlCompletion::Archive {
-        revision,
-        outcome: ArchiveOutcome::Gap {
-            cause: ArchiveGapCause::WorkerBusy,
-            detail: "archive worker busy".to_owned(),
-        },
-        status: None,
-    });
-}
-
-/// The history tier actor's state (D-82): the tiers database and the
-/// archive's reader, each answering the job the history sent.
-struct HistoryTierFiles {
-    tiers: SqliteHistoryTiers,
-    archive: SqliteArchiveReader,
-}
-
-impl HistoryTierFiles {
-    fn run(&mut self, job: HistoryTierJob) -> HistoryTierCompletion {
-        match job {
-            HistoryTierJob::Load => HistoryTierCompletion::Loaded(self.tiers.load()),
-            HistoryTierJob::Append(journal) => {
-                HistoryTierCompletion::Appended(self.tiers.append(&journal))
-            }
-            HistoryTierJob::ListArchived(list) => {
-                HistoryTierCompletion::Listed(self.archive.archived_series(&list))
-            }
-            HistoryTierJob::ReadArchived(read) => {
-                let result = self.archive.archived_minutes(&read);
-                HistoryTierCompletion::ArchivedRead { read, result }
-            }
-        }
-    }
-}
-
-/// One line for a database found unusable and recreated at open (D-85).
-pub(super) fn log_recreated(logger: &dyn Logger, database: &Path, reason: Option<&str>) {
-    if let Some(reason) = reason {
-        logger.log(
-            LogLevel::Info,
-            "store",
-            &format!(
-                "{} deleted and created afresh (D-85): {reason}",
-                database.display()
-            ),
-        );
-    }
-}
-
-/// One warning when the deletions a committed archive journal asked for
-/// failed: the rows are durable, the deletions wait for the next request
-/// (D-96).
-fn log_archive_deletion_failure(logger: &dyn Logger, receipt: &ArchiveReceipt) {
-    if let Some(error) = &receipt.deletion_failure {
-        logger.log(
-            LogLevel::Warn,
-            "archive",
-            &format!(
-                "ARCHIVE_DELETION_FAILED ({}): journal {} committed, its deletions wait for the next request: {error}",
-                error.code().as_str(),
-                receipt.revision
-            ),
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use dgxtop_core::ports::Dispatch;
+
     use super::*;
 
-    /// A committed journal whose deletions failed is one warning with the
-    /// error code; a clean receipt says nothing.
-    #[test]
-    fn a_failed_archive_deletion_is_logged_with_its_code() {
-        let logger = dgxtop_core::testing::MemoryLogger::default();
-        let mut receipt = ArchiveReceipt {
-            revision: 7,
-            rows: 3,
-            deletion_failure: None,
-        };
-        log_archive_deletion_failure(&logger, &receipt);
-        assert_eq!(logger.records(), [] as [(LogLevel, &str, String); 0]);
-        receipt.deletion_failure = Some(dgxtop_core::errors::InfraError::Database(
-            "archive.maintenance: locked".to_owned(),
-        ));
-        log_archive_deletion_failure(&logger, &receipt);
-        let records = logger.records();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].0, LogLevel::Warn);
-        assert!(
-            records[0]
-                .2
-                .starts_with("ARCHIVE_DELETION_FAILED (PersistFailed): journal 7 committed"),
-            "{records:?}"
-        );
-    }
-
-    /// A recreated database is one info line naming the file and the
-    /// reason; a database opened as it was says nothing.
-    #[test]
-    fn a_recreated_database_is_logged_once() {
-        let logger = dgxtop_core::testing::MemoryLogger::default();
-        let path = Path::new("/state/acme/history.sqlite3");
-        log_recreated(&logger, path, None);
-        assert_eq!(logger.records(), [] as [(LogLevel, &str, String); 0]);
-        log_recreated(&logger, path, Some("no dgxtop format version"));
-        let records = logger.records();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].0, LogLevel::Info);
-        assert!(
-            records[0]
-                .2
-                .contains("/state/acme/history.sqlite3 deleted and created afresh")
-        );
-        assert!(records[0].2.contains("no dgxtop format version"));
-    }
-
     /// Every worker spawned through `Workers` is stopped at shutdown, an
-    /// actor and a pool alike, each asked for its own share of the time.
+    /// actor, a pool and a thread with its own loop alike, each asked for
+    /// its own share of the time.
     #[test]
     fn every_spawned_worker_is_stopped_at_shutdown() {
         let mut workers = Workers::default();
@@ -480,13 +273,20 @@ mod tests {
             .actor("acme-actor", 2, (), |(): &mut (), _: u8| {})
             .unwrap();
         let pool = workers.pool("acme-pool", (1, 2), |_: u8| {}).unwrap();
+        let (told, stopped) = mpsc::channel();
+        workers
+            .looping("acme-loop", move |stop| {
+                told.send(stop.recv()).unwrap_or_default();
+            })
+            .unwrap();
         let asked = AtomicUsize::new(0);
         let warnings = workers.stop_each(|| {
             asked.fetch_add(1, Ordering::SeqCst);
             Duration::from_millis(500)
         });
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(stopped.try_recv(), Ok(Ok(())));
         assert!(actor.try_dispatch(1).is_err(), "the actor still takes jobs");
         assert!(pool.try_dispatch(1).is_err(), "the pool still takes jobs");
     }
@@ -505,9 +305,20 @@ mod tests {
             .unwrap();
         actor.try_dispatch(1).unwrap();
         running.recv().unwrap();
+        let (_open, never) = mpsc::channel::<()>();
+        workers
+            .looping("acme-loop", move |_stop| {
+                never.recv().unwrap_or_default();
+            })
+            .unwrap();
         let warnings = workers.stop_each(|| Duration::from_millis(20));
         release.send(()).unwrap_or_default();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("acme-busy"), "{warnings:?}");
+        assert_eq!(
+            warnings,
+            [
+                "worker acme-busy still busy at shutdown (1 detached)",
+                "worker acme-loop still busy at shutdown (1 detached)",
+            ]
+        );
     }
 }

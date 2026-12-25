@@ -115,7 +115,6 @@ impl RememberedBatches {
 mod tests {
     use super::*;
     use dgxtop_core::budget::PartitionLimits;
-    use dgxtop_core::canonical::ArchiveState;
     use dgxtop_core::identity::CollectorId;
 
     /// A batch's fingerprint, distinct per `content`.
@@ -131,7 +130,6 @@ mod tests {
             state_base_revision: 0,
             canonical: vec![],
             explanations: vec![],
-            counter_intervals: vec![],
             inputs: vec![],
             process_table: None,
             next_state: dgxtop_core::canonical::CollectorState::default(),
@@ -147,7 +145,6 @@ mod tests {
             status: AckStatus::Committed,
             committed_revision: 7,
             state_revision: 3,
-            archive: ArchiveState::Disabled,
             reason: None,
         }
     }

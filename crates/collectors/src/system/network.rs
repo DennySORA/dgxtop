@@ -1,9 +1,9 @@
 //! Network collector.
 //!
-//! Per-interface byte rates from exact counter deltas (with
-//! `CounterInterval`s in bytes) and cumulative packet/error/drop counts,
-//! which stay totals and are never shown as per-second values. An interface
-//! re-created with a new entity or generation restarts at warmup.
+//! Per-interface byte rates from exact counter deltas and cumulative
+//! packet/error/drop counts, which stay totals and are never shown as
+//! per-second values. An interface re-created with a new entity or
+//! generation restarts at warmup.
 
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan};
 use dgxtop_core::identity::{AdapterId, CollectorId, IdentityError};
@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn byte_rate_uses_actual_elapsed_time_and_emits_exact_interval() {
+    fn byte_rate_uses_actual_elapsed_time() {
         let collector = NetworkCollector::new().unwrap();
         let eth = "netif:ns:2";
         let first = collect(
@@ -161,10 +161,6 @@ mod tests {
         let warmup = value_of(&first, &key(eth, ids::NET_RX_BPS)).unwrap();
         assert_eq!(warmup.value, None);
         assert_eq!(warmup.reason_codes, vec![reasons::WARMUP.to_owned()]);
-        assert_eq!(
-            first.counter_intervals,
-            [] as [dgxtop_core::canonical::CounterInterval; 0]
-        );
 
         let second = collect(
             &collector,
@@ -175,17 +171,6 @@ mod tests {
                 .build(),
         );
         assert_eq!(number(&second, &key(eth, ids::NET_RX_BPS)), Some(100.0));
-        let rx_interval = second
-            .counter_intervals
-            .iter()
-            .find(|interval| interval.key == key(eth, ids::NET_RX_BPS))
-            .unwrap();
-        assert_eq!(rx_interval.delta.as_u64(), Some(300));
-        assert_eq!(rx_interval.unit, CanonicalUnit::Bytes);
-        assert_eq!(
-            (rx_interval.start_boot_ns, rx_interval.end_boot_ns),
-            (10 * SECOND, 13 * SECOND)
-        );
         // Packets stay a cumulative count, never a per-second figure.
         let packets = value_of(&second, &key(eth, ids::NET_RX_PACKETS)).unwrap();
         assert_eq!(
@@ -246,14 +231,6 @@ mod tests {
                     value.key
                 );
             }
-            let mut interval_keys = std::collections::BTreeSet::new();
-            for interval in &batch.counter_intervals {
-                assert!(
-                    interval_keys.insert(interval.key.clone()),
-                    "{:?} has two intervals",
-                    interval.key
-                );
-            }
         }
         assert_eq!(number(&second, &key(eth, ids::NET_RX_BPS)), Some(500.0));
     }
@@ -283,10 +260,6 @@ mod tests {
         assert_eq!(
             rate.reason_codes,
             vec![reasons::GENERATION_CHANGED.to_owned()]
-        );
-        assert_eq!(
-            recreated.counter_intervals,
-            [] as [dgxtop_core::canonical::CounterInterval; 0]
         );
     }
 
@@ -350,9 +323,5 @@ mod tests {
         );
         assert_eq!(rate.sample_kind, dgxtop_core::quality::SampleKind::Replay);
         assert!(!rate.eligible_for_history);
-        assert_eq!(
-            second.counter_intervals,
-            [] as [dgxtop_core::canonical::CounterInterval; 0]
-        );
     }
 }

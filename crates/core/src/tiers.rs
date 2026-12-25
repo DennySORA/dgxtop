@@ -51,6 +51,37 @@ impl Tier {
         Self::OneDay,
     ];
 
+    /// The bar sizes, finest first.
+    pub const BARS: [Self; 12] = [
+        Self::OneMinute,
+        Self::FiveMinutes,
+        Self::TenMinutes,
+        Self::ThirtyMinutes,
+        Self::OneHour,
+        Self::TwoHours,
+        Self::FourHours,
+        Self::SixHours,
+        Self::EightHours,
+        Self::TwelveHours,
+        Self::EighteenHours,
+        Self::OneDay,
+    ];
+
+    /// Its position in [`Tier::BARS`].
+    #[must_use]
+    pub const fn bar_level(self) -> usize {
+        self.level().saturating_sub(1)
+    }
+
+    /// The coarsest finer bar size its step is a multiple of.
+    #[must_use]
+    pub const fn finer_bar(self) -> Option<Self> {
+        match self {
+            Self::Recent | Self::OneMinute => None,
+            _ => self.source(),
+        }
+    }
+
     #[must_use]
     pub const fn step_ns(self) -> u64 {
         let minutes = match self {

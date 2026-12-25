@@ -2,20 +2,12 @@
 //! actors with these, and the integration rigs and benches reuse them, so a
 //! rig's back-pressure is the program's.
 //!
-//! The pools sized by the configuration (collectors, history reads) are
-//! not here: their queues are `queues.collector_jobs` and
-//! `queues.history_requests`.
+//! The collectors' pool is not here: its queue is `queues.collector_jobs`.
 
-/// Archive journals waiting (at most 8 transaction batches);
-/// a full queue becomes an archive gap, never a wait in the state.
-pub const ARCHIVE_QUEUE: usize = 8;
 /// State jobs waiting: commits, gaps, maintenance and sampling changes.
 pub const STATE_QUEUE: usize = 64;
 /// Configuration swaps waiting; the Manager sends one at a time.
 pub const CONFIG_QUEUE: usize = 8;
-/// History tier jobs waiting (D-82): the history sends one startup read at
-/// a time and a journal of closed buckets per finished minute.
-pub const HISTORY_TIERS_QUEUE: usize = 16;
 /// Probe jobs waiting (D-76); the process actor keeps one in flight.
 pub const PROCESS_PROBE_QUEUE: usize = 2;
 /// Inputs waiting for the history's process actor (D-79): a table each

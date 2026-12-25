@@ -242,7 +242,6 @@ mod tests {
             state_base_revision: 0,
             canonical: values,
             explanations: Vec::new(),
-            counter_intervals: Vec::new(),
             inputs: Vec::new(),
             process_table: None,
             next_state: CollectorState::default(),

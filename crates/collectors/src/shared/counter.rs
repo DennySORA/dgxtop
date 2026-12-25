@@ -7,10 +7,10 @@
 //! interval or an interval longer than the stale window yields no value —
 //! never a negative number and never a value saturated to 0.
 
-use dgxtop_core::canonical::{CounterBase, CounterInterval};
+use dgxtop_core::canonical::CounterBase;
 use dgxtop_core::clock::NANOS_PER_SECOND;
-use dgxtop_core::identity::{BootId, MetricKey, SourceId};
-use dgxtop_core::metric::{Conversion, Scalar};
+use dgxtop_core::identity::BootId;
+use dgxtop_core::metric::Conversion;
 
 use crate::shared::reasons;
 use dgxtop_core::num::ToF64Lossy;
@@ -60,19 +60,6 @@ impl CounterDelta {
     pub fn rate_per_second(&self, conversion: &Conversion) -> Option<f64> {
         let amount = conversion.apply_delta(self.delta).ok()?;
         rate_of(amount, self.elapsed_ns())
-    }
-
-    /// Exact delta in canonical units: `u64` whenever the conversion is
-    /// integral (bytes, sectors x 512, counts), `f64` otherwise (uJ -> J).
-    pub fn canonical_amount(&self, conversion: &Conversion) -> Option<Scalar> {
-        if conversion.divide == 1 {
-            self.delta
-                .checked_mul(conversion.multiply)
-                .map(Scalar::from_u64)
-        } else {
-            let amount = conversion.apply_delta(self.delta).ok()?;
-            Scalar::from_f64(amount).ok()
-        }
     }
 }
 
@@ -188,31 +175,11 @@ fn movement(previous: u64, current: u64, modulus: Option<u64>) -> Result<(u64, b
     }
 }
 
-/// Exact interval for the history's window totals; `None` when the canonical
-/// amount is not representable (reported by the caller).
-pub fn interval(
-    key: MetricKey,
-    source_id: SourceId,
-    source_generation: u32,
-    delta: &CounterDelta,
-    conversion: &Conversion,
-) -> Option<CounterInterval> {
-    Some(CounterInterval {
-        key,
-        source_id,
-        source_generation,
-        start_boot_ns: delta.start_boot_ns,
-        end_boot_ns: delta.end_boot_ns,
-        delta: delta.canonical_amount(conversion)?,
-        unit: conversion.canonical,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use dgxtop_core::metric::{CanonicalUnit, conversion_for, native};
-    use dgxtop_core::testing::{boot_id, metric_key, source_id};
+    use dgxtop_core::testing::boot_id;
     use proptest::prelude::*;
 
     const SECOND: u64 = 1_000_000_000;
@@ -245,18 +212,8 @@ mod tests {
         let delta = second.outcome.unwrap();
         assert_eq!(delta.delta, 300);
         assert_eq!(delta.rate_per_second(bytes()), Some(100.0));
-        let interval = interval(
-            metric_key("netif:ns:2", "network.rx.bytes_per_second", "interface"),
-            source_id("network:eth0:rx_bytes"),
-            1,
-            &delta,
-            bytes(),
-        )
-        .unwrap();
-        assert_eq!(interval.delta.as_u64(), Some(300));
-        assert_eq!(interval.unit, CanonicalUnit::Bytes);
         assert_eq!(
-            (interval.start_boot_ns, interval.end_boot_ns),
+            (delta.start_boot_ns, delta.end_boot_ns),
             (10 * SECOND, 13 * SECOND)
         );
     }
@@ -316,31 +273,10 @@ mod tests {
         let step = advance(Some(&base), &reading(&boot, u64::MAX, 2 * SECOND), WINDOW);
         let delta = step.outcome.unwrap();
         assert_eq!(delta.delta, u64::MAX);
-        assert_eq!(
-            delta.canonical_amount(bytes()).unwrap().as_u64(),
-            Some(u64::MAX)
-        );
 
         let near = reading(&boot, u64::MAX - 7, SECOND).base();
         let step = advance(Some(&near), &reading(&boot, u64::MAX, 2 * SECOND), WINDOW);
         assert_eq!(step.outcome.unwrap().delta, 7);
-    }
-
-    #[test]
-    fn sector_conversion_overflow_is_not_representable() {
-        let sectors = conversion_for(native::SECTORS_512, CanonicalUnit::Bytes).unwrap();
-        let delta = CounterDelta {
-            delta: u64::MAX / 2,
-            start_boot_ns: 0,
-            end_boot_ns: SECOND,
-            wrapped: false,
-        };
-        assert!(delta.canonical_amount(sectors).is_none());
-        let small = CounterDelta { delta: 3, ..delta };
-        assert_eq!(
-            small.canonical_amount(sectors).unwrap().as_u64(),
-            Some(1536)
-        );
     }
 
     #[test]
@@ -381,10 +317,6 @@ mod tests {
             wrapped: false,
         };
         assert_eq!(delta.rate_per_second(conversion), Some(5.0));
-        assert_eq!(
-            delta.canonical_amount(conversion).unwrap().to_f64_lossy(),
-            2.5
-        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use dgxtop_core::identity::EntityId;
-use dgxtop_core::ports::{ProcessHistoryReader, ProcessMemoryReader};
+use dgxtop_core::ports::ProcessHistoryReader;
 use dgxtop_core::process_model::{MemoryPart, ProcessHistoryModel};
 
 use super::memory::ProcessMemoryBook;
@@ -42,10 +42,8 @@ impl ProcessHistoryReader for PublishedProcessHistory {
     fn latest(&self) -> Arc<ProcessHistoryModel> {
         Arc::clone(&self.model.read().unwrap_or_else(PoisonError::into_inner))
     }
-}
 
-impl ProcessMemoryReader for PublishedProcessHistory {
-    fn parts(
+    fn memory_parts(
         &self,
         gpus: &BTreeSet<EntityId>,
         window: (u64, u64),

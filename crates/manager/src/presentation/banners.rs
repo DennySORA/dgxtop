@@ -2,11 +2,13 @@
 //! quarantined hosts), then warnings (overload, conflicts, degraded hosts)
 //! and info.
 
-use dgxtop_core::action::{PersistenceKind, PersistenceState, PersistenceStatus};
+use dgxtop_core::action::{PersistenceState, PersistenceStatus};
 use dgxtop_core::canonical::ImmutableSnapshot;
 use dgxtop_core::naming::adapters;
 use dgxtop_core::quality::SelectionState;
-use dgxtop_core::view::{Banner, BannerLevel, HostState, HostStatus, IntervalView, OverloadState};
+use dgxtop_core::view::{
+    Banner, BannerLevel, DiskHistory, HostState, HostStatus, IntervalView, OverloadState,
+};
 
 use super::PresentationContext;
 use super::gpu_directory::GpuDirectory;
@@ -29,9 +31,10 @@ pub(crate) fn build_banners(
     facts: &BannerFacts<'_>,
 ) -> Vec<Banner> {
     let mut banners = Vec::new();
-    persistence_banner(context.settings.status, &mut banners);
-    if let Some(archive) = context.archive {
-        persistence_banner(archive, &mut banners);
+    settings_file_banner(context.settings.status, &mut banners);
+    if let DiskHistory::Failed(issue) = context.disk_history {
+        let text = format!("history archive failed: {issue}; only in-memory history is kept");
+        push(&mut banners, BannerLevel::Error, note_text(&text));
     }
     host_banners(
         context.hosts,
@@ -103,41 +106,27 @@ pub(crate) fn push(banners: &mut Vec<Banner>, level: BannerLevel, text: String) 
     banners.push(Banner::new(level, text));
 }
 
-fn persistence_banner(status: &PersistenceStatus, banners: &mut Vec<Banner>) {
+fn settings_file_banner(status: &PersistenceStatus, banners: &mut Vec<Banner>) {
     let detail = status
         .detail
         .as_deref()
         .map_or_default(|detail| format!(": {detail}"));
-    let (level, text) = match (status.state, status.kind) {
-        (PersistenceState::Failed, PersistenceKind::Config) => (
+    let (level, text) = match status.state {
+        PersistenceState::Failed => (
             BannerLevel::Error,
             format!("settings could not be saved{detail}; previous values stay active"),
         ),
-        (PersistenceState::Failed, PersistenceKind::Archive) => (
+        PersistenceState::ReadOnlyDiagnostic => (
             BannerLevel::Error,
-            format!("history archive failed{detail}; only in-memory history is kept"),
+            format!("settings store has an unknown schema; read-only{detail}"),
         ),
-        (PersistenceState::ReadOnlyDiagnostic, kind) => (
-            BannerLevel::Error,
-            format!(
-                "{} store has an unknown schema; read-only{detail}",
-                kind_name(kind)
-            ),
-        ),
-        (PersistenceState::Degraded, kind) => (
+        PersistenceState::Degraded => (
             BannerLevel::Warning,
-            format!("{} persistence degraded{detail}", kind_name(kind)),
+            format!("settings persistence degraded{detail}"),
         ),
-        (PersistenceState::Healthy | PersistenceState::Disabled, _) => return,
+        PersistenceState::Healthy | PersistenceState::Disabled => return,
     };
     push(banners, level, note_text(&text));
-}
-
-const fn kind_name(kind: PersistenceKind) -> &'static str {
-    match kind {
-        PersistenceKind::Config => "settings",
-        PersistenceKind::Archive => "history archive",
-    }
 }
 
 /// Quarantined hosts need intervention (error); degraded, circuit-open and
@@ -307,40 +296,43 @@ mod tests {
     }
 
     #[test]
-    fn persistence_failures_are_errors_and_degradation_warnings() {
+    fn a_settings_file_that_failed_is_an_error_and_a_degraded_one_a_warning() {
         let mut fixture = Fixture::new();
         fixture.config_status.state = PersistenceState::Failed;
         fixture.config_status.detail = Some("disk full".into());
-        fixture.archive_status = Some(PersistenceStatus {
-            state: PersistenceState::Degraded,
-            ..PersistenceStatus::healthy(PersistenceKind::Archive)
-        });
-        let banners = build(&fixture, &NO_FACTS);
-        assert_eq!(banners.len(), 2);
-        assert_eq!(banners[0].level, BannerLevel::Error);
+        let failed = build(&fixture, &NO_FACTS);
         assert_eq!(
-            banners[0].text,
-            "settings could not be saved: disk full; previous values stay active"
+            (failed[0].level, failed[0].text.as_str()),
+            (
+                BannerLevel::Error,
+                "settings could not be saved: disk full; previous values stay active"
+            )
         );
-        assert_eq!(banners[1].level, BannerLevel::Warning);
-        assert_eq!(banners[1].text, "history archive persistence degraded");
+        fixture.config_status = PersistenceStatus {
+            state: PersistenceState::Degraded,
+            ..PersistenceStatus::healthy()
+        };
+        let degraded = build(&fixture, &NO_FACTS);
+        assert_eq!(
+            (degraded[0].level, degraded[0].text.as_str()),
+            (BannerLevel::Warning, "settings persistence degraded")
+        );
     }
 
     #[test]
-    fn a_failed_history_archive_is_visible_and_live_monitoring_continues() {
+    fn a_history_that_cannot_be_kept_on_disk_is_told_while_it_fails() {
         let mut fixture = Fixture::new();
-        assert_eq!(build(&fixture, &NO_FACTS).len(), 0);
-        fixture.archive_status = Some(PersistenceStatus {
-            state: PersistenceState::Failed,
-            detail: Some("free disk below 64 MiB".into()),
-            ..PersistenceStatus::healthy(PersistenceKind::Archive)
-        });
+        for disk in [DiskHistory::On, DiskHistory::Off] {
+            fixture.disk_history = disk;
+            assert_eq!(build(&fixture, &NO_FACTS).len(), 0);
+        }
+        fixture.disk_history = DiskHistory::Failed("no space left on the device".into());
         let banners = build(&fixture, &NO_FACTS);
         assert_eq!(banners.len(), 1);
         assert_eq!(banners[0].level, BannerLevel::Error);
         assert_eq!(
             banners[0].text,
-            "history archive failed: free disk below 64 MiB; only in-memory history is kept"
+            "history archive failed: no space left on the device; only in-memory history is kept"
         );
     }
 

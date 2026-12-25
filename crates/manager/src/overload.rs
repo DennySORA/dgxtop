@@ -128,11 +128,6 @@ impl OverloadController {
         self.state != OverloadState::Normal
     }
 
-    /// History queries are rate limited while throttled.
-    pub(crate) fn limit_history(&self) -> bool {
-        self.state == OverloadState::Throttled
-    }
-
     pub(crate) fn sample(
         &mut self,
         now_ns: u64,
@@ -324,7 +319,6 @@ mod tests {
         let first = overload.sample(0, memory(0.95)).unwrap();
         assert_eq!(first.to, OverloadState::Throttled);
         assert_eq!(overload.multiplier(), 2);
-        assert!(overload.limit_history());
         // Persisting for >= 3 samples and >= 3 s escalates to x4.
         let escalations = run(&mut overload, 1, 6, memory(0.95));
         assert_eq!(escalations.len(), 1);

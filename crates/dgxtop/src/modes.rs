@@ -9,7 +9,7 @@ use dgxtop_core::ports::LoadOrigin;
 
 use crate::cli::Cli;
 use crate::startup::{self, StartupError};
-use crate::version::{self, BuildInfo, RuntimeFacts};
+use crate::version::{self, BuildInfo};
 use std::fmt::Write as _;
 
 /// Exit status for invalid input or configuration.
@@ -17,26 +17,11 @@ pub const EXIT_INVALID: u8 = 2;
 /// Exit status for runtime failures.
 pub const EXIT_FAILURE: u8 = 1;
 
-/// SQLite runtime facts for the verbose version report.
-#[must_use]
-pub fn sqlite_facts() -> RuntimeFacts {
-    match dgxtop_store::sqlite::ensure_sqlite_version() {
-        Ok(version) => RuntimeFacts {
-            sqlite_version: version.runtime_text,
-            sqlite_gate_ok: true,
-        },
-        Err(error) => RuntimeFacts {
-            sqlite_version: error.to_string(),
-            sqlite_gate_ok: false,
-        },
-    }
-}
-
 /// `--version` / `--version --verbose`.
 pub fn print_version(verbose: bool) -> ExitCode {
     let build = BuildInfo::current();
     let text = if verbose {
-        version::verbose(&build, &sqlite_facts())
+        version::verbose(&build, dgxtop_store::sqlite::version())
     } else {
         format!("{}\n", version::short(&build))
     };

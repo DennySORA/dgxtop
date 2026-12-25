@@ -9,9 +9,7 @@
 //! format, schema and integrity checked before any write, a file of
 //! another format recreated (D-85), `max_page_count`); one still unusable
 //! makes every call fail with its reason, and the history stays in memory.
-//! A failed call maps like every partition's (`sqlite::Writer`):
-//! corruption stops the database until the next start recreates it. A
-//! bucket packs 12 bytes a metric.
+//! A bucket packs 12 bytes a metric.
 //!
 //! Nothing here decides what is kept (D-94): the history's journal says
 //! which buckets and runs go and its requests what to read. The one bound
@@ -25,29 +23,31 @@
 mod database;
 mod recent;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use dgxtop_core::errors::InfraError;
 use dgxtop_core::identity::ProcessKey;
-use dgxtop_core::ports::ProcessHistoryStore;
+use dgxtop_core::ports::{Logger, ProcessHistoryStore};
 use dgxtop_core::process_history::{
     BucketRequest, ProcessHistoryJournal, ProcessHistoryLoad, ProcessHistoryLoadRequest,
     RecentHistory, RunBucketRow, StoreUsage,
 };
-use rusqlite::Connection;
 
 use crate::fs::{FileSystemOps, RealFileSystem};
-use crate::sqlite::{
-    DatabaseFailure, SchemaKind, VersionGate, Writer, ensure_sqlite_version, open_small_database,
-    path_problem,
+use crate::sqlite::{Database, Format};
+
+const FORMAT: Format = Format {
+    tables: include_str!("schema.sql"),
+    tables_version: 3,
+    version: 1,
 };
 
 /// The process history's stores in dgxtop's state directory.
 pub struct ProcessHistoryFiles {
-    database: Writer,
-    recreated: Option<String>,
-    /// The short-term file, or why its path cannot be used.
-    recent_path: Result<PathBuf, String>,
+    database: Database,
+    /// The short-term file.
+    recent_path: PathBuf,
     fs: Box<dyn FileSystemOps>,
 }
 
@@ -62,65 +62,15 @@ impl std::fmt::Debug for ProcessHistoryFiles {
 }
 
 impl ProcessHistoryFiles {
-    /// Opens (creating when missing) the database at `database_path`; the
-    /// short-term file lives at `recent_path`. Never fails: an unusable
-    /// database is reported by every call.
-    pub fn open(database_path: &Path, recent_path: &Path) -> Self {
-        Self::open_with(
-            database_path,
-            recent_path,
-            Box::new(RealFileSystem),
-            ensure_sqlite_version,
-        )
-    }
-
-    pub(crate) fn open_with(
-        database_path: &Path,
-        recent_path: &Path,
-        fs: Box<dyn FileSystemOps>,
-        gate: VersionGate,
-    ) -> Self {
-        let opened =
-            open_small_database(database_path, SchemaKind::ProcessHistory, fs.as_ref(), gate);
-        let (database, recreated) = Writer::new("process history", opened);
-        let recent_path = path_problem(recent_path).map_or_else(
-            || Ok(recent_path.to_path_buf()),
-            |problem| Err(format!("{}: {problem}", recent_path.display())),
-        );
+    /// The database at `path`, opened when it is read, and the short-term
+    /// file beside it.
+    #[must_use]
+    pub fn new(path: PathBuf, logger: Arc<dyn Logger>) -> Self {
         Self {
-            database,
-            recreated,
-            recent_path,
-            fs,
+            recent_path: path.with_file_name("process_recent.json"),
+            database: Database::new(path, FORMAT, logger),
+            fs: Box::new(RealFileSystem),
         }
-    }
-
-    /// Why the database found at open was deleted and created afresh
-    /// (D-85), if it was.
-    pub fn recreated(&self) -> Option<&str> {
-        self.recreated.as_deref()
-    }
-
-    fn connection(&mut self) -> Result<&mut Connection, InfraError> {
-        self.database.connection().map_err(|unusable| {
-            InfraError::Unavailable(format!("process history database: {}", unusable.reason))
-        })
-    }
-
-    /// Runs `call` on the database, mapping its failure (D-85: corruption
-    /// stops the database).
-    fn with_database<T>(
-        &mut self,
-        call: impl FnOnce(&mut Connection) -> Result<T, DatabaseFailure>,
-    ) -> Result<T, InfraError> {
-        let result = call(self.connection()?);
-        result.map_err(|failure| self.database.fail(&failure))
-    }
-
-    fn recent_path(&self) -> Result<&Path, InfraError> {
-        self.recent_path
-            .as_deref()
-            .map_err(|reason| InfraError::Unavailable(format!("process history file: {reason}")))
     }
 }
 
@@ -129,13 +79,9 @@ impl ProcessHistoryStore for ProcessHistoryFiles {
         &mut self,
         request: &ProcessHistoryLoadRequest,
     ) -> Result<ProcessHistoryLoad, InfraError> {
-        let (runs, buckets) =
-            self.with_database(|connection| database::load(connection, request))?;
+        let (runs, buckets) = database::load(self.database.connection()?, request)?;
         // A short-term file that cannot be read only loses the last minutes.
-        let recent = self
-            .recent_path()
-            .and_then(|path| recent::read(self.fs.as_ref(), path))
-            .ok();
+        let recent = recent::read(self.fs.as_ref(), &self.recent_path).ok();
         Ok(ProcessHistoryLoad {
             runs,
             buckets,
@@ -144,11 +90,11 @@ impl ProcessHistoryStore for ProcessHistoryFiles {
     }
 
     fn append(&mut self, journal: &ProcessHistoryJournal) -> Result<StoreUsage, InfraError> {
-        self.with_database(|connection| database::append(connection, journal))
+        database::append(&mut self.database, journal)
     }
 
     fn save_recent(&mut self, recent: &RecentHistory) -> Result<(), InfraError> {
-        recent::write(self.fs.as_ref(), self.recent_path()?, recent)
+        recent::write(self.fs.as_ref(), &self.recent_path, recent)
     }
 
     fn read_run(
@@ -156,7 +102,7 @@ impl ProcessHistoryStore for ProcessHistoryFiles {
         key: &ProcessKey,
         buckets: &BucketRequest,
     ) -> Result<Vec<RunBucketRow>, InfraError> {
-        self.with_database(|connection| database::read_run(connection, key, buckets))
+        database::read_run(self.database.connection()?, key, buckets)
     }
 }
 

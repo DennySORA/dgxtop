@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dgxtop_core::action::{Actor, PersistenceKind, PersistenceStatus, Signal, StopRequest};
+use dgxtop_core::action::{Actor, PersistenceStatus, Signal, StopRequest};
 use dgxtop_core::budget::{ByteLedger, Partition, QueueGate};
 use dgxtop_core::canonical::{CollectionBatch, CollectionPlan, ImmutableSnapshot};
 use dgxtop_core::commands::{Command, Setting};
@@ -61,7 +61,6 @@ impl Collector for NoopCollector {
             state_base_revision: plan.state_revision,
             canonical: Vec::new(),
             explanations: Vec::new(),
-            counter_intervals: Vec::new(),
             inputs: plan.inputs.clone(),
             process_table: None,
             next_state: (*plan.state).clone(),
@@ -123,7 +122,7 @@ fn fixture_with_stops(stops: Box<dyn Dispatch<StopRequest>>) -> Fixture {
         saved_config: config.clone(),
         effective_config: config,
         value_origins: BTreeMap::new(),
-        config_file: PersistenceStatus::healthy(PersistenceKind::Config),
+        config_file: PersistenceStatus::healthy(),
         host_id: host_id("test-host"),
         boot_id: boot_id("fake-boot"),
         actor: Actor {

@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bar_series;
 mod bars;
 mod bucket;
 mod cells;
@@ -17,10 +18,10 @@ mod series;
 mod span;
 mod whole;
 
+pub use bar_series::BarSeries;
 pub use bars::{Bars, bars_in, bars_of};
 pub use bucket::{Bucket, Divisible};
 pub use cells::cells_between;
 pub use run::{RunSample, RunSeries};
 pub use series::TieredSeries;
-pub use span::merged_between;
 pub use whole::whole_series;

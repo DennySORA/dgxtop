@@ -1,9 +1,4 @@
 -- dgxtop process history (D-76, D-77): GPU process runs and their buckets.
--- Not part of the sealed spec. A file of another format is recreated,
--- never upgraded (D-85).
-PRAGMA foreign_keys = ON;
-BEGIN IMMEDIATE;
-
 CREATE TABLE IF NOT EXISTS process_runs (
     run_id INTEGER PRIMARY KEY,
     host_id TEXT NOT NULL,
@@ -50,6 +45,3 @@ CREATE TABLE IF NOT EXISTS process_buckets (
 
 CREATE INDEX IF NOT EXISTS idx_process_runs_seen ON process_runs (last_seen_utc_ns);
 CREATE INDEX IF NOT EXISTS idx_process_buckets_time ON process_buckets (tier, start_utc_ns);
-
-PRAGMA user_version = 3;
-COMMIT;

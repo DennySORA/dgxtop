@@ -1,12 +1,12 @@
 //! Monitor mode: wires every component and runs the terminal frontend.
 //!
 //! Startup order: CLI → safe paths and the
-//! instance lock → configuration and admission → SQLite gate → store workers
-//! → Manager and adapter hosts → frontend (published before slow sources
+//! instance lock → configuration and admission → workers → Manager and
+//! adapter hosts → frontend (published before slow sources
 //! warm up). Shutdown is bounded: frontend, Manager, workers, hosts.
 //!
 //! * [`assemble`]: the shared pieces and the order everything is built in.
-//! * [`workers`]: the state, store and control workers, tracked for the
+//! * [`workers`]: the state, history and control workers, tracked for the
 //!   bounded stop.
 //! * [`process`]: the history's process actor with its probe and stores.
 //! * [`hosts`]: the adapter hosts of a live run or a replay.
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::bounded;
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::ports::{CatalogReader, LogLevel, Logger, SessionPort, SnapshotReader};
+use dgxtop_core::ports::{CatalogReader, Logger, SessionPort, SnapshotReader};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::snapshot_report::SnapshotReport;
 use dgxtop_core::view::HostState;
@@ -47,7 +47,6 @@ use dgxtop_store::config::copy_trusted_document;
 use dgxtop_store::fs::RealFileSystem;
 use dgxtop_store::lock::InstanceLock;
 use dgxtop_store::paths::StatePaths;
-use dgxtop_store::sqlite::ensure_sqlite_version;
 
 use crate::cli::Cli;
 use crate::fail_stop::FailStop;
@@ -197,24 +196,11 @@ impl Application {
             3,
             Arc::clone(&clock),
         )?);
-        startup::remove_unneeded_files(filesystem.as_ref(), &paths, logger.as_ref());
         startup::log_retired_keys(&loaded.saved, logger.as_ref());
-        let sqlite_ok = match ensure_sqlite_version() {
-            Ok(_) => true,
-            Err(error) => {
-                logger.log(
-                    LogLevel::Error,
-                    "composition",
-                    &format!("SQLite gate failed; history on disk disabled: {error}"),
-                );
-                false
-            }
-        };
         let wiring = Wiring::new(
             &loaded,
             (clock, Arc::clone(&logger) as Arc<dyn Logger>),
             namespace,
-            sqlite_ok,
         );
         wiring.assemble(AssembleInputs {
             cli,

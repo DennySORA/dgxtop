@@ -12,7 +12,7 @@ use dgxtop_core::config::Config;
 use dgxtop_core::identity::BootId;
 use dgxtop_core::ports::{
     Dispatch, LogLevel, Logger, ProcessHistoryCompletion, ProcessHistoryInput, ProcessHistoryJob,
-    ProcessHistoryReader, ProcessHistoryStore, ProcessMemoryReader, ProcessProbe, ProcessProbeJob,
+    ProcessHistoryStore, ProcessProbe, ProcessProbeJob,
 };
 use dgxtop_core::quality::Namespace;
 use dgxtop_history::{ProcessHistory, ProcessHistoryPorts, ProcessHistorySettings};
@@ -23,7 +23,7 @@ use dgxtop_store::process_history::ProcessHistoryFiles;
 
 use super::StartError;
 use super::assemble::Wiring;
-use super::workers::{COMPLETION_SEND_TIMEOUT, Workers, log_recreated};
+use super::workers::{COMPLETION_SEND_TIMEOUT, Workers};
 use crate::worker_queues::{PROCESS_HISTORY_INPUTS, PROCESS_HISTORY_QUEUE, PROCESS_PROBE_QUEUE};
 
 /// Where the process probe and the process history's stores send what
@@ -34,12 +34,6 @@ pub(super) type ProcessInbox = Arc<OnceLock<PoolHandle<ProcessHistoryInput>>>;
 /// lines, whose deadlines then recover from it.
 const PROCESS_HISTORY_LOG_TARGET: &str = "history.process";
 
-/// What the process history hands the Manager and the history's readers.
-pub(super) struct ProcessHistoryParts {
-    pub(super) handles: ProcessHistoryHandles,
-    pub(super) memory: Arc<dyn ProcessMemoryReader>,
-}
-
 impl Wiring {
     /// The process history with its probe and stores, answers wired to the
     /// actor (D-76, D-79).
@@ -49,7 +43,7 @@ impl Wiring {
         paths: &StatePaths,
         (boot_id, utc_offset_s): (BootId, i32),
         workers: &mut Workers,
-    ) -> Result<ProcessHistoryParts, StartError> {
+    ) -> Result<ProcessHistoryHandles, StartError> {
         let inbox: ProcessInbox = Arc::new(OnceLock::new());
         let probe = self.spawn_process_probe(&inbox, workers)?;
         let store = self.spawn_process_history_store(effective, paths, &inbox, workers)?;
@@ -83,8 +77,7 @@ impl Wiring {
 
     /// The history's process actor (D-79): the GPU process runs and
     /// memory, fed by the Manager, answered by the probe and the stores,
-    /// read by the Manager through what it publishes; its memory record
-    /// goes to the history's readers.
+    /// read by the Manager through what it publishes.
     fn spawn_process_history(
         &self,
         (probe, store): (
@@ -94,7 +87,7 @@ impl Wiring {
         (boot_id, utc_offset_s): (BootId, i32),
         inbox: &ProcessInbox,
         workers: &mut Workers,
-    ) -> Result<ProcessHistoryParts, StartError> {
+    ) -> Result<ProcessHistoryHandles, StartError> {
         let (actor, published) = ProcessHistory::new(
             ProcessHistorySettings {
                 boot_id,
@@ -117,13 +110,9 @@ impl Wiring {
         // The probe and the stores answer only jobs the actor sends, so the
         // inbox is set before any answer can come.
         inbox.set(handle.clone()).unwrap_or_default();
-        let published = Arc::new(published);
-        Ok(ProcessHistoryParts {
-            handles: ProcessHistoryHandles {
-                inputs: Box::new(handle),
-                runs: Arc::clone(&published) as Arc<dyn ProcessHistoryReader>,
-            },
-            memory: published,
+        Ok(ProcessHistoryHandles {
+            inputs: Box::new(handle),
+            runs: Arc::new(published),
         })
     }
 
@@ -138,15 +127,12 @@ impl Wiring {
         inbox: &ProcessInbox,
         workers: &mut Workers,
     ) -> Result<Option<PoolHandle<ProcessHistoryJob>>, StartError> {
-        if !(effective.store.process_history_on_disk() && self.sqlite_ok) {
+        if !effective.store.process_history_on_disk() {
             return Ok(None);
         }
-        let store =
-            ProcessHistoryFiles::open(&paths.process_history_database, &paths.process_recent_file);
-        log_recreated(
-            self.logger.as_ref(),
-            &paths.process_history_database,
-            store.recreated(),
+        let store = ProcessHistoryFiles::new(
+            paths.process_history_database.clone(),
+            Arc::clone(&self.logger),
         );
         let inbox = Arc::clone(inbox);
         let logger = Arc::clone(&self.logger);

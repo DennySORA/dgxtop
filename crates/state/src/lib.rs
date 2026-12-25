@@ -2,29 +2,26 @@
 //!
 //! The live state of dgxtop (D-79): what the collectors committed, held in
 //! memory only and gone at restart, like a small Redis. It serves the
-//! Manager's real-time reads (the latest snapshot with its arbitration
+//! Manager's real-time reads: the latest snapshot with its arbitration
 //! explanations, collector state for the next delta, the overview's short
-//! trends) and hands every committed batch on to the history. No
-//! persistence, no history beyond the short trends, no I/O.
+//! trends. No persistence, no history beyond the short trends, no I/O.
 //!
 //! The single-writer commit pipeline:
 //! [`StateWriter`] is owned by the state actor thread. Each commit is
 //! validated completely before anything changes (epoch, base revision,
-//! values, namespace, units, memory admission), then samples, history
-//! and collector state are applied and exactly one new
-//! [`ImmutableSnapshot`] revision is published. History is reached only
-//! through the injected `HistoryIngest` port (D-79), called on this thread
-//! before the publish, so a commit is in history once its ack is visible.
-//! Readers get the latest snapshot through [`SharedSnapshot`] and the
-//! trends, filled after each commit's publish, through [`SharedTrends`]
-//! (D-99); they never hold a mutable handle.
+//! values, namespace, units, memory admission), then samples and collector
+//! state are applied and exactly one new [`ImmutableSnapshot`] revision is
+//! published. Readers get the latest snapshot through [`SharedSnapshot`]
+//! and the trends, filled after each commit's publish, through
+//! [`SharedTrends`] (D-99); they never hold a mutable handle.
 
 #![forbid(unsafe_code)]
 
 mod counters;
 mod dedup;
 mod estimate;
-mod ingest;
+mod periods;
+
 mod retained;
 mod settings;
 mod snapshot;
@@ -36,15 +33,13 @@ use std::sync::Arc;
 
 use dgxtop_core::budget::{ByteLedger, BytePermit, Partition};
 use dgxtop_core::canonical::{
-    AckStatus, ArchiveState, CollectionBatch, CollectorState, CommitGuard, DomainSnapshot,
-    GapRecord, ImmutableSnapshot, ProcessTable, SampleIndexCache, StoreAck, StoreHealth,
+    AckStatus, CollectionBatch, CollectorState, CommitGuard, DomainSnapshot, GapRecord,
+    ImmutableSnapshot, ProcessTable, SampleIndexCache, StoreAck, StoreHealth,
 };
 use dgxtop_core::config::{SamplingConfig, StoreConfig};
 use dgxtop_core::identity::{CollectorId, MetricKey};
 use dgxtop_core::metric::Domain;
-use dgxtop_core::ports::{
-    ArchiveJournal, HistoryAppends, HistoryIngest, HistoryOutcome, StoreWriter,
-};
+use dgxtop_core::ports::StoreWriter;
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::sampling::SamplingTiming;
 use uuid::Uuid;
@@ -58,7 +53,7 @@ use retained::RetainedAllocations;
 use settings::StateSettings;
 use snapshot::RecentGaps;
 use trends::TrendRecorder;
-use validate::{CheckedBatch, ContentRules, DescriptorIndex, EpochState, Rejection};
+use validate::{ContentRules, DescriptorIndex, EpochState, Rejection};
 
 /// The two handles of one live state, built together.
 ///
@@ -73,17 +68,13 @@ impl LiveState {
     /// Builds an empty state (snapshot revision 0) on the shared ledger.
     ///
     /// `namespace` is the only data namespace accepted (live, or replay in
-    /// `--replay`); `archive_enabled` lets [`StateWriter::take_archive_journal`]
-    /// hand out the journals `history` queues. Every commit, gap and
-    /// maintenance step is forwarded to `history` before it is published.
+    /// `--replay`).
     #[must_use]
     pub fn new(
         store: &StoreConfig,
         sampling: &SamplingConfig,
         ledger: ByteLedger,
         namespace: Namespace,
-        archive_enabled: bool,
-        history: Box<dyn HistoryIngest>,
     ) -> Self {
         let timing = SamplingTiming::from_sampling(sampling);
         let settings = StateSettings::new(store);
@@ -103,7 +94,6 @@ impl LiveState {
             settings,
             timing,
             namespace,
-            archive_enabled,
             descriptors: DescriptorIndex::new(),
             shared: snapshots.clone(),
             current: initial,
@@ -112,12 +102,9 @@ impl LiveState {
             retained,
             remembered: RememberedBatches::new(&ledger, REMEMBERED_BATCHES),
             epochs: EpochState::default(),
-            history,
             recent_gaps: RecentGaps::new(timing.fast_period_ns),
             trends: TrendRecorder::new(timing.fast_period_ns),
             counters: StoreCounters::default(),
-            series_count: 0,
-            truncated: false,
             revision: 0,
             last_now_ns: 0,
             ledger,
@@ -151,7 +138,6 @@ struct PreparedCommit {
     state: (CollectorState, BytePermit),
     process_table: Option<(ProcessTable, BytePermit)>,
     frame: BytePermit,
-    appends: HistoryAppends,
     new_keys: Vec<MetricKey>,
 }
 
@@ -168,7 +154,6 @@ pub struct StateWriter {
     settings: StateSettings,
     timing: SamplingTiming,
     namespace: Namespace,
-    archive_enabled: bool,
     ledger: ByteLedger,
     descriptors: DescriptorIndex,
     shared: SharedSnapshot,
@@ -180,12 +165,9 @@ pub struct StateWriter {
     retained: RetainedAllocations,
     remembered: RememberedBatches,
     epochs: EpochState,
-    history: Box<dyn HistoryIngest>,
     recent_gaps: RecentGaps,
     trends: TrendRecorder,
     counters: StoreCounters,
-    series_count: u32,
-    truncated: bool,
     revision: u64,
     last_now_ns: u64,
 }
@@ -196,7 +178,6 @@ impl std::fmt::Debug for StateWriter {
             .debug_struct("StateWriter")
             .field("revision", &self.revision)
             .field("namespace", &self.namespace)
-            .field("archive_enabled", &self.archive_enabled)
             .finish_non_exhaustive()
     }
 }
@@ -207,31 +188,12 @@ impl StateWriter {
     pub fn set_sampling(&mut self, sampling: &SamplingConfig) {
         self.timing = SamplingTiming::from_sampling(sampling);
         self.trends.set_step(self.timing.fast_period_ns);
-        self.history
-            .set_finalize_grace(self.timing.finalize_grace_ns);
     }
 
     /// The read side of the trends this writer fills (D-99).
     #[must_use]
     pub fn trends(&self) -> SharedTrends {
         self.trends.reader()
-    }
-
-    /// Records the boot-to-UTC relation (call it with every maintenance
-    /// tick). A wall clock step becomes a clock discontinuity in history
-    /// results; archive rows need at least one observation.
-    pub fn observe_wall_clock(&mut self, boot_ns: u64, utc_ns: i128) {
-        self.history.observe_wall_clock(boot_ns, utc_ns);
-    }
-
-    /// Finished rows (minute buckets, bridges, their segments, settled gaps)
-    /// queued since the last call, at most about `max_bytes`. `None` when the
-    /// archive is disabled, nothing is queued, or no UTC mapping is known.
-    pub fn take_archive_journal(&mut self, max_bytes: u64) -> Option<ArchiveJournal> {
-        if !self.archive_enabled {
-            return None;
-        }
-        self.history.take_archive_journal(max_bytes)
     }
 
     fn advance_clock(&mut self, now_boot_ns: u64) -> u64 {
@@ -244,14 +206,6 @@ impl StateWriter {
             .collector_states
             .get(collector_id)
             .map_or(0, |(revision, _)| *revision)
-    }
-
-    const fn archive_state(&self) -> ArchiveState {
-        if self.archive_enabled {
-            ArchiveState::Pending
-        } else {
-            ArchiveState::Disabled
-        }
     }
 
     /// Rejection Ack: nothing changed; it reports the current revision and
@@ -269,7 +223,6 @@ impl StateWriter {
             collector_id,
             status: rejection.status,
             committed_revision: self.revision,
-            archive: self.archive_state(),
             reason: Some(rejection.reason),
         }
     }
@@ -349,26 +302,25 @@ impl StateWriter {
             max_processes: self.settings.max_processes,
             max_process_gpu_links: self.settings.max_process_gpu_links,
         };
-        let checked = validate::check_contents(&batch, &rules)?;
+        let new_keys = validate::check_contents(&batch, &rules)?;
         let previous = self.current.domains.get(&batch.collector_id).cloned();
         let previous_bytes = self.domain_bytes.get(&batch.collector_id).copied();
         let admission = self.admit(&batch, previous_bytes)?;
-        Ok(self.build(batch, checked, previous.as_deref(), admission, now))
+        Ok(self.build(batch, new_keys, previous.as_deref(), admission, now))
     }
 
     /// Builds the commit's structures (memory is already reserved).
     fn build(
         &self,
         batch: CollectionBatch,
-        checked: CheckedBatch,
+        new_keys: Vec<MetricKey>,
         previous: Option<&DomainSnapshot>,
         admission: Admission,
         now: u64,
     ) -> PreparedCommit {
         let revision = self.revision.saturating_add(1);
         let state_revision = batch.state_base_revision.saturating_add(1);
-        let periods = ingest::source_periods(&batch.inputs, &self.timing);
-        let appends = ingest::history_appends(&batch, &checked, &periods, &self.timing);
+        let periods = periods::source_periods(&batch.inputs, &self.timing);
         // The raw input batches are needed only for their periods: left in
         // `batch`, they are dropped when this returns, releasing their
         // ingress bytes before the publish (D-84).
@@ -408,8 +360,7 @@ impl StateWriter {
             state: (next_state, admission.state),
             process_table: process_table.zip(admission.process_table),
             frame: admission.frame,
-            appends,
-            new_keys: checked.new_keys,
+            new_keys,
         }
     }
 
@@ -425,12 +376,8 @@ impl StateWriter {
             state,
             process_table,
             frame,
-            appends,
             new_keys,
         } = prepared;
-        let outcome = self.history.ingest(appends, now, revision);
-        self.counters.count_gaps(outcome.gaps_added);
-        self.absorb_history(outcome);
         for key in new_keys {
             self.key_owners.insert(key, collector_id.clone());
         }
@@ -454,30 +401,15 @@ impl StateWriter {
             status: AckStatus::Committed,
             committed_revision: revision,
             state_revision,
-            archive: self.archive_state(),
             reason: None,
-        }
-    }
-
-    /// Folds a history outcome: drops, evictions, archive drops, health and
-    /// recent gaps (gap totals are counted by the caller).
-    fn absorb_history(&mut self, outcome: HistoryOutcome) {
-        self.counters.absorb_history(&outcome);
-        self.series_count = outcome.series_count;
-        self.truncated = outcome.truncated;
-        for gap in outcome.new_gaps {
-            self.recent_gaps.note(gap);
         }
     }
 
     fn health(&self) -> StoreHealth {
         StoreHealth {
             ledger: Some(self.ledger.snapshot()),
-            series: self.series_count,
             gaps_total: self.counters.gaps_total,
-            evicted_total: self.counters.evicted_records_total,
             rejected_batches_total: self.counters.rejected_batches_total,
-            truncated_history: self.truncated,
         }
     }
 
@@ -539,7 +471,6 @@ impl StateWriter {
         self.current = Arc::clone(&snapshot);
         self.shared.publish(snapshot);
         self.revision = revision;
-        self.history.set_revision(revision);
     }
 
     /// Publishes a revision outside a commit (gaps, maintenance) when its
@@ -669,14 +600,8 @@ impl StoreWriter for StateWriter {
             self.shared.publish_counters(self.counters);
             return;
         }
-        let outcome = self.history.record_gap(gap.clone());
-        self.counters.count_gaps(outcome.gaps_added);
-        if outcome.new_gaps.is_empty() {
-            // Not stored (no memory left for the index): still counted and listed.
-            self.counters.count_gaps(1);
-            self.recent_gaps.note(gap);
-        }
-        self.absorb_history(outcome);
+        self.counters.count_gap();
+        self.recent_gaps.note(gap);
         let now = self.last_now_ns;
         self.publish_now(SnapshotChange::default(), now);
     }
@@ -684,19 +609,13 @@ impl StoreWriter for StateWriter {
     fn maintain(&mut self, now_boot_ns: u64) {
         let now = self.advance_clock(now_boot_ns);
         self.retained.sweep();
-        let outcome = self.history.maintain(now);
-        let visible = outcome.changed_visible_state();
-        self.counters.count_gaps(outcome.gaps_added);
-        self.absorb_history(outcome);
         let pruned = self.prune_idle_keys(now);
-        if visible || !pruned.is_empty() {
+        if !pruned.is_empty() {
             let change = SnapshotChange {
                 domains: pruned,
                 ..SnapshotChange::default()
             };
             self.publish_now(change, now);
-        } else {
-            self.shared.publish_counters(self.counters);
         }
     }
 }

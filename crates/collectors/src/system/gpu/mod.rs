@@ -1,11 +1,10 @@
 //! GPU collector.
 //!
 //! Per-GPU (`gpu:<UUID>`) gauges through arbitration with explicit
-//! normalization (mW -> W, mJ -> J), cumulative energy with exact
-//! `CounterInterval`s, ECC/retired counts, and the per-GPU sum of visible
-//! process allocations. `PCIe` readings with an unverified unit stay without a
-//! value. No memory bandwidth is ever estimated from busy% x peak (D-11): the
-//! catalog has no such metric.
+//! normalization (mW -> W, mJ -> J), cumulative energy, ECC/retired counts,
+//! and the per-GPU sum of visible process allocations. `PCIe` readings with
+//! an unverified unit stay without a value. No memory bandwidth is ever
+//! estimated from busy% x peak (D-11): the catalog has no such metric.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +13,7 @@ use dgxtop_core::identity::{
     AdapterId, CollectorId, EntityId, IdentityError, MetricKey, OriginRelation, Scope, SourceId,
 };
 use dgxtop_core::metric::{
-    self, CanonicalUnit, Domain, MetricDescriptor, MetricRole, NativeUnit, Scalar, ids, native,
+    self, Domain, MetricDescriptor, MetricRole, NativeUnit, Scalar, ids, native,
 };
 use dgxtop_core::naming;
 use dgxtop_core::observation::Observation;
@@ -23,7 +22,6 @@ use dgxtop_core::quality::{Freshness, RawKind, ReadStatus};
 
 use crate::shared::arbitration::{self, Candidate, CatalogMapping, Deadlines};
 use crate::shared::context::{self, CollectorSpec, Record, Route, Session};
-use crate::shared::counter_inputs::{self, Step};
 use crate::shared::formulas::{self, Selections};
 use crate::shared::gpu_processes::{
     self, GpuProcesses, PROCESS_GPU_METRICS, SAMPLED_PROCESS_GPU_METRICS,
@@ -88,27 +86,9 @@ impl Collector for GpuCollector {
 }
 
 fn collect_gpu(session: &mut Session<'_>) {
-    emit_energy_intervals(session);
     let mut selections = Selections::new();
     formulas::publish_pending(session, is_pass_through, &mut selections);
     publish_process_allocations(session);
-}
-
-/// Exact energy deltas (mJ -> J) for window totals; a backend reset or a
-/// new generation restarts at warmup and emits nothing.
-fn emit_energy_intervals(session: &mut Session<'_>) {
-    for key in session.pending_keys(|key| key.metric_id.as_str() == ids::GPU_ENERGY_TOTAL) {
-        for record in session.records(key) {
-            if let Step::Delta {
-                record,
-                delta,
-                conversion: Some(conversion),
-            } = counter_inputs::step(session, record, Some(CanonicalUnit::Joules))
-            {
-                counter_inputs::emit_interval(session, key, record, &delta, conversion);
-            }
-        }
-    }
 }
 
 /// `gpu.memory.process_allocated` per GPU: the de-duplicated sum of the

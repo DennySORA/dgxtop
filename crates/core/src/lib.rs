@@ -18,7 +18,6 @@ pub mod digest;
 pub mod errors;
 pub mod gpu_bandwidth;
 pub mod gpu_state;
-pub mod history;
 pub mod identity;
 pub mod json_size;
 pub mod metric;

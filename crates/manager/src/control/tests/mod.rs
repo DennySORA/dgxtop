@@ -12,22 +12,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dgxtop_core::canonical::{
-    AckStatus, ArchiveState, CollectionBatch, CollectionPlan, CollectorState, StoreAck,
+    AckStatus, CollectionBatch, CollectionPlan, CollectorState, StoreAck,
 };
 use dgxtop_core::commands::{About, Command, CommandResult, Setting, ViewKind};
-use dgxtop_core::errors::{ErrorCode, ErrorDetail};
 use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::naming::groups;
 use dgxtop_core::observation::{
     BatchStatus, IPC_PROTOCOL_VERSION, Observation, ObservationBatch, PAGE_CONTINUES, ReadPlan,
     split_page,
 };
+use dgxtop_core::overview_history::OverviewBucket;
 use dgxtop_core::ports::{
     AdapterJob, ConfigJob, ControlCompletion, DispatchError, IngestionCompletion, IngressBatch,
-    PersistReceipt, SessionPort, StateJob,
+    PersistError, PersistReceipt, SessionPort, StateJob,
 };
 use dgxtop_core::testing::{boot_id, metric_key};
-use dgxtop_core::view::{BannerLevel, SessionState};
+use dgxtop_core::view::{BannerLevel, DiskHistory, SessionState};
 use uuid::Uuid;
 
 use crate::error::ManagerError;
@@ -143,7 +143,6 @@ fn collected(plan: &CollectionPlan) -> Box<CollectionBatch> {
         state_base_revision: plan.state_revision,
         canonical: Vec::new(),
         explanations: Vec::new(),
-        counter_intervals: Vec::new(),
         inputs: plan.inputs.clone(),
         process_table: None,
         next_state: CollectorState::default(),
@@ -400,7 +399,6 @@ fn at05_pages_accumulate_into_one_job_and_state_advances_only_after_the_ack() {
         status: AckStatus::Committed,
         committed_revision: 2,
         state_revision: 1,
-        archive: ArchiveState::Disabled,
         reason: None,
     }));
     harness.settle();
@@ -422,9 +420,9 @@ fn at05_pages_accumulate_into_one_job_and_state_advances_only_after_the_ack() {
 fn at23_iteration_is_fair_8_control_8_commands_4_ingestion() {
     let mut harness = ready_harness(&HarnessOptions::default());
     for _ in 0..20 {
-        harness.control(ControlCompletion::History {
+        harness.control(ControlCompletion::Config {
             request_id: Uuid::new_v4(),
-            result: Err(ErrorDetail::new(ErrorCode::TimedOut, "x")),
+            result: Err(PersistError::Conflict { current: 1 }),
         });
         harness.show(|_| {});
         harness.ingest(IngestionCompletion::HostStatus(
@@ -545,7 +543,7 @@ fn at08_persist_failure_keeps_the_running_configuration() {
     };
     harness.control(ControlCompletion::Config {
         request_id,
-        result: Err(dgxtop_core::ports::PersistError::Io(
+        result: Err(PersistError::Io(
             dgxtop_core::errors::InfraError::DiskFull {
                 operation: "config.write",
             },
@@ -640,7 +638,6 @@ fn commit(harness: &mut Harness, plan: &CollectionPlan, revision: u64) {
         status: AckStatus::Committed,
         committed_revision: revision,
         state_revision: 0,
-        archive: ArchiveState::Disabled,
         reason: None,
     }));
     harness.settle();
@@ -708,33 +705,38 @@ fn a_view_change_gets_a_projection_while_a_cycle_settles() {
 
 // ----- history -----------------------------------------------------------------
 
+/// The history view draws the series the snapshot reports with the bars the
+/// history holds, in the frame that answers the view change.
 #[test]
-fn the_history_view_reads_its_charts_and_draws_the_answer() {
+fn the_history_view_draws_its_charts_in_its_first_frame() {
     let mut harness = ready_harness(&HarnessOptions::default());
-    // The history view charts the series the snapshot reports (D-46).
     let cpu = metric_key("cpu", "cpu.utilization.total", "host");
     let now = harness.now_ns();
     harness.ports.snapshots.set(committed_snapshot(
         2,
         vec![("cpu", sample_entry(&cpu, Some(42.0), now))],
     ));
+    let mut bar = OverviewBucket::new(1_790_000_000_000_000_000);
+    bar.hold(42.0, 1_000_000_000);
+    let issue = DiskHistory::Failed("no space left".to_owned());
+    harness.ports.overview.set(vec![bar], issue.clone());
+    harness.session.take_projection();
     harness.show(|state| state.view = ViewKind::History);
-    harness.settle();
-    let jobs = harness.ports.history.take();
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(
-        jobs[0].request.series().metric_id.as_str(),
-        "cpu.utilization.total"
-    );
-    harness.control(ControlCompletion::History {
-        request_id: jobs[0].request_id,
-        result: Err(ErrorDetail::new(ErrorCode::Unavailable, "stopped")),
-    });
     harness.ports.clock.advance_ms(50);
     harness.settle();
-    let projection = harness.session.take_projection().expect("a projection");
+    let projection = harness.session.take_projection().expect("a frame");
     let history = projection.modules.history.as_deref().expect("the view");
-    assert_eq!(history.charts[0].error.as_deref(), Some("stopped"));
+    assert_eq!(history.disk, issue);
+    assert_eq!(history.charts.len(), 1);
+    assert_eq!(history.charts[0].series, cpu);
+    assert_eq!(history.charts[0].points[0].mean, Some(42.0));
+    assert!(
+        projection.banners[0].text.contains("no space left"),
+        "{:?}",
+        projection.banners
+    );
+    let asked = harness.ports.overview.take_asked();
+    assert_eq!(asked.len(), 1, "one chart, read once");
 }
 
 // ----- construction ----------------------------------------------------------------

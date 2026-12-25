@@ -24,7 +24,6 @@ impl ControlCore {
         self.process_history.flush();
         self.scheduler.stop();
         self.ingestion.stop();
-        self.history.cancel_all();
         self.screen.session().end();
         self.logger.log(
             LogLevel::Info,

@@ -1,6 +1,6 @@
 [package]
 name = "dgxtop-store"
-description = "dgxtop storage: SQLite and file I/O only (archive, history tiers, process history, config file, instance lock, state paths)"
+description = "dgxtop storage: SQLite and file I/O only (overview history, process history, config file, instance lock, state paths)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -43,8 +43,6 @@ pub const INTERVAL_NOT_POSITIVE: &str = "INTERVAL_NOT_POSITIVE";
 pub const INTERVAL_EXCEEDS_STALE_WINDOW: &str = "INTERVAL_EXCEEDS_STALE_WINDOW";
 /// A counter reading is not an exact unsigned integer.
 pub const COUNTER_NOT_INTEGER: &str = "COUNTER_NOT_INTEGER";
-/// The exact canonical delta does not fit `u64`.
-pub const COUNTER_DELTA_OVERFLOW: &str = "COUNTER_DELTA_OVERFLOW";
 
 // Arbitration outcomes.
 

@@ -1,6 +1,5 @@
 //! Due timers of one control iteration: config deadlines, scheduling,
-//! collector jobs, history refreshes, overload sampling, state maintenance
-//! and the next frame.
+//! collector jobs, overload sampling, state maintenance and the next frame.
 
 use dgxtop_core::canonical::GapRecord;
 use dgxtop_core::clock::ms_to_ns;
@@ -33,7 +32,6 @@ impl ControlCore {
             self.record_gap(gap);
         }
         self.pump_collectors(now_ns);
-        self.tick_history(now_ns);
         // The process actor published what the screen may show.
         if self.process_history.take_changed() {
             self.followed.take_live_runs(&self.process_history.model());
@@ -42,9 +40,7 @@ impl ControlCore {
         }
         self.sample_overload(now_ns, levels);
         self.periodic(now_ns);
-        if self.screen.follow_viewport() {
-            self.sync_history(now_ns);
-        }
+        self.screen.follow_viewport();
         if now_ns >= self.screen.next_frame_ns(&self.frame_pacing()) {
             self.publish_frame(now_ns);
         }
@@ -115,26 +111,6 @@ impl ControlCore {
                 reason: format!("host_unavailable:{}", missed.group),
                 affected_count: 0,
             });
-        }
-    }
-
-    /// Picks the charts of the view that shows from a new snapshot (D-46),
-    /// then refreshes and dispatches their reads.
-    fn tick_history(&mut self, now_ns: u64) {
-        let snapshot = self.ingestion.snapshots().latest();
-        if self.history.wants_charts(snapshot.revision) {
-            let catalog = self.catalog.snapshot();
-            let changed = self.history.update_charts(
-                snapshot.revision,
-                |request| history_charts(&snapshot, &catalog, now_ns, request),
-                now_ns,
-            );
-            if changed {
-                self.screen.mark_data_changed(now_ns);
-            }
-        }
-        if self.history.tick(now_ns, self.overload.limit_history()) {
-            self.screen.mark_dirty();
         }
     }
 
@@ -218,14 +194,21 @@ impl ControlCore {
 
     fn build_model(&mut self, frame_revision: u64, now_ns: u64) -> (ViewModel, usize) {
         let snapshot = self.ingestion.snapshots().latest();
+        let catalog = self.catalog.snapshot();
         // The GPUs their driver slows down now or did a moment ago (D-146).
         let slowdowns = self.slowdowns.observe(&snapshot, now_ns);
+        let columns = self.screen.viewport().0;
+        let history = self
+            .history
+            .view(self.screen.state(), columns, now_ns, |request| {
+                history_charts(&snapshot, &catalog, now_ns, request)
+            });
         let effective = self.config.effective();
         build_view_model_measured(&PresentationContext {
             frame_revision,
             now_boot_ns: now_ns,
             snapshot: &snapshot,
-            catalog: &self.catalog.snapshot(),
+            catalog: &catalog,
             session: self.screen.state(),
             viewport: self.screen.viewport(),
             settings: SettingsInputs {
@@ -240,12 +223,12 @@ impl ControlCore {
             hosts: &self.hosts.statuses(),
             intervals: &self.scheduler.intervals(),
             overload: self.overload.state(),
-            history: self.history.view(),
+            history,
+            disk_history: &self.history.disk(),
             trends: self.trends.as_ref(),
             processes: &self.process_history.model(),
             facts: &self.facts,
             enabled_modules: &effective.viewer.enabled_modules,
-            archive: self.archive.status(),
             slowdowns: &slowdowns,
         })
     }

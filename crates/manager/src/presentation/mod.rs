@@ -54,8 +54,8 @@ use dgxtop_core::ports::TrendReader;
 use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::{
-    GpuView, HeaderView, HistoryView, HostStatus, IntervalView, ModuleViews, OverloadState,
-    SessionState, ViewModel,
+    DiskHistory, GpuView, HeaderView, HistoryView, HostStatus, IntervalView, ModuleViews,
+    OverloadState, SessionState, ViewModel,
 };
 
 use banners::BannerFacts;
@@ -111,8 +111,11 @@ pub struct PresentationContext<'a> {
     pub hosts: &'a [HostStatus],
     pub intervals: &'a [IntervalView],
     pub overload: OverloadState,
-    /// Built by the `HistoryService` for this session.
-    pub history: Arc<HistoryView>,
+    /// What the session's view draws of the Overview History; `None` for a
+    /// view that draws none.
+    pub history: Option<Arc<HistoryView>>,
+    /// Whether that history is kept on disk, and why not when it failed.
+    pub disk_history: &'a DiskHistory,
     /// The state's short trends (D-99).
     pub trends: &'a dyn TrendReader,
     /// The GPU process runs and colors the history's process actor
@@ -121,8 +124,6 @@ pub struct PresentationContext<'a> {
     pub facts: &'a HostFacts,
     /// Module ids enabled in the effective configuration.
     pub enabled_modules: &'a [String],
-    /// Status of the optional history archive (`None` until it reports).
-    pub archive: Option<&'a PersistenceStatus>,
     /// The GPUs their driver slows down now or did a moment ago (D-146).
     pub slowdowns: &'a [GpuSlowdown],
 }
@@ -288,9 +289,7 @@ fn build_modules(
         )));
     }
     if plan.shows(plan::HISTORY) {
-        // The service's view, with the processes' parts the history joined
-        // with its memory charts (D-99).
-        modules.history = Some(Arc::clone(&context.history));
+        modules.history.clone_from(&context.history);
         let opened = run_request(context.session, context.viewport);
         modules.process_history = Some(Arc::new(run_history::build_process_history_view(
             &run_history::RunHistoryInputs {
@@ -354,8 +353,8 @@ fn build_gpu(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> Gp
         environment,
         widths,
     );
-    if context.session.view == ViewKind::GpuDetail {
-        gpu::add_recorded_power(&mut view, &context.history);
+    if let Some(history) = &context.history {
+        gpu::add_recorded_power(&mut view, history);
     }
     view
 }

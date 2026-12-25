@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dgxtop_core::canonical::{AckStatus, CollectionBatch, CommitGuard, MAX_CANDIDATE_IDS};
 use dgxtop_core::identity::{CollectorId, MetricKey};
-use dgxtop_core::metric::{CanonicalUnit, METRIC_CATALOG, MetricDescriptor, ScalarView};
-use dgxtop_core::quality::{Namespace, RawKind};
+use dgxtop_core::metric::{METRIC_CATALOG, MetricDescriptor};
+use dgxtop_core::quality::Namespace;
 
 /// Most canonical values, explanations or counter intervals in one batch.
 pub(crate) const MAX_BATCH_ITEMS: usize = 16_384;
@@ -136,30 +136,10 @@ pub(crate) struct ContentRules<'a> {
     pub max_process_gpu_links: usize,
 }
 
-/// Descriptors resolved during validation, parallel to the batch vectors.
-pub(crate) struct CheckedBatch {
-    pub value_descriptors: Vec<&'static MetricDescriptor>,
-    pub interval_descriptors: Vec<&'static MetricDescriptor>,
-    pub new_keys: Vec<MetricKey>,
-}
-
-/// Unit of a counter interval for a series: the integral of a rate, or the
-/// counter's own unit.
-pub(crate) fn interval_unit(descriptor: &MetricDescriptor) -> Option<CanonicalUnit> {
-    match descriptor.unit {
-        CanonicalUnit::BytesPerSecond => Some(CanonicalUnit::Bytes),
-        CanonicalUnit::CountPerSecond => Some(CanonicalUnit::Count),
-        CanonicalUnit::Watts => Some(CanonicalUnit::Joules),
-        unit if descriptor.kind == RawKind::Counter => Some(unit),
-        _ => None,
-    }
-}
-
 fn check_bounds(batch: &CollectionBatch) -> Result<(), Rejection> {
     let sizes = [
         ("canonical values", batch.canonical.len()),
         ("explanations", batch.explanations.len()),
-        ("counter intervals", batch.counter_intervals.len()),
     ];
     for (name, size) in sizes {
         if size > MAX_BATCH_ITEMS {
@@ -171,11 +151,11 @@ fn check_bounds(batch: &CollectionBatch) -> Result<(), Rejection> {
     Ok(())
 }
 
+/// Returns the keys no collector owns yet.
 fn check_values(
     batch: &CollectionBatch,
     rules: &ContentRules<'_>,
-) -> Result<(Vec<&'static MetricDescriptor>, Vec<MetricKey>), Rejection> {
-    let mut descriptors = Vec::with_capacity(batch.canonical.len());
+) -> Result<Vec<MetricKey>, Rejection> {
     let mut seen = BTreeSet::new();
     let mut new_keys = Vec::new();
     for value in &batch.canonical {
@@ -213,47 +193,8 @@ fn check_values(
             Some(_) => {}
             None => new_keys.push(value.key.clone()),
         }
-        descriptors.push(descriptor);
     }
-    Ok((descriptors, new_keys))
-}
-
-fn check_intervals(
-    batch: &CollectionBatch,
-    rules: &ContentRules<'_>,
-) -> Result<Vec<&'static MetricDescriptor>, Rejection> {
-    let mut descriptors = Vec::with_capacity(batch.counter_intervals.len());
-    for interval in &batch.counter_intervals {
-        let selector = interval.key.series_selector();
-        let descriptor = rules
-            .descriptors
-            .get(interval.key.metric_id.as_str())
-            .ok_or_else(|| {
-                Rejection::invalid(format!(
-                    "{selector}: unknown metric id for counter interval"
-                ))
-            })?;
-        if interval_unit(descriptor) != Some(interval.unit) {
-            return Err(Rejection::invalid(format!(
-                "{selector}: counter interval unit {} does not integrate catalog unit {}",
-                interval.unit, descriptor.unit
-            )));
-        }
-        if interval.end_boot_ns <= interval.start_boot_ns {
-            return Err(Rejection::invalid(format!(
-                "{selector}: counter interval end must follow its start"
-            )));
-        }
-        if let ScalarView::F64(delta) = interval.delta.view()
-            && delta < 0.0
-        {
-            return Err(Rejection::invalid(format!(
-                "{selector}: counter interval delta is negative"
-            )));
-        }
-        descriptors.push(descriptor);
-    }
-    Ok(descriptors)
+    Ok(new_keys)
 }
 
 fn check_explanations(batch: &CollectionBatch, rules: &ContentRules<'_>) -> Result<(), Rejection> {
@@ -298,39 +239,15 @@ fn check_process_table(batch: &CollectionBatch, rules: &ContentRules<'_>) -> Res
     Ok(())
 }
 
-/// Validates every value, interval, explanation and the process table.
+/// Validates every value, explanation and the process table; returns the
+/// keys no collector owns yet.
 pub(crate) fn check_contents(
     batch: &CollectionBatch,
     rules: &ContentRules<'_>,
-) -> Result<CheckedBatch, Rejection> {
+) -> Result<Vec<MetricKey>, Rejection> {
     check_bounds(batch)?;
-    let (value_descriptors, new_keys) = check_values(batch, rules)?;
-    let interval_descriptors = check_intervals(batch, rules)?;
+    let new_keys = check_values(batch, rules)?;
     check_explanations(batch, rules)?;
     check_process_table(batch, rules)?;
-    Ok(CheckedBatch {
-        value_descriptors,
-        interval_descriptors,
-        new_keys,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dgxtop_core::metric::ids;
-
-    #[test]
-    fn interval_units_integrate_rates_or_keep_counter_units() {
-        let index = DescriptorIndex::new();
-        let rate = index.get(ids::NET_RX_BPS).unwrap();
-        assert_eq!(interval_unit(rate), Some(CanonicalUnit::Bytes));
-        let power = index.get(ids::CPU_POWER_PACKAGE).unwrap();
-        assert_eq!(interval_unit(power), Some(CanonicalUnit::Joules));
-        let packets = index.get(ids::NET_RX_PACKETS).unwrap();
-        assert_eq!(interval_unit(packets), Some(CanonicalUnit::Count));
-        let temperature = index.get(ids::GPU_TEMPERATURE).unwrap();
-        assert_eq!(interval_unit(temperature), None);
-        assert!(index.get("no.such.metric").is_none());
-    }
+    Ok(new_keys)
 }

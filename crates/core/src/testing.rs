@@ -28,13 +28,15 @@ use crate::observation::{
     Attribute, BatchStatus, EntityKind, EntityRecord, IPC_PROTOCOL_VERSION, Observation,
     ObservationBatch, Provenance,
 };
+use crate::overview_history::{OverviewBucket, SeriesInEveryBoot};
 use crate::ports::{
-    Dispatch, DispatchError, LogLevel, Logger, ProbeDeriver, ProcessHistoryReader,
-    ProcessMemoryReader,
+    Dispatch, DispatchError, LogLevel, Logger, OverviewReader, ProbeDeriver, ProcessHistoryReader,
 };
 use crate::process_model::{MemoryPart, ProcessHistoryModel, ProcessTableSample};
 use crate::process_probe::{ProbeReading, ProbeState};
 use crate::quality::{Freshness, Quality, ReadStatus, SampleKind, SelectionState};
+use crate::tiers::Tier;
+use crate::view::DiskHistory;
 
 /// UTC on a whole minute (2026-09-21T14:14:00Z), in nanoseconds.
 ///
@@ -218,6 +220,64 @@ impl ProbeDeriver for IdleProbeDeriver {
     }
 }
 
+/// An Overview History that answers every read with the same bars and keeps
+/// what it was asked for.
+#[derive(Debug)]
+pub struct StaticOverview {
+    answer: Mutex<(Vec<OverviewBucket>, DiskHistory)>,
+    asked: Mutex<Vec<BarsAsked>>,
+}
+
+/// The series, size and window bars were asked for.
+pub type BarsAsked = (SeriesInEveryBoot, Tier, (i64, i64));
+
+impl Default for StaticOverview {
+    fn default() -> Self {
+        Self {
+            answer: Mutex::new((Vec::new(), DiskHistory::Off)),
+            asked: Mutex::default(),
+        }
+    }
+}
+
+impl StaticOverview {
+    pub fn set(&self, bars: Vec<OverviewBucket>, disk: DiskHistory) {
+        *self.answer.lock().unwrap_or_else(PoisonError::into_inner) = (bars, disk);
+    }
+
+    /// The reads since the last call, in order.
+    pub fn take_asked(&self) -> Vec<BarsAsked> {
+        std::mem::take(&mut *self.asked.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl OverviewReader for StaticOverview {
+    fn bars(
+        &self,
+        series: &SeriesInEveryBoot,
+        tier: Tier,
+        window: (i64, i64),
+    ) -> Vec<OverviewBucket> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((series.clone(), tier, window));
+        self.answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .clone()
+    }
+
+    fn disk(&self) -> DiskHistory {
+        self.answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .clone()
+    }
+}
+
 /// The history's process actor of a setup that publishes a fixed model
 /// and fixed memory parts (D-79): the presentation's and the Manager's
 /// tests shape what it holds without following any run.
@@ -261,10 +321,8 @@ impl ProcessHistoryReader for StaticProcessHistory {
     fn latest(&self) -> Arc<ProcessHistoryModel> {
         Arc::clone(&self.model.lock().unwrap_or_else(PoisonError::into_inner))
     }
-}
 
-impl ProcessMemoryReader for StaticProcessHistory {
-    fn parts(
+    fn memory_parts(
         &self,
         gpus: &BTreeSet<EntityId>,
         window: (u64, u64),

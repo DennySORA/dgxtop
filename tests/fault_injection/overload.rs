@@ -11,18 +11,19 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Sender, TrySendError};
-use dgxtop::live_store::LiveStore;
 use dgxtop_core::budget::{ByteLedger, BytePermit, MIB, Partition, QueueGate, QueueTicket};
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::commands::{About, Command, Setting};
 use dgxtop_core::config::Config;
-use dgxtop_core::errors::{ErrorCode, ErrorDetail};
-use dgxtop_core::ports::{ConfigRepository, ControlCompletion, IngestionCompletion, Logger};
+use dgxtop_core::ports::{
+    ConfigRepository, ControlCompletion, IngestionCompletion, Logger, PersistError,
+};
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::testing::FakeClock;
 use dgxtop_core::testing::MemoryLogger;
 use dgxtop_core::view::{BannerLevel, HostState, HostStatus, OverloadState, ViewModel};
 use dgxtop_manager::{INGESTION_INBOX_CAPACITY, ManagerChannels, ManagerInboxes, ManagerPorts};
+use dgxtop_state::LiveState;
 use dgxtop_store::config::FileConfigRepository;
 use dgxtop_store::fs::RealFileSystem;
 use uuid::Uuid;
@@ -31,9 +32,7 @@ use crate::support::manager_rig::{
     Identity, RunningManager, inert_ports, ingress_gate, manager_setup,
 };
 use crate::support::probes::{TempDir, serial, wait_until};
-use crate::support::workers::{
-    Completions, WorkerSet, spawn_config_worker, spawn_history_pool, spawn_state_worker,
-};
+use crate::support::workers::{Completions, WorkerSet, spawn_config_worker, spawn_state_worker};
 
 const SECOND_NS: u64 = 1_000_000_000;
 const START_NS: u64 = 10_000 * SECOND_NS;
@@ -70,33 +69,22 @@ impl OverloadRig {
         let channels = ManagerChannels::create();
         let inboxes = channels.inboxes();
         let completions = Completions::from_inboxes(&inboxes);
-        let (writer, snapshots, history) = LiveStore::new(
+        let (writer, snapshots) = LiveState::new(
             &config.store,
             &config.sampling,
             ledger.clone(),
             Namespace::Live,
-            false,
         )
         .into_parts();
         let trends = Arc::new(writer.trends());
         let mut workers = WorkerSet::default();
-        let state = spawn_state_worker(
-            writer,
-            None,
-            Arc::clone(&time),
-            completions.clone(),
-            u64::from(config.queues.archive_bytes),
-        );
+        let state = spawn_state_worker(writer, Arc::clone(&time), completions.clone());
         workers.track(&state);
-        let config_worker = spawn_config_worker(repository, completions.clone());
+        let config_worker = spawn_config_worker(repository, completions);
         workers.track(&config_worker);
-        let history_pool =
-            spawn_history_pool(&config, Arc::new(history), Arc::clone(&time), completions);
-        workers.track(&history_pool);
         let ports = ManagerPorts {
             state: Box::new(state),
             config: Box::new(config_worker),
-            history: Box::new(history_pool),
             logger: Arc::clone(&logger) as Arc<dyn Logger>,
             trends,
             ..inert_ports(time, Arc::new(snapshots), &ledger, ingress.clone())
@@ -137,14 +125,14 @@ impl OverloadRig {
             })
     }
 
-    /// A stale control completion wakes the loop at once instead of after
-    /// its idle poll (dropped as stale, `history` label).
+    /// The answer to a request nobody sent wakes the loop at once instead
+    /// of after its idle poll, and is dropped.
     fn wake_control_loop(&self) {
         self.inboxes
             .control
-            .try_send(ControlCompletion::History {
+            .try_send(ControlCompletion::Config {
                 request_id: Uuid::new_v4(),
-                result: Err(ErrorDetail::new(ErrorCode::Cancelled, "wake")),
+                result: Err(PersistError::Conflict { current: 0 }),
             })
             .unwrap_or_default();
     }

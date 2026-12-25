@@ -4,11 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dgxtop_core::action::{PersistenceKind, PersistenceStatus};
+use dgxtop_core::action::PersistenceStatus;
 use dgxtop_core::canonical::{
     CandidateDisposition, CandidateExplanation, CanonicalSample, CatalogSnapshot, DomainSnapshot,
     Explanation, ImmutableSnapshot, LastGood, ProcessGpuLink, ProcessRow, SnapshotEntry,
 };
+use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::{Config, ValueOrigin};
 use dgxtop_core::identity::{EntityId, MetricKey, OriginIdentity, Pid, PidNamespace, ProcessKey};
 use dgxtop_core::metric::{NativeUnit, Scalar};
@@ -321,7 +322,6 @@ pub(crate) fn history_chart(points: Vec<HistoryPointView>) -> HistoryChartView {
         mean: None,
         peak: None,
         covered_ns: None,
-        display_downsampled: false,
         pending: false,
         error: None,
         parts: Vec::new(),
@@ -341,7 +341,7 @@ pub(crate) struct Fixture {
     pub(crate) pending: Option<String>,
     pub(crate) last_result: Option<String>,
     pub(crate) config_status: PersistenceStatus,
-    pub(crate) archive_status: Option<PersistenceStatus>,
+    pub(crate) disk_history: DiskHistory,
     pub(crate) hosts: Vec<HostStatus>,
     pub(crate) intervals: Vec<IntervalView>,
     pub(crate) overload: OverloadState,
@@ -379,8 +379,8 @@ impl Fixture {
             restart_pending: Vec::new(),
             pending: None,
             last_result: None,
-            config_status: PersistenceStatus::healthy(PersistenceKind::Config),
-            archive_status: None,
+            config_status: PersistenceStatus::healthy(),
+            disk_history: DiskHistory::On,
             hosts: Vec::new(),
             intervals: Vec::new(),
             overload: OverloadState::Normal,
@@ -418,12 +418,14 @@ impl Fixture {
             hosts: &self.hosts,
             intervals: &self.intervals,
             overload: self.overload,
-            history: Arc::clone(&self.history),
+            // As the `HistoryService` gives it: only to the views drawing it.
+            history: matches!(self.session.view, ViewKind::History | ViewKind::GpuDetail)
+                .then(|| Arc::clone(&self.history)),
+            disk_history: &self.disk_history,
             trends: &self.trends,
             processes: &self.processes,
             facts: &self.facts,
             enabled_modules: &self.enabled_modules,
-            archive: self.archive_status.as_ref(),
             slowdowns: &self.slowdowns,
         }
     }
