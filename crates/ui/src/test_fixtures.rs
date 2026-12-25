@@ -1,25 +1,23 @@
-//! Deterministic projections for unit tests: every module topic filled with
-//! realistic values, missing states, a source conflict, an estimated value
-//! and history gaps.
+//! Readings for unit tests, the same every time: every module filled with
+//! realistic values, missing states and gaps in the history.
 
 use std::sync::Arc;
 
-use dgxtop_core::canonical::GpuUsageKind;
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::{HeldByCommandLine, Settings};
-use dgxtop_core::identity::ProcessKey;
-use dgxtop_core::metric::{CanonicalUnit, Scalar};
-use dgxtop_core::quality::{Quality, SampleKind};
-pub(crate) use dgxtop_core::testing::entity_id as entity;
-pub(crate) use dgxtop_core::testing::metric_key;
+use dgxtop_core::identity::{ProcessKey, Series};
+use dgxtop_core::metric::{Metric, Scalar, Unit};
+use dgxtop_core::process_history::{EndCause, RunEnd};
+use dgxtop_core::process_table::GpuUsageKind;
+use dgxtop_core::reading::AdapterId;
 use dgxtop_core::testing::test_process_key;
 use dgxtop_core::view::{
-    CellState, ConflictView, CoreView, CpuView, DiskDeviceView, DiskHistory, DiskView,
-    FilesystemView, FrequencyGroup, GpuCard, GpuDetails, GpuView, HeaderView, HistoryChartKind,
-    HistoryChartView, HistoryPointView, HistoryView, HostState, HostStatus, InterfaceView,
-    LabeledCell, LastGoodView, MemoryView, MetricCell, ModuleViews, NetworkView, OverloadState,
-    PressureView, ProcessGpuView, ProcessRowView, ProcessesView, SessionState, SettingsView, Trend,
-    UnifiedMemoryView, ViewModel,
+    CellState, CoreView, CpuView, DiskDeviceView, DiskHistory, DiskView, FilesystemView,
+    FinishedRun, FrequencyGroup, GpuCard, GpuDetails, GpuView, HeaderView, HistoryChartKind,
+    HistoryChartView, HistoryPointView, HistoryView, InterfaceView, LabeledCell, LastGoodView,
+    MemoryView, MetricCell, ModuleViews, NetworkView, PressureView, ProcessGpuView, ProcessRowView,
+    ProcessesView, ReaderState, ReaderStatus, SessionState, SettingsView, Trend, UnifiedMemoryView,
+    ViewModel,
 };
 
 use ratatui::layout::Rect;
@@ -32,6 +30,7 @@ use crate::scene::Canvas;
 use crate::stage::{Screen, at_rest};
 use crate::state::UiState;
 use crate::theme::{LevelScale, ThemePalette};
+use crate::views::{Look, Tab};
 
 pub(crate) const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -89,59 +88,30 @@ pub(crate) fn process_key(pid: i64, start: u64) -> ProcessKey {
     }
 }
 
-pub(crate) fn ok(value: f64, unit: CanonicalUnit) -> MetricCell {
+pub(crate) fn ok(value: f64, unit: Unit) -> MetricCell {
     MetricCell {
-        value: Some(Scalar::from_f64(value).unwrap()),
+        value: Some(Scalar::real(value).unwrap()),
         unit,
         state: CellState::Ok,
-        kind: SampleKind::Measured,
-        quality: Quality::Verified,
-        age_ms: Some(400),
-        source_label: None,
-        conflict: None,
         last_good: None,
     }
 }
 
-pub(crate) fn exact(value: u64, unit: CanonicalUnit) -> MetricCell {
+pub(crate) fn exact(value: u64, unit: Unit) -> MetricCell {
     MetricCell {
-        value: Some(Scalar::from_u64(value)),
+        value: Some(Scalar::Whole(value)),
         ..ok(0.0, unit)
     }
 }
 
-pub(crate) fn sourced(
-    value: f64,
-    unit: CanonicalUnit,
-    source: &str,
-    quality: Quality,
-) -> MetricCell {
-    MetricCell {
-        source_label: Some(source.to_owned()),
-        quality,
-        ..ok(value, unit)
-    }
-}
-
-pub(crate) fn missing(unit: CanonicalUnit, state: CellState) -> MetricCell {
+pub(crate) fn missing(unit: Unit, state: CellState) -> MetricCell {
     MetricCell::missing(unit, state)
 }
 
-pub(crate) fn conflict(unit: CanonicalUnit, first: (&str, f64), second: (&str, f64)) -> MetricCell {
-    let mut cell = MetricCell::missing(unit, CellState::Conflict);
-    cell.conflict = Some(ConflictView {
-        entries: vec![
-            (first.0.to_owned(), Scalar::from_f64(first.1).unwrap()),
-            (second.0.to_owned(), Scalar::from_f64(second.1).unwrap()),
-        ],
-    });
-    cell
-}
-
-pub(crate) fn stale(unit: CanonicalUnit, last: f64, age_ms: u64) -> MetricCell {
+pub(crate) fn stale(unit: Unit, last: f64, age_ms: u64) -> MetricCell {
     let mut cell = MetricCell::missing(unit, CellState::Stale);
     cell.last_good = Some(LastGoodView {
-        value: Scalar::from_f64(last).unwrap(),
+        value: Scalar::real(last).unwrap(),
         age_ms,
     });
     cell
@@ -155,57 +125,49 @@ pub(crate) fn cpu_view() -> CpuView {
     let cores = (0..8)
         .map(|index| CoreView {
             core_id: index.to_string(),
-            utilization: ok(f64::from(index) * 10.0 + 5.0, CanonicalUnit::Percent),
-            frequency: ok(2400.0, CanonicalUnit::MHz),
-            temperature: missing(CanonicalUnit::DegC, CellState::Unsupported),
+            utilization: ok(f64::from(index) * 10.0 + 5.0, Unit::Percent),
+            frequency: ok(2400.0, Unit::MHz),
+            temperature: missing(Unit::DegC, CellState::Unsupported),
         })
         .collect();
     CpuView {
         model: Some("Grace ARM Neoverse-V2".into()),
-        total: ok(45.3, CanonicalUnit::Percent),
-        user: ok(30.1, CanonicalUnit::Percent),
-        system: ok(10.2, CanonicalUnit::Percent),
-        iowait: ok(0.0, CanonicalUnit::Percent),
-        steal: missing(CanonicalUnit::Percent, CellState::Unsupported),
+        total: ok(45.3, Unit::Percent),
+        user: ok(30.1, Unit::Percent),
+        system: ok(10.2, Unit::Percent),
+        iowait: ok(0.0, Unit::Percent),
+        steal: missing(Unit::Percent, CellState::Unsupported),
         cores,
         frequencies: vec![FrequencyGroup {
-            maximum: ok(3900.0, CanonicalUnit::MHz),
-            limit: ok(3900.0, CanonicalUnit::MHz),
-            current: ok(3000.0, CanonicalUnit::MHz),
+            maximum: ok(3900.0, Unit::MHz),
+            limit: ok(3900.0, Unit::MHz),
+            current: ok(3000.0, Unit::MHz),
             cores: 8,
         }],
         package_temperatures: vec![LabeledCell {
-            label: "pkg0".into(),
-            cell: sourced(
-                68.0,
-                CanonicalUnit::DegC,
-                "package 0 · hwmon",
-                Quality::Usable,
-            ),
+            label: "package 0".into(),
+            cell: ok(68.0, Unit::DegC),
         }],
         hottest_cluster: None,
         soc_temperatures: vec![LabeledCell {
             label: "soc".into(),
-            cell: conflict(CanonicalUnit::DegC, ("hwmon", 68.0), ("thermal", 42.0)),
+            cell: ok(42.0, Unit::DegC),
         }],
         package_power: vec![LabeledCell {
             label: "package 0".into(),
-            cell: MetricCell {
-                kind: SampleKind::Estimated,
-                ..ok(45.2, CanonicalUnit::Watts)
-            },
+            cell: ok(45.2, Unit::Watts),
         }],
         power: vec![LabeledCell {
             label: "platform".into(),
-            cell: ok(61.5, CanonicalUnit::Watts),
+            cell: ok(61.5, Unit::Watts),
         }],
         load: [
-            ok(1.02, CanonicalUnit::Count),
-            ok(0.98, CanonicalUnit::Count),
-            ok(0.75, CanonicalUnit::Count),
+            ok(1.02, Unit::Count),
+            ok(0.98, Unit::Count),
+            ok(0.75, Unit::Count),
         ],
-        tasks_running: exact(3, CanonicalUnit::Count),
-        tasks_total: exact(412, CanonicalUnit::Count),
+        tasks_running: exact(3, Unit::Count),
+        tasks_total: exact(412, Unit::Count),
         pressure: None,
         utilization_trend: trend(vec![Some(40.0), Some(42.0), None, Some(45.0)]),
     }
@@ -215,75 +177,74 @@ fn gpu_card(index: u32) -> GpuCard {
     let unified = index == 1;
     let framebuffer = |value: f64| {
         if unified {
-            missing(CanonicalUnit::Bytes, CellState::Unsupported)
+            missing(Unit::Bytes, CellState::Unsupported)
         } else {
-            ok(value, CanonicalUnit::Bytes)
+            ok(value, Unit::Bytes)
         }
     };
     GpuCard {
-        entity_id: entity(&format!("gpu:GPU-{index}")),
+        entity_id: format!("gpu:GPU-{index}").into(),
         label: format!("GPU {index}"),
         name: "NVIDIA GB10".into(),
         uuid: Some(format!("GPU-{index}-uuid")),
         unified_memory: unified,
-        utilization: ok(90.0 - f64::from(index) * 20.0, CanonicalUnit::Percent),
-        memory_busy: ok(20.0, CanonicalUnit::Percent),
-        temperature: sourced(71.0, CanonicalUnit::DegC, "nvml", Quality::Verified),
-        power_draw: ok(120.5, CanonicalUnit::Watts),
-        power_limit: ok(250.0, CanonicalUnit::Watts),
+        utilization: ok(90.0 - f64::from(index) * 20.0, Unit::Percent),
+        memory_busy: ok(20.0, Unit::Percent),
+        temperature: ok(71.0, Unit::DegC),
+        power_draw: ok(120.5, Unit::Watts),
+        power_limit: ok(250.0, Unit::Watts),
         clocks: vec![
             LabeledCell {
                 label: "graphics".into(),
-                cell: ok(1980.0, CanonicalUnit::MHz),
+                cell: ok(1980.0, Unit::MHz),
             },
             LabeledCell {
                 label: "graphics max".into(),
-                cell: ok(2100.0, CanonicalUnit::MHz),
+                cell: ok(2100.0, Unit::MHz),
             },
         ],
-        fan: missing(CanonicalUnit::Percent, CellState::Unsupported),
+        fan: missing(Unit::Percent, CellState::Unsupported),
         framebuffer_used: framebuffer(12.3 * GIB),
         framebuffer_free: framebuffer(67.7 * GIB),
         framebuffer_total: framebuffer(80.0 * GIB),
         framebuffer_reserved: framebuffer(0.5 * GIB),
-        process_allocated: ok(10.0 * GIB, CanonicalUnit::Bytes),
+        process_allocated: ok(10.0 * GIB, Unit::Bytes),
         system_ram_total: if unified {
-            ok(64.0 * GIB, CanonicalUnit::Bytes)
+            ok(64.0 * GIB, Unit::Bytes)
         } else {
-            missing(CanonicalUnit::Bytes, CellState::Unsupported)
+            missing(Unit::Bytes, CellState::Unsupported)
         },
         // The unified GPU's driver reports PCIe traffic in an unverified
         // unit: its details carry the driver's reading instead.
         pcie_tx: if unified {
-            missing(CanonicalUnit::BytesPerSecond, CellState::Unavailable)
+            missing(Unit::BytesPerSecond, CellState::Unavailable)
         } else {
-            ok(1.25 * 1024.0 * 1024.0, CanonicalUnit::BytesPerSecond)
+            ok(1.25 * 1024.0 * 1024.0, Unit::BytesPerSecond)
         },
         pcie_rx: if unified {
-            missing(CanonicalUnit::BytesPerSecond, CellState::Unavailable)
+            missing(Unit::BytesPerSecond, CellState::Unavailable)
         } else {
-            missing(CanonicalUnit::BytesPerSecond, CellState::Warmup)
+            missing(Unit::BytesPerSecond, CellState::Warmup)
         },
-        energy: ok(4_560_000.0, CanonicalUnit::Joules),
-        ecc_corrected: exact(0, CanonicalUnit::Count),
-        ecc_uncorrected: missing(CanonicalUnit::Count, CellState::PermissionDenied),
-        retired_single: exact(0, CanonicalUnit::Count),
-        retired_double: missing(CanonicalUnit::Count, CellState::ReadFailed),
-        encoder: ok(0.0, CanonicalUnit::Percent),
-        decoder: ok(0.0, CanonicalUnit::Percent),
-        nvlink_active: exact(0, CanonicalUnit::Count),
-        performance_state: exact(2, CanonicalUnit::Count),
+        energy: ok(4_560_000.0, Unit::Joules),
+        ecc_corrected: exact(0, Unit::Count),
+        ecc_uncorrected: missing(Unit::Count, CellState::PermissionDenied),
+        retired_single: exact(0, Unit::Count),
+        retired_double: missing(Unit::Count, CellState::ReadFailed),
+        encoder: ok(0.0, Unit::Percent),
+        decoder: ok(0.0, Unit::Percent),
+        nvlink_active: exact(0, Unit::Count),
+        performance_state: exact(2, Unit::Count),
         // Power cap: the clocks are held back by the power budget.
-        throttle_reasons: exact(0x4, CanonicalUnit::Count),
-        temperature_slowdown: ok(90.0, CanonicalUnit::DegC),
-        temperature_shutdown: ok(93.0, CanonicalUnit::DegC),
+        throttle_reasons: exact(0x4, Unit::Count),
+        temperature_slowdown: ok(90.0, Unit::DegC),
+        temperature_shutdown: ok(93.0, Unit::DegC),
         // Trained down at idle, in a slot narrower than the card.
-        pcie_generation: exact(1, CanonicalUnit::Count),
-        pcie_width: exact(4, CanonicalUnit::Count),
-        pcie_generation_max: exact(4, CanonicalUnit::Count),
-        pcie_width_max: exact(16, CanonicalUnit::Count),
+        pcie_generation: exact(1, Unit::Count),
+        pcie_width: exact(4, Unit::Count),
+        pcie_generation_max: exact(4, Unit::Count),
+        pcie_width_max: exact(16, Unit::Count),
         details: Some(Box::new(gpu_details(unified))),
-        removed: false,
         metadata: vec![
             ("uuid".into(), format!("GPU-{index}-uuid")),
             ("pci_bus_id".into(), format!("00000000:0{index}:00.0")),
@@ -302,12 +263,9 @@ fn gpu_card(index: u32) -> GpuCard {
 /// toolkit, or the unified GB10, whose bus and BAR1 the driver does not
 /// report.
 fn gpu_details(unified: bool) -> GpuDetails {
-    let exact_count = |value: u64| exact(value, CanonicalUnit::Count);
+    let exact_count = |value: u64| exact(value, Unit::Count);
     let unsupported = |unit| missing(unit, CellState::Unsupported);
-    let derived = |value: f64| MetricCell {
-        kind: SampleKind::Derived,
-        ..ok(value, CanonicalUnit::BytesPerSecond)
-    };
+    let bandwidth = |value: f64| ok(value, Unit::BytesPerSecond);
     let attributes: Vec<(String, String)> = [
         ("architecture", "Blackwell"),
         ("brand", "GeForce"),
@@ -334,46 +292,46 @@ fn gpu_details(unified: bool) -> GpuDetails {
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
     .collect();
     GpuDetails {
-        pcie_bandwidth: derived(1e9),
-        pcie_bandwidth_max: derived(31.5e9),
+        pcie_bandwidth: bandwidth(1e9),
+        pcie_bandwidth_max: bandwidth(31.5e9),
         pcie_tx_driver_kb: unified.then_some(2243.0),
         pcie_rx_driver_kb: unified.then_some(1767.0),
         pcie_replays: exact_count(0),
         cores: exact_count(if unified { 6144 } else { 10_752 }),
         memory_bus_width: if unified {
-            unsupported(CanonicalUnit::Count)
+            unsupported(Unit::Count)
         } else {
             exact_count(256)
         },
         memory_bandwidth_max: if unified {
-            unsupported(CanonicalUnit::BytesPerSecond)
+            unsupported(Unit::BytesPerSecond)
         } else {
-            derived(960.064e9)
+            bandwidth(960.064e9)
         },
-        bar1_used: ok(6.0 * 1024.0 * 1024.0, CanonicalUnit::Bytes),
-        bar1_total: ok(16.0 * GIB, CanonicalUnit::Bytes),
-        power_limit_default: ok(250.0, CanonicalUnit::Watts),
-        power_limit_minimum: ok(150.0, CanonicalUnit::Watts),
-        power_limit_maximum: ok(300.0, CanonicalUnit::Watts),
-        power_limit_requested: ok(250.0, CanonicalUnit::Watts),
-        power_instant: ok(123.0, CanonicalUnit::Watts),
+        bar1_used: ok(6.0 * 1024.0 * 1024.0, Unit::Bytes),
+        bar1_total: ok(16.0 * GIB, Unit::Bytes),
+        power_limit_default: ok(250.0, Unit::Watts),
+        power_limit_minimum: ok(150.0, Unit::Watts),
+        power_limit_maximum: ok(300.0, Unit::Watts),
+        power_limit_requested: ok(250.0, Unit::Watts),
+        power_instant: ok(123.0, Unit::Watts),
         // Like the card's fan: none reported.
         fans: Vec::new(),
-        temperature_max_operating: ok(88.0, CanonicalUnit::DegC),
-        temperature_target: unsupported(CanonicalUnit::DegC),
+        temperature_max_operating: ok(88.0, Unit::DegC),
+        temperature_target: unsupported(Unit::DegC),
         encoder_sessions: exact_count(0),
-        encoder_fps: ok(0.0, CanonicalUnit::CountPerSecond),
-        encoder_latency: ok(0.0, CanonicalUnit::Milliseconds),
+        encoder_fps: ok(0.0, Unit::CountPerSecond),
+        encoder_latency: ok(0.0, Unit::Milliseconds),
         unified_memory: unified.then(|| UnifiedMemoryView {
-            available: ok(51.7 * GIB, CanonicalUnit::Bytes),
+            available: ok(51.7 * GIB, Unit::Bytes),
             pressure: None,
         }),
         throttle_time: [
-            ("power", ok(219.152, CanonicalUnit::Milliseconds)),
-            ("thermal", ok(0.0, CanonicalUnit::Milliseconds)),
-            ("sync boost", ok(0.0, CanonicalUnit::Milliseconds)),
-            ("board limit", ok(0.0, CanonicalUnit::Milliseconds)),
-            ("reliability", unsupported(CanonicalUnit::Milliseconds)),
+            ("power", ok(219.152, Unit::Milliseconds)),
+            ("thermal", ok(0.0, Unit::Milliseconds)),
+            ("sync boost", ok(0.0, Unit::Milliseconds)),
+            ("board limit", ok(0.0, Unit::Milliseconds)),
+            ("reliability", unsupported(Unit::Milliseconds)),
         ]
         .into_iter()
         .map(|(label, cell)| LabeledCell {
@@ -394,20 +352,20 @@ pub(crate) fn gpu_view() -> GpuView {
 
 pub(crate) fn memory_view() -> MemoryView {
     MemoryView {
-        total: ok(64.0 * GIB, CanonicalUnit::Bytes),
-        available: ok(51.7 * GIB, CanonicalUnit::Bytes),
-        used: ok(12.3 * GIB, CanonicalUnit::Bytes),
-        buffers: ok(1.2 * GIB, CanonicalUnit::Bytes),
-        cached: ok(20.1 * GIB, CanonicalUnit::Bytes),
-        swap_total: ok(8.0 * GIB, CanonicalUnit::Bytes),
-        swap_used: ok(0.0, CanonicalUnit::Bytes),
+        total: ok(64.0 * GIB, Unit::Bytes),
+        available: ok(51.7 * GIB, Unit::Bytes),
+        used: ok(12.3 * GIB, Unit::Bytes),
+        buffers: ok(1.2 * GIB, Unit::Bytes),
+        cached: ok(20.1 * GIB, Unit::Bytes),
+        swap_total: ok(8.0 * GIB, Unit::Bytes),
+        swap_used: ok(0.0, Unit::Bytes),
         // A kernel without the swap counters, PSI or an OOM-kill count: the
         // tests of those lines set their own.
-        swap_in: missing(CanonicalUnit::BytesPerSecond, CellState::Unavailable),
-        swap_out: missing(CanonicalUnit::BytesPerSecond, CellState::Unavailable),
+        swap_in: missing(Unit::BytesPerSecond, CellState::Unavailable),
+        swap_out: missing(Unit::BytesPerSecond, CellState::Unavailable),
         pressure: None,
-        oom_kills: missing(CanonicalUnit::Count, CellState::Unavailable),
-        gpu_resident: Some(ok(10.0 * GIB, CanonicalUnit::Bytes)),
+        oom_kills: missing(Unit::Count, CellState::Unavailable),
+        gpu_resident: Some(ok(10.0 * GIB, Unit::Bytes)),
         used_trend: trend(vec![Some(12.0 * GIB), Some(12.3 * GIB)]),
         gpu_resident_trend: trend(vec![Some(9.5 * GIB), Some(10.0 * GIB)]),
         gpu_processes: Vec::new(),
@@ -418,29 +376,26 @@ pub(crate) fn memory_view() -> MemoryView {
 
 pub(crate) fn disk_view() -> DiskView {
     let nvme = DiskDeviceView {
-        entity_id: entity("disk:nvme0n1"),
+        entity_id: "disk:nvme0n1".into(),
         name: "nvme0n1".into(),
-        read_bps: ok(1.25 * 1024.0 * 1024.0, CanonicalUnit::BytesPerSecond),
-        write_bps: ok(0.0, CanonicalUnit::BytesPerSecond),
-        read_iops: ok(120.0, CanonicalUnit::CountPerSecond),
-        write_iops: missing(CanonicalUnit::CountPerSecond, CellState::Warmup),
-        await_ms: ok(0.4, CanonicalUnit::Milliseconds),
-        temperature: ok(58.85, CanonicalUnit::DegC),
+        read_bps: ok(1.25 * 1024.0 * 1024.0, Unit::BytesPerSecond),
+        write_bps: ok(0.0, Unit::BytesPerSecond),
+        read_iops: ok(120.0, Unit::CountPerSecond),
+        write_iops: missing(Unit::CountPerSecond, CellState::Warmup),
+        await_ms: ok(0.4, Unit::Milliseconds),
+        temperature: ok(58.85, Unit::DegC),
     };
     DiskView {
         devices: vec![nvme.clone()],
         charted: Some(nvme),
         filesystems: vec![FilesystemView {
-            entity_id: entity("fs:/"),
             mount_point: "/".into(),
-            device: "/dev/nvme0n1p2".into(),
-            block_device: Some(entity("disk:nvme0n1")),
+            block_device: Some("disk:nvme0n1".into()),
             fs_type: "ext4".into(),
-            total: ok(1800.0 * GIB, CanonicalUnit::Bytes),
-            used: ok(812.0 * GIB, CanonicalUnit::Bytes),
-            free: ok(988.0 * GIB, CanonicalUnit::Bytes),
-            available: ok(900.0 * GIB, CanonicalUnit::Bytes),
-            use_percent: ok(45.1, CanonicalUnit::Percent),
+            used: ok(812.0 * GIB, Unit::Bytes),
+            free: ok(988.0 * GIB, Unit::Bytes),
+            available: ok(900.0 * GIB, Unit::Bytes),
+            use_percent: ok(45.1, Unit::Percent),
         }],
         pressure: None,
         read_trend: trend(vec![Some(0.0), Some(1.25 * 1024.0 * 1024.0)]),
@@ -451,7 +406,7 @@ pub(crate) fn disk_view() -> DiskView {
 /// A resource's stall pressure (D-135): `some` and `full`, each as its
 /// 10 s, 60 s and 300 s averages in percent; `full` left out for the CPU.
 pub(crate) fn pressure_view(some: [f64; 3], full: Option<[f64; 3]>) -> PressureView {
-    let cells = |averages: [f64; 3]| averages.map(|percent| ok(percent, CanonicalUnit::Percent));
+    let cells = |averages: [f64; 3]| averages.map(|percent| ok(percent, Unit::Percent));
     PressureView {
         some: cells(some),
         full: full.map(cells),
@@ -460,17 +415,17 @@ pub(crate) fn pressure_view(some: [f64; 3], full: Option<[f64; 3]>) -> PressureV
 
 pub(crate) fn network_view() -> NetworkView {
     let interface = |name: &str, state: Option<&str>| InterfaceView {
-        entity_id: entity(&format!("net:{name}")),
+        entity_id: format!("net:{name}").into(),
         name: name.into(),
         state: state.map(str::to_owned),
-        rx_bps: ok(2.5 * 1024.0 * 1024.0, CanonicalUnit::BytesPerSecond),
-        tx_bps: ok(512.0, CanonicalUnit::BytesPerSecond),
-        rx_packets: exact(123_456, CanonicalUnit::Count),
-        tx_packets: exact(654_321, CanonicalUnit::Count),
-        rx_errors: exact(0, CanonicalUnit::Count),
-        tx_errors: exact(0, CanonicalUnit::Count),
-        rx_drops: missing(CanonicalUnit::Count, CellState::Unavailable),
-        tx_drops: exact(2, CanonicalUnit::Count),
+        rx_bps: ok(2.5 * 1024.0 * 1024.0, Unit::BytesPerSecond),
+        tx_bps: ok(512.0, Unit::BytesPerSecond),
+        rx_packets: exact(123_456, Unit::Count),
+        tx_packets: exact(654_321, Unit::Count),
+        rx_errors: exact(0, Unit::Count),
+        tx_errors: exact(0, Unit::Count),
+        rx_drops: missing(Unit::Count, CellState::Unavailable),
+        tx_drops: exact(2, Unit::Count),
     };
     NetworkView {
         interfaces: vec![interface("enp1s0", Some("up")), interface("wlan0", None)],
@@ -488,7 +443,7 @@ pub(crate) fn processes_view(count: usize) -> ProcessesView {
             let gpus = if index == 0 {
                 vec![
                     ProcessGpuView {
-                        gpu_entity_id: entity("gpu:GPU-0"),
+                        gpu_entity_id: "gpu:GPU-0".into(),
                         gpu_label: "GPU 0".into(),
                         usage: GpuUsageKind::Compute,
                         utilization_percent: Some(45.0),
@@ -497,7 +452,7 @@ pub(crate) fn processes_view(count: usize) -> ProcessesView {
                         memory_bytes: Some(10 * 1024 * 1024 * 1024),
                     },
                     ProcessGpuView {
-                        gpu_entity_id: entity("gpu:GPU-1"),
+                        gpu_entity_id: "gpu:GPU-1".into(),
                         gpu_label: "GPU 1".into(),
                         usage: GpuUsageKind::ComputeAndGraphics,
                         utilization_percent: None,
@@ -508,7 +463,7 @@ pub(crate) fn processes_view(count: usize) -> ProcessesView {
                 ]
             } else {
                 vec![ProcessGpuView {
-                    gpu_entity_id: entity("gpu:GPU-0"),
+                    gpu_entity_id: "gpu:GPU-0".into(),
                     gpu_label: "GPU 0".into(),
                     usage: GpuUsageKind::Graphics,
                     utilization_percent: Some(5.0),
@@ -525,14 +480,8 @@ pub(crate) fn processes_view(count: usize) -> ProcessesView {
                     format!("worker-{index}")
                 },
                 user: "1000".into(),
-                state: Some('R'),
                 cpu_percent: if index == 1 { None } else { Some(12.5) },
                 rss_bytes: Some(1024 * 1024 * 1024),
-                missing_reason: if index == 1 {
-                    Some("cpu: permission denied".into())
-                } else {
-                    None
-                },
                 gpus,
                 color_slot: None,
             }
@@ -562,17 +511,16 @@ pub(crate) fn history_view() -> HistoryView {
                     start_utc_ns: start + minute * MINUTE,
                     end_utc_ns: start + (minute + 1) * MINUTE,
                     mean: sample.map(|(mean, _)| mean),
-                    min: None,
                     max: sample.map(|(_, max)| max),
                 }
             })
             .collect()
     };
     let chart =
-        |kind, subject: &str, key, unit, scale_max, points, (mean, peak)| HistoryChartView {
+        |kind, subject: &str, series, unit, scale_max, points, (mean, peak)| HistoryChartView {
             kind,
             subject: subject.into(),
-            series: key,
+            series,
             unit,
             scale_max,
             points,
@@ -584,8 +532,8 @@ pub(crate) fn history_view() -> HistoryView {
     let mut cpu = chart(
         HistoryChartKind::CpuUtilization,
         "",
-        metric_key("cpu", "cpu.utilization.total", "host"),
-        CanonicalUnit::Percent,
+        Series::new(Metric::CpuUtilizationTotal, "cpu", "host"),
+        Unit::Percent,
         Some(100.0),
         minutes(&|minute| match minute {
             40..45 => None,
@@ -608,11 +556,11 @@ pub(crate) fn history_view() -> HistoryView {
             })
         }
     };
-    let gpu = |kind, index: u64, metric: &str, unit, scale, points, stats| {
+    let gpu = |kind, index: u64, metric, unit, scale, points, stats| {
         chart(
             kind,
             &format!("GPU {index} · NVIDIA GB10"),
-            metric_key(&format!("gpu:GPU-{index}"), metric, "gpu"),
+            Series::new(metric, format!("gpu:GPU-{index}"), "gpu"),
             unit,
             scale,
             points,
@@ -620,7 +568,6 @@ pub(crate) fn history_view() -> HistoryView {
         )
     };
     HistoryView {
-        window_label: "1h".into(),
         requested_span_ns: 60 * MINUTE,
         start_utc_ns: HISTORY_END - 60 * MINUTE,
         end_utc_ns: HISTORY_END,
@@ -630,8 +577,8 @@ pub(crate) fn history_view() -> HistoryView {
             chart(
                 HistoryChartKind::MemoryUsed,
                 "",
-                metric_key("memory", "memory.used", "system"),
-                CanonicalUnit::Bytes,
+                Series::new(Metric::MemoryUsed, "memory", "system"),
+                Unit::Bytes,
                 Some(64.0 * GIB),
                 minutes(&|_| Some((12.0 * GIB, 12.5 * GIB))),
                 (12.0 * GIB, 12.5 * GIB),
@@ -639,8 +586,8 @@ pub(crate) fn history_view() -> HistoryView {
             gpu(
                 HistoryChartKind::GpuUtilization,
                 0,
-                "gpu.utilization.compute",
-                CanonicalUnit::Percent,
+                Metric::GpuUtilizationCompute,
+                Unit::Percent,
                 Some(100.0),
                 minutes(&|minute| Some((if minute >= 50 { 90.0 } else { 5.0 }, 98.0))),
                 (19.2, 98.0),
@@ -648,8 +595,8 @@ pub(crate) fn history_view() -> HistoryView {
             gpu(
                 HistoryChartKind::GpuMemory,
                 0,
-                "gpu.memory.framebuffer.used",
-                CanonicalUnit::Bytes,
+                Metric::GpuMemoryFbUsed,
+                Unit::Bytes,
                 Some(80.0 * GIB),
                 minutes(&job(2.0 * GIB, 40.0 * GIB, 41.0 * GIB)),
                 (8.3 * GIB, 41.0 * GIB),
@@ -657,8 +604,8 @@ pub(crate) fn history_view() -> HistoryView {
             gpu(
                 HistoryChartKind::GpuTemperature,
                 0,
-                "gpu.temperature",
-                CanonicalUnit::DegC,
+                Metric::GpuTemperature,
+                Unit::DegC,
                 Some(100.0),
                 minutes(&job(40.0, 75.0, 78.0)),
                 (45.8, 78.0),
@@ -666,8 +613,8 @@ pub(crate) fn history_view() -> HistoryView {
             gpu(
                 HistoryChartKind::GpuPower,
                 0,
-                "gpu.power.draw",
-                CanonicalUnit::Watts,
+                Metric::GpuPowerDraw,
+                Unit::Watts,
                 Some(250.0),
                 minutes(&job(60.0, 220.0, 240.0)),
                 (86.7, 240.0),
@@ -675,8 +622,8 @@ pub(crate) fn history_view() -> HistoryView {
             gpu(
                 HistoryChartKind::GpuUtilization,
                 1,
-                "gpu.utilization.compute",
-                CanonicalUnit::Percent,
+                Metric::GpuUtilizationCompute,
+                Unit::Percent,
                 Some(100.0),
                 minutes(&|_| Some((30.0, 60.0))),
                 (30.0, 60.0),
@@ -684,8 +631,8 @@ pub(crate) fn history_view() -> HistoryView {
             gpu(
                 HistoryChartKind::GpuMemory,
                 1,
-                "gpu.memory.process_allocated",
-                CanonicalUnit::Bytes,
+                Metric::GpuMemoryProcessAllocated,
+                Unit::Bytes,
                 Some(64.0 * GIB),
                 minutes(&|_| Some((10.0 * GIB, 10.0 * GIB))),
                 (10.0 * GIB, 10.0 * GIB),
@@ -693,8 +640,8 @@ pub(crate) fn history_view() -> HistoryView {
             gpu(
                 HistoryChartKind::GpuTemperature,
                 1,
-                "gpu.temperature",
-                CanonicalUnit::DegC,
+                Metric::GpuTemperature,
+                Unit::DegC,
                 Some(100.0),
                 minutes(&|_| Some((45.0, 47.0))),
                 (45.0, 47.0),
@@ -702,8 +649,8 @@ pub(crate) fn history_view() -> HistoryView {
             gpu(
                 HistoryChartKind::GpuPower,
                 1,
-                "gpu.power.draw",
-                CanonicalUnit::Watts,
+                Metric::GpuPowerDraw,
+                Unit::Watts,
                 Some(250.0),
                 minutes(&|_| Some((80.0, 95.0))),
                 (80.0, 95.0),
@@ -711,8 +658,8 @@ pub(crate) fn history_view() -> HistoryView {
             chart(
                 HistoryChartKind::DiskRead,
                 "nvme0n1",
-                metric_key("blockdev:259:0", "disk.read.bytes_per_second", "device"),
-                CanonicalUnit::BytesPerSecond,
+                Series::new(Metric::DiskReadBps, "blockdev:259:0", "device"),
+                Unit::BytesPerSecond,
                 None,
                 minutes(&rate),
                 (30_208.0, 65_536.0),
@@ -720,8 +667,8 @@ pub(crate) fn history_view() -> HistoryView {
             chart(
                 HistoryChartKind::DiskWrite,
                 "nvme0n1",
-                metric_key("blockdev:259:0", "disk.write.bytes_per_second", "device"),
-                CanonicalUnit::BytesPerSecond,
+                Series::new(Metric::DiskWriteBps, "blockdev:259:0", "device"),
+                Unit::BytesPerSecond,
                 None,
                 minutes(&half_rate),
                 (15_104.0, 16_384.0),
@@ -729,8 +676,8 @@ pub(crate) fn history_view() -> HistoryView {
             chart(
                 HistoryChartKind::NetworkReceive,
                 "enp1s0",
-                metric_key("netif:ns:2", "network.rx.bytes_per_second", "interface"),
-                CanonicalUnit::BytesPerSecond,
+                Series::new(Metric::NetRxBps, "netif:ns:2", "interface"),
+                Unit::BytesPerSecond,
                 None,
                 minutes(&rate),
                 (30_208.0, 65_536.0),
@@ -738,8 +685,8 @@ pub(crate) fn history_view() -> HistoryView {
             chart(
                 HistoryChartKind::NetworkTransmit,
                 "enp1s0",
-                metric_key("netif:ns:2", "network.tx.bytes_per_second", "interface"),
-                CanonicalUnit::BytesPerSecond,
+                Series::new(Metric::NetTxBps, "netif:ns:2", "interface"),
+                Unit::BytesPerSecond,
                 None,
                 minutes(&half_rate),
                 (15_104.0, 16_384.0),
@@ -752,38 +699,24 @@ pub(crate) fn history_view() -> HistoryView {
 /// End of the fixture's history window.
 pub(crate) const HISTORY_END: u64 = 10_000 * 1_000_000_000;
 
-/// Two adapter hosts: nvml backing off, procfs healthy.
-pub(crate) fn host_statuses() -> Vec<HostStatus> {
+/// The GPUs' reader, which broke and starts again 7 s after the readings
+/// were taken, and the kernel's, which answered 3 s before.
+pub(crate) fn reader_statuses() -> Vec<ReaderStatus> {
     vec![
-        HostStatus {
-            adapter_id: "nvml".into(),
-            state: HostState::Quarantined,
-            generation: 4,
-            pid: None,
-            last_success_boot_ns: None,
-            consecutive_failures: 3,
-            // 7 s after the projection was generated.
-            backoff_until_boot_ns: Some(12_000_000_000),
-            detail: Some("child not reaped".into()),
-        },
-        HostStatus {
-            adapter_id: "procfs".into(),
-            state: HostState::Healthy,
-            generation: 1,
+        ReaderStatus {
+            state: ReaderState::Restarting,
             pid: Some(5000),
-            // 3 s before the projection was generated.
-            last_success_boot_ns: Some(2_000_000_000),
-            consecutive_failures: 0,
-            backoff_until_boot_ns: None,
-            detail: None,
+            missed: 3,
+            restarts_at_ns: Some(12_000_000_000),
+            detail: Some("the driver did not answer".into()),
+            ..ReaderStatus::starting(AdapterId::Nvml)
+        },
+        ReaderStatus {
+            state: ReaderState::Healthy,
+            last_answer_ns: Some(2_000_000_000),
+            ..ReaderStatus::starting(AdapterId::Procfs)
         },
     ]
-}
-
-pub(crate) fn settings_view() -> SettingsView {
-    SettingsView {
-        hosts: host_statuses(),
-    }
 }
 
 pub(crate) fn header() -> HeaderView {
@@ -791,13 +724,9 @@ pub(crate) fn header() -> HeaderView {
         host_name: "spark-01".into(),
         kernel: Some("6.12.0".into()),
         uptime_s: Some(3600),
-        version: "0.2.0".into(),
-        namespace_label: None,
-        overload: OverloadState::Normal,
-        effective_interval_ms: 1000,
-        hosts_healthy: 6,
-        hosts_total: 7,
-        total_power: missing(CanonicalUnit::Watts, CellState::Unavailable),
+        is_replay: false,
+        unwell: Vec::new(),
+        total_power: missing(Unit::Watts, CellState::Unavailable),
     }
 }
 
@@ -811,14 +740,26 @@ pub(crate) fn full_modules() -> ModuleViews {
         processes: Some(Arc::new(processes_view(12))),
         history: Some(Arc::new(history_view())),
         process_history: Some(Arc::new(process_history_view())),
-        settings: Some(Arc::new(settings_view())),
+        settings: Some(Arc::new(SettingsView {
+            readers: reader_statuses(),
+        })),
     }
+}
+
+/// The readings and the state of `tab`, shown.
+pub(crate) fn on(tab: Tab) -> (ViewModel, UiState) {
+    let look = Look { tab, live: false };
+    let ui = UiState {
+        asked: look,
+        shown: look,
+        ..UiState::default()
+    };
+    (view_model(look.view(), 1), ui)
 }
 
 pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
     ViewModel {
         frame_revision,
-        snapshot_revision: frame_revision,
         generated_boot_ns: 5_000_000_000,
         header: header(),
         session: SessionState {
@@ -831,7 +772,21 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
         held: HeldByCommandLine::default(),
         settings_trouble: None,
         finished: Vec::new(),
-        permit: None,
+    }
+}
+
+/// A run of 2 h 15 min that held 61.8 GiB in color 2 and exited.
+pub(crate) fn finished_run(pid: i64) -> FinishedRun {
+    FinishedRun {
+        key: process_key(pid, 9),
+        name: format!("job-{pid}"),
+        runtime_ns: 135 * 60 * 1_000_000_000,
+        peak_gpu_memory: Some(61.8 * GIB),
+        end: RunEnd {
+            utc_ns: RUNS_UTC,
+            cause: EndCause::Exit(0),
+        },
+        slot: Some(2),
     }
 }
 
@@ -844,7 +799,7 @@ pub(crate) const RUNS_UTC: i64 = 1_791_072_000_000_000_000;
 #[expect(clippy::too_many_lines, reason = "a fixture: one literal of every run")]
 pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
     use dgxtop_core::action::Signal;
-    use dgxtop_core::process_history::{EndCause, RunDetails, RunEnd, RunInfo, RunMetric};
+    use dgxtop_core::process_history::{RunDetails, RunInfo, RunMetric};
     use dgxtop_core::tiers::BarSize;
     use dgxtop_core::view::{
         HistoryPointView, ProcessHistoryView, RunChartView, RunDetailView, RunRowView,
@@ -859,7 +814,6 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
         name: "ComfyUI/main".to_owned(),
         started_utc_ns: RUNS_UTC + 60 * MINUTE,
         runtime_ns: 30 * 60 * 1_000_000_000,
-        live: false,
         end: Some(ended),
         gpus: vec!["GPU 0".to_owned()],
         gpu_names: vec!["NVIDIA GB10".to_owned()],
@@ -875,7 +829,6 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
         name: "acme_llm.train".to_owned(),
         started_utc_ns: RUNS_UTC,
         runtime_ns: 2 * 3600 * 1_000_000_000,
-        live: true,
         end: None,
         gpus: vec!["GPU 0".to_owned(), "GPU 1".to_owned()],
         gpu_names: vec!["NVIDIA GB10".to_owned(), "NVIDIA GB10".to_owned()],
@@ -891,7 +844,6 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
         start_utc_ns: u64::try_from(killed.started_utc_ns + minute * MINUTE).unwrap(),
         end_utc_ns: u64::try_from(killed.started_utc_ns + (minute + 1) * MINUTE).unwrap(),
         mean: Some(value),
-        min: None,
         max: Some(value),
     };
     let charts = RunMetric::ALL
@@ -900,21 +852,17 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
             use dgxtop_core::process_history::GpuFigure;
             let (unit, scale_max) = match (metric, metric.gpu_slot()) {
                 (_, Some((_, GpuFigure::Memory))) | (RunMetric::GpuMemory, _) => {
-                    (CanonicalUnit::Bytes, Some(120.0 * GIB))
+                    (Unit::Bytes, Some(120.0 * GIB))
                 }
-                (_, Some(_)) | (RunMetric::GpuUtilization, _) => {
-                    (CanonicalUnit::Percent, Some(100.0))
-                }
-                (RunMetric::Cpu | RunMetric::ChildrenCpu, _) => {
-                    (CanonicalUnit::Percent, Some(2_000.0))
-                }
+                (_, Some(_)) | (RunMetric::GpuUtilization, _) => (Unit::Percent, Some(100.0)),
+                (RunMetric::Cpu | RunMetric::ChildrenCpu, _) => (Unit::Percent, Some(2_000.0)),
                 (RunMetric::Memory | RunMetric::ChildrenMemory | RunMetric::Swap, _) => {
-                    (CanonicalUnit::Bytes, Some(128.0 * GIB))
+                    (Unit::Bytes, Some(128.0 * GIB))
                 }
                 (RunMetric::Threads | RunMetric::Children | RunMetric::OpenFiles, _) => {
-                    (CanonicalUnit::Count, None)
+                    (Unit::Count, None)
                 }
-                _ => (CanonicalUnit::BytesPerSecond, None),
+                _ => (Unit::BytesPerSecond, None),
             };
             // Figures of the GPUs it used only (D-120).
             let used = metric
@@ -962,21 +910,16 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
         },
         // A host whose passwd file does not name uid 1000.
         user: None,
-        live: false,
-        slot: None,
         bar: BarSize::OneMinute,
         window_start_utc_ns: u64::try_from(ended.utc_ns - 80 * MINUTE).unwrap(),
         window_end_utc_ns: u64::try_from(ended.utc_ns).unwrap(),
         charts,
-        loading: false,
     };
     ProcessHistoryView {
         runs: vec![killed, training],
         more_runs: 0,
         opened: Some(opened),
-        kept_on_disk: true,
         utc_offset_s: 8 * 3600,
-        bar: BarSize::Auto,
         cpu_scale: Some(2_000.0),
     }
 }

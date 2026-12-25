@@ -32,8 +32,9 @@ use crate::viewer;
 const LONGEST_SLEEP: Duration = Duration::from_secs(60);
 /// Between two looks at a terminal that takes no more bytes.
 const BLOCKED_SLEEP: Duration = Duration::from_millis(5);
-/// How long the terminal is waited for at the end.
-const EXIT_WAIT: Duration = Duration::from_millis(250);
+/// How long the terminal is waited for at the end. One that reads is done at
+/// once, and a slow connection has to take in the last frame first.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
 /// Events and results handled before the screen is looked at again.
 const EVENTS_PER_STEP: usize = 64;
 const RESULTS_PER_STEP: usize = 64;
@@ -75,7 +76,7 @@ struct Drawing {
     revision: Option<u64>,
     viewport: (u16, u16),
     ui_version: u64,
-    /// The second, while something on the screen counts them.
+    /// The second, while the header counts them.
     second: Option<u64>,
 }
 
@@ -244,10 +245,10 @@ impl TuiLoop {
         if !self.output.flush()? {
             return Ok(());
         }
-        if let Some(model) = self.session.take_projection() {
+        if let Some(model) = self.session.take_model() {
             self.received_at = now;
             self.stage.beat(now);
-            self.controller.on_projection(&model, now);
+            self.controller.on_model(&model, now);
             self.model = Some(model);
             self.ask();
         }
@@ -339,8 +340,7 @@ impl TuiLoop {
             revision: self.shown().map(|model| model.frame_revision),
             viewport: self.viewport,
             ui_version: self.controller.version(),
-            second: (self.controller.is_timed() || self.age(now) >= self.fresh_for())
-                .then_some(now.as_secs()),
+            second: (self.age(now) >= self.fresh_for()).then_some(now.as_secs()),
         }
     }
 
@@ -357,7 +357,7 @@ impl TuiLoop {
     fn fresh_for(&self) -> Duration {
         self.model.as_ref().map_or(LONGEST_SLEEP, |model| {
             FRESH.max(Duration::from_millis(
-                u64::from(model.header.effective_interval_ms) * 2,
+                u64::from(model.settings.interval_ms) * 2,
             ))
         })
     }

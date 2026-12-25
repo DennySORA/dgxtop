@@ -238,7 +238,10 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), PathError> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
     use super::*;
+    use crate::scratch::Scratch;
 
     /// The paths of somebody whose environment holds `variables`.
     fn resolve(
@@ -350,6 +353,68 @@ mod tests {
         assert!(matches!(
             resolve(&[(HOME, "home/alice")], None, None),
             Err(PathError::HomeNotAbsolute(_))
+        ));
+    }
+
+    /// Makes a directory with the bits of `mode`, whatever the umask is.
+    fn make_dir(path: &Path, mode: u32) {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn every_missing_level_is_made_for_this_user_alone() {
+        let folder = Scratch::new();
+        // The second time everything is there.
+        for _ in 0..2 {
+            ensure_private_dir(&folder.path("a/b/c")).unwrap();
+        }
+        for level in ["a", "a/b", "a/b/c"] {
+            let mode = fs::metadata(folder.path(level)).unwrap().mode();
+            assert_eq!(mode & 0o777, 0o700, "{level}");
+        }
+    }
+
+    #[test]
+    fn a_directory_others_could_change_is_refused() {
+        let folder = Scratch::new();
+        make_dir(&folder.path("target"), 0o700);
+        symlink(folder.path("target"), folder.path("link")).unwrap();
+        make_dir(&folder.path("world"), 0o777);
+        make_dir(&folder.path("group"), 0o770);
+        fs::write(folder.path("file"), "x").unwrap();
+        let refused = |name: &str| ensure_private_dir(&folder.path(name)).unwrap_err();
+        assert!(matches!(refused("link"), PathError::Symlink { .. }));
+        assert!(matches!(
+            refused("world"),
+            PathError::GroupOrWorldWritable { mode: 0o777, .. }
+        ));
+        assert!(matches!(
+            refused("group"),
+            PathError::GroupOrWorldWritable { mode: 0o770, .. }
+        ));
+        assert!(matches!(refused("file"), PathError::NotADirectory { .. }));
+        assert!(matches!(
+            ensure_private_dir(Path::new("relative/dir")),
+            Err(PathError::RelativeDirectory { .. })
+        ));
+    }
+
+    #[test]
+    fn a_directory_of_another_user_is_refused() {
+        let folder = Scratch::new();
+        let given = folder.path("given");
+        // Root gives a directory away, everyone else finds one of root's.
+        let foreign = if nix::unistd::geteuid().is_root() {
+            make_dir(&given, 0o700);
+            std::os::unix::fs::chown(&given, Some(1), None).unwrap();
+            given.as_path()
+        } else {
+            Path::new("/usr")
+        };
+        assert!(matches!(
+            ensure_private_dir(foreign),
+            Err(PathError::ForeignOwner { .. })
         ));
     }
 }

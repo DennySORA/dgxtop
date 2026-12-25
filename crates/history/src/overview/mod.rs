@@ -1,9 +1,9 @@
 //! The Overview History (D-82): the bars of the series the charts show.
 //!
-//! [`OverviewHistory::record`] takes each committed snapshot; a reading
+//! [`OverviewHistory::record`] takes the snapshot of each beat; a reading
 //! holds until the next one ([`HeldSeries`]) and fills the bars of every
-//! size directly, which is all that is kept. The Manager reads the bars
-//! through `OverviewReader`; [`OverviewHistory::keep`] keeps them in a file.
+//! size directly, which is all that is kept. [`OverviewHistory::keep`]
+//! keeps them in a file.
 
 #[cfg(test)]
 mod tests;
@@ -14,14 +14,14 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use dgxtop_compression::BarSeries;
-use dgxtop_core::canonical::{DomainSnapshot, ImmutableSnapshot, SnapshotEntry};
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::errors::InfraError;
-use dgxtop_core::identity::CollectorId;
+use dgxtop_core::identity::Series;
 use dgxtop_core::overview_history::{
-    MAX_OVERVIEW_SERIES, OverviewBucket, SeriesInEveryBoot, StoredSeries, is_overview_series,
+    MAX_OVERVIEW_SERIES, OVERVIEW_METRICS, OverviewBucket, StoredSeries, is_overview_series,
 };
-use dgxtop_core::ports::{Logger, OverviewReader, OverviewStore};
+use dgxtop_core::ports::{Logger, OverviewStore};
+use dgxtop_core::snapshot::{Entry, Snapshot};
 use dgxtop_core::tiers::Tier;
 use dgxtop_core::view::DiskHistory;
 
@@ -29,8 +29,8 @@ use crate::clock::{ClockWatch, Now};
 use crate::held::HeldSeries;
 use crate::keeper::{Keeper, Kept, Lacking};
 
-/// The one Overview History: cheap to clone, shared by the thread that
-/// commits, the readers and the thread that keeps the file.
+/// The one Overview History: cheap to clone, shared by the Manager's thread
+/// and the one that keeps the file.
 #[derive(Clone)]
 pub struct OverviewHistory {
     clock: Arc<dyn TimeProvider>,
@@ -49,9 +49,7 @@ impl fmt::Debug for OverviewHistory {
 struct Book {
     /// The local clock's offset from UTC, which the bars follow.
     shift_ns: i64,
-    series: BTreeMap<SeriesInEveryBoot, HeldSeries>,
-    /// The revision of each domain last recorded.
-    recorded: BTreeMap<CollectorId, u64>,
+    series: BTreeMap<Series, HeldSeries>,
     clock: ClockWatch,
     /// Its file is not read yet: recording starts on top of what it holds.
     opening: bool,
@@ -66,7 +64,6 @@ impl OverviewHistory {
         let book = Book {
             shift_ns: i64::from(utc_offset_s).saturating_mul(1_000_000_000),
             series: BTreeMap::new(),
-            recorded: BTreeMap::new(),
             clock: ClockWatch::new(),
             opening: kept_on_disk,
             disk: if kept_on_disk {
@@ -81,8 +78,9 @@ impl OverviewHistory {
         }
     }
 
-    /// Takes the readings `snapshot` committed since the last one recorded.
-    pub fn record(&self, snapshot: &ImmutableSnapshot) {
+    /// Takes the latest values of `snapshot`. One taken before changes
+    /// nothing: it holds from the time it was read.
+    pub fn record(&self, snapshot: &Snapshot) {
         let now = Now::of(&*self.clock);
         let mut book = self.book();
         if book.opening {
@@ -93,13 +91,30 @@ impl OverviewHistory {
                 series.forget_after(now.utc_ns);
             }
         }
-        for (collector, domain) in &snapshot.domains {
-            let recorded = book.recorded.get(collector).copied().unwrap_or_default();
-            if domain.revision > recorded {
-                book.record(domain, recorded, now);
-                book.recorded.insert(collector.clone(), domain.revision);
-            }
+        let latest = OVERVIEW_METRICS
+            .into_iter()
+            .flat_map(|metric| snapshot.values.of(metric));
+        for entry in latest.filter(|entry| is_overview_series(&entry.series)) {
+            book.take(entry, now);
         }
+    }
+
+    /// The bars of `tier` of `series` that start in `window`, `[start,
+    /// end)` in UTC, oldest first, the last one with everything until now;
+    /// a time without data has no bar.
+    #[must_use]
+    pub fn bars(&self, series: &Series, tier: Tier, window: (i64, i64)) -> Vec<OverviewBucket> {
+        let now = Now::of(&*self.clock).utc_ns;
+        self.book()
+            .series
+            .get(series)
+            .map_or_else(Vec::new, |held| held.window(tier, window, now))
+    }
+
+    /// Whether it is kept on disk, and why not when that failed.
+    #[must_use]
+    pub fn disk(&self) -> DiskHistory {
+        self.book().disk.clone()
     }
 
     /// Keeps the bars in `store` until `stop` says so or its sender is gone.
@@ -140,17 +155,16 @@ impl OverviewHistory {
 }
 
 impl Book {
-    /// Takes the Overview readings of `domain` committed after revision
-    /// `recorded`.
-    fn record(&mut self, domain: &DomainSnapshot, recorded: u64, now: Now) {
-        for (key, entry) in &domain.samples {
-            if is_overview_series(key.metric_id.as_str(), key.entity_id.as_str())
-                && entry.sample.snapshot_revision > recorded
-            {
-                let reading = held_value(entry).map(|(value, until)| (value, now.utc_of(until)));
-                self.series_of(SeriesInEveryBoot::from(key))
-                    .read(now.utc_of(entry.sample.sample_time_boot_ns()), reading);
-            }
+    /// Takes the latest answer of one series. The first that has a value
+    /// starts it.
+    fn take(&mut self, entry: &Entry, now: Now) {
+        let at = now.utc_of(entry.read_ns);
+        let until = now.utc_of(entry.stale_ns);
+        let reading = entry.answer.ok().map(|value| (value.to_f64_lossy(), until));
+        if let Some(series) = self.series.get_mut(&entry.series) {
+            series.read(at, reading);
+        } else if entry.current(now.boot_ns).is_some() {
+            self.start(entry.series.clone()).read(at, reading);
         }
     }
 
@@ -169,11 +183,10 @@ impl Book {
             .collect()
     }
 
-    /// The series, started when it is new; past [`MAX_OVERVIEW_SERIES`] the
-    /// one whose data ended first gives way.
-    fn series_of(&mut self, series: SeriesInEveryBoot) -> &mut HeldSeries {
+    /// Starts a new series; past [`MAX_OVERVIEW_SERIES`] the one whose data
+    /// ended first gives way.
+    fn start(&mut self, series: Series) -> &mut HeldSeries {
         if self.series.len() >= MAX_OVERVIEW_SERIES
-            && !self.series.contains_key(&series)
             && let Some(oldest) = self
                 .series
                 .iter()
@@ -186,35 +199,6 @@ impl Book {
         self.series
             .entry(series)
             .or_insert_with(|| HeldSeries::new(BarSeries::new(shift_ns)))
-    }
-}
-
-/// The value `entry` holds and the boot time it holds until; `None` for a
-/// reading without one, or one that is not the history's (a replay).
-fn held_value(entry: &SnapshotEntry) -> Option<(f64, u64)> {
-    let value = entry
-        .sample
-        .value
-        .filter(|_| entry.sample.eligible_for_history)?;
-    Some((value.to_f64_lossy(), entry.stale_after_boot_ns?))
-}
-
-impl OverviewReader for OverviewHistory {
-    fn bars(
-        &self,
-        series: &SeriesInEveryBoot,
-        tier: Tier,
-        window: (i64, i64),
-    ) -> Vec<OverviewBucket> {
-        let now = Now::of(&*self.clock).utc_ns;
-        self.book()
-            .series
-            .get(series)
-            .map_or_else(Vec::new, |held| held.window(tier, window, now))
-    }
-
-    fn disk(&self) -> DiskHistory {
-        self.book().disk.clone()
     }
 }
 

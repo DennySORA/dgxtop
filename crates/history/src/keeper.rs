@@ -20,7 +20,7 @@ use dgxtop_core::view::DiskHistory;
 
 use crate::clock::Now;
 
-/// The readings of a minute are committed this long after it at the latest.
+/// The last readings of a minute have come in this long after it.
 const GRACE_NS: i64 = 3_000_000_000;
 
 /// A history and its file.
@@ -184,7 +184,7 @@ impl<H: Kept> Keeper<H> {
     }
 }
 
-/// The last full minute whose readings are all committed at `now`.
+/// The last full minute whose readings have all come in at `now`.
 fn last_minute(now: i64) -> i64 {
     Tier::OneMinute.align(now.saturating_sub(GRACE_NS), 0)
 }

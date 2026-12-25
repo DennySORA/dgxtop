@@ -1,138 +1,24 @@
-//! Ports between the crates of the D-79 architecture.
+//! What one part of dgxtop needs of another that it does not know: the
+//! files behind the histories, the screen's end of the Manager, the
+//! terminal and the log.
 //!
-//! Every implementation crate depends only on `dgxtop-core` (the history
-//! also on the pure `dgxtop-compression`); only the composition root
-//! (`dgxtop`) wires the concrete types behind these traits.
-//!
-//! * Adapters: `TelemetryPort` (read-only, in its reader's thread).
-//! * Collectors: pure `Collector::collect` (state in, state out).
-//! * State: `StoreWriter` (the state actor only), `SnapshotReader` and
-//!   `TrendReader` (the short trends it fills at commit, D-99); the
-//!   Manager reaches the actor with `StateJob`s.
-//! * History: `OverviewReader` (the charts' bars, D-82) and
-//!   `ProcessHistoryPort` (the GPU process runs and their parts of the
-//!   memory charts), both answered from memory.
-//! * Store (SQLite and files only): `OverviewStore` (D-82) and
-//!   `ProcessHistoryStore` (D-76).
-//! * Runtime: `Dispatch<J>` submits jobs to fixed workers without blocking;
-//!   results come back as `IngestionCompletion` / `ControlCompletion`;
-//!   `Logger` is the bounded file log.
-//! * UI: `SessionPort` (commands, projections, results) and
-//!   `TerminalTransport` / `InputGate` (non-blocking terminal I/O owned by
-//!   the runtime).
+//! `dgxtop` alone puts the parts together. What only has one form is no
+//! trait here: the state, the histories and the readers are used as they
+//! are.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use uuid::Uuid;
 
-use crate::action::{Signal, StopReport};
-use crate::budget::CapacityError;
-use crate::canonical::{
-    CatalogSnapshot, CollectionBatch, CollectionPlan, CommitGuard, GapRecord, ImmutableSnapshot,
-    StoreAck,
-};
+use crate::action::StopReport;
 use crate::commands::{Command, CommandResult};
 use crate::errors::InfraError;
-use crate::identity::{AdapterId, CollectorId, EntityId, MetricKey, ProcessKey};
-use crate::observation::{CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan};
-use crate::overview_history::{OverviewBucket, SeriesInEveryBoot, StoredSeries};
+use crate::identity::ProcessKey;
+use crate::overview_history::StoredSeries;
 use crate::process_history::StoredRun;
-use crate::process_model::{ProcessHistoryModel, RunDetail, RunRequest};
-use crate::tiers::Tier;
-use crate::view::{DiskHistory, HistoryPart, HostStatus, Trend, ViewModel};
-
-/// Read-only telemetry adapter. Owns its driver handles; returns native values
-/// with provenance; never writes stores, never renders, never signals.
-pub trait TelemetryPort: Send {
-    fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta;
-    fn read(&mut self, plan: &ReadPlan) -> ObservationBatch;
-}
-
-/// Pure domain collector: normalization, validation, origin de-duplication,
-/// arbitration and derivation over bounded committed state.
-pub trait Collector: Send + Sync {
-    fn id(&self) -> &CollectorId;
-    /// Whether batches of `(adapter_id, read_group)` feed this collector.
-    /// `read_group` is the base group name (page suffix removed).
-    fn consumes(&self, adapter_id: &AdapterId, read_group: &str) -> bool;
-    /// Metrics of other domains whose committed samples a job reads
-    /// (`CollectionPlan::committed`): none unless a derivation spans
-    /// domains, like the host's total power (D-106).
-    fn committed_metrics(&self) -> &'static [&'static str] {
-        &[]
-    }
-    fn collect(&self, plan: &CollectionPlan) -> CollectionBatch;
-}
-
-/// Single writer of the live state (the state actor only).
-pub trait StoreWriter: Send {
-    /// Validates epoch/base/namespace/units, then commits samples and
-    /// collector state atomically, or rejects the whole batch.
-    fn commit_collection(
-        &mut self,
-        batch: CollectionBatch,
-        guard: &CommitGuard,
-        now_boot_ns: u64,
-    ) -> StoreAck;
-    fn record_gap(&mut self, gap: GapRecord);
-    /// Lets what was not committed for long leave the snapshot.
-    fn maintain(&mut self, now_boot_ns: u64);
-}
-
-/// Cheap access to the latest immutable snapshot.
-pub trait SnapshotReader: Send + Sync {
-    fn latest(&self) -> Arc<ImmutableSnapshot>;
-}
-
-/// Cheap access to the device catalog as the Manager last built it
-/// (D-140): what names the entities of a snapshot's metrics for a reader
-/// outside the control thread.
-pub trait CatalogReader: Send + Sync {
-    fn latest(&self) -> Arc<CatalogSnapshot>;
-}
-
-/// The state's short trends (D-79, D-99): the latest points of the
-/// overview's sparkline series, one per new read, filled at commit.
-pub trait TrendReader: Send + Sync {
-    /// The latest `width` points of `key`, oldest first; empty when the
-    /// state keeps none.
-    fn trend(&self, key: &MetricKey, width: usize) -> Trend;
-    /// Beside each of the latest `width` points of the `memory.used`
-    /// series `used`: what the processes of the GPUs `gpus` held (their
-    /// `gpu.memory.process_allocated` summed), a gap where any of them had
-    /// no value; empty without a GPU.
-    fn gpu_memory_beside(&self, used: &MetricKey, gpus: &BTreeSet<EntityId>, width: usize)
-    -> Trend;
-    /// Beside the same points: what `process` held on `gpus`, a gap where
-    /// it held none, from the first point it held some (D-64); empty when
-    /// it held none in the points kept.
-    fn process_memory_beside(
-        &self,
-        used: &MetricKey,
-        process: &ProcessKey,
-        gpus: &BTreeSet<EntityId>,
-        width: usize,
-    ) -> Trend;
-}
-
-/// The Overview History's bars (D-82), answered from memory.
-pub trait OverviewReader: Send + Sync {
-    /// The bars of `tier` of `series` that start in `window`, `[start,
-    /// end)` in UTC, oldest first, the last one with everything until now;
-    /// a time without data has no bar.
-    fn bars(
-        &self,
-        series: &SeriesInEveryBoot,
-        tier: Tier,
-        window: (i64, i64),
-    ) -> Vec<OverviewBucket>;
-    /// Whether it is kept on disk, and why not when that failed.
-    fn disk(&self) -> DiskHistory;
-}
+use crate::view::ViewModel;
 
 /// The file the Overview History is kept in (D-82).
 pub trait OverviewStore: Send {
@@ -161,39 +47,6 @@ pub trait OverviewStore: Send {
     fn prune(&mut self) -> Result<(), InfraError>;
 }
 
-/// The history of the GPU processes (D-76): it follows each as a run and
-/// records what each holds, and answers from memory.
-pub trait ProcessHistoryPort: Send + Sync {
-    /// Takes the process table of a committed `snapshot`, read every
-    /// `period_ms`, with what a sample needs of the rest of the snapshot and
-    /// of the `catalog`. Whether the table is a new one: every commit of a
-    /// cycle carries the same.
-    fn record(
-        &self,
-        snapshot: &ImmutableSnapshot,
-        catalog: &CatalogSnapshot,
-        period_ms: u64,
-    ) -> bool;
-    /// dgxtop sent `signal` to `key` (D-71): why it ends, if it soon does.
-    fn note_signal(&self, key: &ProcessKey, signal: Signal);
-    /// The user deleted these runs (D-108): the ended ones leave the list
-    /// now and the file with its next write; a run still running stays.
-    fn delete(&self, runs: &[ProcessKey]);
-    /// The runs and colors; the same `Arc` until something changed.
-    fn latest(&self) -> Arc<ProcessHistoryModel>;
-    /// The run `request` names, with its bars; `None` when it is not listed.
-    fn run(&self, request: &RunRequest) -> Option<RunDetail>;
-    /// Each tracked process's part of a memory chart of the GPUs in `gpus`,
-    /// a mean for each bar of `tier` in `window` (`[start, end)`, UTC), in
-    /// color order; a process that held nothing there is left out.
-    fn memory_parts(
-        &self,
-        gpus: &BTreeSet<EntityId>,
-        tier: Tier,
-        window: (i64, i64),
-    ) -> Vec<HistoryPart>;
-}
-
 /// The file the runs are kept in (D-76).
 pub trait ProcessHistoryStore: Send {
     /// Opens the file and reads every run it keeps, its buckets of each size
@@ -220,84 +73,7 @@ pub trait ProcessHistoryStore: Send {
     fn prune(&mut self) -> Result<(), InfraError>;
 }
 
-/// Non-blocking job submission to a fixed worker.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum DispatchError {
-    #[error("worker queue full")]
-    Busy,
-    #[error("worker stopped")]
-    Closed,
-    #[error(transparent)]
-    Capacity(#[from] CapacityError),
-}
-
-/// Submits `J` to a bounded worker; never blocks the caller.
-pub trait Dispatch<J>: Send {
-    /// # Errors
-    ///
-    /// Returns a `DispatchError` when the worker is busy or closed, or its
-    /// queue is full.
-    fn try_dispatch(&self, job: J) -> Result<(), DispatchError>;
-}
-
-/// A question to an adapter's reader. Serialized for the adapters that run
-/// in a child process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AdapterJob {
-    Read(ReadPlan),
-    Discover(DiscoverRequest),
-}
-
-/// What the live state's actor does for the Manager (D-79).
-#[derive(Debug)]
-pub enum StateJob {
-    Commit {
-        batch: Box<CollectionBatch>,
-        guard: CommitGuard,
-    },
-    Gap(GapRecord),
-    Maintain,
-    /// Another interval, in milliseconds, for the samples from now on.
-    SetInterval(u32),
-}
-
-/// Why an adapter gave no answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AdapterFailure {
-    /// None before the deadline.
-    TimedOut,
-    /// Its thread or process broke or is not running.
-    HostUnavailable,
-    /// What came was no answer.
-    Protocol,
-}
-
-/// Data-path completions delivered to the Manager.
-#[derive(Debug)]
-pub enum IngestionCompletion {
-    Batch {
-        adapter_id: AdapterId,
-        request_id: Uuid,
-        host_generation: u32,
-        result: Result<Arc<ObservationBatch>, AdapterFailure>,
-    },
-    Catalog {
-        adapter_id: AdapterId,
-        request_id: Uuid,
-        host_generation: u32,
-        result: Result<CatalogDelta, AdapterFailure>,
-    },
-    Collected(Box<CollectionBatch>),
-    CollectorFailed {
-        collector_id: CollectorId,
-        batch_id: Uuid,
-        message: String,
-    },
-    Committed(StoreAck),
-    HostStatus(HostStatus),
-}
-
-/// Control-path completions delivered to the Manager (never droppable).
+/// What a worker of the Manager is done with.
 #[derive(Debug)]
 pub enum ControlCompletion {
     /// The settings were written, or not: why, in words.
@@ -312,27 +88,35 @@ pub trait Wake: Send + Sync {
     fn wake(&self);
 }
 
+/// Why the Manager did not take a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Refused {
+    #[error("too many commands wait already")]
+    Busy,
+    #[error("dgxtop is stopping")]
+    Stopped,
+}
+
 /// The screen's end of the Manager.
 pub trait SessionPort: Send {
-    /// `wake` is called whenever a projection, a result or the Manager's
-    /// stop is there to be taken, so the frontend waits instead of asking.
+    /// `wake` is called whenever a model, a result or the Manager's stop is
+    /// there to be taken, so the frontend waits instead of asking.
     fn wake_with(&self, wake: Arc<dyn Wake>);
     /// Hands over a command without waiting for it to be done.
     ///
     /// # Errors
     ///
-    /// Returns a `DispatchError` when too many commands wait already or the
-    /// Manager stopped; nothing happens then.
-    fn submit(&self, command: Command) -> Result<(), DispatchError>;
-    /// Latest pending projection (at most one is ever pending).
-    fn take_projection(&self) -> Option<Arc<ViewModel>>;
+    /// Returns a `Refused` when nothing will happen.
+    fn submit(&self, command: Command) -> Result<(), Refused>;
+    /// The newest model since the last call.
+    fn take_model(&self) -> Option<Arc<ViewModel>>;
     /// What there is to tell about the commands, at most `max` at a time.
     fn drain_results(&self, max: usize) -> Vec<CommandResult>;
     /// Asks the Manager to stop; it never waits behind the commands.
     fn request_shutdown(&self, reason: &str);
     /// The Manager stops, and the frontend with it.
     fn shutdown_requested(&self) -> bool;
-    /// Pure viewport change (affects projection windowing only).
+    /// The size of the screen, which says how many bars a chart has.
     fn set_viewport(&self, columns: u16, rows: u16);
 }
 
@@ -402,7 +186,7 @@ pub enum LogLevel {
     Debug,
 }
 
-/// Bounded, rate-limited logger; implementations must never block callers.
+/// Takes lines for the log; it never makes a caller wait.
 pub trait Logger: Send + Sync {
     fn log(&self, level: LogLevel, target: &'static str, message: &str);
 }

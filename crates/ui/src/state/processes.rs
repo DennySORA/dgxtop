@@ -143,14 +143,14 @@ fn utilization(row: &ProcessRowView) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use dgxtop_core::canonical::GpuUsageKind;
+    use dgxtop_core::process_table::GpuUsageKind;
     use dgxtop_core::testing::test_process_key;
 
     use super::*;
 
     fn gpu(index: usize, utilization: Option<f64>, memory: Option<u64>) -> ProcessGpuView {
         ProcessGpuView {
-            gpu_entity_id: EntityId::new(format!("gpu:GPU-{index}")).unwrap(),
+            gpu_entity_id: format!("gpu:GPU-{index}").into(),
             gpu_label: format!("GPU {index}"),
             usage: GpuUsageKind::Compute,
             utilization_percent: utilization,
@@ -165,10 +165,8 @@ mod tests {
             key: test_process_key(pid),
             name: name.to_owned(),
             user: "me".to_owned(),
-            state: None,
             cpu_percent: None,
             rss_bytes: None,
-            missing_reason: None,
             gpus,
             color_slot: None,
         }

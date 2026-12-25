@@ -1,316 +1,348 @@
-//! `PresentationService` view building.
+//! From what is known at one moment to what the screen draws: pure functions
+//! that read no file, no store and no clock.
 //!
-//! Contract between the Manager control loop (which owns state and calls
-//! [`build_view_model_measured`]) and the projection builders (pure functions over
-//! immutable inputs). Builders never perform I/O and never block.
+//! Only what the shown view draws is worked out. A device's own words are
+//! cleaned on this way, once ([`labels`]).
 
 mod banners;
-mod budget;
-mod cell;
+mod cells;
 mod cpu;
 mod disk;
 mod gpu;
-mod gpu_derived;
-pub(crate) mod gpu_directory;
-mod history;
+mod gpus;
 mod history_charts;
-mod index;
 mod labels;
 mod memory;
 mod network;
-mod ordering;
 mod pressure;
-mod process_shares;
 mod processes;
-mod reader;
-mod run_history;
-mod settings;
+mod ranking;
+mod runs;
 mod slowdown_banner;
 #[cfg(test)]
-mod testkit;
-#[cfg(test)]
-mod tests;
-mod viewport;
-
-pub use crate::slowdown::GpuSlowdown;
-pub use cell::build_metric_cell;
-pub(crate) use history_charts::history_charts;
-pub(crate) use run_history::{ended_runs_kept, run_request};
+pub(crate) mod testkit;
 
 use std::sync::Arc;
 
-use dgxtop_core::canonical::{CatalogSnapshot, ImmutableSnapshot};
+use dgxtop_core::clock::NANOS_PER_SECOND;
 use dgxtop_core::commands::ViewKind;
-use dgxtop_core::config::{HeldByCommandLine, OverviewPanel, Settings};
-use dgxtop_core::metric::ids;
-use dgxtop_core::naming::{adapters, entity};
-use dgxtop_core::ports::TrendReader;
+use dgxtop_core::config::OverviewPanel;
+use dgxtop_core::entity::HOST;
+use dgxtop_core::metric::Metric;
 use dgxtop_core::process_model::{ProcessHistoryModel, RunDetail};
+use dgxtop_core::reading::AdapterId;
+use dgxtop_core::snapshot::Snapshot;
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::{
-    DiskHistory, GpuView, HeaderView, HistoryView, HostStatus, IntervalView, ModuleViews,
-    OverloadState, ProcessHistoryView, SessionState, ViewModel,
+    DiskHistory, GpuView, HeaderView, HistoryView, ModuleViews, ReaderStatus, SessionState,
+    SettingsView, ViewModel,
 };
+use dgxtop_state::Trends;
 
-use gpu::{CardDetail, GpuEnvironment};
-use gpu_directory::GpuDirectory;
-use labels::note_text;
-use reader::MetricReader;
-use settings::build_settings_view;
-use viewport::ViewportLayout;
+use self::cells::Cells;
+use self::gpu::Depth;
+use self::labels::{label_text, note_text};
+pub(crate) use self::runs::{ended_runs, run_request};
+use crate::history::ChartSpec;
+use crate::settings::RunSettings;
+use crate::slowdown::GpuSlowdown;
 
-/// Static host facts shown in the header.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct HostFacts {
-    pub host_name: String,
-    pub kernel: Option<String>,
-    pub cpu_model: Option<String>,
-    pub version: String,
-    /// `Some("replay")` when running a replay fixture (simulated data).
-    pub namespace_label: Option<String>,
-    /// Local time's offset from UTC at startup, seconds east, for the
-    /// times of the Process History (D-76).
-    pub utc_offset_s: i32,
-    /// The login names of the host's users, by which process owners are
-    /// named (D-138); empty where none is read, and owners keep their uids.
-    pub users: UserNames,
+/// Everything a model is made of.
+#[derive(Clone, Copy)]
+pub(crate) struct Moment<'a> {
+    /// Counts the models.
+    pub(crate) revision: u64,
+    pub(crate) now_ns: u64,
+    pub(crate) snapshot: &'a Snapshot,
+    pub(crate) trends: &'a Trends,
+    pub(crate) readers: &'a [ReaderStatus],
+    /// The GPUs their driver slows down, or did a moment ago (D-146).
+    pub(crate) slowdowns: &'a [GpuSlowdown],
+    pub(crate) session: &'a SessionState,
+    /// Of the terminal: a chart gets a point for each at most.
+    pub(crate) columns: u16,
+    pub(crate) settings: &'a RunSettings,
+    /// What the shown view draws of the history.
+    pub(crate) history: Option<&'a Arc<HistoryView>>,
+    pub(crate) disk_history: &'a DiskHistory,
+    pub(crate) processes: &'a ProcessHistoryModel,
+    pub(crate) opened_run: Option<&'a RunDetail>,
+    /// Who owns a process (D-138).
+    pub(crate) users: &'a UserNames,
+    /// Local time's offset from UTC, seconds east.
+    pub(crate) utc_offset_s: i32,
 }
 
-/// The settings of this run.
-#[derive(Debug, Clone, Copy)]
-pub struct SettingsInputs<'a> {
-    pub current: &'a Settings,
-    pub held: HeldByCommandLine,
-    /// Why their file could not be read or written.
-    pub trouble: Option<&'a str>,
-    /// Whether the GPUs are read now.
-    pub reads_gpus: bool,
-}
+impl<'a> Moment<'a> {
+    const fn cells(&self) -> Cells<'a> {
+        Cells {
+            snapshot: self.snapshot,
+            trends: self.trends,
+            now_ns: self.now_ns,
+        }
+    }
 
-/// Everything a projection is built from (all immutable).
-#[derive(Clone)]
-pub struct PresentationContext<'a> {
-    pub frame_revision: u64,
-    pub now_boot_ns: u64,
-    pub snapshot: &'a ImmutableSnapshot,
-    pub catalog: &'a CatalogSnapshot,
-    pub session: &'a SessionState,
-    /// Terminal size reported by the session (columns, rows).
-    pub viewport: (u16, u16),
-    pub settings: SettingsInputs<'a>,
-    /// Largest projection.
-    pub max_bytes: u32,
-    pub hosts: &'a [HostStatus],
-    pub intervals: &'a [IntervalView],
-    pub overload: OverloadState,
-    /// What the session's view draws of the Overview History; `None` for a
-    /// view that draws none.
-    pub history: Option<Arc<HistoryView>>,
-    /// Whether that history is kept on disk, and why not when it failed.
-    pub disk_history: &'a DiskHistory,
-    /// The state's short trends (D-99).
-    pub trends: &'a dyn TrendReader,
-    /// The GPU process runs and colors (D-64, D-76, D-79).
-    pub processes: &'a ProcessHistoryModel,
-    /// The run the history view shows the page of.
-    pub opened_run: Option<&'a RunDetail>,
-    pub facts: &'a HostFacts,
-    /// The GPUs their driver slows down now or did a moment ago (D-146).
-    pub slowdowns: &'a [GpuSlowdown],
-}
-
-impl std::fmt::Debug for PresentationContext<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PresentationContext")
-            .finish_non_exhaustive()
+    /// The readers in trouble.
+    fn unwell(&self) -> impl Iterator<Item = &'a ReaderStatus> {
+        let readers = self.readers.iter();
+        readers.filter(|reader| reader.state.is_unwell())
     }
 }
 
-/// Builds the header shown on every view.
-fn build_header(context: &PresentationContext<'_>, reader: &MetricReader<'_>) -> HeaderView {
-    let healthy = context
-        .hosts
-        .iter()
-        .filter(|host| host.state == dgxtop_core::view::HostState::Healthy)
-        .count();
+pub(crate) fn view_model(moment: &Moment<'_>) -> ViewModel {
+    let cells = moment.cells();
+    ViewModel {
+        frame_revision: moment.revision,
+        generated_boot_ns: moment.now_ns,
+        header: header(moment, &cells),
+        session: moment.session.clone(),
+        modules: modules(moment, &cells),
+        banners: banners::banners(moment),
+        settings: moment.settings.current().clone(),
+        held: moment.settings.held(),
+        settings_trouble: moment.settings.trouble().map(note_text),
+        finished: runs::finished_runs(moment.processes),
+    }
+}
+
+/// The series of the history the shown view draws; `shown` are the ones it
+/// draws now.
+pub(crate) fn charts(
+    snapshot: &Snapshot,
+    trends: &Trends,
+    now_ns: u64,
+    view: ViewKind,
+    shown: &[ChartSpec],
+) -> Vec<ChartSpec> {
+    let cells = Cells {
+        snapshot,
+        trends,
+        now_ns,
+    };
+    match view {
+        ViewKind::GpuDetail => history_charts::unlimited_power(&cells),
+        _ => history_charts::history_charts(&cells, shown),
+    }
+}
+
+fn header(moment: &Moment<'_>, cells: &Cells<'_>) -> HeaderView {
+    let host = &moment.snapshot.host;
+    let unwell = moment.unwell();
     HeaderView {
-        host_name: context.facts.host_name.clone(),
-        kernel: context.facts.kernel.clone(),
-        uptime_s: Some(context.now_boot_ns / 1_000_000_000),
-        version: context.facts.version.clone(),
-        namespace_label: context.facts.namespace_label.clone(),
-        overload: context.overload,
-        effective_interval_ms: context
-            .intervals
-            .iter()
-            .map(|interval| interval.effective_ms)
-            .min()
-            .unwrap_or(context.settings.current.interval_ms),
-        hosts_healthy: u32::try_from(healthy).unwrap_or(u32::MAX),
-        hosts_total: u32::try_from(context.hosts.len()).unwrap_or(u32::MAX),
-        total_power: reader.cell(ids::HOST_POWER_TOTAL, entity::HOST, entity::SCOPE_HOST),
+        host_name: label_text(&host.name),
+        kernel: host.kernel.as_deref().map(label_text),
+        // The clock is this machine's, whose boot a recording is not of.
+        uptime_s: (!host.is_replay).then_some(moment.now_ns / NANOS_PER_SECOND),
+        is_replay: host.is_replay,
+        unwell: unwell
+            .map(|reader| (reader.adapter, reader.state))
+            .collect(),
+        total_power: cells.cell(Metric::HostPowerTotal, HOST),
     }
 }
 
-/// Builds one immutable projection for one session.
-///
-/// Only what the session's view shows is built, and the result is kept
-/// within `max_bytes`. Returns it with the size it is
-/// accounted at ([`ViewModel::accounted_bytes`]), so the caller can size its
-/// byte permit without measuring the projection a second time.
-#[must_use]
-pub fn build_view_model_measured(context: &PresentationContext<'_>) -> (ViewModel, usize) {
-    let layout = ViewportLayout::new(context.viewport);
-    let reader = MetricReader::new(context.snapshot, context.catalog, context.now_boot_ns)
-        .with_trends(context.trends);
-    let directory = GpuDirectory::new(context.catalog, *reader.index());
-    let inputs = ModuleInputs {
-        reader: &reader,
-        directory: &directory,
-        processes: context.processes,
-        layout,
-    };
-    let mut model = ViewModel {
-        frame_revision: context.frame_revision,
-        snapshot_revision: context.snapshot.revision,
-        generated_boot_ns: context.now_boot_ns,
-        header: build_header(context, &reader),
-        session: context.session.clone(),
-        modules: build_modules(context, &inputs),
-        banners: banners::build_banners(context),
-        settings: context.settings.current.clone(),
-        held: context.settings.held,
-        settings_trouble: context.settings.trouble.map(note_text),
-        finished: run_history::finished_runs(context.processes),
-        permit: None,
-    };
-    let max_bytes = usize::try_from(context.max_bytes).unwrap_or(usize::MAX);
-    let size = budget::fit_projection(&mut model, max_bytes);
-    (model, size)
-}
-
-/// Shared, read-only inputs of the module builders of one projection.
-struct ModuleInputs<'a> {
-    reader: &'a MetricReader<'a>,
-    directory: &'a GpuDirectory<'a>,
-    /// The GPU processes' colors and runs.
-    processes: &'a ProcessHistoryModel,
-    layout: ViewportLayout,
-}
-
-fn build_modules(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> ModuleViews {
-    match context.session.view {
-        ViewKind::Overview => build_overview(context, inputs),
+fn modules(moment: &Moment<'_>, cells: &Cells<'_>) -> ModuleViews {
+    let nothing = ModuleViews::default();
+    match moment.session.view {
+        ViewKind::Overview => overview(moment, cells),
         ViewKind::GpuDetail => ModuleViews {
-            gpu: Some(Arc::new(build_gpu(context, inputs))),
-            ..ModuleViews::default()
+            gpu: Some(Arc::new(gpus_view(moment, cells))),
+            ..nothing
         },
         ViewKind::History => ModuleViews {
-            history: context.history.clone(),
-            process_history: Some(Arc::new(build_runs(context, inputs))),
-            ..ModuleViews::default()
+            history: moment.history.cloned(),
+            process_history: Some(Arc::new(runs::runs_view(moment, cells))),
+            ..nothing
         },
         ViewKind::Settings => ModuleViews {
-            settings: Some(Arc::new(build_settings_view(context.hosts))),
-            ..ModuleViews::default()
+            settings: Some(Arc::new(settings_view(moment.readers))),
+            ..nothing
         },
     }
 }
 
-/// The panels the owner lets the Overview show.
-fn build_overview(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> ModuleViews {
-    let reader = inputs.reader;
-    let layout = inputs.layout;
-    let settings = context.settings.current;
+/// The panels the owner lets the Overview show. The charts of the CPU, the
+/// GPUs and the RAM are as wide as the terminal, those of the disk and the
+/// network stand side by side (D-43).
+fn overview(moment: &Moment<'_>, cells: &Cells<'_>) -> ModuleViews {
+    let width = usize::from(moment.columns);
+    let half = width / 2;
+    let settings = moment.settings.current();
     let mut modules = ModuleViews::default();
     if settings.shows(OverviewPanel::Cpu) {
-        let model = context.facts.cpu_model.as_deref();
-        modules.cpu = Some(Arc::new(cpu::build_cpu_view(
-            reader,
-            model,
-            layout.chart_points(),
-        )));
+        modules.cpu = Some(Arc::new(cpu::cpu_view(cells, width)));
     }
     if settings.shows(OverviewPanel::Gpu) {
-        modules.gpu = Some(Arc::new(build_gpu(context, inputs)));
+        modules.gpu = Some(Arc::new(gpus_view(moment, cells)));
     }
     if settings.shows(OverviewPanel::Memory) {
-        // The used chart spans the wider top panel (D-43).
-        modules.memory = Some(Arc::new(memory::build_memory_view(
-            reader,
-            inputs.directory,
-            inputs.processes,
-            layout.chart_points(),
-        )));
+        let memory = memory::memory_view(cells, moment.processes, width);
+        modules.memory = Some(Arc::new(memory));
     }
     if settings.shows(OverviewPanel::Disk) {
-        modules.disk = Some(Arc::new(disk::build_disk_view(
-            reader,
-            layout.half_chart_points(),
-        )));
+        modules.disk = Some(Arc::new(disk::disk_view(cells, half)));
     }
     if settings.shows(OverviewPanel::Network) {
-        modules.network = Some(Arc::new(network::build_network_view(
-            reader,
-            settings.network_max_visible,
-            layout.half_chart_points(),
-        )));
+        let network = network::network_view(cells, settings.network_max_visible, half);
+        modules.network = Some(Arc::new(network));
     }
     if settings.shows(OverviewPanel::Processes) {
-        modules.processes = Some(Arc::new(processes::build_processes_view(
-            &context.snapshot.process_table,
-            &processes::RowNames {
-                directory: inputs.directory,
-                colors: inputs.processes,
-                users: &context.facts.users,
-            },
-        )));
+        let processes = processes::processes_view(moment.snapshot, moment.processes, moment.users);
+        modules.processes = Some(Arc::new(processes));
     }
     modules
 }
 
-fn build_runs(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> ProcessHistoryView {
-    run_history::build_process_history_view(&run_history::RunHistoryInputs {
-        model: inputs.processes,
-        opened: context.opened_run,
-        utc_offset_s: context.facts.utc_offset_s,
-        bar: context.session.process_bar,
-        scales: &run_history::RunScales::read(inputs.reader, inputs.directory),
-        gpu_names: &run_history::gpu_names(inputs.directory),
-        users: &context.facts.users,
-        filter: &context.session.filter,
-    })
-}
-
-/// The Overview charts each card's utilization; the GPU view tells
-/// everything of each, with the power the history recorded where it scales
-/// the power bar (D-118).
-fn build_gpu(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> GpuView {
-    let layout = inputs.layout;
-    let detail = if context.session.view == ViewKind::GpuDetail {
-        CardDetail {
-            utilization_points: 0,
-            power_points: layout.chart_points(),
-            deep: true,
-        }
-    } else {
-        CardDetail {
-            utilization_points: layout.gpu_summary_points(inputs.directory.gpus().len()),
-            power_points: 0,
-            deep: false,
-        }
+fn gpus_view(moment: &Moment<'_>, cells: &Cells<'_>) -> GpuView {
+    if !moment.settings.current().gpu_enabled {
+        return gpu::gpus_not_read();
+    }
+    let points = usize::from(moment.columns);
+    let depth = match moment.session.view {
+        ViewKind::GpuDetail => Depth::Everything { points },
+        _ => Depth::Card { points },
     };
-    let environment = GpuEnvironment {
-        nvml_status: context
-            .hosts
-            .iter()
-            .find(|host| host.adapter_id == adapters::NVML),
-        gpu_enabled: context.settings.reads_gpus,
-    };
-    let mut view = gpu::build_gpu_view(inputs.reader, inputs.directory, environment, detail);
-    if let Some(history) = &context.history {
+    let mut readers = moment.readers.iter();
+    let nvml = readers.find(|reader| reader.adapter == AdapterId::Nvml);
+    let mut view = gpu::gpu_view(cells, nvml, depth);
+    if let Some(history) = moment.history {
         gpu::add_recorded_power(&mut view, history);
     }
     view
+}
+
+fn settings_view(readers: &[ReaderStatus]) -> SettingsView {
+    let cleaned = |reader: &ReaderStatus| ReaderStatus {
+        detail: reader.detail.as_deref().map(note_text),
+        ..reader.clone()
+    };
+    SettingsView {
+        readers: readers.iter().map(cleaned).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dgxtop_core::commands::Setting;
+    use dgxtop_core::entity::{Entity, EntityKind, SCOPE_HOST, attributes};
+    use dgxtop_core::testing::{add, measured, put};
+    use dgxtop_core::view::{BannerLevel, ReaderState};
+
+    use super::testkit::Stage;
+    use super::*;
+
+    fn filled(model: &ViewModel) -> Vec<&'static str> {
+        let modules = &model.modules;
+        let filled = [
+            ("cpu", modules.cpu.is_some()),
+            ("gpu", modules.gpu.is_some()),
+            ("memory", modules.memory.is_some()),
+            ("disk", modules.disk.is_some()),
+            ("network", modules.network.is_some()),
+            ("processes", modules.processes.is_some()),
+            ("history", modules.history.is_some()),
+            ("runs", modules.process_history.is_some()),
+            ("settings", modules.settings.is_some()),
+        ];
+        let filled = filled.into_iter().filter(|(_, is_filled)| *is_filled);
+        filled.map(|(name, _)| name).collect()
+    }
+
+    fn reader(adapter: AdapterId, state: ReaderState) -> ReaderStatus {
+        ReaderStatus {
+            state,
+            ..ReaderStatus::starting(adapter)
+        }
+    }
+
+    /// Nothing is worked out for a panel that is not on the screen.
+    #[test]
+    fn a_view_gets_what_it_shows_and_no_more() {
+        let mut stage = Stage::new();
+        let shown = |stage: &Stage| filled(&view_model(&stage.moment()));
+        let panels = ["cpu", "gpu", "memory", "disk", "network", "processes"];
+        assert_eq!(shown(&stage), panels);
+        for hidden in [OverviewPanel::Gpu, OverviewPanel::Network] {
+            stage.settings.change(&Setting::Panel(hidden, false));
+        }
+        assert_eq!(shown(&stage), ["cpu", "memory", "disk", "processes"]);
+        for (view, expected) in [
+            (ViewKind::GpuDetail, "gpu"),
+            (ViewKind::History, "runs"),
+            (ViewKind::Settings, "settings"),
+        ] {
+            stage.session.view = view;
+            assert_eq!(shown(&stage), [expected]);
+        }
+    }
+
+    /// The header has the host's power on every view (D-106) and names the
+    /// readers in trouble.
+    #[test]
+    fn the_header_tells_the_host_on_every_view() {
+        let mut stage = Stage::new();
+        let power = Metric::HostPowerTotal;
+        put(
+            &mut stage.snapshot,
+            power,
+            HOST,
+            SCOPE_HOST,
+            measured(152.5, 1),
+        );
+        stage.readers = vec![
+            reader(AdapterId::Procfs, ReaderState::Healthy),
+            reader(AdapterId::Hwmon, ReaderState::Failing),
+            reader(AdapterId::Nvml, ReaderState::Stuck),
+        ];
+        for view in ViewKind::ALL {
+            stage.session.view = view;
+            let header = view_model(&stage.moment()).header;
+            assert_eq!(header.total_power.value_f64(), Some(152.5), "{view:?}");
+            assert_eq!(header.uptime_s, Some(90));
+            let unwell = [
+                (AdapterId::Hwmon, ReaderState::Failing),
+                (AdapterId::Nvml, ReaderState::Stuck),
+            ];
+            assert_eq!(header.unwell, unwell);
+        }
+        stage.snapshot.host.is_replay = true;
+        assert_eq!(view_model(&stage.moment()).header.uptime_s, None);
+    }
+
+    /// The worst comes first.
+    #[test]
+    fn the_banners_tell_what_is_wrong() {
+        let mut stage = Stage::new();
+        stage.disk_history = DiskHistory::Failed("disk full".to_owned());
+        stage.readers = vec![
+            reader(AdapterId::Hwmon, ReaderState::Restarting),
+            reader(AdapterId::Nvml, ReaderState::Stuck),
+        ];
+        let told = |stage: &Stage| -> Vec<(BannerLevel, String)> {
+            let banners = view_model(&stage.moment()).banners.into_iter();
+            banners.map(|banner| (banner.level, banner.text)).collect()
+        };
+        let row = |level, text: &str| (level, text.to_owned());
+        let history = row(
+            BannerLevel::Error,
+            "history is not saved: disk full; it is kept in memory only",
+        );
+        let nvml = row(BannerLevel::Error, "nvml: hangs in the kernel");
+        let hwmon = row(BannerLevel::Warning, "hwmon: broke, starts again soon");
+        assert_eq!(told(&stage), [history, nvml, hwmon]);
+    }
+
+    /// The GPUs may stand in the snapshot for a moment after they were
+    /// turned off.
+    #[test]
+    fn gpus_that_are_turned_off_are_not_shown() {
+        let mut stage = Stage::new();
+        let gpu = Entity::new("gpu:GPU-a", EntityKind::Gpu, "RTX");
+        add(&mut stage.snapshot, gpu.with(attributes::NVML_INDEX, "0"));
+        let gpus = |stage: &Stage| view_model(&stage.moment()).modules.gpu.unwrap();
+        assert_eq!(gpus(&stage).cards.len(), 1);
+        stage.settings.change(&Setting::GpuEnabled(false));
+        assert_eq!(gpus(&stage).cards, []);
+        assert!(gpus(&stage).unavailable_reason.is_some());
+    }
 }

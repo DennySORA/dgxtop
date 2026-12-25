@@ -1,6 +1,6 @@
 [package]
 name = "dgxtop-history"
-description = "dgxtop history: collects committed data, classifies and keeps it, decides what is saved, answers history reads and follows GPU process runs"
+description = "dgxtop history: keeps what the charts show and follows the runs of the GPU processes, in memory and in their files"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+dgxtop-collectors.workspace = true
 dgxtop-compression.workspace = true
 dgxtop-core.workspace = true
 

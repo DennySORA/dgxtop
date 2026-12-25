@@ -10,10 +10,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dgxtop_core::errors::InfraError;
-use dgxtop_core::identity::{EntityId, HostId, MetricId, Scope};
-use dgxtop_core::overview_history::{
-    MAX_OVERVIEW_SERIES, OverviewBucket, SeriesInEveryBoot, StoredSeries,
-};
+use dgxtop_core::identity::{HostId, Series};
+use dgxtop_core::metric::Metric;
+use dgxtop_core::overview_history::{MAX_OVERVIEW_SERIES, OverviewBucket, StoredSeries};
 use dgxtop_core::ports::{Logger, OverviewStore};
 use dgxtop_core::tiers::Tier;
 use rusqlite::{Connection, Row, Transaction, params};
@@ -28,57 +27,71 @@ const FORMAT: Format = Format {
 
 /// See the module documentation.
 #[derive(Debug)]
-pub struct OverviewDatabase(Database);
+pub struct OverviewDatabase {
+    database: Database,
+    /// The host whose series are read and written: a file copied from
+    /// another one holds that one's as well.
+    host: HostId,
+}
 
 impl OverviewDatabase {
     /// The database at `path`, opened when it is read; `logger` hears what
     /// became of a file that cannot be used.
     #[must_use]
-    pub const fn new(path: PathBuf, logger: Arc<dyn Logger>) -> Self {
-        Self(Database::new(path, FORMAT, logger))
+    pub const fn new(path: PathBuf, host: HostId, logger: Arc<dyn Logger>) -> Self {
+        Self {
+            database: Database::new(path, FORMAT, logger),
+            host,
+        }
     }
 }
 
 impl OverviewStore for OverviewDatabase {
     fn load(&mut self) -> Result<Vec<StoredSeries>, InfraError> {
-        archive::take_over(&mut self.0)?;
+        archive::take_over(&mut self.database)?;
         self.prune()?;
-        read(self.0.connection()?).map_err(failure("reading the history"))
+        read(self.database.connection()?, &self.host).map_err(failure("reading the history"))
     }
 
     fn save(&mut self, buckets: &[StoredSeries]) -> Result<(), InfraError> {
         if buckets.is_empty() {
             return Ok(());
         }
-        self.0.transaction("saving the history", |transaction| {
-            for stored in buckets {
-                let series_id = series_id(transaction, &stored.series)?;
-                for (tier, bucket) in &stored.buckets {
-                    write(transaction, (series_id, *tier), bucket)?;
+        self.database
+            .transaction("saving the history", |transaction| {
+                for stored in buckets {
+                    let series_id = series_id(transaction, &self.host, &stored.series)?;
+                    for (tier, bucket) in &stored.buckets {
+                        write(transaction, (series_id, *tier), bucket)?;
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            })
     }
 
     fn prune(&mut self) -> Result<(), InfraError> {
-        self.0.transaction("pruning the history", |transaction| {
-            keep_newest_bars(transaction, "tier_buckets", "series_id")?;
-            // Their bars go with them.
-            transaction.execute(
-                "DELETE FROM tier_series WHERE series_id NOT IN (
+        self.database
+            .transaction("pruning the history", |transaction| {
+                keep_newest_bars(transaction, "tier_buckets", "series_id")?;
+                // Their bars go with them.
+                transaction.execute(
+                    "DELETE FROM tier_series WHERE series_id NOT IN (
                          SELECT series_id FROM tier_buckets GROUP BY series_id
                          ORDER BY max(start_utc_ns) DESC LIMIT ?1)",
-                [i64::try_from(MAX_OVERVIEW_SERIES).unwrap_or(i64::MAX)],
-            )?;
-            Ok(())
-        })
+                    [i64::try_from(MAX_OVERVIEW_SERIES).unwrap_or(i64::MAX)],
+                )?;
+                Ok(())
+            })
     }
 }
 
 /// The series' id, which it gets when it is new. The update changes nothing:
 /// without it a series that is there would give no row.
-fn series_id(transaction: &Transaction<'_>, series: &SeriesInEveryBoot) -> rusqlite::Result<i64> {
+fn series_id(
+    transaction: &Transaction<'_>,
+    host: &HostId,
+    series: &Series,
+) -> rusqlite::Result<i64> {
     transaction
         .prepare_cached(
             "INSERT INTO tier_series (host_id, entity_id, metric_id, scope)
@@ -88,9 +101,9 @@ fn series_id(transaction: &Transaction<'_>, series: &SeriesInEveryBoot) -> rusql
         )?
         .query_row(
             params![
-                series.host_id.as_str(),
-                series.entity_id.as_str(),
-                series.metric_id.as_str(),
+                host.as_str(),
+                series.entity.as_str(),
+                series.metric.id(),
                 series.scope.as_str(),
             ],
             |row| row.get(0),
@@ -124,19 +137,23 @@ fn write(
     Ok(())
 }
 
-/// Every series with its bars, those of each size oldest first. A row that
-/// names no series or size this build knows is left out.
-fn read(connection: &Connection) -> rusqlite::Result<Vec<StoredSeries>> {
+/// Every series of `host` with its bars, those of each size oldest first.
+/// A row that names a metric or a size this build does not know is left out.
+fn read(connection: &Connection, host: &HostId) -> rusqlite::Result<Vec<StoredSeries>> {
     let mut statement = connection.prepare(
-        "SELECT host_id, entity_id, metric_id, scope, series_id FROM tier_series
-         ORDER BY series_id",
+        "SELECT series_id, metric_id, entity_id, scope FROM tier_series
+         WHERE host_id = ?1 ORDER BY series_id",
     )?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query([host.as_str()])?;
     let mut stored = Vec::new();
     while let Some(row) = rows.next()? {
-        if let Some(series) = series_of(row)? {
-            let buckets = read_bars(connection, row.get(4)?)?;
-            stored.push(StoredSeries { series, buckets });
+        let metric: String = row.get(1)?;
+        if let Some(metric) = Metric::from_id(&metric) {
+            let (entity, scope): (String, String) = (row.get(2)?, row.get(3)?);
+            stored.push(StoredSeries {
+                series: Series::new(metric, entity, scope),
+                buckets: read_bars(connection, row.get(0)?)?,
+            });
         }
     }
     Ok(stored)
@@ -158,20 +175,6 @@ fn read_bars(
         }
     }
     Ok(buckets)
-}
-
-fn series_of(row: &Row<'_>) -> rusqlite::Result<Option<SeriesInEveryBoot>> {
-    let (host, entity): (String, String) = (row.get(0)?, row.get(1)?);
-    let (metric, scope): (String, String) = (row.get(2)?, row.get(3)?);
-    let parsed = || {
-        Some(SeriesInEveryBoot {
-            host_id: HostId::new(host).ok()?,
-            entity_id: EntityId::new(entity).ok()?,
-            metric_id: MetricId::new(metric).ok()?,
-            scope: Scope::new(scope).ok()?,
-        })
-    };
-    Ok(parsed())
 }
 
 fn bucket_of(row: &Row<'_>) -> rusqlite::Result<OverviewBucket> {

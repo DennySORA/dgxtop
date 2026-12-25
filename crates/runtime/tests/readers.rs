@@ -1,478 +1,403 @@
-//! Readers whose adapters answer, hang, crash and lie. In a process of its
-//! own: the children it starts would inherit what other tests have open.
+//! The readers with real threads and real processes of their adapters.
+//!
+//! A process of an adapter is this program itself, as in dgxtop: started
+//! with the readers' option it serves an adapter that behaves as its name
+//! asks. So the program has its own `main` instead of the test harness.
 
-// A test-only crate: its helpers may unwrap and panic, so a broken fixture
-// fails loudly (`allow-*-in-tests` reaches the whole crate).
 #![cfg(test)]
 
-use std::io::{BufReader, PipeReader, Write, pipe};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::io::{BufRead, BufReader, Write, stdout};
+use std::panic::catch_unwind;
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, unbounded};
-use dgxtop_core::clock::{TimeProvider, ms_to_ns};
-use dgxtop_core::observation::{CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan};
-use dgxtop_core::ports::{
-    AdapterFailure, AdapterJob, Dispatch, DispatchError, IngestionCompletion, Logger, TelemetryPort,
+use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider, ms_to_ns};
+use dgxtop_core::entity::{Entity, EntityKind};
+use dgxtop_core::identity::{Pid, Series};
+use dgxtop_core::metric::{Metric, Scalar};
+use dgxtop_core::ports::NullLogger;
+use dgxtop_core::reading::{
+    Adapter, AdapterId, Catalog, Missing, ReadGroup, Readings, Sample, Source,
 };
-use dgxtop_core::testing::{
-    MemoryLogger, ObservationBuilder, adapter_id, batch_of, metric_key, read_group,
-};
-use dgxtop_core::view::{HostState, HostStatus};
+use dgxtop_core::schedule::{Beat, Delivery, Schedule, Wanted};
+use dgxtop_core::view::{ReaderState, ReaderStatus};
 use dgxtop_runtime::clock::BootClock;
-use dgxtop_runtime::readers::{ChildProcess, Readers, Source, StartedChild, serve, start_child};
-use serde_json::json;
-use uuid::Uuid;
+use dgxtop_runtime::readers::{CHILD_OPTION, Place, Readers, serve};
 
-const WAIT: Duration = Duration::from_secs(10);
-/// A question nobody lets expire.
-const PATIENT_MS: u64 = 10_000;
-/// No JSON number of a double: the wire has to carry it whole.
-const BIG: u64 = u64::MAX - 1;
+/// Longer than anything here takes.
+const PATIENCE: Duration = Duration::from_secs(20);
+/// More than a JSON number read as `f64` holds.
+const LARGE: u64 = u64::MAX - 1;
+/// Starts this program as one that is killed.
+const KILLED_OPTION: &str = "--killed";
 
-/// An adapter that does in each read what the test says.
-struct Scripted<F>(F);
+type Case = (&'static str, fn());
 
-impl<F: FnMut(&ReadPlan) + Send> TelemetryPort for Scripted<F> {
-    fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
-        CatalogDelta {
-            generation: request.previous_generation + 1,
-            complete: true,
-            ..CatalogDelta::default()
+const CASES: [Case; 10] = [
+    ("a_process_answers_and_ends_with_its_reader", healthy),
+    ("a_silent_process_is_replaced", silent),
+    ("a_late_answer_is_used", late),
+    ("a_process_that_ends_starts_again", exits),
+    ("a_process_that_talks_nonsense_is_ended", nonsense),
+    ("a_panic_in_a_process_is_told", panics),
+    ("an_adapter_without_a_process_is_told", nobody),
+    ("the_driver_is_left_alone_while_nobody_wants_it", gpus_off),
+    ("a_reader_that_hangs_holds_nobody", hangs_here),
+    ("a_hanging_process_ends_with_a_killed_program", killed),
+];
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [CHILD_OPTION, name] => {
+            let mut known = AdapterId::LIVE.into_iter().chain([AdapterId::Replay]);
+            let adapter = known.find(|adapter| adapter.name() == name);
+            return serve(adapter.unwrap(), Actor::played_by);
         }
+        [KILLED_OPTION] => return be_killed(),
+        _ => {}
     }
-
-    fn read(&mut self, plan: &ReadPlan) -> ObservationBatch {
-        (self.0)(plan);
-        reading(plan.cycle_id)
+    let filter = arguments.iter().find(|word| !word.starts_with('-'));
+    let chosen = CASES
+        .into_iter()
+        .filter(|(name, _)| filter.is_none_or(|filter| name.contains(filter)));
+    let mut results = Vec::new();
+    thread::scope(|scope| {
+        let mut running = Vec::new();
+        for (name, case) in chosen {
+            running.push((name, scope.spawn(move || catch_unwind(case).is_ok())));
+        }
+        for (name, case) in running {
+            results.push((name, case.join().unwrap()));
+        }
+    });
+    for (name, passed) in &results {
+        println!("test {name} ... {}", if *passed { "ok" } else { "FAILED" });
     }
+    ExitCode::from(u8::from(results.iter().any(|(_, passed)| !passed)))
 }
 
-fn scripted(read: impl FnMut(&ReadPlan) + Send + 'static) -> Box<dyn TelemetryPort> {
-    Box::new(Scripted(read))
+/// An adapter that answers well for a while and then plays its part.
+struct Actor {
+    adapter: AdapterId,
+    has_told: bool,
+    /// How often it was asked to read.
+    questions: u32,
 }
 
-fn reading(cycle: u64) -> ObservationBatch {
-    let key = metric_key("cpu:0", "cpu.ticks", "user");
-    let record = ObservationBuilder::new(key, "fake", "fake:ticks").u64(BIG);
-    batch_of("fake", "ticks", cycle, vec![record.build()])
-}
-
-/// An adapter in the reader's own thread.
-fn in_thread(build: impl Fn() -> Box<dyn TelemetryPort> + Send + 'static) -> Source {
-    Source::Thread(Box::new(move || Ok(build())))
-}
-
-/// The same behind the wire: the child's loop runs in a thread of the test.
-fn behind_pipes(build: impl Fn() -> Box<dyn TelemetryPort> + Send + Sync + 'static) -> Source {
-    let build = Arc::new(build);
-    Source::Child(Box::new(move || {
-        let (theirs, questions) = pipe()?;
-        let (answers, their_answers) = pipe()?;
-        let build = Arc::clone(&build);
-        thread::spawn(move || serve(|| Ok(build()), BufReader::new(theirs), their_answers));
-        Ok(StartedChild {
-            questions: questions.into(),
-            answers: answers.into(),
-            process: Box::new(Process::default()),
+impl Actor {
+    fn played_by(adapter: AdapterId) -> Option<Box<dyn Adapter>> {
+        (adapter != AdapterId::Replay).then(|| {
+            Box::new(Self {
+                adapter,
+                has_told: false,
+                questions: 0,
+            }) as Box<dyn Adapter>
         })
-    }))
-}
+    }
 
-/// A process the kernel lets go when the test says so.
-struct Process {
-    gone: Arc<AtomicBool>,
-    /// Open while the process lives: it takes questions.
-    _questions: Option<PipeReader>,
-}
-
-impl Default for Process {
-    fn default() -> Self {
-        Self {
-            gone: Arc::new(AtomicBool::new(true)),
-            _questions: None,
+    /// What it does when it is asked again.
+    fn act(&self) {
+        match self.adapter {
+            AdapterId::Hwmon => thread::sleep(PATIENCE * 10),
+            AdapterId::Thermal if self.questions == 2 => {
+                thread::sleep(Duration::from_millis(900));
+            }
+            AdapterId::Powercap => std::process::exit(3),
+            AdapterId::Network => {
+                println!("the driver says hello");
+                stdout().flush().unwrap();
+            }
+            AdapterId::Filesystem => panic!("no such mount"),
+            _ => {}
         }
     }
 }
 
-impl ChildProcess for Process {
-    fn pid(&self) -> Option<i32> {
-        Some(4_000_001)
+impl Adapter for Actor {
+    fn discover(&mut self) -> Option<Catalog> {
+        let mut catalog = Catalog::default();
+        catalog
+            .entities
+            .push(Entity::new("gpu:GPU-a", EntityKind::Gpu, "RTX"));
+        for group in self.adapter.groups() {
+            let series = Series::new(Metric::MemoryTotal, "memory", "system");
+            catalog.add(Source::new("a:b", series, *group));
+        }
+        (!std::mem::replace(&mut self.has_told, true)).then_some(catalog)
     }
 
-    fn kill(&mut self) {}
-
-    fn ended(&mut self) -> Option<String> {
-        self.gone
-            .load(Ordering::SeqCst)
-            .then(|| "signal: 9 (SIGKILL)".to_owned())
+    fn read(&mut self, group: ReadGroup, _processes: &[Pid]) -> Readings {
+        if self.adapter.groups().first() == Some(&group) {
+            self.questions += 1;
+        }
+        if self.questions > 1 {
+            self.act();
+        }
+        let mut readings = Readings::new(group, BootClock.now_boot_ns());
+        readings.tell(0, Ok(Sample::Level(Scalar::Whole(LARGE))));
+        readings.tell(1, Err(Missing::PermissionDenied));
+        readings
     }
 }
 
-/// A real child process running `script`; `$1` answers its first question.
-fn shell(script: &'static str) -> Source {
-    let answer = json!({ "number": 1, "what": { "Batch": reading(1) } }).to_string();
-    Source::Child(Box::new(move || {
-        let mut command = Command::new("sh");
-        command.args(["-c", script, "sh", &answer]);
-        start_child(command)
-    }))
-}
-
-struct Bench {
+/// The readers of a test, and what the engine would hear of them.
+struct Rig {
+    schedule: Arc<Schedule>,
     readers: Readers,
-    completions: Receiver<IngestionCompletion>,
-    clock: Arc<dyn TimeProvider>,
-    log: Arc<MemoryLogger>,
+    deliveries: Receiver<Delivery>,
 }
 
-impl Bench {
-    fn start(sources: Vec<(&str, Source)>) -> Self {
-        let clock: Arc<dyn TimeProvider> = Arc::new(BootClock::new().unwrap());
-        let log = Arc::new(MemoryLogger::default());
-        let logger: Arc<dyn Logger> = log.clone();
-        let (sender, completions) = unbounded();
-        let sources = sources
-            .into_iter()
-            .map(|(name, source)| (adapter_id(name), source))
-            .collect();
-        Self {
-            readers: Readers::start(sources, sender, &clock, &logger).unwrap(),
-            completions,
-            clock,
-            log,
-        }
-    }
-
-    /// Asks for a reading that is due in `patience_ms`.
-    fn ask(&self, adapter: &str, cycle: u64, patience_ms: u64) -> Result<(), DispatchError> {
-        self.readers.try_dispatch(AdapterJob::Read(ReadPlan {
-            request_id: Uuid::new_v4(),
-            adapter_id: adapter_id(adapter),
-            host_generation: 1,
-            cycle_id: cycle,
-            read_group: read_group("ticks"),
+impl Rig {
+    fn start(readers: Vec<(AdapterId, Place)>) -> Self {
+        let schedule = Arc::new(Schedule::new(Wanted {
+            // The shortest one a device keeps up with.
+            interval_ms: 1_000,
+            gpus: true,
+            gpu_details: false,
             processes: Vec::new(),
-            deadline_boot_ns: self.clock.now_boot_ns() + ms_to_ns(patience_ms),
-        }))
-    }
-
-    /// The next completion that is no status.
-    fn next_answer(&self) -> IngestionCompletion {
-        loop {
-            match self.completions.recv_timeout(WAIT).unwrap() {
-                IngestionCompletion::HostStatus(_) => {}
-                answer => return answer,
-            }
-        }
-    }
-
-    /// The next answer: the cycle that was read, or why there is none.
-    fn answer(&self) -> Result<u64, AdapterFailure> {
-        let IngestionCompletion::Batch { result, .. } = self.next_answer() else {
-            panic!("no batch");
-        };
-        result.map(|batch| {
-            let record = &batch.records[0];
-            assert_eq!(record.value.as_ref().unwrap().as_u64(), Some(BIG));
-            batch.cycle_id
-        })
-    }
-
-    fn asked(&self, adapter: &str, cycle: u64, patience_ms: u64) -> Result<u64, AdapterFailure> {
-        self.ask(adapter, cycle, patience_ms).unwrap();
-        self.answer()
-    }
-
-    fn status(&self, adapter: &str) -> HostStatus {
-        self.readers
-            .statuses()
-            .into_iter()
-            .find(|status| status.adapter_id == adapter)
-            .unwrap()
-    }
-
-    fn wait_for(&self, adapter: &str, what: impl Fn(&HostStatus) -> bool) -> HostStatus {
-        let patience = Instant::now() + WAIT;
-        loop {
-            let status = self.status(adapter);
-            if what(&status) {
-                return status;
-            }
-            assert!(Instant::now() < patience, "{status:?}");
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-}
-
-/// Whether the process still runs: one that only waits to be asked how it
-/// ended does not.
-fn is_running(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
-}
-
-#[test]
-fn an_adapter_answers_from_its_thread_and_from_behind_the_wire() {
-    let bench = Bench::start(vec![
-        ("near", in_thread(|| scripted(|_| ()))),
-        ("far", behind_pipes(|| scripted(|_| ()))),
-    ]);
-    for adapter in ["near", "far"] {
-        assert_eq!(bench.asked(adapter, BIG, PATIENT_MS), Ok(BIG));
-        assert_eq!(bench.status(adapter).state, HostState::Healthy);
-
-        bench
-            .readers
-            .try_dispatch(AdapterJob::Discover(DiscoverRequest {
-                request_id: Uuid::new_v4(),
-                adapter_id: adapter_id(adapter),
-                host_generation: 1,
-                deadline_boot_ns: bench.clock.now_boot_ns() + ms_to_ns(PATIENT_MS),
-                previous_generation: 6,
-                page: 0,
-            }))
-            .unwrap();
-        let IngestionCompletion::Catalog {
-            result: Ok(catalog),
-            ..
-        } = bench.next_answer()
-        else {
-            panic!("no catalog");
-        };
-        assert_eq!(catalog.generation, 7);
-    }
-    assert_eq!(bench.ask("nobody", 1, 1), Err(DispatchError::Closed));
-}
-
-#[test]
-fn the_status_comes_before_the_answer_it_belongs_to() {
-    let bench = Bench::start(vec![("near", in_thread(|| scripted(|_| ())))]);
-    bench.ask("near", 1, PATIENT_MS).unwrap();
-    let heard: Vec<_> = (0..3)
-        .map(|_| bench.completions.recv_timeout(WAIT).unwrap())
-        .collect();
-    let [
-        IngestionCompletion::HostStatus(first),
-        IngestionCompletion::HostStatus(second),
-        IngestionCompletion::Batch { .. },
-    ] = heard.as_slice()
-    else {
-        panic!("{heard:?}");
-    };
-    assert_eq!(first.state, HostState::Starting);
-    assert_eq!(second.state, HostState::Healthy);
-}
-
-#[test]
-fn a_late_answer_is_thrown_away_and_a_slow_start_is_no_failure() {
-    let reads = Arc::new(AtomicU32::new(0));
-    let bench = Bench::start(vec![(
-        "far",
-        behind_pipes(move || {
-            let reads = Arc::clone(&reads);
-            scripted(move |_| {
-                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    thread::sleep(Duration::from_millis(500));
-                }
-            })
-        }),
-    )]);
-    // More than a child that has answered before may miss.
-    for cycle in 1..=4 {
-        assert_eq!(bench.asked("far", cycle, 1), Err(AdapterFailure::TimedOut));
-        assert_eq!(bench.status("far").state, HostState::Starting);
-    }
-    assert_eq!(bench.asked("far", 5, PATIENT_MS), Ok(5));
-    let status = bench.status("far");
-    assert_eq!((status.state, status.generation), (HostState::Healthy, 1));
-}
-
-#[test]
-fn a_child_that_falls_silent_is_killed_and_started_again() {
-    let bench = Bench::start(vec![(
-        "far",
-        shell("read question; printf '%s\\n' \"$1\"; exec sleep 60"),
-    )]);
-    assert_eq!(bench.asked("far", 1, PATIENT_MS), Ok(1));
-    let first = bench.status("far").pid.unwrap();
-    assert!(is_running(first));
-
-    for cycle in 2..=3 {
-        assert_eq!(bench.asked("far", cycle, 1), Err(AdapterFailure::TimedOut));
-        assert_eq!(bench.status("far").state, HostState::Degraded);
-    }
-    assert_eq!(bench.asked("far", 4, 1), Err(AdapterFailure::TimedOut));
-    let broken = bench.status("far");
-    assert_eq!(broken.state, HostState::CircuitOpen);
-    assert!(broken.backoff_until_boot_ns.is_some());
-    assert!(!is_running(first), "it still runs");
-    // Nobody waits for an adapter that is not there.
-    assert_eq!(
-        bench.asked("far", 5, PATIENT_MS),
-        Err(AdapterFailure::HostUnavailable)
-    );
-
-    let second = bench
-        .wait_for("far", |status| status.generation == 2)
-        .pid
+        }));
+        let (sender, deliveries) = unbounded();
+        let readers = Readers::start(
+            readers,
+            Arc::clone(&schedule),
+            sender,
+            Arc::new(BootClock),
+            Arc::new(NullLogger),
+        )
         .unwrap();
-    assert_ne!(first, second);
-    assert_eq!(bench.asked("far", 1, PATIENT_MS), Ok(1));
-    assert_eq!(bench.status("far").state, HostState::Healthy);
-    bench.readers.stop();
-    let patience = Instant::now() + WAIT;
-    while is_running(second) {
-        assert!(Instant::now() < patience, "it outlives its reader");
-        thread::sleep(Duration::from_millis(2));
+        Self {
+            schedule,
+            readers,
+            deliveries,
+        }
     }
-}
 
-#[test]
-fn a_child_that_crashes_or_lies_is_reported_and_killed() {
-    let refuses = "read question; echo '{\"number\":1,\"what\":{\"Failed\":\"no driver\"}}'; \
-                   exec sleep 60";
-    let other = "read question; echo '{\"number\":2,\"what\":{\"Failed\":\"\"}}'; exec sleep 60";
-    let endless = "read question; exec tr '\\0' x < /dev/zero";
-    let unavailable = AdapterFailure::HostUnavailable;
-    for (script, failure, why) in [
-        ("read question; exit 3", unavailable, "exit status: 3"),
-        ("read question; kill -SEGV $$", unavailable, "SIGSEGV"),
-        (refuses, unavailable, "no driver"),
-        (
-            "read question; echo hello; exec sleep 60",
-            AdapterFailure::Protocol,
-            "expected value",
-        ),
-        (other, AdapterFailure::Protocol, "nobody asked"),
-        (endless, AdapterFailure::Protocol, "without end"),
-    ] {
-        let bench = Bench::start(vec![("far", shell(script))]);
-        let pid = bench
-            .wait_for("far", |status| status.pid.is_some())
-            .pid
-            .unwrap();
-        assert_eq!(bench.asked("far", 1, PATIENT_MS), Err(failure), "{script}");
-        let status = bench.status("far");
-        assert_eq!(status.state, HostState::CircuitOpen, "{script}");
-        let detail = status.detail.unwrap();
-        assert!(detail.contains(why), "{script}: {detail}");
-        assert!(!is_running(pid), "{script}: it still runs");
-        let (_, _, logged) = bench.log.records().pop().unwrap();
-        assert!(logged.contains(why), "{logged}");
+    fn child(adapter: AdapterId) -> Self {
+        Self::start(vec![(adapter, Place::Child)])
     }
-}
 
-#[test]
-fn a_program_that_does_not_start_is_reported_without_a_question() {
-    let bench = Bench::start(vec![(
-        "far",
-        Source::Child(Box::new(|| {
-            start_child(Command::new("/nonexistent/dgxtop"))
-        })),
-    )]);
-    let status = bench.wait_for("far", |status| status.state == HostState::CircuitOpen);
-    assert!(status.detail.unwrap().starts_with("cannot start"));
-}
+    /// The first delivery `wanted` takes; the ones before it are gone.
+    fn heard<T>(&self, wanted: impl Fn(Delivery) -> Option<T>) -> T {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let delivery = self.deliveries.recv_deadline(deadline).unwrap();
+            if let Some(found) = wanted(delivery) {
+                return found;
+            }
+        }
+    }
 
-#[test]
-fn a_process_the_kernel_holds_is_not_replaced_and_quitting_does_not_wait() {
-    let started: Arc<Mutex<Vec<Arc<AtomicBool>>>> = Arc::default();
-    let starts = {
-        let started = Arc::clone(&started);
-        move || started.lock().unwrap().len()
-    };
-    let source = {
-        let started = Arc::clone(&started);
-        Source::Child(Box::new(move || {
-            let (theirs, questions) = pipe()?;
-            let (answers, mut their_answers) = pipe()?;
-            writeln!(their_answers, "nonsense")?;
-            let gone = Arc::new(AtomicBool::new(false));
-            started.lock().unwrap().push(Arc::clone(&gone));
-            Ok(StartedChild {
-                questions: questions.into(),
-                answers: answers.into(),
-                process: Box::new(Process {
-                    gone,
-                    _questions: Some(theirs),
-                }),
-            })
-        }))
-    };
-    let bench = Bench::start(vec![("far", source)]);
-    assert_eq!(
-        bench.asked("far", 1, PATIENT_MS),
-        Err(AdapterFailure::Protocol)
-    );
-    let held = bench.status("far");
-    assert_eq!(held.state, HostState::Quarantined);
-    assert_eq!(held.pid, Some(4_000_001), "it still is dgxtop's own");
-    // Longer than the pause.
-    thread::sleep(Duration::from_millis(1_500));
-    assert_eq!(bench.status("far").state, HostState::Quarantined);
-    assert_eq!(starts(), 1, "a second process beside the held one");
-
-    started.lock().unwrap()[0].store(true, Ordering::SeqCst);
-    bench.wait_for("far", |status| status.generation == 2);
-    assert_eq!(starts(), 2);
-    let quitting = Instant::now();
-    bench.readers.stop();
-    assert!(quitting.elapsed() < Duration::from_millis(100));
-}
-
-#[test]
-fn a_thread_that_hangs_says_so_and_holds_nobody_else() {
-    let (entered, enters) = unbounded();
-    let (release, released) = unbounded::<()>();
-    let hanging = in_thread(move || {
-        let (entered, released) = (entered.clone(), released.clone());
-        scripted(move |plan| {
-            entered.send(plan.cycle_id).unwrap();
-            released.recv().unwrap();
+    /// The next time something was read.
+    fn beat(&self) -> Beat {
+        self.heard(|delivery| match delivery {
+            Delivery::Beat(beat) if !beat.readings.is_empty() => Some(beat),
+            _ => None,
         })
-    });
-    let bench = Bench::start(vec![
-        ("hangs", hanging),
-        ("reads", in_thread(|| scripted(|_| ()))),
-    ]);
-    bench.ask("hangs", 1, PATIENT_MS).unwrap();
-    assert_eq!(enters.recv_timeout(WAIT), Ok(1));
-    bench.ask("hangs", 2, 1).unwrap();
-    assert_eq!(bench.ask("hangs", 3, 1), Err(DispatchError::Busy));
-    let status = bench.status("hangs");
-    assert_eq!(status.state, HostState::Degraded);
-    assert!(status.detail.unwrap().contains("still busy"));
-    assert_eq!(bench.asked("reads", 7, PATIENT_MS), Ok(7));
+    }
 
-    // Until the deadline of the second question is over.
-    thread::sleep(Duration::from_millis(5));
-    release.send(()).unwrap();
-    assert_eq!(bench.answer(), Ok(1));
-    // Nobody reads for it any more.
-    assert_eq!(bench.answer(), Err(AdapterFailure::TimedOut));
-    release.send(()).unwrap();
-    assert_eq!(bench.asked("hangs", 4, PATIENT_MS), Ok(4));
-    assert_eq!(enters.try_iter().collect::<Vec<_>>(), [4]);
-    assert_eq!(bench.status("hangs").state, HostState::Healthy);
+    /// The next word on what there is to read.
+    fn catalog(&self) -> Catalog {
+        self.heard(|delivery| match delivery {
+            Delivery::Catalog(_, catalog) => Some(catalog),
+            _ => None,
+        })
+    }
+
+    fn status(&self, state: ReaderState) -> ReaderStatus {
+        self.heard(|delivery| match delivery {
+            Delivery::Status(status) if status.state == state => Some(status),
+            _ => None,
+        })
+    }
+
+    /// What the reader tells when its adapter breaks after a good start.
+    fn broken(adapter: AdapterId) -> ReaderStatus {
+        let rig = Self::child(adapter);
+        assert_eq!(rig.beat().readings.len(), adapter.groups().len());
+        let status = rig.status(ReaderState::Restarting);
+        let starts_ns = status.restarts_at_ns.unwrap();
+        assert!(starts_ns > status.last_answer_ns.unwrap() + NANOS_PER_SECOND);
+        rig.readers.stop(PATIENCE);
+        status
+    }
 }
 
-#[test]
-fn a_panic_ends_that_adapter_alone_and_it_is_built_again() {
-    let built = Arc::new(AtomicU32::new(0));
-    let panics_once = in_thread(move || {
-        let first = built.fetch_add(1, Ordering::SeqCst) == 0;
-        scripted(move |_| assert!(!first, "a wrong turn"))
+fn is_there(pid: i32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn healthy() {
+    let own_pid = i32::try_from(std::process::id()).unwrap();
+    let rig = Rig::child(AdapterId::Procfs);
+    let pid = rig.status(ReaderState::Starting).pid.unwrap();
+    assert_ne!(pid, own_pid);
+    let sources = rig.catalog().sources.len();
+    assert_eq!(sources, AdapterId::Procfs.groups().len());
+    let first = rig.beat();
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm"));
+    assert_eq!(name.unwrap(), "dgxtop\n", "as it is listed");
+    let groups: Vec<ReadGroup> = first.readings.iter().map(|read| read.group).collect();
+    assert_eq!(groups, AdapterId::Procfs.groups());
+    let samples: Vec<_> = first.readings[0].values.iter().map(|v| v.sample).collect();
+    let large = Sample::Level(Scalar::Whole(LARGE));
+    assert_eq!(samples, [Ok(large), Err(Missing::PermissionDenied)]);
+    // Levels are read again with the next full second.
+    let second = rig.beat();
+    assert_eq!(second.due_ns, first.next_ns);
+    assert_eq!(second.due_ns % NANOS_PER_SECOND, 0);
+    assert_eq!(second.next_ns, second.due_ns + NANOS_PER_SECOND);
+    rig.readers.stop(PATIENCE);
+    assert!(!is_there(pid));
+}
+
+fn silent() {
+    let rig = Rig::child(AdapterId::Hwmon);
+    let first = rig.status(ReaderState::Healthy).pid;
+    let failing = rig.status(ReaderState::Failing);
+    assert_eq!((failing.pid, failing.missed), (first, 1));
+    let broken = rig.status(ReaderState::Restarting);
+    assert_eq!(broken.pid, None);
+    assert_eq!(broken.detail.as_deref(), Some("3 answers missed in a row"));
+    assert!(!is_there(first.unwrap()), "nothing is left of it");
+    // It begins anew: with what there is, and then its values.
+    assert_eq!(rig.catalog().sources.len(), 2);
+    let healthy = rig.status(ReaderState::Healthy);
+    assert_ne!(healthy.pid, first);
+    assert_eq!(rig.beat().readings.len(), 2);
+    let hanging = healthy.pid.unwrap();
+    let started = Instant::now();
+    rig.readers.stop(PATIENCE);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!is_there(hanging));
+}
+
+fn late() {
+    let rig = Rig::child(AdapterId::Thermal);
+    let first = rig.beat();
+    let pid = rig.status(ReaderState::Failing).pid;
+    let healthy = rig.status(ReaderState::Healthy);
+    assert_eq!((healthy.pid, healthy.missed), (pid, 0));
+    // The answer that came too late, and the one to the next question.
+    let beat = rig.beat();
+    let at: Vec<u64> = beat.readings.iter().map(|read| read.at_ns).collect();
+    assert_eq!(at.len(), 2);
+    assert!(first.next_ns < at[0] && at[0] < at[1]);
+    rig.readers.stop(PATIENCE);
+}
+
+fn exits() {
+    let status = Rig::broken(AdapterId::Powercap);
+    assert_eq!(status.detail.as_deref(), Some("it ended: exit status: 3"));
+}
+
+fn nonsense() {
+    let detail = Rig::broken(AdapterId::Network).detail.unwrap();
+    assert!(detail.contains("makes no sense"), "{detail}");
+}
+
+fn panics() {
+    let status = Rig::broken(AdapterId::Filesystem);
+    assert_eq!(status.detail.as_deref(), Some("panicked: no such mount"));
+}
+
+fn nobody() {
+    let rig = Rig::child(AdapterId::Replay);
+    let detail = rig.status(ReaderState::Restarting).detail.unwrap();
+    assert_eq!(detail, "it cannot run in its own process");
+    rig.readers.stop(PATIENCE);
+}
+
+fn gpus_off() {
+    let rig = Rig::child(AdapterId::Nvml);
+    let pid = rig.status(ReaderState::Healthy).pid.unwrap();
+    assert_eq!(rig.beat().readings[0].group, ReadGroup::Gpu);
+    rig.schedule.change(|wanted| wanted.gpus = false);
+    let off = rig.status(ReaderState::Off);
+    assert!(off.pid.is_none() && off.last_answer_ns.is_some());
+    assert_eq!(rig.catalog(), Catalog::default());
+    let last = rig.heard(|delivery| match delivery {
+        Delivery::Beat(beat) => Some(beat),
+        _ => None,
     });
-    let bench = Bench::start(vec![("panics", panics_once)]);
-    assert_eq!(
-        bench.asked("panics", 1, PATIENT_MS),
-        Err(AdapterFailure::HostUnavailable)
-    );
-    let detail = bench.status("panics").detail.unwrap();
-    assert_eq!(detail, "panicked: a wrong turn");
-    bench.wait_for("panics", |status| status.generation == 2);
-    assert_eq!(bench.asked("panics", 2, PATIENT_MS), Ok(2));
+    assert_eq!((last.next_ns, last.readings), (u64::MAX, vec![]));
+    assert!(!is_there(pid));
+    rig.schedule.change(|wanted| wanted.gpus = true);
+    assert_eq!(rig.catalog().entities.len(), 1);
+    assert_ne!(rig.status(ReaderState::Healthy).pid, Some(pid));
+    assert_eq!(rig.beat().readings[0].group, ReadGroup::Gpu);
+    rig.readers.stop(PATIENCE);
+}
+
+/// Hangs in its first reading until it is let go.
+struct Hanging(Arc<AtomicBool>);
+
+impl Adapter for Hanging {
+    fn discover(&mut self) -> Option<Catalog> {
+        let mut catalog = Catalog::default();
+        let series = Series::new(Metric::MemoryTotal, "memory", "system");
+        catalog.add(Source::new("a:b", series, ReadGroup::Zones));
+        Some(catalog)
+    }
+
+    fn read(&mut self, group: ReadGroup, _processes: &[Pid]) -> Readings {
+        while !self.0.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Readings::new(group, 0)
+    }
+}
+
+fn hangs_here() {
+    let let_go = Arc::new(AtomicBool::new(false));
+    let hanging: Box<dyn Adapter> = Box::new(Hanging(Arc::clone(&let_go)));
+    let healthy = Actor::played_by(AdapterId::Procfs).unwrap();
+    let rig = Rig::start(vec![
+        (AdapterId::Thermal, Place::Here(hanging)),
+        (AdapterId::Procfs, Place::Here(healthy)),
+    ]);
+    let beats = [rig.beat(), rig.beat()];
+    assert!(beats.iter().all(|beat| beat.adapter == AdapterId::Procfs));
+    // The next moment of the grid, or the one after it when that comes right
+    // after the first beat.
+    let apart_ns = beats[1].due_ns - beats[0].due_ns;
+    assert!(apart_ns < ms_to_ns(1_150), "{apart_ns}");
+    let started = Instant::now();
+    rig.readers.stop(Duration::from_millis(50));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let_go.store(true, Ordering::SeqCst);
+}
+
+/// Tells which of its processes hangs, and waits for its end.
+fn be_killed() -> ExitCode {
+    let rig = Rig::child(AdapterId::Hwmon);
+    println!("{}", rig.status(ReaderState::Failing).pid.unwrap());
+    thread::sleep(PATIENCE);
+    ExitCode::FAILURE
+}
+
+/// The process does not see its pipe close: the kernel has to end it.
+fn killed() {
+    let mut program = Command::new(std::env::current_exe().unwrap())
+        .arg(KILLED_OPTION)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut hanging = String::new();
+    let mut told = BufReader::new(program.stdout.take().unwrap());
+    told.read_line(&mut hanging).unwrap();
+    let hanging = hanging.trim().parse().unwrap();
+    assert!(is_there(hanging));
+    program.kill().unwrap();
+    program.wait().unwrap();
+    let killed = Instant::now();
+    while is_there(hanging) {
+        assert!(killed.elapsed() < PATIENCE, "it hangs on");
+        thread::sleep(Duration::from_millis(5));
+    }
 }

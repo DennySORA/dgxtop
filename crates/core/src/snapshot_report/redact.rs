@@ -23,8 +23,7 @@
 //! reading.
 
 use super::{ReportEntity, SnapshotReport};
-use crate::naming::{attributes, entity};
-use crate::observation::EntityKind;
+use crate::entity::{EntityKind, HOST, attributes};
 
 /// What stands where something was taken out.
 pub const REDACTED: &str = "redacted";
@@ -223,7 +222,7 @@ fn redact_entity(
     gpus: &GpuStandIns,
     (numbers, names): (&mut KindNumbers, &mut NamedParts),
 ) {
-    if entity.id == entity::HOST {
+    if entity.id == HOST {
         names.take(&entity.name, REDACTED);
         REDACTED.clone_into(&mut entity.name);
     } else if let Some(name) = numbers.next_name(entity.kind) {
@@ -261,11 +260,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::canonical::GpuUsageKind;
-    use crate::metric::CanonicalUnit;
-    use crate::quality::{Namespace, Quality, SampleKind, SelectionState};
+    use crate::metric::Unit;
+    use crate::process_table::GpuUsageKind;
+    use crate::reading::SampleKind;
     use crate::snapshot_report::{
-        ReportHost, ReportMetric, ReportProcess, ReportProcessGpu, SNAPSHOT_FORMAT,
+        Namespace, ReportHost, ReportMetric, ReportProcess, ReportProcessGpu, ReportQuality,
+        SNAPSHOT_FORMAT, SeriesState,
     };
 
     const UUID_A: &str = "GPU-aaaa1111-2222-3333-4444-555566667777";
@@ -292,14 +292,14 @@ mod tests {
 
     fn metric(entity: &str, scope: &str, source: Option<&str>) -> ReportMetric {
         ReportMetric {
-            metric: "gpu.temperature".to_owned(),
+            metric: "gpu.temperature",
             entity: entity.to_owned(),
             scope: scope.to_owned(),
-            label: None,
+            label: "GPU temperature",
             value: None,
-            unit: CanonicalUnit::DegC,
-            state: SelectionState::Selected,
-            quality: Quality::Verified,
+            unit: Unit::DegC,
+            state: SeriesState::Selected,
+            quality: ReportQuality::Verified,
             kind: SampleKind::Measured,
             stale: false,
             age_ms: 10,
@@ -316,7 +316,7 @@ mod tests {
     fn document() -> SnapshotReport {
         SnapshotReport {
             format: SNAPSHOT_FORMAT,
-            dgxtop_version: "9.9.9".to_owned(),
+            dgxtop_version: "9.9.9",
             host: ReportHost {
                 id: Some("host-hash-1".to_owned()),
                 name: "acme-node".to_owned(),

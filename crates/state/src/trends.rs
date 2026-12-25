@@ -1,383 +1,325 @@
-//! The short trends the state fills at commit (D-79, D-99): the overview's
-//! sparkline series, read by the Manager's presentation through
-//! `TrendReader`.
+//! The short trends (D-79, D-99): the latest points of the series the
+//! overview draws, one point for each new reading. A reading without a
+//! value is a gap.
 //!
-//! Tracked series: `cpu.utilization.total` (host scope), `memory.used`, per
-//! GPU entity `gpu.utilization.compute`, `gpu.temperature`,
-//! `gpu.power.draw` and the GPU memory in use (framebuffer, or on unified
-//! memory the processes' allocations), and per device the disk read/write
-//! and network receive/transmit rates the overview charts draw. A point is
-//! appended only when the committed sample is a new read (its
-//! `read_finished_boot_ns` moved), so commits of other domains do not
-//! duplicate points; a committed sample without a value is a gap. Keys are
-//! the committed `MetricKey`s. Beside each new `memory.used` point go each
-//! GPU's process allocations and what each process of the process table
-//! holds on each GPU (D-64), so the memory chart draws the RAM unified
-//! GPUs hold, and each tracked process's part of it, on its time axis; the
-//! reader picks the GPUs that share the RAM.
+//! Beside each point of the RAM in use stands what each GPU's processes
+//! hold and what each process of the table holds on each GPU (D-64), so the
+//! memory chart draws the RAM unified GPUs take, and each process's part of
+//! it, on its own time axis. Which GPUs share the RAM is a fact of the
+//! catalog, so the reader names them.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use dgxtop_core::canonical::{CanonicalSample, ImmutableSnapshot};
-use dgxtop_core::identity::{EntityId, MetricKey, ProcessKey};
-use dgxtop_core::metric::{Scalar, ids};
-use dgxtop_core::naming::entity;
-use dgxtop_core::ports::TrendReader;
-use dgxtop_core::trends::{TREND_POINTS, TrendBook};
+use dgxtop_core::entity::SCOPE_HOST;
+use dgxtop_core::identity::{EntityId, ProcessKey, Series};
+use dgxtop_core::metric::{Metric, Scalar};
+use dgxtop_core::num::ToF64Lossy;
+use dgxtop_core::snapshot::{Entry, Snapshot};
 use dgxtop_core::view::Trend;
 
-/// Read side of the trends (`TrendReader`): the book behind a lock held
-/// only while one series is copied. Cheap to clone.
-#[derive(Debug, Clone, Default)]
-pub struct SharedTrends {
-    book: Arc<RwLock<TrendBook>>,
+/// Points kept of a series: 4 minutes at one a second.
+pub const TREND_POINTS: usize = 240;
+/// Uses of a GPU by a process kept beside the RAM; of more the largest.
+const MAX_PROCESS_SERIES: usize = 256;
+
+/// The series kept: those the overview draws.
+const DRAWN: [Metric; 11] = [
+    Metric::CpuUtilizationTotal,
+    Metric::MemoryUsed,
+    Metric::DiskReadBps,
+    Metric::DiskWriteBps,
+    Metric::NetRxBps,
+    Metric::NetTxBps,
+    Metric::GpuUtilizationCompute,
+    Metric::GpuTemperature,
+    Metric::GpuPowerDraw,
+    Metric::GpuMemoryFbUsed,
+    Metric::GpuMemoryProcessAllocated,
+];
+
+type Points = VecDeque<Option<f64>>;
+
+#[derive(Debug, Default)]
+struct Line {
+    points: Points,
+    /// Reading of the newest point.
+    read_ns: u64,
+    /// Beat the series was last seen in.
+    seen: u64,
 }
 
-impl SharedTrends {
-    fn read(&self) -> RwLockReadGuard<'_, TrendBook> {
-        self.book.read().unwrap_or_else(PoisonError::into_inner)
-    }
+/// The latest points of every drawn series.
+#[derive(Debug, Default)]
+pub struct Trends {
+    lines: BTreeMap<Series, Line>,
+    /// Beside the RAM in use, point for point: what the processes of each
+    /// GPU hold,
+    gpus: BTreeMap<EntityId, Points>,
+    /// and what each process holds on each GPU; a gap while it holds
+    /// nothing.
+    processes: BTreeMap<(ProcessKey, EntityId), Points>,
+    beat: u64,
 }
 
-impl TrendReader for SharedTrends {
-    fn trend(&self, key: &MetricKey, width: usize) -> Trend {
-        self.read().trend(key, width)
+impl Trends {
+    /// The latest `width` points of `series`, oldest first.
+    #[must_use]
+    pub fn trend(&self, series: &Series, width: usize) -> Trend {
+        let points = self.lines.get(series).map(|line| &line.points);
+        latest(points.as_slice(), width, |column| column[0])
     }
 
-    fn gpu_memory_beside(
-        &self,
-        used: &MetricKey,
-        gpus: &BTreeSet<EntityId>,
-        width: usize,
-    ) -> Trend {
-        self.read().gpu_memory_beside(used, gpus, width)
+    /// What the processes of `gpus` hold together, beside the RAM in use. A
+    /// GPU without a value makes a gap, never a part of the sum.
+    #[must_use]
+    pub fn gpu_memory(&self, gpus: &BTreeSet<EntityId>, width: usize) -> Trend {
+        let held: Option<Vec<&Points>> = gpus.iter().map(|gpu| self.gpus.get(gpu)).collect();
+        latest(&held.unwrap_or_default(), width, |column| {
+            column.iter().copied().sum()
+        })
     }
 
-    fn process_memory_beside(
+    /// What `process` holds on `gpus`, beside the RAM in use, from the first
+    /// point it holds something on.
+    #[must_use]
+    pub fn process_memory(
         &self,
-        used: &MetricKey,
         process: &ProcessKey,
         gpus: &BTreeSet<EntityId>,
         width: usize,
     ) -> Trend {
-        self.read()
-            .process_memory_beside(used, process, gpus, width)
-    }
-}
-
-/// Write side, owned by the state writer.
-#[derive(Debug)]
-pub(crate) struct TrendRecorder {
-    shared: SharedTrends,
-    step_ns: u64,
-    last_read: BTreeMap<MetricKey, u64>,
-}
-
-impl TrendRecorder {
-    pub(crate) fn new(step_ns: u64) -> Self {
-        Self {
-            shared: SharedTrends::default(),
-            step_ns,
-            last_read: BTreeMap::new(),
-        }
+        let held = self.processes.iter();
+        let held = held.filter(|((key, gpu), _)| key == process && gpus.contains(gpu));
+        let held: Vec<&Points> = held.map(|(_, points)| points).collect();
+        latest(&held, width, |column| {
+            column
+                .iter()
+                .flatten()
+                .copied()
+                .reduce(|sum, more| sum + more)
+        })
     }
 
-    pub(crate) fn reader(&self) -> SharedTrends {
-        self.shared.clone()
-    }
-
-    /// A new sampling interval restarts the trends (points must stay
-    /// evenly spaced).
-    pub(crate) fn set_step(&mut self, step_ns: u64) {
-        if step_ns != self.step_ns {
-            self.step_ns = step_ns;
-            self.last_read.clear();
-            *self.write() = TrendBook::new(TREND_POINTS);
-        }
-    }
-
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, TrendBook> {
-        self.shared
-            .book
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Appends the new reads of the committed `snapshot`.
-    pub(crate) fn record(&mut self, snapshot: &ImmutableSnapshot) {
-        let mut present = BTreeSet::new();
-        let mut points = Vec::new();
-        let mut new_memory_reads = Vec::new();
-        for domain in snapshot.domains.values() {
-            for (key, entry) in &domain.samples {
-                if !is_trend_key(key) {
-                    continue;
+    /// Takes the readings of `snapshot` that are new.
+    pub fn record(&mut self, snapshot: &Snapshot) {
+        self.beat += 1;
+        let mut is_ram_new = false;
+        for metric in DRAWN {
+            for entry in snapshot.values.of(metric) {
+                let of_a_core = metric == Metric::CpuUtilizationTotal
+                    && entry.series.scope.as_str() != SCOPE_HOST;
+                if !of_a_core && self.draw(entry) {
+                    is_ram_new |= metric == Metric::MemoryUsed;
                 }
-                present.insert(key.clone());
-                let read_ns = entry.sample.read_finished_boot_ns;
-                if self.last_read.get(key) == Some(&read_ns) {
-                    continue;
-                }
-                self.last_read.insert(key.clone(), read_ns);
-                if key.metric_id.as_str() == ids::MEMORY_USED {
-                    new_memory_reads.push(key.clone());
-                }
-                points.push((key.clone(), sample_value(&entry.sample)));
             }
         }
-        let beside = (!new_memory_reads.is_empty())
-            .then(|| (gpu_allocations(snapshot), process_holdings(snapshot)));
-        self.last_read.retain(|key, _| present.contains(key));
-        let mut book = self.write();
-        for (key, value) in points {
-            book.push(&key, value);
+        let beat = self.beat;
+        self.lines.retain(|_, line| line.seen == beat);
+        if is_ram_new {
+            self.draw_beside(snapshot);
         }
-        if let Some((gpus, processes)) = beside {
-            for used in &new_memory_reads {
-                book.push_beside_memory(used, &gpus, &processes);
-            }
+    }
+
+    /// Whether `entry` is a new reading, which is a new point.
+    fn draw(&mut self, entry: &Entry) -> bool {
+        if !self.lines.contains_key(&entry.series) {
+            self.lines.insert(entry.series.clone(), Line::default());
         }
-        book.retain(|key| present.contains(key));
+        let Some(line) = self.lines.get_mut(&entry.series) else {
+            return false;
+        };
+        line.seen = self.beat;
+        if line.read_ns == entry.read_ns {
+            return false;
+        }
+        line.read_ns = entry.read_ns;
+        push(&mut line.points, level(entry));
+        true
+    }
+
+    fn draw_beside(&mut self, snapshot: &Snapshot) {
+        let allocated = snapshot.values.of(Metric::GpuMemoryProcessAllocated);
+        self.gpus
+            .retain(|gpu, _| allocated.iter().any(|entry| entry.series.entity == *gpu));
+        for entry in allocated {
+            let points = self.gpus.entry(entry.series.entity.clone()).or_default();
+            push(points, level(entry));
+        }
+
+        let mut held = holdings(snapshot);
+        for (key, points) in &mut self.processes {
+            push(points, held.remove(key).map(ToF64Lossy::to_f64_lossy));
+        }
+        self.processes
+            .retain(|_, points| points.iter().any(Option::is_some));
+        let mut newcomers: Vec<_> = held.into_iter().collect();
+        newcomers.sort_by_key(|(_, bytes)| Reverse(*bytes));
+        let room = MAX_PROCESS_SERIES.saturating_sub(self.processes.len());
+        for (key, bytes) in newcomers.into_iter().take(room) {
+            self.processes
+                .insert(key, Points::from([Some(bytes.to_f64_lossy())]));
+        }
     }
 }
 
-/// Each GPU's committed `gpu.memory.process_allocated` (`None` without a
-/// value).
-fn gpu_allocations(snapshot: &ImmutableSnapshot) -> BTreeMap<EntityId, Option<f64>> {
-    let mut gpus = BTreeMap::new();
-    for domain in snapshot.domains.values() {
-        for (key, entry) in &domain.samples {
-            if key.metric_id.as_str() == ids::GPU_MEMORY_PROCESS_ALLOCATED
-                && entity::parse_gpu(key.entity_id.as_str()).is_some()
-            {
-                gpus.entry(key.entity_id.clone())
-                    .or_insert_with(|| sample_value(&entry.sample));
+/// What each process holds on each GPU, where it holds something.
+fn holdings(snapshot: &Snapshot) -> BTreeMap<(ProcessKey, EntityId), u64> {
+    let mut held = BTreeMap::new();
+    for row in &snapshot.processes.rows {
+        for link in &row.gpus {
+            if let Some(bytes) = link.memory_bytes.filter(|bytes| *bytes > 0) {
+                held.insert((row.key.clone(), link.gpu.clone()), bytes);
             }
-        }
-    }
-    gpus
-}
-
-/// What each process of the committed table holds on each GPU, bytes above
-/// zero.
-fn process_holdings(snapshot: &ImmutableSnapshot) -> BTreeMap<(ProcessKey, EntityId), u64> {
-    let mut held: BTreeMap<(ProcessKey, EntityId), u64> = BTreeMap::new();
-    for row in &snapshot.process_table.rows {
-        for link in &row.gpu {
-            let Some(bytes) = link.memory_bytes.filter(|bytes| *bytes > 0) else {
-                continue;
-            };
-            let total = held
-                .entry((row.key.clone(), link.gpu_entity_id.clone()))
-                .or_default();
-            *total = total.saturating_add(bytes);
         }
     }
     held
 }
 
-/// The sample's value when its selection has one.
-fn sample_value(sample: &CanonicalSample) -> Option<f64> {
-    sample
-        .selection_state
-        .has_value()
-        .then_some(sample.value)
-        .flatten()
-        .map(Scalar::to_f64_lossy)
-        .filter(|value| value.is_finite())
+fn level(entry: &Entry) -> Option<f64> {
+    entry.answer.ok().map(Scalar::to_f64_lossy)
 }
 
-fn is_trend_key(key: &MetricKey) -> bool {
-    match key.metric_id.as_str() {
-        ids::CPU_UTILIZATION_TOTAL => key.scope.as_str() == entity::SCOPE_HOST,
-        ids::MEMORY_USED
-        | ids::DISK_READ_BPS
-        | ids::DISK_WRITE_BPS
-        | ids::NET_RX_BPS
-        | ids::NET_TX_BPS => true,
-        ids::GPU_UTILIZATION_COMPUTE
-        | ids::GPU_TEMPERATURE
-        | ids::GPU_POWER_DRAW
-        | ids::GPU_MEMORY_FB_USED
-        | ids::GPU_MEMORY_PROCESS_ALLOCATED => entity::parse_gpu(key.entity_id.as_str()).is_some(),
-        _ => false,
+fn push(points: &mut Points, value: Option<f64>) {
+    if points.len() == TREND_POINTS {
+        points.pop_front();
     }
+    points.push_back(value);
+}
+
+/// The latest `width` points of `lines`, which all end now: at each moment
+/// what `combine` makes of their points, a gap for a line that had not
+/// begun.
+fn latest(
+    lines: &[&Points],
+    width: usize,
+    combine: impl Fn(&[Option<f64>]) -> Option<f64>,
+) -> Trend {
+    let longest = lines.iter().map(|points| points.len()).max().unwrap_or(0);
+    let mut column = vec![None; lines.len()];
+    let points = (0..longest.min(width))
+        .rev()
+        .map(|age| {
+            for (value, points) in column.iter_mut().zip(lines) {
+                let place = points.len().checked_sub(age + 1);
+                *value = place.and_then(|place| points.get(place).copied().flatten());
+            }
+            combine(&column)
+        })
+        .collect();
+    Trend { points }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
-    use dgxtop_core::num::ToF64Lossy;
+    use dgxtop_core::entity::{CPU, MEMORY, SCOPE_GPU, SCOPE_SYSTEM};
+    use dgxtop_core::reading::Missing;
     use dgxtop_core::testing::{
-        gpu_process, metric_key, process_table, snapshot_entry, snapshot_of, test_process_key,
+        counted, gpu_process, measured, missing, process_table, put, snapshot, test_process_key,
     };
 
-    const SECOND: u64 = 1_000_000_000;
-    const GIB: u64 = 1 << 30;
+    const A: &str = "gpu:GPU-a";
+    const B: &str = "gpu:GPU-b";
 
-    #[test]
-    fn records_only_new_reads_of_tracked_series() {
-        let cpu = metric_key("cpu", "cpu.utilization.total", "host");
-        let core = metric_key("cpu.core.0", "cpu.utilization.total", "core:0");
-        let gpu = metric_key("gpu:GPU-1", "gpu.temperature", "gpu");
-        let mut recorder = TrendRecorder::new(SECOND);
-        let trends = recorder.reader();
-        let first = snapshot_of(
-            1,
-            vec![
-                ("cpu", snapshot_entry(&cpu, Some(12.5), 1_000)),
-                ("cpu", snapshot_entry(&core, Some(50.0), 1_000)),
-                ("gpu", snapshot_entry(&gpu, Some(61.0), 1_000)),
-            ],
+    fn both() -> BTreeSet<EntityId> {
+        BTreeSet::from([A.into(), B.into()])
+    }
+
+    /// One beat: the RAM in use, what each GPU's processes hold and the
+    /// table.
+    fn beat(trends: &mut Trends, at: u64, a: Option<u64>, held: &[(&str, Option<u64>)]) {
+        let mut snapshot = snapshot();
+        put(
+            &mut snapshot,
+            Metric::MemoryUsed,
+            MEMORY,
+            SCOPE_SYSTEM,
+            counted(at, at),
         );
-        recorder.record(&first);
-        // The same reads committed again (another domain's commit) add nothing.
-        recorder.record(&first);
-        assert_eq!(trends.trend(&cpu, 10).points, vec![Some(12.5)]);
-        assert_eq!(trends.trend(&core, 10).points, [] as [Option<f64>; 0]);
-        let second = snapshot_of(
-            2,
-            vec![
-                ("cpu", snapshot_entry(&cpu, None, 2_000)),
-                ("gpu", snapshot_entry(&gpu, Some(62.0), 2_000)),
-            ],
-        );
-        recorder.record(&second);
-        assert_eq!(
-            trends.trend(&cpu, 10).points,
-            vec![Some(12.5), None],
-            "a sample without value is a gap"
-        );
-        assert_eq!(trends.trend(&gpu, 10).points, vec![Some(61.0), Some(62.0)]);
-        assert_eq!(trends.read().len(), 2);
+        let allocated = a.map_or_else(|| missing(Missing::Failed, at), |a| counted(a, at));
+        let metric = Metric::GpuMemoryProcessAllocated;
+        put(&mut snapshot, metric, A, SCOPE_GPU, allocated);
+        put(&mut snapshot, metric, B, SCOPE_GPU, counted(1, at));
+        snapshot.processes = process_table(at, vec![gpu_process(5, "train", held)]);
+        trends.record(&snapshot);
     }
 
     #[test]
-    fn vanished_series_are_dropped_and_step_change_restarts() {
-        let gpu = metric_key("gpu:GPU-1", "gpu.power.draw", "gpu");
-        let memory = metric_key("memory", "memory.used", "system");
-        let mut recorder = TrendRecorder::new(SECOND);
-        let trends = recorder.reader();
-        recorder.record(&snapshot_of(
-            1,
-            vec![
-                ("gpu", snapshot_entry(&gpu, Some(100.0), 1)),
-                ("memory", snapshot_entry(&memory, Some(5.0), 1)),
-            ],
-        ));
-        recorder.record(&snapshot_of(
-            2,
-            vec![("memory", snapshot_entry(&memory, Some(6.0), 2))],
-        ));
-        assert_eq!(trends.trend(&gpu, 10).points, [] as [Option<f64>; 0]);
-        assert_eq!(trends.read().len(), 1);
-        recorder.set_step(SECOND);
-        assert_eq!(trends.read().len(), 1);
-        recorder.set_step(2 * SECOND);
-        assert!(trends.read().is_empty());
-        // After a restart the same read is a new point again.
-        recorder.record(&snapshot_of(
-            3,
-            vec![("memory", snapshot_entry(&memory, Some(6.0), 2))],
-        ));
-        assert_eq!(trends.trend(&memory, 10).points, vec![Some(6.0)]);
+    fn a_point_is_one_new_reading() {
+        let mut trends = Trends::default();
+        let mut snapshot = snapshot();
+        let metric = Metric::CpuUtilizationTotal;
+        put(&mut snapshot, metric, CPU, SCOPE_HOST, measured(10.0, 1));
+        put(
+            &mut snapshot,
+            metric,
+            "cpu.core.0",
+            "core:0",
+            measured(90.0, 1),
+        );
+        trends.record(&snapshot);
+        trends.record(&snapshot);
+        put(
+            &mut snapshot,
+            metric,
+            CPU,
+            SCOPE_HOST,
+            missing(Missing::Failed, 2),
+        );
+        trends.record(&snapshot);
+        put(&mut snapshot, metric, CPU, SCOPE_HOST, measured(30.0, 3));
+        trends.record(&snapshot);
+        let series = Series::new(metric, CPU, SCOPE_HOST);
+        let drawn = trends.trend(&series, 10).points;
+        assert_eq!(drawn, [Some(10.0), None, Some(30.0)]);
+        assert_eq!(trends.trend(&series, 2).points, [None, Some(30.0)]);
+        let core = Series::new(metric, "cpu.core.0", "core:0");
+        assert_eq!(trends.trend(&core, 10).points, []);
+        snapshot.values.retain(|_| false);
+        trends.record(&snapshot);
+        assert_eq!(trends.trend(&series, 10).points, [], "it is gone");
     }
 
-    /// The RAM unified GPUs hold gets one point beside each new point of
-    /// `memory.used`, so the memory chart can draw both on one time axis
-    /// even when the GPU's processes are read at another cadence.
     #[test]
-    fn the_unified_gpu_share_follows_each_point_of_used_memory() {
-        let memory = metric_key("memory", "memory.used", "system");
-        let unified = metric_key("gpu:GPU-1", "gpu.memory.process_allocated", "gpu");
-        let other = metric_key("gpu:GPU-2", "gpu.memory.process_allocated", "gpu");
-        let discrete = metric_key("gpu:GPU-3", "gpu.memory.process_allocated", "gpu");
-        let gpus: BTreeSet<EntityId> = [unified.entity_id.clone(), other.entity_id.clone()].into();
-        let mut recorder = TrendRecorder::new(SECOND);
-        let trends = recorder.reader();
-        recorder.record(&snapshot_of(
-            1,
-            vec![
-                ("memory", snapshot_entry(&memory, Some(50.0), 1)),
-                ("gpu", snapshot_entry(&unified, Some(20.0), 1)),
-                ("gpu", snapshot_entry(&other, Some(5.0), 1)),
-                ("gpu", snapshot_entry(&discrete, Some(99.0), 1)),
-            ],
-        ));
-        // A GPU read alone adds no point; the next memory read carries the
-        // GPUs' latest values.
-        recorder.record(&snapshot_of(
-            2,
-            vec![
-                ("memory", snapshot_entry(&memory, Some(50.0), 1)),
-                ("gpu", snapshot_entry(&unified, Some(30.0), 2)),
-                ("gpu", snapshot_entry(&other, Some(5.0), 1)),
-            ],
-        ));
-        // A GPU without a value makes the share a gap, never a partial sum.
-        recorder.record(&snapshot_of(
-            3,
-            vec![
-                ("memory", snapshot_entry(&memory, Some(60.0), 3)),
-                ("gpu", snapshot_entry(&unified, Some(30.0), 2)),
-                ("gpu", snapshot_entry(&other, None, 3)),
-            ],
-        ));
-        assert_eq!(
-            trends.trend(&memory, 10).points,
-            vec![Some(50.0), Some(60.0)]
-        );
-        assert_eq!(
-            trends.gpu_memory_beside(&memory, &gpus, 10).points,
-            vec![Some(25.0), None]
-        );
-        // Without a unified GPU there is no share series.
-        assert_eq!(
-            trends
-                .gpu_memory_beside(&memory, &BTreeSet::new(), 10)
-                .points,
-            [] as [Option<f64>; 0]
-        );
+    fn a_series_keeps_its_latest_points() {
+        let mut trends = Trends::default();
+        for at in 1..=TREND_POINTS as u64 + 5 {
+            beat(&mut trends, at, Some(1), &[]);
+        }
+        let series = Series::new(Metric::MemoryUsed, MEMORY, SCOPE_SYSTEM);
+        let points = trends.trend(&series, usize::MAX).points;
+        assert_eq!(points.len(), TREND_POINTS);
+        assert_eq!((points[0], points[239]), (Some(6.0), Some(245.0)));
     }
 
-    /// Beside each new `memory.used` point goes what each process holds on
-    /// each GPU (D-64): a process gets its part once it holds memory on the
-    /// GPUs asked, keeps it with a gap while it holds none, and a process
-    /// only on another GPU has none there.
     #[test]
-    fn each_process_has_its_part_beside_used_memory() {
-        let memory = metric_key("memory", "memory.used", "system");
-        let unified: BTreeSet<EntityId> = [EntityId::new("gpu:GPU-1").unwrap()].into();
-        let mut recorder = TrendRecorder::new(SECOND);
-        let trends = recorder.reader();
-        let mut step = |read: u64, train: Option<u64>, render: Option<u64>| {
-            let mut snapshot = snapshot_of(
-                read,
-                vec![("memory", snapshot_entry(&memory, Some(50.0), read))],
-            );
-            let mut rows = Vec::new();
-            if let Some(bytes) = train {
-                rows.push(gpu_process(10, "train", &[("gpu:GPU-1", Some(bytes))]));
-            }
-            if let Some(bytes) = render {
-                rows.push(gpu_process(11, "render", &[("gpu:GPU-2", Some(bytes))]));
-            }
-            snapshot.process_table = Arc::new(process_table(read, read * SECOND, rows));
-            recorder.record(&snapshot);
-        };
-        step(1, Some(6 * GIB), Some(2 * GIB));
-        step(2, None, None);
-        step(3, Some(7 * GIB), None);
-        let gib = |value: u64| Some((value * GIB).to_f64_lossy());
-        let part = |pid| {
-            trends
-                .process_memory_beside(&memory, &test_process_key(pid), &unified, 10)
-                .points
-        };
-        assert_eq!(part(10), vec![gib(6), None, gib(7)]);
-        assert!(part(11).is_empty(), "discrete only");
+    fn a_sum_over_the_gpus_is_whole_or_a_gap() {
+        let mut trends = Trends::default();
+        beat(&mut trends, 1, Some(10), &[]);
+        beat(&mut trends, 2, None, &[]);
+        beat(&mut trends, 3, Some(30), &[]);
+        let sum = trends.gpu_memory(&both(), 9).points;
+        assert_eq!(sum, [Some(11.0), None, Some(31.0)]);
+        let mut with_unknown = both();
+        with_unknown.insert("gpu:GPU-c".into());
+        assert_eq!(trends.gpu_memory(&with_unknown, 9).points, []);
+        assert_eq!(trends.gpu_memory(&BTreeSet::new(), 9).points, []);
+    }
+
+    #[test]
+    fn a_process_has_its_part_while_it_holds_something() {
+        let mut trends = Trends::default();
+        let process = test_process_key(5);
+        beat(&mut trends, 1, Some(0), &[]);
+        beat(&mut trends, 2, Some(0), &[(A, Some(4))]);
+        beat(&mut trends, 3, Some(0), &[(A, Some(4)), (B, Some(2))]);
+        beat(&mut trends, 4, Some(0), &[(A, None), (B, Some(0))]);
+        let held = |trends: &Trends| trends.process_memory(&process, &both(), 9).points;
+        assert_eq!(held(&trends), [Some(4.0), Some(6.0), None]);
+        for at in 0..TREND_POINTS as u64 {
+            beat(&mut trends, 10 + at, Some(0), &[]);
+        }
+        assert_eq!(held(&trends), [], "only gaps are left of it");
     }
 }

@@ -22,7 +22,7 @@
 
 use dgxtop_core::config::Settings;
 use dgxtop_core::identity::EntityId;
-use dgxtop_core::metric::CanonicalUnit;
+use dgxtop_core::metric::Unit;
 use dgxtop_core::view::{
     HistoryChartKind, HistoryChartView, HistoryPart, HistoryPointView, HistoryView,
 };
@@ -68,7 +68,7 @@ pub(super) struct Series<'a> {
     pub(super) points: &'a [HistoryPointView],
     /// The tracked processes' parts, stacked at the foot (D-64).
     pub(super) parts: &'a [HistoryPart],
-    pub(super) unit: CanonicalUnit,
+    pub(super) unit: Unit,
     /// The legend's first entry: `now` and the newest point's mean, or for
     /// a run that ended `last`.
     pub(super) latest: (&'static str, Option<f64>),
@@ -236,7 +236,7 @@ pub(crate) struct HistoryGpu {
 pub(crate) fn history_gpus(history: &HistoryView) -> Vec<HistoryGpu> {
     let mut gpus: Vec<HistoryGpu> = Vec::new();
     for chart in history.charts.iter().filter(|chart| is_gpu(chart.kind)) {
-        let entity_id = &chart.series.entity_id;
+        let entity_id = &chart.series.entity;
         if !gpus.iter().any(|known| known.entity_id == *entity_id) {
             gpus.push(HistoryGpu {
                 entity_id: entity_id.clone(),
@@ -337,7 +337,7 @@ fn gpu_panels<'a>(history: &'a HistoryView, gpu: Option<&EntityId>) -> Vec<Panel
             .charts
             .iter()
             .filter(|chart| chart.kind == kind)
-            .find(|chart| gpu.is_none_or(|gpu| chart.series.entity_id == *gpu))
+            .find(|chart| gpu.is_none_or(|gpu| chart.series.entity == *gpu))
     };
     let pairs = [
         (
@@ -672,7 +672,7 @@ mod tests {
         template: &HistoryChartView,
         kind: HistoryChartKind,
         subject: &str,
-        unit: CanonicalUnit,
+        unit: Unit,
         (scale_max, peak): (Option<f64>, f64),
     ) -> HistoryChartView {
         HistoryChartView {
@@ -691,7 +691,7 @@ mod tests {
         history: &HistoryView,
         (like, kind): (HistoryChartKind, HistoryChartKind),
         gpu: usize,
-        unit: CanonicalUnit,
+        unit: Unit,
         peak: f64,
     ) -> HistoryChartView {
         let template = history
@@ -765,7 +765,7 @@ mod tests {
         let (first, second) = (gpus[0].entity_id.clone(), gpus[1].entity_id.clone());
         assert_eq!(shown_gpu(&history, None), Some(first.clone()));
         assert_eq!(shown_gpu(&history, Some(&second)), Some(second.clone()));
-        let gone = EntityId::new("gpu:gone").unwrap();
+        let gone = EntityId::from("gpu:gone");
         assert_eq!(shown_gpu(&history, Some(&gone)), Some(first.clone()));
         let titles = strings(&[
             "GPU utilization",
@@ -802,7 +802,7 @@ mod tests {
                 let of_this_gpu = history
                     .charts
                     .iter()
-                    .filter(|chart| chart.series.entity_id == *gpu)
+                    .filter(|chart| chart.series.entity == *gpu)
                     .any(|chart| std::ptr::eq(chart.points.as_slice(), strip.series.points));
                 assert!(of_this_gpu, "{}: another GPU's series", panel.title);
             }
@@ -817,9 +817,7 @@ mod tests {
             memory_scale(&first)
         );
         let mut single = history.clone();
-        single
-            .charts
-            .retain(|chart| chart.series.entity_id != second);
+        single.charts.retain(|chart| chart.series.entity != second);
         assert_eq!(history_gpus(&single).len(), 1);
         assert_eq!(shown_gpu(&single, Some(&second)), None);
         assert_eq!(panels(&single, Page::Gpu(None)).len(), 4);
@@ -844,7 +842,7 @@ mod tests {
                 HistoryChartKind::GpuMemoryActivity,
             ),
             0,
-            CanonicalUnit::Percent,
+            Unit::Percent,
             40.0,
         );
         let fan = gpu_chart(
@@ -854,7 +852,7 @@ mod tests {
                 HistoryChartKind::GpuFanSpeed,
             ),
             0,
-            CanonicalUnit::Percent,
+            Unit::Percent,
             0.0,
         );
         history.charts.extend([activity, fan]);
@@ -942,9 +940,7 @@ mod tests {
         // GB10: one GPU, whose draw is the only power read.
         let mut one_gpu = history.clone();
         let second = history_gpus(&history)[1].entity_id.clone();
-        one_gpu
-            .charts
-            .retain(|chart| chart.series.entity_id != second);
+        one_gpu.charts.retain(|chart| chart.series.entity != second);
         assert_eq!(power_panel(&one_gpu), [gpu("GPU 0")]);
         assert_eq!(titled(&one_gpu), "Power · GPU");
         let template = history.charts[0].clone();
@@ -1050,8 +1046,7 @@ mod tests {
         }
         let mut history = history_view();
         let template = history.charts[1].clone();
-        let pressure =
-            |kind, peak: f64| chart_of(&template, kind, "", CanonicalUnit::Percent, (None, peak));
+        let pressure = |kind, peak: f64| chart_of(&template, kind, "", Unit::Percent, (None, peak));
         history
             .charts
             .push(pressure(HistoryChartKind::MemoryPressureSome, 2.4));
@@ -1132,13 +1127,7 @@ mod tests {
         let mut history = history_view();
         let template = history.charts[1].clone();
         let celsius = |kind, subject: &str, peak: f64| {
-            chart_of(
-                &template,
-                kind,
-                subject,
-                CanonicalUnit::DegC,
-                (Some(100.0), peak),
-            )
+            chart_of(&template, kind, subject, Unit::DegC, (Some(100.0), peak))
         };
         history.charts.extend([
             celsius(HistoryChartKind::DiskTemperature, "nvme0n1", 52.0),

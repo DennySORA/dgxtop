@@ -1,112 +1,151 @@
-//! The public Manager: construction, the screen's session, the shutdown
-//! trigger and the single control thread.
+//! The Manager: the one thread that knows everything. It puts together what
+//! the readers hand over, keeps the histories, does what the user asks for
+//! and gives the screen what it shows.
 //!
-//! One iteration, within [`CONTROL_SLICE`]:
-//! 1. the out-of-band shutdown flag, and with it every command sent
-//!    before it;
-//! 2. ≤ 8 control completions (saved settings, stops);
-//! 3. ≤ 8 commands;
-//! 4. ≤ 4 ingestion completions;
-//! 5. due timers.
-//!
-//! Each category processes at least one ready item even when the slice is
-//! spent, so none can starve another, and none is drained unboundedly. When
-//! nothing is ready the thread sleeps on the channels (completions, commands
-//! and the wake token of shutdowns and viewport changes) until the next
-//! deadline, at most [`IDLE_TICK`] (no busy spin, no idle polling).
+//! It touches no file and waits for nobody: whatever takes time is done by
+//! another thread, which tells it in the [`Inbox`]. Between two beats it
+//! sleeps.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Select, Sender, bounded};
-use dgxtop_core::clock::until;
-use dgxtop_core::commands::Command;
-use dgxtop_core::ports::{CatalogReader, ControlCompletion, IngestionCompletion};
+use dgxtop_core::action::{Actor, StopRequest};
+use dgxtop_core::clock::{TimeProvider, ms_to_ns, until};
+use dgxtop_core::commands::{About, Command};
+use dgxtop_core::config::Settings;
+use dgxtop_core::ports::{ControlCompletion, LogLevel, Logger};
+use dgxtop_core::process_model::ProcessHistoryModel;
+use dgxtop_core::reading::AdapterId;
+use dgxtop_core::schedule::{Delivery, Schedule};
+use dgxtop_core::snapshot::Host;
+use dgxtop_core::users::UserNames;
+use dgxtop_core::view::BannerLevel;
+use dgxtop_history::{OverviewHistory, ProcessHistory};
 
-use crate::control::{ControlCore, QueueLevels};
-use crate::error::ManagerError;
+use crate::history::HistoryCharts;
+use crate::presentation::{Moment, charts, run_request, view_model};
 use crate::session::{Session, SessionHandle};
-use crate::setup::{
-    CONTROL_INBOX_CAPACITY, INGESTION_INBOX_CAPACITY, ManagerInboxes, ManagerPorts, ManagerSetup,
-    validate,
-};
-use crate::shutdown::{ShutdownSignal, ShutdownTrigger};
-use dgxtop_core::num::ToF64Lossy;
+use crate::settings::{RunSettings, StartSettings};
+use crate::shutdown::ShutdownTrigger;
+use crate::slowdown::GpuSlowdowns;
+use crate::telemetry::Telemetry;
 
-/// Time one iteration takes at most, when each step takes its share.
-const CONTROL_SLICE: Duration = Duration::from_millis(2);
-/// Control completions per iteration.
-const CONTROL_BATCH: usize = 8;
-/// Commands per iteration.
-const COMMAND_BATCH: usize = 8;
-/// Ingestion completions per iteration.
-const INGESTION_BATCH: usize = 4;
-/// Longest idle sleep. Everything that needs the loop arrives on a channel
-/// or has a deadline; this bounds what a deadline computed wrong would cost.
-const IDLE_TICK: Duration = Duration::from_millis(500);
-/// Shortest sleep when nothing is ready, so an overdue deadline can never
-/// turn into a busy spin.
-const MIN_WAIT: Duration = Duration::from_millis(1);
+/// What waits for the Manager at most, of the readers and of the workers.
+const INBOX: usize = 64;
+/// Items of one kind taken before the others have their turn.
+const TURN: usize = 16;
+/// Without anything new the ages on the screen still grow.
+const AGE_FRAME_NS: u64 = ms_to_ns(1_100);
 
-struct Receivers {
-    ingestion: Receiver<IngestionCompletion>,
-    control: Receiver<ControlCompletion>,
-    commands: Receiver<Command>,
-    wake: Receiver<()>,
-}
-
-/// What one iteration left behind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Iteration {
-    pub(crate) more_ready: bool,
-    pub(crate) next_deadline_ns: Option<u64>,
-}
-
-/// Bounded inbox channels of one Manager, created before the Manager so the
-/// senders can be handed to runtime workers first.
+/// Where the readers and the workers leave what the Manager is to know. It
+/// is made before the Manager, so they can start first.
 #[derive(Debug)]
-pub struct ManagerChannels {
-    ingestion_sender: Sender<IngestionCompletion>,
-    ingestion: Receiver<IngestionCompletion>,
-    control_sender: Sender<ControlCompletion>,
-    control: Receiver<ControlCompletion>,
+pub struct Inbox {
+    deliveries: (Sender<Delivery>, Receiver<Delivery>),
+    completions: (Sender<ControlCompletion>, Receiver<ControlCompletion>),
 }
 
-impl ManagerChannels {
-    /// Creates both inboxes with their fixed capacities.
-    #[must_use]
-    pub fn create() -> Self {
-        let (ingestion_sender, ingestion) = bounded(INGESTION_INBOX_CAPACITY);
-        let (control_sender, control) = bounded(CONTROL_INBOX_CAPACITY);
+impl Default for Inbox {
+    fn default() -> Self {
         Self {
-            ingestion_sender,
-            ingestion,
-            control_sender,
-            control,
-        }
-    }
-
-    /// Senders for the runtime workers.
-    #[must_use]
-    pub fn inboxes(&self) -> ManagerInboxes {
-        ManagerInboxes {
-            ingestion: self.ingestion_sender.clone(),
-            control: self.control_sender.clone(),
+            deliveries: bounded(INBOX),
+            completions: bounded(INBOX),
         }
     }
 }
 
-/// The application layer. Construct with [`Manager::new`], take its
-/// [`Manager::session`], then move it to its own thread and call
-/// [`Manager::run`].
+impl Inbox {
+    /// For the readers.
+    #[must_use]
+    pub fn deliveries(&self) -> Sender<Delivery> {
+        self.deliveries.0.clone()
+    }
+
+    /// For those who save the settings and end processes.
+    #[must_use]
+    pub fn completions(&self) -> Sender<ControlCompletion> {
+        self.completions.0.clone()
+    }
+}
+
+/// What this run is about.
+#[derive(Debug, Clone)]
+pub struct ManagerSetup {
+    pub host: Host,
+    /// Those that have a reader.
+    pub adapters: Vec<AdapterId>,
+    pub settings: StartSettings,
+    /// Who ends the processes the user asks to end.
+    pub actor: Actor,
+    /// The host's users, by whom a process is named (D-138).
+    pub users: UserNames,
+    /// Local time's offset from UTC, seconds east.
+    pub utc_offset_s: i32,
+}
+
+/// What the Manager works with.
+pub struct ManagerPorts {
+    pub clock: Arc<dyn TimeProvider>,
+    pub logger: Arc<dyn Logger>,
+    pub inbox: Inbox,
+    /// What the readers read.
+    pub schedule: Arc<Schedule>,
+    pub overview: OverviewHistory,
+    pub processes: ProcessHistory,
+    /// Has the followed processes looked at, after each new process table;
+    /// `None` where they are not on this host (a replay).
+    pub probe: Option<Sender<()>>,
+    /// Takes the settings to save; `None` in a run that saves none.
+    pub settings: Option<Sender<Settings>>,
+    /// Ends processes.
+    pub stops: Sender<StopRequest>,
+}
+
+impl std::fmt::Debug for ManagerPorts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ManagerPorts")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Construct it with [`Manager::new`], take its [`Manager::session`], then
+/// call [`Manager::run`] on a thread of its own.
 pub struct Manager {
-    core: ControlCore,
-    receivers: Receivers,
-    // Held with the senders below so the inboxes never disconnect (a
-    // disconnected receiver would always be "ready" and spin the select).
-    session: SessionHandle,
-    _ingestion_sender: Sender<IngestionCompletion>,
-    _control_sender: Sender<ControlCompletion>,
+    clock: Arc<dyn TimeProvider>,
+    logger: Arc<dyn Logger>,
+    inbox: Inbox,
+    commands: Receiver<Command>,
+    woken: Receiver<()>,
+    shutdown: ShutdownTrigger,
+    handle: SessionHandle,
+    frame: Frame,
+    probe: Option<Sender<()>>,
+    /// The runs as the screen shows them.
+    runs: Arc<ProcessHistoryModel>,
+    charts: HistoryCharts,
+    slowdowns: GpuSlowdowns,
+    overview: OverviewHistory,
+    users: UserNames,
+    utc_offset_s: i32,
+    pub(crate) session: Session,
+    pub(crate) telemetry: Telemetry,
+    pub(crate) processes: ProcessHistory,
+    pub(crate) settings: RunSettings,
+    pub(crate) actor: Actor,
+    pub(crate) stops: Sender<StopRequest>,
+}
+
+/// The model the screen has.
+#[derive(Debug, Default)]
+struct Frame {
+    /// Counts them.
+    revision: u64,
+    built_ns: u64,
+    /// The columns it was built for.
+    columns: u16,
+    /// Something it shows has changed.
+    is_outdated: bool,
 }
 
 impl std::fmt::Debug for Manager {
@@ -116,280 +155,217 @@ impl std::fmt::Debug for Manager {
 }
 
 impl Manager {
-    /// # Errors
-    ///
-    /// Returns a `ManagerError` when the setup is invalid.
-    pub fn new(
-        setup: ManagerSetup,
-        ports: ManagerPorts,
-    ) -> Result<(Self, ManagerInboxes), ManagerError> {
-        let channels = ManagerChannels::create();
-        let inboxes = channels.inboxes();
-        let manager = Self::with_channels(setup, ports, channels)?;
-        Ok((manager, inboxes))
-    }
-
-    /// Builds the Manager on inbox channels created beforehand, so runtime
-    /// workers (and the adapters' readers, which report as soon as they
-    /// start) can hold the senders before the Manager exists.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `ManagerError` when the setup is invalid.
-    pub fn with_channels(
-        setup: ManagerSetup,
-        ports: ManagerPorts,
-        channels: ManagerChannels,
-    ) -> Result<Self, ManagerError> {
-        validate(&setup, &ports)?;
-        let ManagerChannels {
-            ingestion_sender,
-            ingestion,
-            control_sender,
-            control,
-        } = channels;
-        let (wake_sender, wake) = bounded(1);
-        let shutdown = Arc::new(ShutdownSignal::new(wake_sender));
-        let (screen_session, session, commands) = Session::open(Arc::clone(&shutdown));
-        let core = ControlCore::new(setup, ports, screen_session, shutdown);
+    #[must_use]
+    pub fn new(setup: ManagerSetup, ports: ManagerPorts) -> Self {
+        let (shutdown, woken) = ShutdownTrigger::new();
+        let (session, handle, commands) = Session::open(shutdown.clone());
+        let settings = RunSettings::new(setup.settings, setup.actor.any_user, ports.settings);
+        let charts = HistoryCharts::new(
+            ports.overview.clone(),
+            ports.processes.clone(),
+            Arc::clone(&ports.clock),
+            setup.utc_offset_s,
+        );
         let manager = Self {
-            core,
-            receivers: Receivers {
-                ingestion,
-                control,
-                commands,
-                wake,
+            telemetry: Telemetry::new(setup.host, &setup.adapters, ports.schedule),
+            clock: ports.clock,
+            logger: ports.logger,
+            inbox: ports.inbox,
+            commands,
+            woken,
+            shutdown,
+            handle,
+            frame: Frame {
+                is_outdated: true,
+                ..Frame::default()
             },
+            probe: ports.probe,
+            runs: Arc::default(),
+            charts,
+            slowdowns: GpuSlowdowns::default(),
+            overview: ports.overview,
+            users: setup.users,
+            utc_offset_s: setup.utc_offset_s,
             session,
-            _ingestion_sender: ingestion_sender,
-            _control_sender: control_sender,
+            processes: ports.processes,
+            settings,
+            actor: setup.actor,
+            stops: ports.stops,
         };
-        Ok(manager)
+        if let Some(trouble) = manager.settings.trouble() {
+            let trouble = trouble.to_owned();
+            manager.tell(About::Setting, BannerLevel::Warning, trouble);
+        }
+        manager
     }
 
     /// The screen's end: what it asks for goes in, what it shows comes out.
     #[must_use]
     pub fn session(&self) -> SessionHandle {
-        self.session.clone()
+        self.handle.clone()
     }
 
-    /// Clonable, thread-safe shutdown request (e.g. for a signal watcher).
+    /// Stops the Manager from another thread, such as one that waits for a
+    /// signal.
     #[must_use]
     pub fn shutdown_trigger(&self) -> ShutdownTrigger {
-        self.core.shutdown_trigger()
+        self.shutdown.clone()
     }
 
-    /// The device catalog as the Manager builds it from now on, readable
-    /// from another thread (D-140): with the state's snapshots, what a
-    /// one-shot report is made of.
-    #[must_use]
-    pub fn catalog_reader(&self) -> Arc<dyn CatalogReader> {
-        self.core.catalog_reader()
-    }
-
-    /// Runs the control loop on the calling thread until the shutdown is
-    /// asked for.
+    /// Works on the calling thread until the shutdown is asked for.
     pub fn run(mut self) {
-        loop {
-            let iteration = self.iterate();
-            if !self.core.is_running() {
-                return;
-            }
-            if !iteration.more_ready {
-                self.wait(iteration.next_deadline_ns);
-            }
+        while self.turn() {
+            self.wait();
         }
     }
 
-    /// One fair iteration (also driven directly by deterministic tests).
-    pub(crate) fn iterate(&mut self) -> Iteration {
-        if self.core.must_shut_down() {
-            // What was asked before the quit still happens: `F9`, `y`, `q`
-            // pressed at once ends the process.
-            while let Ok(command) = self.receivers.commands.try_recv() {
-                self.core.on_command(command);
-            }
-            self.core.shut_down();
+    /// Does what there is to do; whether there will be more.
+    pub(crate) fn turn(&mut self) -> bool {
+        if self.shutdown.is_triggered() {
+            self.shut_down();
+            return false;
         }
-        if !self.core.is_running() {
-            return Iteration {
-                more_ready: false,
-                next_deadline_ns: None,
+        for _ in 0..TURN {
+            let Ok(completion) = self.inbox.completions.1.try_recv() else {
+                break;
             };
+            self.on_completion(completion);
         }
-        let budget = Slice::start(CONTROL_SLICE);
-        let core = &mut self.core;
-        let mut more = drain(
-            &self.receivers.control,
-            CONTROL_BATCH,
-            &budget,
-            |completion| {
-                core.on_control(completion);
-            },
-        );
-        more |= drain(
-            &self.receivers.commands,
-            COMMAND_BATCH,
-            &budget,
-            |command| {
-                core.on_command(command);
-            },
-        );
-        more |= drain(
-            &self.receivers.ingestion,
-            INGESTION_BATCH,
-            &budget,
-            |completion| {
-                core.on_ingestion(completion);
-            },
-        );
-        let levels = QueueLevels {
-            commands: fill(&self.receivers.commands),
-            ingestion: fill(&self.receivers.ingestion),
-        };
-        self.core.run_timers(levels);
-        Iteration {
-            more_ready: more,
-            next_deadline_ns: self.core.next_deadline(),
+        for _ in 0..TURN {
+            let Ok(command) = self.commands.try_recv() else {
+                break;
+            };
+            self.on_command(command);
         }
+        let now_ns = self.clock.now_boot_ns();
+        for _ in 0..TURN {
+            let Ok(delivery) = self.inbox.deliveries.1.try_recv() else {
+                break;
+            };
+            self.frame.is_outdated |= self.telemetry.take(delivery, now_ns);
+        }
+        if self.telemetry.settles_at().is_some_and(|at| at <= now_ns) {
+            self.settle(now_ns);
+        }
+        if self.next_frame_ns() <= now_ns {
+            self.publish(now_ns);
+        }
+        true
     }
 
-    /// Sleeps until a channel is ready or the next deadline (≤ [`IDLE_TICK`]).
-    fn wait(&self, next_deadline_ns: Option<u64>) {
-        let timeout = idle_timeout(self.core.now_boot_ns(), next_deadline_ns);
+    /// Sleeps until something arrives or is due. What is left over from the
+    /// last turn is there already.
+    fn wait(&self) {
+        let due = [self.telemetry.settles_at(), Some(self.next_frame_ns())];
+        let next_ns = due.into_iter().flatten().min().unwrap_or(0);
         let mut select = Select::new();
-        select.recv(&self.receivers.control);
-        select.recv(&self.receivers.commands);
-        select.recv(&self.receivers.ingestion);
-        select.recv(&self.receivers.wake);
-        // Readiness only: the next iteration takes items in fairness order.
+        select.recv(&self.inbox.completions.1);
+        select.recv(&self.commands);
+        select.recv(&self.inbox.deliveries.1);
+        select.recv(&self.woken);
+        let timeout = until(self.clock.now_boot_ns(), next_ns);
         select.ready_timeout(timeout).unwrap_or_default();
-        while self.receivers.wake.try_recv().is_ok() {}
+        self.woken.try_recv().unwrap_or_default();
     }
 
-    #[cfg(test)]
-    pub(crate) const fn core(&self) -> &ControlCore {
-        &self.core
+    /// What was asked before still happens: `F9`, `y`, `q` pressed at once
+    /// ends the process. Nothing is waited for: what is not on disk yet
+    /// belongs to the threads that keep the histories and the settings.
+    fn shut_down(&mut self) {
+        while let Ok(command) = self.commands.try_recv() {
+            self.on_command(command);
+        }
+        self.session.end();
+        let reason = self.shutdown.reason().unwrap_or_default();
+        let line = format!("shutdown started: {reason}");
+        self.logger.log(LogLevel::Info, "manager", &line);
     }
 
-    /// `(control, commands, ingestion)` items still queued.
-    #[cfg(test)]
-    pub(crate) fn queued(&self) -> (usize, usize, usize) {
-        (
-            self.receivers.control.len(),
-            self.receivers.commands.len(),
-            self.receivers.ingestion.len(),
-        )
+    /// Everything that was read together becomes one state of the host.
+    fn settle(&mut self, now_ns: u64) {
+        self.telemetry.settle(now_ns);
+        let snapshot = self.telemetry.state().snapshot();
+        self.slowdowns.observe(snapshot, now_ns);
+        self.overview.record(snapshot);
+        if self.processes.record(snapshot)
+            && let Some(probe) = &self.probe
+        {
+            // One still at work is asked again after the next table.
+            probe.try_send(()).unwrap_or_default();
+        }
+        self.frame.is_outdated = true;
+    }
+
+    // ----- the screen -------------------------------------------------------
+
+    /// The screen shows something that is no longer so.
+    pub(crate) const fn outdate_frame(&mut self) {
+        self.frame.is_outdated = true;
+    }
+
+    fn next_frame_ns(&self) -> u64 {
+        if self.frame.is_outdated || self.frame.columns != self.session.columns() {
+            0
+        } else {
+            self.frame.built_ns + AGE_FRAME_NS
+        }
+    }
+
+    fn publish(&mut self, now_ns: u64) {
+        self.follow_runs();
+        self.frame = Frame {
+            revision: self.frame.revision + 1,
+            built_ns: now_ns,
+            columns: self.session.columns(),
+            is_outdated: false,
+        };
+        let columns = self.frame.columns;
+        let state = self.telemetry.state();
+        let (snapshot, trends) = (state.snapshot(), state.trends());
+        let session = self.session.state();
+        let history = self.charts.view(session, columns, now_ns, |shown| {
+            charts(snapshot, trends, now_ns, session.view, shown)
+        });
+        let asked = run_request(session, columns);
+        let opened_run = asked.and_then(|request| self.processes.run(&request));
+        let model = view_model(&Moment {
+            revision: self.frame.revision,
+            now_ns,
+            snapshot,
+            trends,
+            readers: self.telemetry.readers(),
+            slowdowns: &self.slowdowns.told(),
+            session,
+            columns,
+            settings: &self.settings,
+            history: history.as_ref(),
+            disk_history: &self.overview.disk(),
+            processes: &self.runs,
+            opened_run: opened_run.as_ref(),
+            users: &self.users,
+            utc_offset_s: self.utc_offset_s,
+        });
+        self.session.publish(model);
+    }
+
+    /// Takes over what the Process History knows now. Its runs are followed
+    /// also when they leave their GPU.
+    fn follow_runs(&mut self) {
+        let runs = self.processes.latest();
+        if Arc::ptr_eq(&runs, &self.runs) {
+            return;
+        }
+        let live = runs.runs.iter().filter(|run| run.info.is_live());
+        let live = live.map(|run| run.info.key.pid).collect();
+        self.telemetry.follow_runs(live);
+        self.runs = runs;
     }
 }
 
 impl Drop for Manager {
-    /// Runs on a normal return of [`Manager::run`] and while a panic unwinds
-    /// the control thread (fail-stop): the frontend then stops and restores
-    /// its terminal instead of showing a frozen view.
+    /// Also while a panic unwinds the thread: the screen stops and gives
+    /// the terminal back instead of showing what is no longer true.
     fn drop(&mut self) {
-        self.core.release_screen();
-    }
-}
-
-/// How long an idle loop sleeps at `now_ns`: until the next deadline,
-/// within [`MIN_WAIT`]..=[`IDLE_TICK`].
-fn idle_timeout(now_ns: u64, next_deadline_ns: Option<u64>) -> Duration {
-    next_deadline_ns
-        .map_or(IDLE_TICK, |deadline| until(now_ns, deadline))
-        .clamp(MIN_WAIT, IDLE_TICK)
-}
-
-/// Real-time execution budget of one iteration.
-struct Slice {
-    started: Instant,
-    budget: Duration,
-}
-
-impl Slice {
-    fn start(budget: Duration) -> Self {
-        Self {
-            started: Instant::now(),
-            budget,
-        }
-    }
-
-    fn exhausted(&self) -> bool {
-        self.started.elapsed() >= self.budget
-    }
-}
-
-/// Handles up to `cap` items (at least one when ready); returns whether
-/// items are still waiting.
-fn drain<T>(receiver: &Receiver<T>, cap: usize, budget: &Slice, mut handle: impl FnMut(T)) -> bool {
-    for _ in 0..cap {
-        let Ok(item) = receiver.try_recv() else {
-            return false;
-        };
-        handle(item);
-        if budget.exhausted() {
-            break;
-        }
-    }
-    !receiver.is_empty()
-}
-
-fn fill<T>(receiver: &Receiver<T>) -> f64 {
-    match receiver.capacity() {
-        Some(capacity) if capacity > 0 => receiver.len().to_f64_lossy() / capacity.to_f64_lossy(),
-        _ => 0.0,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn queue(items: usize) -> Receiver<usize> {
-        let (sender, receiver) = bounded(items.max(1));
-        for item in 0..items {
-            sender.send(item).unwrap();
-        }
-        receiver
-    }
-
-    #[test]
-    fn a_spent_slice_still_serves_one_item_per_category_and_yields() {
-        // AT23: the control slice bounds an iteration; a category never
-        // starves, but it stops after one item once the slice is spent.
-        let spent = Slice::start(Duration::ZERO);
-        let ready = queue(8);
-        let mut handled = Vec::new();
-        let more = drain(&ready, COMMAND_BATCH, &spent, |item| handled.push(item));
-        assert_eq!(handled, vec![0]);
-        assert!(more, "the rest waits for the next iteration");
-    }
-
-    /// An idle loop sleeps until its next deadline instead of waking on a
-    /// fixed tick, never spinning and never past the idle bound.
-    #[test]
-    fn an_idle_loop_sleeps_until_its_next_deadline() {
-        const MS: u64 = 1_000_000;
-        assert_eq!(idle_timeout(1_000 * MS, None), IDLE_TICK);
-        assert_eq!(
-            idle_timeout(1_000 * MS, Some(1_120 * MS)),
-            Duration::from_millis(120)
-        );
-        assert_eq!(idle_timeout(1_000 * MS, Some(1_000 * MS)), MIN_WAIT);
-        assert_eq!(idle_timeout(1_000 * MS, Some(10 * MS)), MIN_WAIT);
-        assert_eq!(idle_timeout(0, Some(60_000 * MS)), IDLE_TICK);
-        assert_eq!(IDLE_TICK, Duration::from_millis(500));
-    }
-
-    #[test]
-    fn a_fresh_slice_serves_at_most_the_category_batch() {
-        let fresh = Slice::start(Duration::from_secs(60));
-        let ready = queue(20);
-        let mut handled = 0usize;
-        let more = drain(&ready, CONTROL_BATCH, &fresh, |_| handled += 1);
-        assert_eq!(handled, CONTROL_BATCH);
-        assert!(more);
-        let empty = queue(0);
-        assert!(!drain(&empty, INGESTION_BATCH, &fresh, |_| unreachable!()));
+        self.session.end();
     }
 }

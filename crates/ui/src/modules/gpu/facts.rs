@@ -4,7 +4,6 @@
 use dgxtop_core::gpu_state::{
     ThrottleSeverity, slowing_reasons, throttle_reasons, throttle_severity,
 };
-use dgxtop_core::metric::ScalarView;
 use dgxtop_core::view::{GpuCard, GpuDetails, MetricCell};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
@@ -12,15 +11,9 @@ use ratatui::text::Span;
 use crate::format::clean;
 use crate::theme::ThemePalette;
 
-/// An exact count's value (the throttle bits).
+/// A current whole number (the throttle bits).
 pub(super) fn exact_count(cell: &MetricCell) -> Option<u64> {
-    if !cell.state.has_value() {
-        return None;
-    }
-    match cell.value?.view() {
-        ScalarView::U64(count) => Some(count),
-        ScalarView::F64(_) => None,
-    }
+    cell.value.filter(|_| cell.state.has_value())?.whole()
 }
 
 /// The reasons set in `bits`, `none` without one.
@@ -75,7 +68,7 @@ fn throttle_style(bits: u64, theme: &ThemePalette) -> Style {
 }
 
 /// An attribute of the card's driver metadata or its details, by key
-/// (`dgxtop_core::naming::attributes`).
+/// (`dgxtop_core::entity::attributes`).
 pub(super) fn attribute(card: &GpuCard, key: &str) -> Option<String> {
     let details = card
         .details
@@ -95,14 +88,14 @@ pub(super) fn attribute(card: &GpuCard, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::test_fixtures::{exact, missing, ok};
-    use dgxtop_core::metric::CanonicalUnit;
+    use dgxtop_core::metric::Unit;
     use dgxtop_core::view::CellState;
 
     #[test]
     fn only_a_count_read_exactly_is_one() {
-        assert_eq!(exact_count(&exact(8, CanonicalUnit::Count)), Some(8));
-        assert_eq!(exact_count(&ok(1.0, CanonicalUnit::Count)), None);
-        let late = missing(CanonicalUnit::Count, CellState::Warmup);
+        assert_eq!(exact_count(&exact(8, Unit::Count)), Some(8));
+        assert_eq!(exact_count(&ok(1.0, Unit::Count)), None);
+        let late = missing(Unit::Count, CellState::Warmup);
         assert_eq!(exact_count(&late), None);
     }
 }

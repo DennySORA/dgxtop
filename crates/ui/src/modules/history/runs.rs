@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-use dgxtop_core::metric::CanonicalUnit;
+use dgxtop_core::metric::Unit;
 use dgxtop_core::process_history::{GpuFigure, RUN_GPU_SLOTS, RunMetric};
 use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{
@@ -36,7 +36,6 @@ use crate::modules::Show;
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
-use crate::views::HistoryPage;
 use crate::widgets::{
     Column, RowCursor, Table, TableCell, Tail, draw_divider, light_row, page_tails, say,
 };
@@ -72,7 +71,7 @@ pub(super) fn render_runs(
     show: &Show<'_>,
 ) {
     let history = &show.ui.history;
-    if history.page == HistoryPage::Run {
+    if history.opened_from.is_some() {
         let opened = history.run.as_ref();
         if let Some(run) = view.runs.iter().find(|run| Some(&run.key) == opened) {
             let detail = view.opened.as_ref();
@@ -106,14 +105,14 @@ struct RunLayout<'a> {
 impl<'a> RunLayout<'a> {
     /// Pages `detail`'s panels for the charts' rows `body`, under the
     /// divider: its bands, then the time axis.
-    fn new((run, detail): (&'a RunRowView, &'a RunDetailView), body: Rect, page: u16) -> Self {
+    fn new((run, detail): (&'a RunRowView, &'a RunDetailView), body: Rect, page: usize) -> Self {
         let panels = run_panels(run, detail);
         let strips: Vec<u16> = panels
             .iter()
             .map(|panel| saturate_u16(panel.strips.len()))
             .collect();
         let pages = paginate(body.width, body.height.saturating_sub(AXIS_ROWS), &strips);
-        let page = usize::from(page).min(pages.len() - 1);
+        let page = page.min(pages.len().saturating_sub(1));
         Self {
             panels,
             pages,
@@ -123,7 +122,8 @@ impl<'a> RunLayout<'a> {
 
     /// The panels of the page shown.
     fn shown(&self) -> &[Panel<'a>] {
-        &self.panels[self.pages[self.page].clone()]
+        let shown = self.pages.get(self.page).cloned().unwrap_or_default();
+        &self.panels[shown]
     }
 
     /// What the divider says (D-116): `page 1 of 2 · next: GPU · 120 GiB,
@@ -198,7 +198,7 @@ fn list_cells(run: &RunRowView, view: &ProcessHistoryView, show: &Show<'_>) -> V
     let (text, label) = if marked {
         let warning = Style::new().fg(theme.warning);
         (warning, warning)
-    } else if run.live {
+    } else if run.end.is_none() {
         (theme.text_style(), theme.label_style())
     } else {
         (theme.muted_style(), theme.muted_style())
@@ -279,7 +279,7 @@ fn render_detail(
             canvas.line(row, line);
         }
     }
-    let Some(detail) = detail.filter(|detail| !detail.loading) else {
+    let Some(detail) = detail else {
         if let Some(body) = rows.rest() {
             say(canvas, body, "reading this run's history…", show.theme);
         }
@@ -291,7 +291,7 @@ fn render_detail(
     let body = rows
         .rest()
         .unwrap_or_else(|| Rect::new(area.x, area.bottom(), area.width, 0));
-    let pages = RunLayout::new((run, detail), body, show.ui.history.first);
+    let pages = RunLayout::new((run, detail), body, show.ui.page());
     let shown = pages.shown();
     let strips: Vec<u16> = shown
         .iter()
@@ -307,7 +307,7 @@ fn render_detail(
         canvas,
         bar_row,
         (detail, show.ui.history.run_bar),
-        layout.panels_below,
+        layout.below.panels,
         show.theme,
     );
     draw_divider(canvas, divider, &pages.divider_forms(), show.theme);
@@ -318,7 +318,7 @@ fn render_detail(
         (&layout, shown),
         show,
     );
-    let last = pages.pages.len() - 1;
+    let last = pages.pages.len().saturating_sub(1);
     canvas.pages(pages.page, last - pages.page);
 }
 
@@ -466,7 +466,11 @@ impl<'a> RunCharts<'a> {
     }
 
     fn series(&self, chart: &'a RunChartView) -> Series<'a> {
-        let latest = if self.detail.live { "now" } else { "last" };
+        let latest = if self.run.end.is_none() {
+            "now"
+        } else {
+            "last"
+        };
         Series {
             points: &chart.points,
             parts: &[],
@@ -487,9 +491,9 @@ impl<'a> RunCharts<'a> {
             return title.to_owned();
         };
         match unit {
-            CanonicalUnit::Percent => format!(
+            Unit::Percent => format!(
                 "{title} · {} CPUs",
-                format_value(scale / 100.0, CanonicalUnit::Count)
+                format_value(scale / 100.0, Unit::Count)
             ),
             unit => format!("{title} · {}", format_value(scale, unit)),
         }
@@ -668,21 +672,21 @@ pub(super) fn runtime_text(runtime_ns: u64) -> String {
 fn bytes_text(value: Option<f64>) -> String {
     value.map_or_else(
         || NOT_AVAILABLE.to_owned(),
-        |value| format_value(value, CanonicalUnit::Bytes),
+        |value| format_value(value, Unit::Bytes),
     )
 }
 
 fn count_text(value: Option<f64>) -> String {
     value.map_or_else(
         || NOT_AVAILABLE.to_owned(),
-        |value| format_value(value, CanonicalUnit::Count),
+        |value| format_value(value, Unit::Count),
     )
 }
 
 fn percent_text(value: Option<f64>) -> String {
     value.map_or_else(
         || NOT_AVAILABLE.to_owned(),
-        |value| format_value(value, CanonicalUnit::Percent),
+        |value| format_value(value, Unit::Percent),
     )
 }
 
@@ -711,17 +715,14 @@ pub(super) fn gpu_parts<'a>(
 }
 
 pub(super) fn status_text(run: &RunRowView) -> String {
-    match run.end {
-        Some(end) => end.cause.text(),
-        None if run.live => RUNNING.to_owned(),
-        None => NOT_AVAILABLE.to_owned(),
-    }
+    run.end
+        .map_or_else(|| RUNNING.to_owned(), |end| end.cause.text())
 }
 
 /// Running in the text color, a kill as a warning, any other end muted.
 pub(super) const fn status_style(run: &RunRowView, theme: &ThemePalette) -> Style {
     match run.end {
-        Some(end) if end.cause.was_killed() => theme.tone_style(crate::format::CellTone::Conflict),
+        Some(end) if end.cause.was_killed() => theme.danger_style(),
         Some(_) => theme.muted_style(),
         None => theme.text_style(),
     }

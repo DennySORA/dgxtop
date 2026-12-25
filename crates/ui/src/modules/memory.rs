@@ -257,7 +257,7 @@ struct GpuLegend {
 fn gpu_legend(
     memory: &MemoryView,
     width: u16,
-    (shown, scroll): (usize, u16),
+    (shown, scroll): (usize, usize),
     theme: &ThemePalette,
 ) -> GpuLegend {
     if memory.gpu_resident.is_none() || shown == 0 {
@@ -288,7 +288,7 @@ fn gpu_legend(
             hidden: None,
         };
     }
-    let start = usize::from(scroll).min(total - shown);
+    let start = scroll.min(total - shown);
     let mut lines: Vec<Line<'static>> = all.into_iter().skip(start).take(shown).collect();
     let (above, below) = (start, total - start - shown);
     if let Some(last) = lines.last_mut() {
@@ -614,7 +614,7 @@ mod tests {
     use crate::stage::{Screen, at_rest};
     use crate::state::UiState;
     use crate::test_fixtures::{text_of, texts_of};
-    use dgxtop_core::metric::CanonicalUnit;
+    use dgxtop_core::metric::Unit;
     use dgxtop_core::num::ToF64Lossy;
     use dgxtop_core::view::{CellState, ProcessShare, ProcessTrend, Trend};
     use ratatui::style::Color;
@@ -625,7 +625,7 @@ mod tests {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
     fn bytes(value: f64) -> MetricCell {
-        crate::test_fixtures::ok(value, CanonicalUnit::Bytes)
+        crate::test_fixtures::ok(value, Unit::Bytes)
     }
 
     fn memory(used: MetricCell, gpu: Option<MetricCell>) -> MemoryView {
@@ -648,12 +648,12 @@ mod tests {
 
     #[test]
     fn shares_wait_for_total_and_used() {
-        let missing = MetricCell::missing(CanonicalUnit::Bytes, CellState::Warmup);
+        let missing = MetricCell::missing(Unit::Bytes, CellState::Warmup);
         assert_eq!(Shares::of(&memory(missing, None)), None);
         let mut no_total = memory(bytes(GIB), None);
         no_total.total = bytes(0.0);
         assert_eq!(Shares::of(&no_total), None);
-        let unknown_gpu = MetricCell::missing(CanonicalUnit::Bytes, CellState::Unavailable);
+        let unknown_gpu = MetricCell::missing(Unit::Bytes, CellState::Unavailable);
         let shares = Shares::of(&memory(bytes(32.0 * GIB), Some(unknown_gpu))).unwrap();
         assert_eq!((shares.used_fraction(), shares.gpu), (0.5, None));
     }
@@ -674,7 +674,6 @@ mod tests {
         let bytes = (gib * GIB) as u64;
         ProcessShare {
             slot,
-            pid: 40 + i32::from(slot),
             name: format!("job{slot}"),
             bytes,
         }
@@ -957,7 +956,7 @@ mod tests {
         let mut view = memory(bytes(60.0 * GIB), Some(bytes(56.0 * GIB)));
         view.total = bytes(64.0 * GIB);
         view.gpu_processes = (0..8).map(|slot| share(slot, 7.0)).collect();
-        let shown = |rows: usize, scroll: u16| {
+        let shown = |rows: usize, scroll: usize| {
             let legend = gpu_legend(&view, 52, (rows, scroll), theme);
             (texts_of(&legend.lines), legend.hidden)
         };
@@ -1021,7 +1020,7 @@ mod tests {
     #[test]
     fn the_footer_lists_what_is_left_then_swap_then_the_pressure() {
         let theme = ThemePalette::dark();
-        let rate = |value: f64| crate::test_fixtures::ok(value, CanonicalUnit::BytesPerSecond);
+        let rate = |value: f64| crate::test_fixtures::ok(value, Unit::BytesPerSecond);
         let mut view = memory(bytes(48.0 * GIB), None);
         view.pressure = Some(crate::test_fixtures::pressure_view(
             [2.4, 0.9, 0.2],
@@ -1113,11 +1112,11 @@ mod tests {
     #[test]
     fn a_short_panel_keeps_a_line_for_each_row() {
         let theme = ThemePalette::dark();
-        let rate = |value: f64| crate::test_fixtures::ok(value, CanonicalUnit::BytesPerSecond);
+        let rate = |value: f64| crate::test_fixtures::ok(value, Unit::BytesPerSecond);
         let mut view = memory(bytes(48.0 * GIB), None);
         view.swap_in = rate(0.0);
         view.swap_out = rate(0.0);
-        view.oom_kills = crate::test_fixtures::ok(4.0, CanonicalUnit::Count);
+        view.oom_kills = crate::test_fixtures::ok(4.0, Unit::Count);
         view.pressure = Some(crate::test_fixtures::pressure_view(
             [2.4, 0.9, 0.2],
             Some([0.8, 0.3, 0.1]),
@@ -1179,7 +1178,7 @@ mod tests {
                 "swap  0 B / 8.0 GiB 0.0%",
             ]
         );
-        view.swap_in = MetricCell::missing(CanonicalUnit::BytesPerSecond, CellState::Warmup);
+        view.swap_in = MetricCell::missing(Unit::BytesPerSecond, CellState::Warmup);
         assert_eq!(
             footer(&view, 120)[1],
             "swap  0 B / 8.0 GiB 0.0% │ in warming up"
@@ -1195,7 +1194,7 @@ mod tests {
     #[test]
     fn oom_kills_end_the_panel_once_there_are_any() {
         let theme = ThemePalette::dark();
-        let count = |kills: f64| crate::test_fixtures::ok(kills, CanonicalUnit::Count);
+        let count = |kills: f64| crate::test_fixtures::ok(kills, Unit::Count);
         let mut view = memory(bytes(48.0 * GIB), None);
         view.oom_kills = count(0.0);
         assert_eq!(footer(&view, 120).len(), 2);

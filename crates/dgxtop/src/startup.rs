@@ -1,108 +1,95 @@
-//! What every mode starts with: where its files are and what is set.
+//! What a run starts with: where its files are and what is set.
 
 use std::path::Path;
 
 use dgxtop_core::config::{FileContents, Settings};
-use dgxtop_core::quality::Namespace;
 use dgxtop_manager::StartSettings;
-use dgxtop_store::paths::{PathError, StatePaths};
+use dgxtop_store::paths::StatePaths;
 use dgxtop_store::settings::{self, Previous, SettingsFile};
-use thiserror::Error;
 
-use crate::cli::{Cli, CliError};
+use crate::cli::Cli;
+use crate::failure::Failure;
 
-/// Why nothing was started.
-#[derive(Debug, Error)]
-pub enum StartupError {
-    #[error(transparent)]
-    Cli(#[from] CliError),
-    #[error("path error: {0}")]
-    Path(#[from] PathError),
-    #[error("configuration error: {0}")]
-    Settings(String),
+/// What a run starts with.
+#[derive(Debug)]
+pub struct Start {
+    pub settings: StartSettings,
+    /// What it leaves behind; `None` for a run that keeps nothing.
+    pub kept: Option<Kept>,
 }
 
-/// Namespace of this run: a replay's data is simulated.
-#[must_use]
-pub const fn namespace_of(cli: &Cli) -> Namespace {
-    if cli.replay.is_some() {
-        Namespace::Replay
-    } else {
-        Namespace::Live
+/// Where a run keeps what outlives it.
+#[derive(Debug)]
+pub struct Kept {
+    pub paths: StatePaths,
+    pub settings: SettingsFile,
+}
+
+impl Start {
+    /// The monitor also starts with a settings' file it cannot read, on the
+    /// defaults: the screen tells of it.
+    pub fn of(cli: &Cli) -> Result<Self, Failure> {
+        let options = cli.overrides().map_err(Failure::invalid)?;
+        if cli.replay.is_some() {
+            // Simulated data is shown with the defaults.
+            let settings = StartSettings {
+                options,
+                ..StartSettings::default()
+            };
+            return Ok(Self {
+                settings,
+                kept: None,
+            });
+        }
+        let paths = paths(cli)?;
+        let (saved, previous, trouble) = match read_settings(&paths.config_file) {
+            Ok(found) => told_by(found.unwrap_or_default()),
+            Err(failure) if cli.keeps_nothing() => return Err(Failure::invalid(failure)),
+            Err(why) => {
+                let trouble = format!(
+                    "{why}; the defaults hold, and the first change you make \
+                     sets this file aside as *.unusable"
+                );
+                (Settings::default(), Previous::Unusable, Some(trouble))
+            }
+        };
+        let kept = (!cli.keeps_nothing()).then(|| Kept {
+            settings: SettingsFile::new(paths.config_file.clone(), previous),
+            paths,
+        });
+        let settings = StartSettings {
+            saved,
+            options,
+            trouble,
+        };
+        Ok(Self { settings, kept })
     }
 }
 
-/// Where this run finds its settings and keeps its state (no I/O); a run
-/// that keeps nothing has a `private` folder for the time it takes.
-///
-/// # Errors
-///
-/// Returns why a path cannot be told.
-pub fn resolve_paths(cli: &Cli, private: Option<&Path>) -> Result<StatePaths, StartupError> {
-    let environment = |name: &str| std::env::var(name).ok();
-    let state = private.or(cli.state_dir.as_deref());
-    Ok(StatePaths::resolve(
-        &environment,
-        cli.config.as_deref(),
-        state,
-    )?)
-}
-
-/// What the settings' file says; `None` without one.
-///
-/// # Errors
-///
-/// Returns why the file cannot be read, with its path.
-pub fn read_settings(file: &Path) -> Result<Option<FileContents>, StartupError> {
-    settings::read(file)
-        .map_err(|error| StartupError::Settings(format!("{}: {error}", file.display())))
-}
-
-/// What the run starts with, and the file its changes go to: none in a run
-/// that keeps nothing.
-///
-/// The monitor also starts with a file it cannot read, on the defaults.
-///
-/// # Errors
-///
-/// Returns an option that is out of its range and, for a snapshot, why the
-/// file cannot be read.
-pub fn load_settings(
-    cli: &Cli,
-    file: &Path,
-) -> Result<(StartSettings, Option<SettingsFile>), StartupError> {
-    let options = cli.overrides()?;
-    // Simulated data is shown with the defaults.
-    let found = if cli.replay.is_some() {
-        Ok(None)
+/// What the file sets, what becomes of it with the first change, and what
+/// in it does not fit.
+fn told_by(file: FileContents) -> (Settings, Previous, Option<String>) {
+    let previous = if file.older {
+        Previous::Earlier
     } else {
-        read_settings(file)
+        Previous::Replaceable
     };
-    let (saved, previous, trouble) = match found {
-        Ok(found) => {
-            let found = found.unwrap_or_default();
-            let previous = if found.older {
-                Previous::Earlier
-            } else {
-                Previous::Replaceable
-            };
-            let trouble = (!found.ignored.is_empty()).then(|| found.ignored.join("; "));
-            (found.settings, previous, trouble)
-        }
-        Err(error) if cli.snapshot_json => return Err(error),
-        Err(error) => {
-            let trouble = format!(
-                "{error}; the defaults hold, and the first change you make \
-                 sets this file aside as *.unusable"
-            );
-            (Settings::default(), Previous::Unusable, Some(trouble))
-        }
-    };
-    let start = StartSettings {
-        saved,
-        options,
-        trouble,
-    };
-    let kept = (!cli.keeps_private_state()).then(|| SettingsFile::new(file.to_owned(), previous));
-    Ok((start, kept))
+    let trouble = (!file.ignored.is_empty()).then(|| file.ignored.join("; "));
+    (file.settings, previous, trouble)
+}
+
+/// Where this run finds its settings and keeps its state; nothing is
+/// opened.
+pub fn paths(cli: &Cli) -> Result<StatePaths, Failure> {
+    let environment = |name: &str| std::env::var(name).ok();
+    let (config, state) = (cli.config.as_deref(), cli.state_dir.as_deref());
+    StatePaths::resolve(&environment, config, state)
+        .map_err(|error| Failure::invalid(format!("path error: {error}")))
+}
+
+/// What the settings' file says, `None` without one, or why it cannot be
+/// read.
+pub fn read_settings(file: &Path) -> Result<Option<FileContents>, String> {
+    let read = settings::read(file);
+    read.map_err(|error| format!("configuration error: {}: {error}", file.display()))
 }

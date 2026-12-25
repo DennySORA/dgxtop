@@ -5,8 +5,8 @@
 //! ([`tracking`], D-65); the views draw their parts of the memory bars and
 //! charts in it, and the process table names it. For every tracked process
 //! the record holds what it held on each GPU: a table's values hold until
-//! the next table, at most [`HOLD_PERIODS`] sampling periods, so a stalled
-//! read never stretches a value. The time process lists were known is kept
+//! the next table, at most until they are stale, so a stalled read never
+//! stretches a value. The time process lists were known is kept
 //! beside them: it is the time base of a process's part of a chart, in which
 //! a time it was not listed counts as 0.
 //!
@@ -26,11 +26,11 @@ mod tracking;
 use std::collections::{BTreeMap, BTreeSet};
 
 use dgxtop_compression::BarSeries;
-use dgxtop_core::canonical::{ProcessRow, ProcessTable};
-use dgxtop_core::clock::{NANOS_PER_SECOND, ms_to_ns};
+use dgxtop_core::clock::NANOS_PER_SECOND;
 use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::process_model::TrackedProcess;
+use dgxtop_core::process_table::{ProcessRow, ProcessTable};
 use dgxtop_core::tiers::Tier;
 use dgxtop_core::view::HistoryPart;
 
@@ -38,8 +38,6 @@ use self::tracking::{Listed, Tracking};
 use crate::clock::Now;
 use crate::held::HeldSeries;
 
-/// A table's values hold for at most this many sampling periods.
-const HOLD_PERIODS: u64 = 3;
 /// A process not listed for this long gives its place and record up.
 const RETENTION_NS: u64 = 86_400 * NANOS_PER_SECOND;
 
@@ -52,7 +50,9 @@ pub(super) struct MemoryRecord {
     held: BTreeMap<ProcessKey, Held>,
     /// Holds a value while the process lists are known.
     listing: HeldSeries,
-    /// What the newest table's lists hold beyond the tracked processes.
+    /// What the newest table's lists hold in all.
+    listed: Vec<(EntityId, u64)>,
+    /// ... and beyond the tracked processes.
     other: Vec<(EntityId, u64)>,
 }
 
@@ -72,23 +72,28 @@ impl MemoryRecord {
             tracking: Tracking::default(),
             held: BTreeMap::new(),
             listing: HeldSeries::new(BarSeries::new(shift_ns)),
+            listed: Vec::new(),
             other: Vec::new(),
         }
     }
 
-    /// Takes a new `table`, read every `period_ms`.
-    pub(super) fn record(&mut self, table: &ProcessTable, period_ms: u64, now: Now) {
-        let read = table.read_finished_boot_ns;
-        let valid_for = ms_to_ns(period_ms.max(1)).saturating_mul(HOLD_PERIODS);
-        let at = now.utc_of(read);
-        let until = now.utc_of(read.saturating_add(valid_for));
+    /// Whether the GPUs' lists in `table` are others than the ones recorded
+    /// last.
+    pub(super) fn is_behind(&self, table: &ProcessTable) -> bool {
+        self.listed != table.gpu_listed_bytes
+    }
+
+    /// Takes a new `table`, whose values hold until `until_ns` (boot clock).
+    pub(super) fn record(&mut self, table: &ProcessTable, until_ns: u64, now: Now) {
+        let at = now.utc_of(table.read_ns);
+        let until = now.utc_of(until_ns);
         let holders: Vec<(&ProcessRow, Vec<(EntityId, u64)>)> = table
             .rows
             .iter()
             .map(|row| (row, held_bytes(row)))
             .filter(|(_, bytes)| !bytes.is_empty())
             .collect();
-        self.track(&holders, read);
+        self.track(&holders, table.read_ns);
         for held in self.held.values_mut() {
             held.current.clear();
         }
@@ -103,6 +108,7 @@ impl MemoryRecord {
             held.read(at, until, self.shift_ns);
         }
         self.listing.read(at, Some((1.0, until)));
+        self.listed.clone_from(&table.gpu_listed_bytes);
         self.other = self.beyond_the_tracked(&table.gpu_listed_bytes);
     }
 
@@ -245,11 +251,11 @@ impl Held {
 
 /// The GPU memory above zero `row` is known to hold, per GPU.
 fn held_bytes(row: &ProcessRow) -> Vec<(EntityId, u64)> {
-    row.gpu
+    row.gpus
         .iter()
         .filter_map(|link| {
             let bytes = link.memory_bytes.filter(|bytes| *bytes > 0)?;
-            Some((link.gpu_entity_id.clone(), bytes))
+            Some((link.gpu.clone(), bytes))
         })
         .collect()
 }

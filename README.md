@@ -69,7 +69,8 @@ of the whole machine.
   GPU memory and RAM, GPU and CPU use, and how it ended: exited with a code, killed by a signal,
   stopped from dgxtop, most likely the OOM killer, or still running. Open a run for its full
   command line, working folder and charts of its CPU, memory, GPU, threads, open files, disk and
-  network. Delete the runs you no longer need, marked one by one or all at once.
+  network. Delete the runs you no longer need, marked one by one or all at once. When a run of five
+  minutes or longer ends, a card on whatever view you are on says how; `Enter` opens it.
 - **Overview History and GPU History.** Two tabs of bars of 1 minute to 24 hours on the local
   clock, with now, average and maximum on every chart and the energy on the power charts. The
   Overview History is the whole machine: CPU, memory and its stall pressure, every temperature it
@@ -126,7 +127,8 @@ of the whole machine.
 
 Every GPU with its utilization and memory, the CPU named by its model (on Arm by its kinds of cores,
 `10× Cortex-A725 + 10× Cortex-X925` on a DGX Spark), memory, busiest disks and network interfaces,
-and the GPU processes in their colors. `c` expands the CPU into per-core bars and sensors. `i` / `n`
+and the GPU processes in their colors. `c` expands the CPU into its sensors and one cell per core:
+a bar, its share, its own temperature and its clock where the machine tells them. `i` / `n`
 fold the disk I/O and network panels to one row so the processes get the rest, and `o` unfolds them
 (a click on a folded row does too); each foldable panel names its key on its title, and folded
 panels stay folded after a restart. `z` shows the GPU processes alone on the whole Overview for a
@@ -169,7 +171,8 @@ network.
 **GPU History** (`4`) is one GPU: its utilization, with the share of time its memory was read or
 written under it, its memory, its temperature, with its fan's speed under it, and its power. With
 several GPUs, `↑` / `↓` or a click on its name pick the GPU, and every chart on the page is that
-GPU's. A fan that never turned, or a memory activity that stayed at zero, has no chart.
+GPU's. A fan that never turned, or a memory activity that stayed at zero, has no chart. The GPU
+picked here and the one the GPU view shows are the same.
 
 When a tab's charts do not all fit, a line under the bar sizes says how many are above and below;
 `PgUp` / `PgDn` scroll them, and on the Overview History `↑` / `↓` do too. To give the charts you
@@ -216,8 +219,9 @@ one, after a confirmation; a run still running is kept.
   limit: each bar size keeps its latest 300 bars, so 1-minute bars cover the last 5 hours and
   24-hour bars about 10 months. Process History lists the latest 512 runs. dgxtop records while it
   runs.
-- **Light.** Written in Rust. It draws new data 4 times a second by default and keeps its data within
-  a fixed 256 MiB.
+- **Light.** Written in Rust. It reads once a second by default (`+` / `-`, down to 0.1 s), asks a GPU
+  for its slow values only while you look at them and draws only what changed: about 1 % of one CPU
+  core on a workstation with two GPUs. Movements are drawn at up to 60 frames a second.
 - **Any terminal size.** Wide, single-column and compact layouts, down to 40×10. Keyboard and mouse,
   and four color themes.
 - **Private.** No network access and no telemetry. Settings and history are files only you can
@@ -252,14 +256,14 @@ flowchart LR
 | Component | What it does |
 |---|---|
 | Adapters | Read the hardware: `/proc`, hwmon, thermal zones, powercap, NVML for the GPUs, network and filesystems, each in its own thread. NVML and the filesystems are asked in a child process, because a driver or a dead mount can hang. A read-only probe follows each GPU process. |
-| Collectors | Turn raw readings into metrics: units, the best source for each value, rates from counters, one record per process. |
-| State | Holds the live snapshot and the short trends, in memory only. |
+| Collectors | Work out what follows from the readings: rates from counters, one figure from several sensors, one row per process. |
+| State | Holds the live snapshot and the short trends, in memory only, and picks the best source of each value. |
 | History | Keeps the Overview History and the Process History, and decides what is kept and what goes. |
 | Compression | Merges samples into bars from 1 minute to 24 hours, aligned to the local clock. |
 | Store | Reads and writes the SQLite databases and files, only as it is asked. |
-| Manager | Schedules sampling, applies settings, checks commands and process actions, and builds the views. It keeps no data itself. |
+| Manager | One thread that says what is read, takes in what comes, applies settings, hands on what you ask for and builds the views. |
 | Viewer | Draws the screens with Ratatui from the Manager's views, and turns keys and mouse clicks into commands. |
-| Runtime | Runs the adapters' threads and replaces a child process that hangs or crashes; the bounded queues, the log and the terminal. |
+| Runtime | Runs the adapters' threads and replaces a child process that hangs or crashes; the terminal, the signals and the log. |
 
 The [technical deep dive](https://dennysora.me/en/projects/tools/dgxtop/#architecture) on the project page
 follows one sample from the kernel to the screen, then explains the adapter processes, source selection,
@@ -275,14 +279,14 @@ The code is a Rust workspace of eleven crates around one shared contract crate.
 |---|---|
 | `dgxtop` | The program: command line, modes, startup and wiring |
 | `dgxtop-core` | Shared types: metrics, commands, views and the interfaces between components |
-| `dgxtop-runtime` | The adapters' threads and child processes, queues, the log, the terminal and the time zone |
+| `dgxtop-runtime` | The adapters' threads and child processes, the terminal, the signals, the log and the clocks |
 | `dgxtop-adapters` | procfs, hwmon, thermal, powercap, NVML, network, filesystems, the process probe and process actions |
-| `dgxtop-collectors` | Metrics from readings: rates, source selection and process records |
-| `dgxtop-state` | The live snapshot and the short trends |
+| `dgxtop-collectors` | What follows from the readings: rates, sums and the process table |
+| `dgxtop-state` | The live snapshot, the best source of each value and the short trends |
 | `dgxtop-history` | Overview History, Process History and what each keeps |
 | `dgxtop-compression` | Bars from 1 minute to 24 hours |
 | `dgxtop-store` | SQLite databases and files |
-| `dgxtop-manager` | Scheduling, settings, the screen's commands and what every view shows |
+| `dgxtop-manager` | The one thread that puts it all together: schedule, settings, commands and what every view shows |
 | `dgxtop-ui` | Screens, widgets and the key map |
 
 </details>
@@ -296,20 +300,19 @@ dgxtop -t amber              # color theme for this run: dark, cyan, green or am
 dgxtop --no-gpu              # leave the GPUs out
 dgxtop --read-only           # no process actions
 sudo -H dgxtop --any-user    # K / F9 reach every user's processes, as htop does as root
-dgxtop --replay fixture.json # simulated data only, read-only, separate temporary state
+dgxtop --replay demo.json    # play a recording: simulated data, read-only, nothing is kept
 dgxtop --check-config        # list every setting, and what in the file does not fit
-dgxtop --diagnostics-json    # versions, SQLite, capabilities and health as JSON
+dgxtop --diagnostics-json    # version, files, and what each source finds or misses here, as JSON
 dgxtop --snapshot-json       # every current metric and the GPU processes as JSON, then exit
 dgxtop --snapshot-json --redact   # the same, fit to share: no host, hardware or user names
-dgxtop --import-legacy ~/.config/dgxtop/config.json --dry-run   # show the v1 → v2 mapping
 dgxtop --version --verbose   # version, commit, toolchain, target, SQLite runtime
 ```
 
-**Snapshot for scripts:** `--snapshot-json` reads for about three seconds, so rates have a value,
-prints one JSON document on standard output and exits. It keeps its state in a temporary folder
-of its own, so it runs beside a running dgxtop, starts no process action and leaves nothing
-behind. A metric that has no value is printed as `null` with its reasons, never as 0, and command
-lines are left out. For example, `dgxtop --snapshot-json | jq '.processes'`.
+**Snapshot for scripts:** `--snapshot-json` reads everything twice within a third of a second, so
+rates have a value, prints one JSON document on standard output and exits. It writes no file, runs
+beside a running dgxtop and starts no process action. A metric that has no value is printed as
+`null` with its reasons, never as 0, and command lines are left out. For example,
+`dgxtop --snapshot-json | jq '.processes'`.
 
 A snapshot names the host, the GPU's UUID, mount points, network interfaces, and each GPU process
 with its name and its owner's login name. To paste one into an issue or a chat, add `--redact`:
@@ -393,8 +396,8 @@ minutes of versions up to 2.7, go into the bars once and then end in `.before-3`
 setting. A name dgxtop does not know is skipped, and a value that does not fit is told, with the
 default that holds instead. What an earlier version saved still counts; its file is kept as
 `config.json.before-3` when the first change is saved, and one that cannot be read as
-`config.json.unusable`. Upgrading from v1 never modifies `~/.config/dgxtop/config.json`: review the
-mapping with `--import-legacy <path> --dry-run`, then write the v2 file with `--apply`.
+`config.json.unusable`. The file of dgxtop v1, `~/.config/dgxtop/config.json`, is neither read nor
+changed.
 
 ## License
 

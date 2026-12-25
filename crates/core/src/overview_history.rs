@@ -8,36 +8,36 @@
 //! so a bar is the mean of the time it actually holds, whatever it was
 //! merged from.
 
-use crate::identity::{EntityId, HostId, MetricId, MetricKey, Scope};
-use crate::metric::ids;
-use crate::naming::entity;
+use crate::entity;
+use crate::identity::Series;
+use crate::metric::Metric;
 use crate::num::ToF64Lossy;
 use crate::tiers::Tier;
 
 /// The metrics the Overview History and the GPU History chart or summarize
 /// (D-46, D-48, D-50, D-106, D-135, D-137, D-148): the only series the
 /// history keeps.
-pub const OVERVIEW_METRICS: [&str; 20] = [
-    ids::CPU_UTILIZATION_TOTAL,
-    ids::MEMORY_USED,
-    ids::MEMORY_PRESSURE_SOME_AVG10,
-    ids::MEMORY_PRESSURE_FULL_AVG10,
-    ids::CPU_TEMPERATURE_PACKAGE,
-    ids::SOC_TEMPERATURE,
-    ids::HOST_POWER_TOTAL,
-    ids::CPU_POWER_PACKAGE,
-    ids::GPU_UTILIZATION_COMPUTE,
-    ids::GPU_UTILIZATION_MEMORY_BUSY,
-    ids::GPU_MEMORY_FB_USED,
-    ids::GPU_MEMORY_PROCESS_ALLOCATED,
-    ids::GPU_TEMPERATURE,
-    ids::GPU_FAN_SPEED,
-    ids::GPU_POWER_DRAW,
-    ids::DISK_TEMPERATURE,
-    ids::DISK_READ_BPS,
-    ids::DISK_WRITE_BPS,
-    ids::NET_RX_BPS,
-    ids::NET_TX_BPS,
+pub const OVERVIEW_METRICS: [Metric; 20] = [
+    Metric::CpuUtilizationTotal,
+    Metric::MemoryUsed,
+    Metric::MemoryPressureSomeAvg10,
+    Metric::MemoryPressureFullAvg10,
+    Metric::CpuTemperaturePackage,
+    Metric::SocTemperature,
+    Metric::HostPowerTotal,
+    Metric::CpuPowerPackage,
+    Metric::GpuUtilizationCompute,
+    Metric::GpuUtilizationMemoryBusy,
+    Metric::GpuMemoryFbUsed,
+    Metric::GpuMemoryProcessAllocated,
+    Metric::GpuTemperature,
+    Metric::GpuFanSpeed,
+    Metric::GpuPowerDraw,
+    Metric::DiskTemperature,
+    Metric::DiskReadBps,
+    Metric::DiskWriteBps,
+    Metric::NetRxBps,
+    Metric::NetTxBps,
 ];
 
 /// Most series the history keeps. The hosts have about sixty; every new
@@ -45,40 +45,13 @@ pub const OVERVIEW_METRICS: [&str; 20] = [
 /// first give way.
 pub const MAX_OVERVIEW_SERIES: usize = 256;
 
-/// Whether `metric_id` is one the Overview History charts or summarizes.
+/// Whether the history keeps `series`: one of [`OVERVIEW_METRICS`], and of
+/// the CPU only the whole (the history view charts the total, never each
+/// core).
 #[must_use]
-pub fn is_overview_metric(metric_id: &str) -> bool {
-    OVERVIEW_METRICS.contains(&metric_id)
-}
-
-/// Whether the history keeps the series of `metric_id` on `entity_id`: an
-/// Overview metric, and of the CPU only the whole (the history view charts
-/// the total, never each core).
-#[must_use]
-pub fn is_overview_series(metric_id: &str, entity_id: &str) -> bool {
-    is_overview_metric(metric_id)
-        && (metric_id != ids::CPU_UTILIZATION_TOTAL || entity_id == entity::CPU_AGGREGATE)
-}
-
-/// A series in every boot: its metric key without the boot, since what the
-/// history keeps outlives the boot it was read in (D-51, D-82).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SeriesInEveryBoot {
-    pub host_id: HostId,
-    pub entity_id: EntityId,
-    pub metric_id: MetricId,
-    pub scope: Scope,
-}
-
-impl From<&MetricKey> for SeriesInEveryBoot {
-    fn from(key: &MetricKey) -> Self {
-        Self {
-            host_id: key.host_id.clone(),
-            entity_id: key.entity_id.clone(),
-            metric_id: key.metric_id.clone(),
-            scope: key.scope.clone(),
-        }
-    }
+pub fn is_overview_series(series: &Series) -> bool {
+    OVERVIEW_METRICS.contains(&series.metric)
+        && (series.metric != Metric::CpuUtilizationTotal || series.entity.as_str() == entity::CPU)
 }
 
 /// A span of one series' time, merged exactly from what it holds.
@@ -155,7 +128,7 @@ impl OverviewBucket {
 /// Buckets of one series on their way to or from the history's file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredSeries {
-    pub series: SeriesInEveryBoot,
+    pub series: Series,
     pub buckets: Vec<(Tier, OverviewBucket)>,
 }
 
@@ -191,41 +164,13 @@ mod tests {
     }
 
     #[test]
-    fn the_overview_metrics_are_known() {
-        for metric in OVERVIEW_METRICS {
-            assert!(crate::metric::descriptor(metric).is_some(), "{metric}");
-            assert!(is_overview_metric(metric));
-        }
-        assert!(!is_overview_metric(ids::CPU_UTILIZATION_IOWAIT));
-        assert!(is_overview_series(
-            ids::CPU_UTILIZATION_TOTAL,
-            entity::CPU_AGGREGATE
-        ));
-        assert!(!is_overview_series(
-            ids::CPU_UTILIZATION_TOTAL,
-            "cpu.core.3"
-        ));
-        assert!(is_overview_series(ids::GPU_POWER_DRAW, "gpu:GPU-1"));
-        // The host's total and each CPU package's power (D-106).
-        assert!(is_overview_series(ids::HOST_POWER_TOTAL, entity::HOST));
-        assert!(is_overview_series(ids::CPU_POWER_PACKAGE, "cpu.package.0"));
-        assert!(!is_overview_metric(ids::CPU_POWER_CLUSTER));
-        // The memory's 10 s stall pressure (D-135), not its longer
-        // averages nor another resource's.
-        assert!(is_overview_series(
-            ids::MEMORY_PRESSURE_SOME_AVG10,
-            entity::MEMORY
-        ));
-        assert!(is_overview_metric(ids::MEMORY_PRESSURE_FULL_AVG10));
-        assert!(!is_overview_metric(ids::MEMORY_PRESSURE_SOME_AVG60));
-        assert!(!is_overview_metric(ids::IO_PRESSURE_SOME_AVG10));
-        // Each CPU package's and the SoC's temperature (D-137), not a
-        // cluster's or a core's.
-        assert!(is_overview_series(
-            ids::CPU_TEMPERATURE_PACKAGE,
-            "cpu.package.0"
-        ));
-        assert!(is_overview_series(ids::SOC_TEMPERATURE, entity::SOC));
-        assert!(!is_overview_metric(ids::CPU_TEMPERATURE_CLUSTER));
+    fn the_history_keeps_the_whole_cpu_and_no_core() {
+        let kept = |metric, entity: &str| is_overview_series(&Series::new(metric, entity, "any"));
+        assert!(kept(Metric::CpuUtilizationTotal, entity::CPU));
+        assert!(!kept(Metric::CpuUtilizationTotal, "cpu.core.3"));
+        assert!(kept(Metric::GpuPowerDraw, "gpu:GPU-1"));
+        assert!(kept(Metric::MemoryPressureSomeAvg10, entity::MEMORY));
+        assert!(!kept(Metric::MemoryPressureSomeAvg60, entity::MEMORY));
+        assert!(!kept(Metric::CpuTemperatureCluster, "cpu.package.0"));
     }
 }

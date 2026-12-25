@@ -1,98 +1,112 @@
-//! Ending processes: a thread for each, so a signal waits for nothing, not
-//! even for another process that takes its time to exit.
+//! Ending processes. One thread sends every signal the moment it is asked
+//! for and watches all the exits together, so a signal waits for no process
+//! that takes its time to exit.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, bounded};
-use dgxtop_core::action::{StopReport, StopRequest};
-use dgxtop_core::ports::{ControlCompletion, Dispatch, DispatchError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use dgxtop_adapters::process_action::{Signaled, signal};
+use dgxtop_core::action::{StopOutcome, StopReport, StopRequest};
+use dgxtop_core::ports::ControlCompletion;
 
-/// Processes ended at the same time: more than anybody confirms before the
-/// first of them is gone.
-const MAX_STOPS: usize = 8;
 /// How long an exit is watched before the process is told as still running.
-const EXIT_WATCH: Duration = Duration::from_secs(10);
+pub(super) const EXIT_WATCH: Duration = Duration::from_secs(10);
+/// How often the exits are looked at.
+const LOOK: Duration = Duration::from_millis(20);
 
-/// Where the Manager sends the processes to end.
-pub(super) struct Stops {
-    reports: Sender<ControlCompletion>,
-    /// A clone is held by every thread as long as it runs.
-    running: Arc<()>,
-    /// A clone is held by every thread until its signal is out.
-    unsent: Sender<()>,
-}
-
-impl Stops {
-    pub(super) fn new(reports: Sender<ControlCompletion>) -> (Self, UnsentSignals) {
-        // Nothing is sent on it: it tells when its last sender is dropped.
-        let (unsent, all_sent) = bounded(0);
-        let stops = Self {
-            reports,
-            running: Arc::new(()),
-            unsent,
+/// Ends what `requests` ask for and tells `reports` what became of it,
+/// until nobody can ask any more. An exit that is watched then is let go.
+pub(super) fn end_processes(
+    requests: &Receiver<StopRequest>,
+    reports: &Sender<ControlCompletion>,
+    watch: Duration,
+) {
+    let mut watched: Vec<Watched> = Vec::new();
+    loop {
+        let next = if watched.is_empty() {
+            requests.recv().map_err(RecvTimeoutError::from)
+        } else {
+            requests.recv_timeout(LOOK)
         };
-        (stops, UnsentSignals(all_sent))
-    }
-}
-
-impl Dispatch<StopRequest> for Stops {
-    fn try_dispatch(&self, request: StopRequest) -> Result<(), DispatchError> {
-        // One of the counted is `self.running`.
-        if Arc::strong_count(&self.running) > MAX_STOPS {
-            return Err(DispatchError::Busy);
+        match next {
+            Ok(request) => watched.extend(end(request, reports, watch)),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
-        let running = Arc::clone(&self.running);
-        let reports = self.reports.clone();
-        let mut unsent = Some(self.unsent.clone());
-        std::thread::Builder::new()
-            .name("dgxtop-stop".to_owned())
-            .spawn(move || {
-                dgxtop_adapters::process_action::stop(&request, EXIT_WATCH, |outcome| {
-                    drop(unsent.take());
-                    let report = StopReport {
-                        target: request.target.clone(),
-                        signal: request.signal,
-                        outcome,
-                    };
-                    // After the quit nobody is left to tell.
-                    reports
-                        .send(ControlCompletion::Stop(report))
-                        .unwrap_or_default();
-                });
-                drop(running);
-            })
-            .map(drop)
-            .map_err(|_no_thread| DispatchError::Busy)
+        watched.retain(|one| {
+            let outcome = one.outcome();
+            if let Some(outcome) = outcome.clone() {
+                tell(reports, &one.request, outcome);
+            }
+            outcome.is_none()
+        });
     }
 }
 
-/// The signals asked for that are not out yet.
-pub(super) struct UnsentSignals(Receiver<()>);
+/// A process that was sent its signal and has not ended yet.
+struct Watched {
+    request: StopRequest,
+    process: Signaled,
+    until: Instant,
+}
 
-impl UnsentSignals {
-    /// Waits up to `timeout` until every signal asked for is out, once the
-    /// Manager dropped its [`Stops`]; exits still watched are not waited
-    /// for, their threads end with the program.
-    pub(super) fn wait(&self, timeout: Duration) {
-        self.0.recv_timeout(timeout).unwrap_or_default();
+impl Watched {
+    /// What became of it, once that is known.
+    fn outcome(&self) -> Option<StopOutcome> {
+        if self.process.has_exited() {
+            Some(StopOutcome::Exited)
+        } else {
+            (Instant::now() >= self.until).then_some(StopOutcome::StillRunning)
+        }
     }
+}
+
+fn end(
+    request: StopRequest,
+    reports: &Sender<ControlCompletion>,
+    watch: Duration,
+) -> Option<Watched> {
+    let signaled = signal(&request);
+    let until = Instant::now() + watch;
+    let (outcome, process) = match signaled {
+        Ok(process) => (StopOutcome::Sent, Some(process)),
+        Err(refusal) => (StopOutcome::Refused(refusal), None),
+    };
+    tell(reports, &request, outcome);
+    process.map(|process| Watched {
+        request,
+        process,
+        until,
+    })
+}
+
+fn tell(reports: &Sender<ControlCompletion>, request: &StopRequest, outcome: StopOutcome) {
+    let report = StopReport {
+        target: request.target.clone(),
+        signal: request.signal,
+        outcome,
+    };
+    // After the quit nobody is left to tell.
+    reports
+        .send(ControlCompletion::Stop(report))
+        .unwrap_or_default();
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::process::{Child, Command, Stdio};
-    use std::time::Instant;
+    use std::thread;
 
-    use dgxtop_core::action::{Actor, Signal, StopOutcome, Stopping};
+    use crossbeam_channel::{bounded, unbounded};
+    use dgxtop_core::action::{Actor, Refusal, Signal, Stopping};
     use dgxtop_core::identity::{Pid, ProcessKey};
-    use dgxtop_core::testing::{boot_id, host_id};
-    use dgxtop_runtime::clock::{current_euid, pid_namespace_of};
+    use dgxtop_runtime::host::{effective_uid, this_host};
 
     use super::*;
 
-    /// A shell started here, waiting on its standard input; ended when the
-    /// test ends.
+    /// A shell started here that waits on its standard input; it ends with
+    /// the test.
     struct Shell(Child);
 
     impl Shell {
@@ -105,41 +119,42 @@ mod tests {
                 .unwrap();
             // It says when its trap is set.
             let mut ready = [0u8; 1];
-            std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut ready).unwrap();
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .unwrap();
             Self(child)
         }
 
+        fn pid(&self) -> i32 {
+            i32::try_from(self.0.id()).unwrap()
+        }
+
         fn request(&self) -> StopRequest {
-            let pid = self.0.id();
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-            let (_, fields) = stat.rsplit_once(')').unwrap();
-            let own = i32::try_from(std::process::id()).unwrap();
-            let actor = Actor {
-                host_id: host_id("here"),
-                boot_id: boot_id("now"),
-                pid_namespace: pid_namespace_of(own).unwrap(),
-                // Its own children are protected from dgxtop: the test
-                // plays a user whose dgxtop is another process.
-                pid: i32::MAX,
-                uid: Some(current_euid()),
-                any_user: false,
-            };
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid())).unwrap();
+            let host = this_host().unwrap();
             StopRequest {
                 target: ProcessKey {
-                    host_id: actor.host_id.clone(),
-                    boot_id: actor.boot_id.clone(),
-                    pid_namespace: actor.pid_namespace.clone(),
-                    pid: Pid::new(i64::from(pid)).unwrap(),
-                    start_time_ticks: fields
-                        .split_ascii_whitespace()
-                        .nth(19)
-                        .unwrap()
-                        .parse()
-                        .unwrap(),
+                    host_id: host.id.clone(),
+                    boot_id: host.boot.clone(),
+                    pid_namespace: host.pid_namespace.clone(),
+                    pid: Pid::new(i64::from(self.pid())).unwrap(),
+                    start_time_ticks: stat.split(' ').nth(21).unwrap().parse().unwrap(),
                 },
                 signal: Signal::Sigterm,
                 stopping: Stopping::Force,
-                actor,
+                actor: Actor {
+                    host_id: host.id,
+                    boot_id: host.boot,
+                    pid_namespace: host.pid_namespace,
+                    // dgxtop's own children are protected: here it is
+                    // another process.
+                    pid: i32::MAX,
+                    uid: Some(effective_uid()),
+                    any_user: false,
+                },
             }
         }
     }
@@ -151,57 +166,51 @@ mod tests {
         }
     }
 
-    fn outcomes(reports: &Receiver<ControlCompletion>, count: usize) -> Vec<(i32, StopOutcome)> {
-        (0..count)
-            .map(|_| match reports.recv_timeout(Duration::from_secs(5)) {
-                Ok(ControlCompletion::Stop(report)) => (report.target.pid.get(), report.outcome),
-                other => panic!("no report: {other:?}"),
-            })
-            .collect()
+    const STUBBORN: &str = "trap '' TERM; echo; read -r line";
+    const WILLING: &str = "echo; read -r line";
+
+    /// A process that ignores its signal is watched for its time; the next
+    /// one is ended and told meanwhile, and the quit waits for neither.
+    #[test]
+    fn a_signal_waits_for_no_other_process_and_the_quit_for_no_exit() {
+        let (stubborn, willing) = (Shell::start(STUBBORN), Shell::start(WILLING));
+        let (reports, told) = unbounded();
+        let (stop, requests) = bounded(2);
+        let thread = thread::spawn(move || end_processes(&requests, &reports, EXIT_WATCH));
+        let mut gone = willing.request();
+        gone.target.start_time_ticks += 1;
+        let next = || match told.recv_timeout(Duration::from_secs(5)) {
+            Ok(ControlCompletion::Stop(report)) => (report.target.pid.get(), report.outcome),
+            other => panic!("no report: {other:?}"),
+        };
+        stop.send(stubborn.request()).unwrap();
+        assert_eq!(next(), (stubborn.pid(), StopOutcome::Sent));
+        stop.send(gone).unwrap();
+        let refused = StopOutcome::Refused(Refusal::IdentityChanged);
+        assert_eq!(next(), (willing.pid(), refused));
+        stop.send(willing.request()).unwrap();
+        assert_eq!(next(), (willing.pid(), StopOutcome::Sent));
+        assert_eq!(next(), (willing.pid(), StopOutcome::Exited));
+        drop(stop);
+        thread.join().unwrap();
+        assert!(told.is_empty(), "nothing is known of the stubborn one");
     }
 
-    /// A process that ignores the signal is watched for seconds; the next
-    /// one is ended and told meanwhile, and a quit waits for neither.
     #[test]
-    fn a_stop_waits_neither_for_another_nor_the_quit_for_an_exit() {
-        let stubborn = Shell::start("trap '' TERM; echo; read -r line");
-        let willing = Shell::start("echo; read -r line");
-        let (reports, received) = crossbeam_channel::unbounded();
-        let (stops, unsent) = Stops::new(reports);
-        let started = Instant::now();
-        let first = stubborn.request();
-        let second = willing.request();
-        let (stubborn_pid, willing_pid) = (first.target.pid.get(), second.target.pid.get());
-        stops.try_dispatch(first).unwrap();
-        assert_eq!(
-            outcomes(&received, 1),
-            vec![(stubborn_pid, StopOutcome::Sent)]
-        );
-        stops.try_dispatch(second).unwrap();
-        assert_eq!(
-            outcomes(&received, 2),
-            vec![
-                (willing_pid, StopOutcome::Sent),
-                (willing_pid, StopOutcome::Exited)
-            ]
-        );
-        drop(stops);
-        unsent.wait(Duration::from_secs(5));
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    /// More processes at once than are watched at a time are refused, not
-    /// queued behind the ones that take their time.
-    #[test]
-    fn one_stop_too_many_is_busy() {
-        let (stops, _unsent) = Stops::new(crossbeam_channel::unbounded().0);
-        let held: Vec<_> = (0..MAX_STOPS).map(|_| Arc::clone(&stops.running)).collect();
-        let shell = Shell::start("echo; read -r line");
-        assert!(matches!(
-            stops.try_dispatch(shell.request()),
-            Err(DispatchError::Busy)
-        ));
-        drop(held);
-        assert!(stops.try_dispatch(shell.request()).is_ok());
+    fn a_process_that_does_not_exit_in_time_is_told_as_running() {
+        let stubborn = Shell::start(STUBBORN);
+        let (reports, told) = unbounded();
+        let (stop, requests) = bounded(1);
+        let watch = Duration::from_millis(50);
+        let thread = thread::spawn(move || end_processes(&requests, &reports, watch));
+        stop.send(stubborn.request()).unwrap();
+        let outcomes = told.iter().take(2).map(|told| match told {
+            ControlCompletion::Stop(report) => report.outcome,
+            other @ ControlCompletion::SettingsSaved(_) => panic!("{other:?}"),
+        });
+        let outcomes: Vec<StopOutcome> = outcomes.collect();
+        assert_eq!(outcomes, [StopOutcome::Sent, StopOutcome::StillRunning]);
+        drop(stop);
+        thread.join().unwrap();
     }
 }

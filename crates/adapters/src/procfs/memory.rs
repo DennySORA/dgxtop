@@ -1,345 +1,191 @@
-//! `memory` read group, on entity `memory`, scope `system`:
-//! `/proc/meminfo` fields in KiB, the swap and OOM-kill counters of
-//! `/proc/vmstat` and the memory's pressure averages (D-135). A field the
-//! kernel does not provide (e.g. `MemAvailable` before Linux 3.14, `oom_kill`
-//! before 4.13) is reported unsupported; it is never derived from other
-//! fields. `MemFree` is not read: on unified memory it says nothing about
-//! what is usable, and used memory is total minus available. The swap
-//! counters are pages, emitted as bytes of the host's page size.
+//! The host's memory: what `/proc/meminfo` and `/proc/vmstat` say of it.
 
-use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{EntityId, Scope};
-use dgxtop_core::metric::native;
-use dgxtop_core::naming::{entity, groups};
-use dgxtop_core::observation::{Capability, EntityKind, Observation, ReadPlan};
-use dgxtop_core::pressure::PressureResource;
-use dgxtop_core::process_stat::PAGE_SIZE_UNKNOWN;
-use dgxtop_core::quality::{RawKind, ReadStatus, Support};
+use dgxtop_core::entity::{Entity, EntityKind, MEMORY, SCOPE_SYSTEM};
+use dgxtop_core::identity::Series;
+use dgxtop_core::metric::{Metric, Scalar};
+use dgxtop_core::reading::{Catalog, Missing, ReadGroup, Readings, Sample, Source};
 
-use super::catalog::{
-    EntityParts, KeyContext, LiveSource, SnapshotBuilder, SourceDraft, SourceSpec, source_draft,
-};
-use super::host::host_entity_id;
-use super::locator::{FAMILY_MEMORY, ProcfsLocator, RANK_HOST_WIDE};
-use super::mechanics::{ReadSnapshot, TimedRead, invariant, io_failure, timed};
-use super::parse::{
-    Field, MEM_FIELDS, MemField, MemInfo, VMSTAT_FIELDS, VmStat, VmStatField, parse_meminfo,
-    parse_vmstat,
-};
-use super::pressure::{self, PressurePlace, PressureRead};
-use super::records::{
-    DerivationFailure, FIELD_ABSENT, PARSE_ERROR, ReadWindow, io_failed_record, u64_field_record,
-    u64_outcome_record,
-};
-use crate::common::SystemFiles;
+use super::vmstat::{OOM_KILLS, Vmstat};
+use crate::files::{KeptFile, Root, missing};
+use crate::rows::Rows;
+use crate::told::lacks;
 
-pub(crate) const MEMINFO_PATH: &str = "/proc/meminfo";
-pub(crate) const VMSTAT_PATH: &str = "/proc/vmstat";
-const SWAP_BYTES_OVERFLOW: &str = "SWAP_BYTES_OVERFLOW";
+const KIB: u64 = 1024;
+/// The levels `/proc/meminfo` tells, by their rows.
+const LEVELS: [(&str, Metric); 5] = [
+    ("MemTotal", Metric::MemoryTotal),
+    ("MemAvailable", Metric::MemoryAvailable),
+    ("Buffers", Metric::MemoryBuffers),
+    ("Cached", Metric::MemoryCached),
+    ("SwapTotal", Metric::MemorySwapTotal),
+];
+/// What is in use, by the row that tells what is not.
+const USED: [(&str, Metric); 2] = [
+    ("MemAvailable", Metric::MemoryUsed),
+    ("SwapFree", Metric::MemorySwapUsed),
+];
+/// The pages read from and written to the swap space, by their rows in
+/// `/proc/vmstat`.
+const SWAPPED: [(&str, Metric); 2] = [
+    ("pswpin ", Metric::MemorySwapInBps),
+    ("pswpout ", Metric::MemorySwapOutBps),
+];
 
-fn memory_entity_id() -> EntityId {
-    invariant(EntityId::new(entity::MEMORY), entity::MEMORY)
+const COUNTERS: [&str; 3] = [SWAPPED[0].0, SWAPPED[1].0, OOM_KILLS];
+
+#[derive(Debug)]
+pub(super) struct Memory {
+    levels: KeptFile,
+    /// The place of the first of [`LEVELS`]; [`USED`] follows.
+    first: u32,
+    vmstat: Vmstat,
+    /// The places of [`SWAPPED`] and of the processes ended for want of
+    /// memory; `None` where this kernel does not count it.
+    counters: [Option<u32>; 3],
+    page_bytes: u64,
 }
 
-fn memory_scope() -> Scope {
-    invariant(Scope::new(entity::SCOPE_SYSTEM), entity::SCOPE_SYSTEM)
-}
-
-/// Adds the `memory` entity; an unreadable `/proc/meminfo` carries the
-/// previous entity over and is reported in the delta's error code.
-pub(crate) fn discover(
-    builder: &mut SnapshotBuilder<'_, ProcfsLocator>,
-    keys: &KeyContext,
-    files: &dyn SystemFiles,
-) {
-    let text = match files.read_to_string(MEMINFO_PATH) {
-        Ok(text) => text,
-        Err(error) => {
-            builder.carry_over_family(FAMILY_MEMORY);
-            builder.error(format!("MEMINFO_UNREADABLE:{}", io_failure(&error).1));
-            return;
-        }
-    };
-    let info = parse_meminfo(&text);
-    let entity_id = memory_entity_id();
-    let Some(generation) = builder.generation_of(&entity_id, entity::MEMORY) else {
-        return;
-    };
-    let scope = memory_scope();
-    let mut sources = meminfo_sources(builder, keys, &entity_id, &scope);
-    for capability in field_capabilities(&info, &entity_id) {
-        builder.capability(capability);
-    }
-    sources.extend(vmstat_sources(builder, keys, files, &entity_id, &scope));
-    let place = PressurePlace {
-        resource: PressureResource::Memory,
-        entity: &entity_id,
-        scope: &scope,
-        group: groups::MEMORY,
-    };
-    sources.extend(pressure::sources(builder, keys, files, &place));
-    let parts = EntityParts {
-        entity_id,
-        kind: EntityKind::SystemMemory,
-        parent_id: Some(host_entity_id()),
-        display_name: "System memory".to_owned(),
-        attributes: Vec::new(),
-    };
-    builder.add(FAMILY_MEMORY, parts, generation, sources);
-}
-
-fn meminfo_sources(
-    builder: &SnapshotBuilder<'_, ProcfsLocator>,
-    keys: &KeyContext,
-    entity_id: &EntityId,
-    scope: &Scope,
-) -> Vec<SourceDraft<ProcfsLocator>> {
-    MEM_FIELDS
-        .into_iter()
-        .filter_map(|field| {
-            let origin = format!("procfs:{MEMINFO_PATH}:{}", field.kernel_name());
-            let spec = SourceSpec {
-                device_id: "meminfo",
-                channel: field.kernel_name(),
-                entity: entity_id,
-                scope,
-                metric_id: field.metric_id(),
-                group: groups::MEMORY,
-                native_unit: native::KIB,
-                raw_kind: RawKind::Gauge,
-                origin: &origin,
-                update_interval_ms: None,
-                rank: RANK_HOST_WIDE,
-            };
-            source_draft(builder.config(), keys, &spec, ProcfsLocator::Memory(field))
-        })
-        .collect()
-}
-
-/// Unsupported capabilities for fields this kernel does not provide.
-fn field_capabilities(info: &MemInfo, entity_id: &EntityId) -> Vec<Capability> {
-    MEM_FIELDS
-        .into_iter()
-        .filter_map(|field: MemField| {
-            let reason = match info.field(field) {
-                Field::Value(_) => return None,
-                Field::Absent => FIELD_ABSENT,
-                Field::Invalid => PARSE_ERROR,
-            };
-            Some(unsupported(field.metric_id(), entity_id, reason))
-        })
-        .collect()
-}
-
-fn unsupported(metric_id: &str, entity_id: &EntityId, reason: &str) -> Capability {
-    Capability {
-        capability_id: metric_id.to_owned(),
-        entity_id: Some(entity_id.clone()),
-        support: Support::Unsupported,
-        reason: Some(reason.to_owned()),
-    }
-}
-
-/// The `/proc/vmstat` counters this kernel writes; a counter it lacks, or
-/// an unreadable file, is an unsupported capability and no source.
-fn vmstat_sources(
-    builder: &mut SnapshotBuilder<'_, ProcfsLocator>,
-    keys: &KeyContext,
-    files: &dyn SystemFiles,
-    entity_id: &EntityId,
-    scope: &Scope,
-) -> Vec<SourceDraft<ProcfsLocator>> {
-    let stat = files
-        .read_to_string(VMSTAT_PATH)
-        .map(|text| parse_vmstat(&text))
-        .map_err(|error| io_failure(&error).1);
-    let mut sources = Vec::new();
-    for field in VMSTAT_FIELDS {
-        let missing = match &stat {
-            Ok(stat) => match stat.field(field) {
-                Field::Value(_) => None,
-                Field::Absent => Some(FIELD_ABSENT),
-                Field::Invalid => Some(PARSE_ERROR),
-            },
-            Err(reason) => Some(reason.as_str()),
-        };
-        match missing {
-            Some(reason) => {
-                builder.capability(unsupported(field.metric_id(), entity_id, reason));
-            }
-            None => sources.extend(vmstat_source(builder, keys, entity_id, scope, field)),
-        }
-    }
-    sources
-}
-
-fn vmstat_source(
-    builder: &SnapshotBuilder<'_, ProcfsLocator>,
-    keys: &KeyContext,
-    entity_id: &EntityId,
-    scope: &Scope,
-    field: VmStatField,
-) -> Option<SourceDraft<ProcfsLocator>> {
-    let origin = format!("procfs:{VMSTAT_PATH}:{}", field.kernel_name());
-    let spec = SourceSpec {
-        device_id: "vmstat",
-        channel: field.kernel_name(),
-        entity: entity_id,
-        scope,
-        metric_id: field.metric_id(),
-        group: groups::MEMORY,
-        native_unit: field.native_unit(),
-        raw_kind: RawKind::Counter,
-        origin: &origin,
-        update_interval_ms: None,
-        rank: RANK_HOST_WIDE,
-    };
-    source_draft(builder.config(), keys, &spec, ProcfsLocator::VmStat(field))
-}
-
-/// Everything the `memory` group read needs.
-pub(crate) struct MemoryRead<'a> {
-    pub plan: &'a ReadPlan,
-    pub files: &'a dyn SystemFiles,
-    pub clock: &'a dyn TimeProvider,
-    /// Bytes of a memory page, which turn the swap counters into bytes.
-    pub page_size: Option<u64>,
-}
-
-/// Reads each file once for the sources that need it.
-pub(crate) fn read(
-    context: &MemoryRead<'_>,
-    sources: &[&LiveSource<ProcfsLocator>],
-) -> ReadSnapshot {
-    let started_boot_ns = context.clock.now_boot_ns();
-    let files = MemoryFiles::read(context, sources);
-    let records = sources
-        .iter()
-        .filter_map(|source| files.record(context, source))
-        .collect();
-    ReadSnapshot {
-        records,
-        started_boot_ns,
-        finished_boot_ns: context.clock.now_boot_ns(),
-        final_error: None,
-    }
-}
-
-/// `/proc/meminfo`, `/proc/vmstat` and the memory's pressure file, each
-/// read at most once per cycle.
-struct MemoryFiles {
-    meminfo: Option<TimedRead<MemInfo>>,
-    vmstat: Option<TimedRead<VmStat>>,
-    pressure: PressureRead,
-}
-
-impl MemoryFiles {
-    fn read(context: &MemoryRead<'_>, sources: &[&LiveSource<ProcfsLocator>]) -> Self {
-        let needs = |predicate: fn(&ProcfsLocator) -> bool| {
-            sources.iter().any(|source| predicate(&source.locator))
-        };
-        let (files, clock) = (context.files, context.clock);
-        let meminfo = needs(|locator| matches!(locator, ProcfsLocator::Memory(_))).then(|| {
-            timed(clock, || {
-                files
-                    .read_to_string(MEMINFO_PATH)
-                    .map(|text| parse_meminfo(&text))
-            })
-        });
-        let vmstat = needs(|locator| matches!(locator, ProcfsLocator::VmStat(_))).then(|| {
-            timed(clock, || {
-                files
-                    .read_to_string(VMSTAT_PATH)
-                    .map(|text| parse_vmstat(&text))
-            })
-        });
+impl Memory {
+    pub(super) fn new(root: &Root, page_bytes: u64) -> Self {
         Self {
-            meminfo,
-            vmstat,
-            pressure: PressureRead::of(PressureResource::Memory, sources, files, clock),
+            levels: root.keep("/proc/meminfo"),
+            first: 0,
+            vmstat: Vmstat::new(root),
+            counters: [None; 3],
+            page_bytes,
         }
     }
 
-    fn record(
-        &self,
-        context: &MemoryRead<'_>,
-        source: &LiveSource<ProcfsLocator>,
-    ) -> Option<Observation> {
-        let descriptor = &source.descriptor;
-        match source.locator {
-            ProcfsLocator::Memory(field) => {
-                let read = self.meminfo.as_ref()?;
-                let window = ReadWindow::from(read);
-                match &read.result {
-                    Ok(info) => {
-                        u64_field_record(context.plan, descriptor, info.field(field), window)
-                    }
-                    Err(error) => io_failed_record(context.plan, descriptor, error, window),
-                }
+    pub(super) fn discover(&mut self, buffer: &mut Vec<u8>, found: &mut Catalog) {
+        let memory = Entity::new(MEMORY, EntityKind::SystemMemory, "System memory");
+        found.entities.push(memory);
+        let source = |file: &str, (row, metric): (&str, Metric)| {
+            let id = format!("procfs:{file}:{}", row.trim_end());
+            let series = Series::new(metric, MEMORY, SCOPE_SYSTEM);
+            Source::new(id, series, ReadGroup::Memory)
+        };
+        self.first = LEVELS.map(|level| found.add(source("meminfo", level)))[0];
+        for used in USED {
+            found.add(source("meminfo", used).derived());
+        }
+        let counted = self.vmstat.read(COUNTERS, buffer).unwrap_or_else(|error| {
+            lacks(found, "vmstat", &error);
+            [None; 3]
+        });
+        let [swap_in, swap_out] = SWAPPED.map(|row| source("vmstat", row).derived());
+        let oom_kills = source("vmstat", (OOM_KILLS, Metric::MemoryOomKills));
+        let counters = [swap_in, swap_out, oom_kills].into_iter().zip(counted);
+        for (place, (counter, count)) in self.counters.iter_mut().zip(counters) {
+            *place = count.map(|_count| found.add(counter));
+        }
+    }
+
+    pub(super) fn read(&mut self, buffer: &mut Vec<u8>, readings: &mut Readings) {
+        let levels = match self.levels.start(buffer) {
+            Ok(text) => levels(text),
+            Err(error) => [Err(missing(&error)); LEVELS.len() + USED.len()],
+        };
+        for (place, bytes) in (self.first..).zip(levels) {
+            readings.level(place, bytes.map(Scalar::Whole));
+        }
+        let counted = self.vmstat.read(COUNTERS, buffer);
+        let [swap_in, swap_out, oom_kills] = counted.map_or_else(
+            |error| [Err(missing(&error)); 3],
+            |counts| counts.map(|count| count.ok_or(Missing::Removed)),
+        );
+        let bytes = |pages: u64| Sample::Count(pages.saturating_mul(self.page_bytes));
+        let samples = [
+            swap_in.map(bytes),
+            swap_out.map(bytes),
+            oom_kills.map(|kills| Sample::Level(Scalar::Whole(kills))),
+        ];
+        for (place, sample) in self.counters.iter().zip(samples) {
+            if let Some(place) = place {
+                readings.tell(*place, sample);
             }
-            ProcfsLocator::VmStat(field) => {
-                vmstat_record(context, source, field, self.vmstat.as_ref()?)
-            }
-            ProcfsLocator::Pressure { .. } => self.pressure.record(context.plan, source),
-            _ => None,
         }
     }
 }
 
-fn vmstat_record(
-    context: &MemoryRead<'_>,
-    source: &LiveSource<ProcfsLocator>,
-    field: VmStatField,
-    read: &TimedRead<VmStat>,
-) -> Option<Observation> {
-    let descriptor = &source.descriptor;
-    let window = ReadWindow::from(read);
-    let stat = match &read.result {
-        Ok(stat) => stat,
-        Err(error) => return io_failed_record(context.plan, descriptor, error, window),
+/// The bytes of [`LEVELS`] and of [`USED`].
+fn levels(text: &str) -> [Result<u64, Missing>; LEVELS.len() + USED.len()] {
+    let mut rows = Rows::new(text);
+    let mut bytes = |name: &str| {
+        let row = rows.after(name).ok_or(Missing::Unsupported)?;
+        kibibytes(row).ok_or(Missing::Invalid)
     };
-    let value = stat.field(field);
-    if !field.counts_pages() {
-        return u64_field_record(context.plan, descriptor, value, window);
-    }
-    let bytes = match value {
-        Field::Value(pages) => page_bytes(pages, context.page_size),
-        Field::Absent => Err((ReadStatus::Unsupported, FIELD_ABSENT)),
-        Field::Invalid => Err((ReadStatus::Error, PARSE_ERROR)),
+    let total = bytes("MemTotal:");
+    let available = bytes("MemAvailable:");
+    let buffers = bytes("Buffers:");
+    let cached = bytes("Cached:");
+    let swap = bytes("SwapTotal:");
+    let swap_free = bytes("SwapFree:");
+    let used = |total: Result<u64, Missing>, free: Result<u64, Missing>, more: Missing| {
+        total?.checked_sub(free?).ok_or(more)
     };
-    u64_outcome_record(context.plan, descriptor, bytes, window)
+    [
+        total,
+        available,
+        buffers,
+        cached,
+        swap,
+        used(total, available, Missing::AvailableExceedsTotal),
+        used(swap, swap_free, Missing::SwapFreeExceedsTotal),
+    ]
 }
 
-/// `pages` in bytes; without the page size there is no value, never a
-/// guessed 4 KiB.
-fn page_bytes(pages: u64, page_size: Option<u64>) -> Result<u64, DerivationFailure> {
-    let page_size = page_size.ok_or((ReadStatus::Unsupported, PAGE_SIZE_UNKNOWN))?;
-    pages
-        .checked_mul(page_size)
-        .ok_or((ReadStatus::Error, SWAP_BYTES_OVERFLOW))
+/// `   65654448 kB` in bytes. The kernel writes no other unit, so another
+/// one is something else.
+fn kibibytes(row: &str) -> Option<u64> {
+    let kibibytes: u64 = row.trim_ascii().strip_suffix(" kB")?.parse().ok()?;
+    kibibytes.checked_mul(KIB)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::tests::Tree;
 
     #[test]
-    fn compile_time_identities_are_valid() {
-        assert_eq!(memory_entity_id().as_str(), "memory");
-        assert_eq!(memory_scope().as_str(), "system");
+    fn a_level_is_in_bytes_or_says_why_it_is_none() {
+        let text = "MemTotal: 1000 kB\nMemFree: 1 kB\nMemAvailable: 400 kB\n\
+            Buffers: 5 MB\nSwapTotal: 10 kB\nSwapFree: 12 kB\n";
+        let expected = [
+            Ok(1_000 * KIB),
+            Ok(400 * KIB),
+            Err(Missing::Invalid),
+            Err(Missing::Unsupported),
+            Ok(10 * KIB),
+            Ok(600 * KIB),
+            Err(Missing::SwapFreeExceedsTotal),
+        ];
+        assert_eq!(levels(text), expected);
+        assert_eq!(levels("")[5], Err(Missing::Unsupported), "no use of it");
     }
 
     #[test]
-    fn swap_pages_become_bytes_of_the_hosts_page_size() {
-        assert_eq!(page_bytes(3, Some(4096)), Ok(12_288));
-        assert_eq!(page_bytes(3, Some(65_536)), Ok(196_608));
-        assert_eq!(
-            page_bytes(3, None),
-            Err((ReadStatus::Unsupported, PAGE_SIZE_UNKNOWN))
-        );
-        assert_eq!(
-            page_bytes(u64::MAX, Some(4096)),
-            Err((ReadStatus::Error, SWAP_BYTES_OVERFLOW))
-        );
+    fn swapped_pages_are_counted_in_bytes() {
+        let tree = Tree::new("memory-swapped");
+        let mut memory = Memory::new(&tree.root(), 16_384);
+        let mut buffer = Vec::new();
+        let mut look = |memory: &mut Memory| {
+            let mut found = Catalog::default();
+            memory.discover(&mut buffer, &mut found);
+            let mut readings = Readings::new(ReadGroup::Memory, 0);
+            memory.read(&mut buffer, &mut readings);
+            let samples = readings.values.iter().skip(7).map(|it| it.sample);
+            (found, samples.collect::<Vec<_>>())
+        };
+        let (found, samples) = look(&mut memory);
+        assert_eq!((found.sources.len(), found.absent.len()), (7, 1));
+        assert_eq!(samples, []);
+        // This kernel does not count the pages written.
+        tree.write("/proc/vmstat", "nr_free 1\npswpin 3\noom_kill 2\n");
+        let (found, samples) = look(&mut memory);
+        let ids = found.sources.iter().skip(7).map(|it| it.id.as_str());
+        let expected = ["procfs:vmstat:pswpin", "procfs:vmstat:oom_kill"];
+        assert_eq!(ids.collect::<Vec<_>>(), expected);
+        let kills = Sample::Level(Scalar::Whole(2));
+        assert_eq!(samples, [Ok(Sample::Count(3 * 16_384)), Ok(kills)]);
     }
 }

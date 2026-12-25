@@ -211,7 +211,7 @@ mod tests {
     use super::*;
     use crate::stage::at_rest;
     use crate::test_fixtures::{gpu_view, is_shade, missing};
-    use dgxtop_core::metric::CanonicalUnit;
+    use dgxtop_core::metric::Unit;
     use dgxtop_core::view::CellState;
     use ratatui::style::Color;
 
@@ -246,13 +246,13 @@ mod tests {
         // Without the RAM total what the GPU's processes hold stays, with no
         // bar.
         let mut card = gpu.cards[1].clone();
-        card.system_ram_total = missing(CanonicalUnit::Bytes, CellState::Unavailable);
+        card.system_ram_total = missing(Unit::Bytes, CellState::Unavailable);
         let [_, alone] = overview_readings(&card);
         assert_eq!((alone.value.as_str(), alone.ratio()), ("10.0 GiB", None));
         // A total the driver does not report is left out, never shown as
         // its state.
         let mut card = gpu.cards[0].clone();
-        card.framebuffer_total = missing(CanonicalUnit::Bytes, CellState::Unsupported);
+        card.framebuffer_total = missing(Unit::Bytes, CellState::Unsupported);
         let [_, no_total] = overview_readings(&card);
         assert_eq!(
             (no_total.value.as_str(), no_total.ratio()),
@@ -280,7 +280,7 @@ mod tests {
             (buffer[(5, 0)].fg, buffer[(width - 1, 0)].fg)
         };
         for (celsius, color) in [(45.0, theme.success), (75.0, theme.warning)] {
-            card.temperature = crate::test_fixtures::ok(celsius, CanonicalUnit::DegC);
+            card.temperature = crate::test_fixtures::ok(celsius, Unit::DegC);
             let (bar, value) = colors(&card);
             assert!(is_shade(bar, color, theme.track), "{celsius} °C");
             assert_eq!(value, color, "{celsius} °C");
@@ -306,13 +306,13 @@ mod tests {
         let quiet = color_at(&card);
         assert!(is(quiet, theme.level_color(10.0 / 64.0)));
         card.process_allocated =
-            crate::test_fixtures::ok(32.0 * crate::test_fixtures::GIB, CanonicalUnit::Bytes);
+            crate::test_fixtures::ok(32.0 * crate::test_fixtures::GIB, Unit::Bytes);
         assert!(is(color_at(&card), theme.warning), "half full is amber");
         card.process_allocated =
-            crate::test_fixtures::ok(64.0 * crate::test_fixtures::GIB, CanonicalUnit::Bytes);
+            crate::test_fixtures::ok(64.0 * crate::test_fixtures::GIB, Unit::Bytes);
         assert!(is(color_at(&card), theme.danger), "only a full bar is red");
         card.process_allocated =
-            crate::test_fixtures::ok(60.0 * crate::test_fixtures::GIB, CanonicalUnit::Bytes);
+            crate::test_fixtures::ok(60.0 * crate::test_fixtures::GIB, Unit::Bytes);
         let busy = color_at(&card);
         assert!(is(busy, theme.level_color(60.0 / 64.0)));
         assert!(!is(busy, theme.warning) && !is(busy, theme.danger));
@@ -332,10 +332,10 @@ mod tests {
         );
         assert_eq!(status_readings(&card)[2].ratio(), Some(0.71));
         // A read that failed keeps its bar, empty: the panel does not jump.
-        card.power_draw = missing(CanonicalUnit::Watts, CellState::ReadFailed);
+        card.power_draw = missing(Unit::Watts, CellState::ReadFailed);
         assert_eq!(status_readings(&card).len(), 4);
         assert_eq!(status_readings(&card)[3].ratio(), None);
-        card.power_draw = missing(CanonicalUnit::Watts, CellState::Unsupported);
+        card.power_draw = missing(Unit::Watts, CellState::Unsupported);
         let labels: Vec<&str> = status_readings(&card)
             .iter()
             .map(|reading| reading.label)
@@ -350,9 +350,9 @@ mod tests {
     #[test]
     fn power_without_a_limit_is_scaled_to_its_recorded_peak() {
         let mut card = gpu_view().cards.remove(1);
-        card.power_limit = missing(CanonicalUnit::Watts, CellState::Unsupported);
+        card.power_limit = missing(Unit::Watts, CellState::Unsupported);
         // Idle in P0 for minutes: the last four peak at 13.0 W.
-        card.power_draw = crate::test_fixtures::ok(12.4, CanonicalUnit::Watts);
+        card.power_draw = crate::test_fixtures::ok(12.4, Unit::Watts);
         card.power_trend.points = vec![Some(12.8), None, Some(13.0), Some(12.4)];
         card.recorded_power_peak = Some(80.0);
         let power = |card: &GpuCard| {
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(value, "12.4 W · peak 80.0 W");
         // A draw above the record, whose minute is not recorded yet, is the
         // peak.
-        card.power_draw = crate::test_fixtures::ok(95.0, CanonicalUnit::Watts);
+        card.power_draw = crate::test_fixtures::ok(95.0, Unit::Watts);
         let (ratio, value) = power(&card);
         assert_eq!(ratio, Some(1.0));
         assert_eq!(value, "95.0 W · peak 95.0 W");

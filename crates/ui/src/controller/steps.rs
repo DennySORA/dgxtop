@@ -2,7 +2,6 @@
 
 use crossterm::event::KeyCode;
 
-use crate::num::saturate_u16;
 use crate::scene::Pages;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,10 +46,9 @@ impl Step {
 
     /// The page it leads to from the `first` asked for, where `pages` lie
     /// around the one shown.
-    pub(super) fn page(self, first: u16, pages: Pages) -> u16 {
+    pub(super) fn page(self, first: usize, pages: Pages) -> usize {
         let last = pages.above + pages.below;
-        let at = usize::from(first).min(last);
-        self.row(Some(at), last + 1, 1).map_or(0, saturate_u16)
+        self.row(Some(first.min(last)), last + 1, 1).unwrap_or(0)
     }
 }
 

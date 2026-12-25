@@ -1,612 +1,259 @@
 //! # dgxtop-state
 //!
-//! The live state of dgxtop (D-79): what the collectors committed, held in
-//! memory only and gone at restart, like a small Redis. It serves the
-//! Manager's real-time reads: the latest snapshot with its arbitration
-//! explanations, collector state for the next delta, the overview's short
-//! trends. No persistence, no history beyond the short trends, no I/O.
+//! What dgxtop knows now (D-79): the latest value of every series, the
+//! process table and the short trends, in memory and gone with the process.
 //!
-//! The single-writer commit pipeline:
-//! [`StateWriter`] is owned by the state actor thread. Each commit is
-//! validated completely before anything changes (epoch, base revision,
-//! values, namespace, units, memory admission), then samples and collector
-//! state are applied and exactly one new [`ImmutableSnapshot`] revision is
-//! published. Readers get the latest snapshot through [`SharedSnapshot`]
-//! and the trends, filled after each commit's publish, through
-//! [`SharedTrends`] (D-99); they never hold a mutable handle.
+//! The adapters' readings come in ([`State::apply`]); a counter becomes a
+//! rate against the reading before it, and of several sources of one series
+//! the best is shown. Once a beat [`State::settle`] works out what follows
+//! from several adapters together, and the [`Snapshot`] is whole again.
 
 #![forbid(unsafe_code)]
 
-mod counters;
-mod dedup;
-mod estimate;
-mod periods;
-mod retained;
-mod snapshot;
+mod sources;
 mod trends;
-mod validate;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 
-use dgxtop_core::budget::{ByteLedger, BytePermit, Partition};
-use dgxtop_core::canonical::{
-    AckStatus, CollectionBatch, CollectionLimits, CollectorState, CommitGuard, DomainSnapshot,
-    GapRecord, ImmutableSnapshot, ProcessTable, SampleIndexCache, StoreAck, StoreHealth,
-};
-use dgxtop_core::clock::{NANOS_PER_SECOND, ms_to_ns};
-use dgxtop_core::identity::{CollectorId, MetricKey};
-use dgxtop_core::metric::Domain;
-use dgxtop_core::ports::StoreWriter;
-use dgxtop_core::quality::Namespace;
-use uuid::Uuid;
+use dgxtop_collectors::processes::{self, Clock, CpuTimes, GpuList};
+use dgxtop_collectors::together;
+use dgxtop_core::entity::{Entity, EntityKind, HOST, attributes};
+use dgxtop_core::identity::EntityId;
+use dgxtop_core::metric::Metric;
+use dgxtop_core::process_table::ProcessRow;
+use dgxtop_core::reading::{AdapterId, Catalog, GpuProcessList, ProcessFacts, ReadGroup, Readings};
+use dgxtop_core::snapshot::{Entry, Host, Snapshot, Values};
 
-pub use counters::StoreCounters;
-pub use snapshot::SharedSnapshot;
-pub use trends::SharedTrends;
+use crate::sources::KnownSource;
+pub use crate::trends::{TREND_POINTS, Trends};
 
-use dedup::{REMEMBERED_BATCHES, Recall, RememberedBatches};
-use retained::RetainedAllocations;
-use snapshot::RecentGaps;
-use trends::TrendRecorder;
-use validate::{ContentRules, DescriptorIndex, EpochState, Rejection};
-
-/// How long the snapshot holds a value that is no longer committed.
-const KEY_TTL_NS: u64 = 24 * 3600 * NANOS_PER_SECOND;
-/// The same for a value of one process.
-const PROCESS_KEY_TTL_NS: u64 = 300 * NANOS_PER_SECOND;
-
-/// The two handles of one live state, built together.
-///
-/// `writer` belongs to the state actor, `snapshots` to presentation.
+/// What dgxtop knows now, and what it needs to understand the next reading.
 #[derive(Debug)]
-pub struct LiveState {
-    writer: StateWriter,
-    snapshots: SharedSnapshot,
+pub struct State {
+    snapshot: Snapshot,
+    catalogs: BTreeMap<AdapterId, Known>,
+    listed: Listed,
+    trends: Trends,
 }
 
-impl LiveState {
-    /// Builds an empty state (snapshot revision 0) on the shared ledger.
-    ///
-    /// `interval_ms` is the sampling interval, `namespace` the only data
-    /// namespace accepted (live, or replay in `--replay`).
+/// What an adapter reads, by the places its readings name.
+#[derive(Debug, Default)]
+struct Known {
+    entities: Vec<Entity>,
+    sources: Vec<KnownSource>,
+    /// The groups read since its catalog came.
+    read: BTreeSet<ReadGroup>,
+}
+
+/// The processes as they were read last, and the GPUs' lists they are
+/// joined with.
+#[derive(Debug, Default)]
+struct Listed {
+    rows: Vec<ProcessRow>,
+    read_ns: u64,
+    times: CpuTimes,
+    on_gpus: BTreeMap<EntityId, GpuList>,
+    /// Since the table was made.
+    is_new: bool,
+}
+
+impl State {
+    /// Nothing read yet of `host`, whose adapters are read every
+    /// `interval_ms`.
     #[must_use]
-    pub fn new(interval_ms: u32, ledger: ByteLedger, namespace: Namespace) -> Self {
-        let step_ns = ms_to_ns(u64::from(interval_ms));
-        let initial = Arc::new(ImmutableSnapshot {
-            health: StoreHealth {
-                ledger: Some(ledger.snapshot()),
-                ..StoreHealth::default()
-            },
-            ..ImmutableSnapshot::default()
-        });
-        let mut retained = RetainedAllocations::default();
-        if let Ok(permit) = ledger.try_reserve(Partition::HotState, estimate::frame_bytes(0, 0)) {
-            retained.track(&initial, permit);
+    pub fn new(host: Host, interval_ms: u32) -> Self {
+        Self {
+            snapshot: Snapshot::empty(host, interval_ms),
+            catalogs: BTreeMap::new(),
+            listed: Listed::default(),
+            trends: Trends::default(),
         }
-        let snapshots = SharedSnapshot::new(Arc::clone(&initial));
-        let writer = StateWriter {
-            interval_ms,
-            namespace,
-            descriptors: DescriptorIndex::new(),
-            shared: snapshots.clone(),
-            current: initial,
-            key_owners: BTreeMap::new(),
-            domain_bytes: BTreeMap::new(),
-            retained,
-            remembered: RememberedBatches::new(&ledger, REMEMBERED_BATCHES),
-            epochs: EpochState::default(),
-            recent_gaps: RecentGaps::new(step_ns),
-            trends: TrendRecorder::new(step_ns),
-            counters: StoreCounters::default(),
-            revision: 0,
-            last_now_ns: 0,
-            ledger,
-        };
-        Self { writer, snapshots }
     }
 
-    /// Splits the state into its writer and snapshot reader.
     #[must_use]
-    pub fn into_parts(self) -> (StateWriter, SharedSnapshot) {
-        (self.writer, self.snapshots)
+    pub const fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
     }
-}
 
-/// Byte permits reserved for a commit before anything is built.
-struct Admission {
-    domain: BytePermit,
-    state: BytePermit,
-    process_table: Option<BytePermit>,
-    frame: BytePermit,
-}
-
-/// A validated, admitted commit that cannot fail any more.
-struct PreparedCommit {
-    batch_id: Uuid,
-    collector_id: CollectorId,
-    epoch: u64,
-    revision: u64,
-    state_revision: u64,
-    domain: (DomainSnapshot, BytePermit),
-    state: (CollectorState, BytePermit),
-    process_table: Option<(ProcessTable, BytePermit)>,
-    frame: BytePermit,
-    new_keys: Vec<MetricKey>,
-}
-
-/// What one publish replaces.
-#[derive(Default)]
-struct SnapshotChange {
-    domains: Vec<(CollectorId, DomainSnapshot, BytePermit)>,
-    state: Option<(CollectorId, u64, CollectorState, BytePermit)>,
-    process_table: Option<(ProcessTable, BytePermit)>,
-}
-
-/// Write side of the live state (`StoreWriter`), owned by the state actor.
-pub struct StateWriter {
-    interval_ms: u32,
-    namespace: Namespace,
-    ledger: ByteLedger,
-    descriptors: DescriptorIndex,
-    shared: SharedSnapshot,
-    current: Arc<ImmutableSnapshot>,
-    key_owners: BTreeMap<MetricKey, CollectorId>,
-    /// Accounted bytes of each published domain, so admitting a commit
-    /// does not re-estimate the whole previous domain.
-    domain_bytes: BTreeMap<CollectorId, u64>,
-    retained: RetainedAllocations,
-    remembered: RememberedBatches,
-    epochs: EpochState,
-    recent_gaps: RecentGaps,
-    trends: TrendRecorder,
-    counters: StoreCounters,
-    revision: u64,
-    last_now_ns: u64,
-}
-
-impl std::fmt::Debug for StateWriter {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("StateWriter")
-            .field("revision", &self.revision)
-            .field("namespace", &self.namespace)
-            .finish_non_exhaustive()
+    #[must_use]
+    pub const fn trends(&self) -> &Trends {
+        &self.trends
     }
-}
 
-impl StateWriter {
-    /// Samples come in another interval from now on; the stored ones keep
-    /// their stale deadlines.
+    /// Whether `adapter` told everything it can of the host as it is now: a
+    /// counter was read twice, and so were the processes.
+    #[must_use]
+    pub fn is_complete(&self, adapter: AdapterId) -> bool {
+        let has_told = self.catalogs.get(&adapter).is_some_and(|known| {
+            let mut sources = known.sources.iter();
+            sources.all(|source| source.has_told(&known.read))
+        });
+        let counts_ticks = clock(&self.snapshot).ticks_per_second.is_some();
+        let mut rows = self.snapshot.processes.rows.iter();
+        has_told && (!counts_ticks || rows.all(|row| row.cpu_percent.is_some()))
+    }
+
+    /// Everything is read every `interval_ms` from now on. The trends begin
+    /// again: their points stand evenly in time.
     pub fn set_interval(&mut self, interval_ms: u32) {
-        self.interval_ms = interval_ms;
-        self.trends.set_step(ms_to_ns(u64::from(interval_ms)));
-    }
-
-    /// The read side of the trends this writer fills (D-99).
-    #[must_use]
-    pub fn trends(&self) -> SharedTrends {
-        self.trends.reader()
-    }
-
-    fn advance_clock(&mut self, now_boot_ns: u64) -> u64 {
-        self.last_now_ns = self.last_now_ns.max(now_boot_ns);
-        self.last_now_ns
-    }
-
-    fn committed_state_revision(&self, collector_id: &CollectorId) -> u64 {
-        self.current
-            .collector_states
-            .get(collector_id)
-            .map_or(0, |(revision, _)| *revision)
-    }
-
-    /// Rejection Ack: nothing changed; it reports the current revision and
-    /// the collector's committed state revision for context.
-    fn reject(
-        &mut self,
-        (batch_id, collector_id): (Uuid, CollectorId),
-        rejection: Rejection,
-    ) -> StoreAck {
-        self.counters.count_rejection();
-        self.shared.publish_counters(self.counters);
-        StoreAck {
-            state_revision: self.committed_state_revision(&collector_id),
-            batch_id,
-            collector_id,
-            status: rejection.status,
-            committed_revision: self.revision,
-            reason: Some(rejection.reason),
+        if self.snapshot.interval_ms != interval_ms {
+            self.snapshot.interval_ms = interval_ms;
+            self.trends = Trends::default();
         }
     }
 
-    fn reserve(
-        &self,
-        partition: Partition,
-        bytes: u64,
-        what: &str,
-    ) -> Result<BytePermit, Rejection> {
-        self.ledger
-            .try_reserve(partition, bytes)
-            .map_err(|error| Rejection::capacity(format!("{what}: {error}")))
-    }
-
-    /// Reserves every byte the commit will publish, before building it.
-    fn admit(
-        &mut self,
-        batch: &CollectionBatch,
-        previous_bytes: Option<u64>,
-    ) -> Result<Admission, Rejection> {
-        self.retained.sweep();
-        let domain = self.reserve(
-            Partition::HotState,
-            estimate::domain_upper_bound(previous_bytes, batch),
-            "hot_state (domain snapshot)",
-        )?;
-        let state = self.reserve(
-            Partition::Catalog,
-            estimate::collector_state_bytes(&batch.next_state),
-            "catalog (collector state)",
-        )?;
-        let process_table = batch
-            .process_table
-            .as_ref()
-            .map(|table| {
-                self.reserve(
-                    Partition::HotState,
-                    estimate::process_table_bytes(table),
-                    "hot_state (process table)",
-                )
-            })
-            .transpose()?;
-        let frame = self.reserve(
-            Partition::HotState,
-            estimate::frame_bytes(
-                self.current.domains.len().saturating_add(1),
-                self.current.collector_states.len().saturating_add(1),
-            ),
-            "hot_state (snapshot frame)",
-        )?;
-        Ok(Admission {
-            domain,
-            state,
-            process_table,
-            frame,
-        })
-    }
-
-    /// Validates and admits a batch without changing any store state.
-    fn prepare(
-        &mut self,
-        batch: CollectionBatch,
-        guard: &CommitGuard,
-        now: u64,
-    ) -> Result<PreparedCommit, Rejection> {
-        validate::check_guard(
-            &batch,
-            guard,
-            &self.epochs,
-            self.committed_state_revision(&batch.collector_id),
-        )?;
-        let rules = ContentRules {
-            namespace: self.namespace,
-            descriptors: &self.descriptors,
-            key_owners: &self.key_owners,
-            limits: CollectionLimits::default(),
-        };
-        let new_keys = validate::check_contents(&batch, &rules)?;
-        let previous = self.current.domains.get(&batch.collector_id).cloned();
-        let previous_bytes = self.domain_bytes.get(&batch.collector_id).copied();
-        let admission = self.admit(&batch, previous_bytes)?;
-        Ok(self.build(batch, new_keys, previous.as_deref(), admission, now))
-    }
-
-    /// Builds the commit's structures (memory is already reserved).
-    fn build(
-        &self,
-        batch: CollectionBatch,
-        new_keys: Vec<MetricKey>,
-        previous: Option<&DomainSnapshot>,
-        admission: Admission,
-        now: u64,
-    ) -> PreparedCommit {
-        let revision = self.revision.saturating_add(1);
-        let state_revision = batch.state_base_revision.saturating_add(1);
-        let periods = periods::source_periods(&batch.inputs, self.interval_ms);
-        // The raw input batches are needed only for their periods: left in
-        // `batch`, they are dropped when this returns, releasing their
-        // ingress bytes before the publish (D-84).
-        let CollectionBatch {
-            batch_id,
-            collector_id,
-            cycle_id,
-            epoch,
-            canonical,
-            explanations,
-            process_table,
-            mut next_state,
-            ..
-        } = batch;
-        let windows = snapshot::StaleWindows {
-            periods: &periods,
-            default_period_ms: self.interval_ms,
-        };
-        let domain = snapshot::build_domain(
-            previous,
-            canonical,
-            explanations,
-            &windows,
-            (revision, cycle_id, now),
-        );
-        let mut domain_permit = admission.domain;
-        domain_permit.shrink_to(estimate::domain_bytes(&domain));
-        next_state.revision = state_revision;
-        PreparedCommit {
-            batch_id,
-            collector_id,
-            epoch,
-            revision,
-            state_revision,
-            domain: (domain, domain_permit),
-            state: (next_state, admission.state),
-            process_table: process_table.zip(admission.process_table),
-            frame: admission.frame,
-            new_keys,
-        }
-    }
-
-    /// Applies an admitted commit; cannot fail.
-    fn apply(&mut self, prepared: PreparedCommit, now: u64) -> StoreAck {
-        let PreparedCommit {
-            batch_id,
-            collector_id,
-            epoch,
-            revision,
-            state_revision,
-            domain,
-            state,
-            process_table,
-            frame,
-            new_keys,
-        } = prepared;
-        for key in new_keys {
-            self.key_owners.insert(key, collector_id.clone());
-        }
-        let change = SnapshotChange {
-            domains: vec![(collector_id.clone(), domain.0, domain.1)],
-            state: Some((collector_id.clone(), state_revision, state.0, state.1)),
-            process_table,
-        };
-        self.epochs.highest_committed = Some(
-            self.epochs
-                .highest_committed
-                .map_or(epoch, |highest| highest.max(epoch)),
-        );
-        self.counters.count_commit();
-        self.publish(change, frame, revision, now);
-        self.trends.record(&self.current);
-        self.shared.publish_counters(self.counters);
-        StoreAck {
-            batch_id,
-            collector_id,
-            status: AckStatus::Committed,
-            committed_revision: revision,
-            state_revision,
-            reason: None,
-        }
-    }
-
-    fn health(&self) -> StoreHealth {
-        StoreHealth {
-            ledger: Some(self.ledger.snapshot()),
-            gaps_total: self.counters.gaps_total,
-            rejected_batches_total: self.counters.rejected_batches_total,
-        }
-    }
-
-    /// The recent-gap list to publish (re-published only when it changed
-    /// and its memory fits).
-    fn publish_recent_gaps(&mut self) -> Arc<Vec<GapRecord>> {
-        if let Some(gaps) = self.recent_gaps.pending()
-            && let Ok(permit) = self
-                .ledger
-                .try_reserve(Partition::HotState, estimate::gaps_bytes(&gaps))
-        {
-            let shared = Arc::new(gaps);
-            self.retained.track(&shared, permit);
-            self.recent_gaps.mark_published(Arc::clone(&shared));
-        }
-        self.recent_gaps.shared()
-    }
-
-    /// Publishes one new snapshot revision. Unchanged domains, states and
-    /// the process table are shared with the previous revision.
-    fn publish(&mut self, change: SnapshotChange, frame: BytePermit, revision: u64, now: u64) {
-        let mut domains = self.current.domains.clone();
-        for (collector_id, domain, permit) in change.domains {
-            // Every permit was shrunk to its domain's estimate.
-            self.domain_bytes
-                .insert(collector_id.clone(), permit.bytes());
-            let shared = Arc::new(domain);
-            self.retained.track(&shared, permit);
-            domains.insert(collector_id, shared);
-        }
-        let mut collector_states = self.current.collector_states.clone();
-        if let Some((collector_id, state_revision, state, permit)) = change.state {
-            let shared = Arc::new(state);
-            self.retained.track(&shared, permit);
-            collector_states.insert(collector_id, (state_revision, shared));
-        }
-        let process_table = match change.process_table {
-            Some((table, permit)) => {
-                let shared = Arc::new(table);
-                self.retained.track(&shared, permit);
-                shared
-            }
-            None => Arc::clone(&self.current.process_table),
-        };
-        let recent_gaps = self.publish_recent_gaps();
-        let snapshot = Arc::new(ImmutableSnapshot {
-            revision,
-            committed_boot_ns: now,
-            domains,
-            process_table,
-            collector_states,
-            health: self.health(),
-            recent_gaps,
-            // Built by the first reader: most revisions of a cycle are
-            // superseded before a frame reads them (D-83, D-84).
-            sample_index: SampleIndexCache::default(),
+    /// Takes what `adapter` can read now. A source it had before goes on
+    /// where it was; what is gone takes its values with it.
+    pub fn set_catalog(&mut self, adapter: AdapterId, catalog: Catalog) {
+        let known = self.catalogs.entry(adapter).or_default();
+        known.sources = sources::carried_over(&mut known.sources, catalog.sources);
+        known.entities = catalog.entities;
+        known.read.clear();
+        let told: BTreeSet<_> = known.sources.iter().map(KnownSource::place).collect();
+        self.snapshot.values.retain(|entry| {
+            entry.adapter != adapter || told.contains(&(&entry.source, &entry.series))
         });
-        self.retained.track(&snapshot, frame);
-        self.current = Arc::clone(&snapshot);
-        self.shared.publish(snapshot);
-        self.revision = revision;
-    }
-
-    /// Publishes a revision outside a commit (gaps, maintenance) when its
-    /// frame fits; counters are shared either way.
-    fn publish_now(&mut self, change: SnapshotChange, now: u64) {
-        self.retained.sweep();
-        let bytes = estimate::frame_bytes(
-            self.current.domains.len(),
-            self.current.collector_states.len(),
+        sources::rank(
+            self.catalogs
+                .values_mut()
+                .flat_map(|known| &mut known.sources),
         );
-        if let Ok(frame) = self.ledger.try_reserve(Partition::HotState, bytes) {
-            let revision = self.revision.saturating_add(1);
-            self.publish(change, frame, revision, now);
-        }
-        self.shared.publish_counters(self.counters);
+        self.gather_entities();
     }
 
-    fn key_ttl(&self, key: &MetricKey) -> u64 {
-        let process = self
-            .descriptors
-            .get(key.metric_id.as_str())
-            .is_some_and(|descriptor| descriptor.domain == Domain::Process);
-        if process {
-            PROCESS_KEY_TTL_NS
-        } else {
-            KEY_TTL_NS
-        }
-    }
-
-    /// Keys of a domain that leave the snapshot: samples not committed for
-    /// their TTL and explanations without a sample.
-    fn prunable_keys(&self, domain: &DomainSnapshot, now: u64) -> Vec<MetricKey> {
-        let idle = domain
-            .samples
-            .iter()
-            .filter(|(key, entry)| {
-                entry
-                    .sample
-                    .committed_boot_ns
-                    .saturating_add(self.key_ttl(key))
-                    <= now
-            })
-            .map(|(key, _)| key);
-        let orphans = domain
-            .explanations
-            .keys()
-            .filter(|key| !domain.samples.contains_key(*key));
-        idle.chain(orphans).cloned().collect()
-    }
-
-    /// Removes keys not committed for their TTL (exited processes, removed
-    /// devices) so the snapshot stays bounded under churn.
-    fn prune_idle_keys(&mut self, now: u64) -> Vec<(CollectorId, DomainSnapshot, BytePermit)> {
-        let mut pruned = Vec::new();
-        for (collector_id, domain) in &self.current.domains {
-            let stale = self.prunable_keys(domain, now);
-            if stale.is_empty() {
-                continue;
-            }
-            // Reserved before copying: the copy is never larger than the
-            // current domain.
-            let Ok(mut permit) = self
-                .ledger
-                .try_reserve(Partition::HotState, estimate::domain_bytes(domain))
-            else {
+    /// The parts every adapter found. One that several found is described
+    /// by the first, and has the attributes of all of them.
+    fn gather_entities(&mut self) {
+        let mut entities: BTreeMap<EntityId, Entity> = BTreeMap::new();
+        for found in self.catalogs.values().flat_map(|known| &known.entities) {
+            let Some(entity) = entities.get_mut(&found.id) else {
+                entities.insert(found.id.clone(), found.clone());
                 continue;
             };
-            let mut next = (**domain).clone();
-            for key in &stale {
-                next.samples.remove(key);
-                next.explanations.remove(key);
+            for (key, value) in &found.attributes {
+                let attribute = entity.attributes.entry(key.clone());
+                attribute.or_insert_with(|| value.clone());
             }
-            permit.shrink_to(estimate::domain_bytes(&next));
-            pruned.push((collector_id.clone(), next, permit, stale));
         }
-        pruned
-            .into_iter()
-            .map(|(collector_id, next, permit, stale)| {
-                for key in stale {
-                    self.key_owners.remove(&key);
-                }
-                (collector_id, next, permit)
-            })
-            .collect()
+        let listed = self.listed.on_gpus.len();
+        self.listed
+            .on_gpus
+            .retain(|gpu, _| entities.contains_key(gpu));
+        self.listed.is_new |= listed != self.listed.on_gpus.len();
+        self.snapshot.entities = entities;
     }
-}
 
-impl StoreWriter for StateWriter {
-    fn commit_collection(
-        &mut self,
-        batch: CollectionBatch,
-        guard: &CommitGuard,
-        now_boot_ns: u64,
-    ) -> StoreAck {
-        let now = self.advance_clock(now_boot_ns);
-        let identity = (batch.batch_id, batch.collector_id.clone());
-        let fingerprint = batch.content_fingerprint();
-        match self.remembered.recall(batch.batch_id, fingerprint) {
-            Recall::Duplicate(ack) => {
-                self.counters.count_duplicate();
-                self.shared.publish_counters(self.counters);
-                return ack;
+    /// Takes what `adapter` read. A reading that names no source of its
+    /// catalog is of an earlier one.
+    pub fn apply(&mut self, adapter: AdapterId, readings: Readings) {
+        let Some(known) = self.catalogs.get_mut(&adapter) else {
+            return;
+        };
+        known.read.insert(readings.group);
+        let at_ns = readings.at_ns;
+        let interval_ms = self.snapshot.interval_ms;
+        let stale_ns = readings.group.stale_ns(at_ns, interval_ms);
+        for reading in readings.values {
+            let place = usize::try_from(reading.source).ok();
+            if let Some(source) = place.and_then(|place| known.sources.get_mut(place)) {
+                let answer = source.answer(reading.sample, at_ns, stale_ns - at_ns);
+                source.tell(&mut self.snapshot.values, adapter, answer, at_ns, stale_ns);
             }
-            Recall::Conflict(original) => {
-                let reason = format!(
-                    "batch {} was committed with different content at revision {}",
-                    original.batch_id, original.committed_revision
-                );
-                return self.reject(identity, Rejection::conflict(reason));
-            }
-            Recall::New => {}
         }
-        match self.prepare(batch, guard, now) {
-            Ok(prepared) => {
-                let ack = self.apply(prepared, now);
-                self.remembered
-                    .remember(ack.batch_id, fingerprint, ack.clone());
-                ack
+        match readings.group {
+            ReadGroup::Process => {
+                self.take_processes(readings.processes, at_ns, stale_ns - at_ns);
             }
-            Err(rejection) => self.reject(identity, rejection),
+            ReadGroup::GpuProcess => self.take_lists(readings.gpu_lists, at_ns),
+            _ => {}
         }
     }
 
-    fn record_gap(&mut self, gap: GapRecord) {
-        if gap.end_boot_ns <= gap.start_boot_ns {
-            self.counters.count_invalid_gap();
-            self.shared.publish_counters(self.counters);
+    fn take_processes(&mut self, facts: Vec<ProcessFacts>, at_ns: u64, window_ns: u64) {
+        let clock = clock(&self.snapshot);
+        let (rows, times) = processes::rows(clock, facts, at_ns, &self.listed.times, window_ns);
+        self.listed.rows = rows;
+        self.listed.times = times;
+        self.listed.read_ns = at_ns;
+        self.listed.is_new = true;
+    }
+
+    /// A list the driver did not give leaves the one before it standing
+    /// until that is too old.
+    fn take_lists(&mut self, lists: Vec<GpuProcessList>, at_ns: u64) {
+        for list in lists {
+            if let Ok(processes) = list.processes {
+                let list_now = GpuList { processes, at_ns };
+                self.listed.on_gpus.insert(list.gpu, list_now);
+                self.listed.is_new = true;
+            }
+        }
+    }
+
+    /// Makes the snapshot whole after the readings of a beat.
+    pub fn settle(&mut self, now_ns: u64) {
+        self.join_processes(now_ns);
+        self.work_out(now_ns);
+        self.trends.record(&self.snapshot);
+        self.snapshot.revision += 1;
+    }
+
+    fn join_processes(&mut self, now_ns: u64) {
+        let listed = &mut self.listed;
+        let interval_ms = self.snapshot.interval_ms;
+        let lists = listed.on_gpus.len();
+        listed
+            .on_gpus
+            .retain(|_, list| now_ns < ReadGroup::GpuProcess.stale_ns(list.at_ns, interval_ms));
+        if !listed.is_new && lists == listed.on_gpus.len() {
             return;
         }
-        self.counters.count_gap();
-        self.recent_gaps.note(gap);
-        let now = self.last_now_ns;
-        self.publish_now(SnapshotChange::default(), now);
+        listed.is_new = false;
+        let clock = clock(&self.snapshot);
+        let rows = listed.rows.clone();
+        let table = processes::table(clock, rows, listed.read_ns, &listed.on_gpus);
+        self.snapshot.processes = table;
     }
 
-    fn maintain(&mut self, now_boot_ns: u64) {
-        let now = self.advance_clock(now_boot_ns);
-        self.retained.sweep();
-        let pruned = self.prune_idle_keys(now);
-        if !pruned.is_empty() {
-            let change = SnapshotChange {
-                domains: pruned,
-                ..SnapshotChange::default()
-            };
-            self.publish_now(change, now);
+    /// The figures that come from several sensors together.
+    fn work_out(&mut self, now_ns: u64) {
+        let Snapshot {
+            values, entities, ..
+        } = &mut self.snapshot;
+        for package in packages(values, Metric::CpuPowerCluster) {
+            show(values, together::cluster_power(values, &package, now_ns));
         }
+        for package in packages(values, Metric::CpuTemperatureCluster) {
+            let hottest = together::cluster_temperature(values, &package, now_ns);
+            show(values, hottest);
+        }
+        let gpus = entities
+            .values()
+            .filter(|part| part.kind == EntityKind::Gpu);
+        let gpus = gpus.map(|gpu| &gpu.id);
+        show(values, together::total_power(values, gpus, now_ns));
     }
 }
+
+/// The CPU packages with values of `metric`.
+fn packages(values: &Values, metric: Metric) -> BTreeSet<EntityId> {
+    let entries = values.of(metric).iter();
+    entries.map(|entry| entry.series.entity.clone()).collect()
+}
+
+fn show(values: &mut Values, entry: Option<Entry>) {
+    if let Some(entry) = entry {
+        sources::show(values, &entry.series, entry.value);
+    }
+}
+
+fn clock(snapshot: &Snapshot) -> Clock<'_> {
+    let host = snapshot.entity(&HOST.into());
+    Clock {
+        host: &snapshot.host,
+        ticks_per_second: host.and_then(|host| host.number(attributes::CLK_TCK)),
+    }
+}
+
+#[cfg(test)]
+mod tests;

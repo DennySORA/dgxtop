@@ -20,7 +20,7 @@ mod table;
 pub(crate) use bar::{Fill, Segment, draw_bar};
 pub(crate) use chart::{Chart, Part};
 pub(crate) use choices::{Choice, draw_choices, light_box, light_row};
-pub(crate) use keys::Caps;
+pub(crate) use keys::{Caps, draw_keys, keys_width};
 pub(crate) use meter::Meter;
 pub(crate) use panel::{
     EDGE, EMPTY_PANEL_ROWS, draw_empty_panel, draw_panel, draw_titled_panel, note_hidden_rows,

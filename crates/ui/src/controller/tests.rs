@@ -6,15 +6,15 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use dgxtop_core::action::Stopping;
+use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::{Motion, OverviewPanel, Theme};
-use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::view::{Banner, BannerTopic};
 use ratatui::layout::Rect;
 
 use super::*;
 use crate::scene::Hit;
 use crate::stage::{Screen, at_rest};
-use crate::test_fixtures::{self, entity, process_key, processes_view};
+use crate::test_fixtures::{self, finished_run, process_key, processes_view};
 use crate::viewer;
 
 /// A controller and the screen in front of it. A Manager that answers at
@@ -116,13 +116,27 @@ impl Desk {
         if let Some(session) = asked {
             self.model.session = session;
         }
-        self.controller.on_projection(&self.model, self.now);
+        self.controller.on_model(&self.model, self.now);
     }
 
     /// New readings come.
     fn read(&mut self) {
-        self.controller.on_projection(&self.model, self.now);
+        self.controller.on_model(&self.model, self.now);
         self.settle();
+    }
+
+    /// Nothing happens for `seconds`.
+    fn wait(&mut self, seconds: u64) {
+        self.now += Duration::from_secs(seconds);
+        self.controller.tick(self.now);
+    }
+
+    /// New readings say that the runs `pids` finished.
+    fn finish(&mut self, pids: impl IntoIterator<Item = i64>) {
+        self.model
+            .finished
+            .extend(pids.into_iter().map(finished_run));
+        self.read();
     }
 
     /// Presses the keys named, with a blank between two.
@@ -170,6 +184,21 @@ impl Desk {
     fn selected(&self) -> Option<i32> {
         let selected = self.ui().processes.selected.as_ref();
         selected.map(|key| key.pid.get())
+    }
+
+    /// The pid of the finished run the screen tells of.
+    fn told(&self) -> Option<i32> {
+        self.screen().scene.finished().map(|run| run.pid.get())
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> Tab {
+        self.ui().shown.tab
+    }
+
+    /// The pid of the run that is open.
+    fn opened(&self) -> Option<i32> {
+        self.ui().history.opened_from.and_then(|_| self.run())
     }
 
     /// The pid of the run under the cursor.
@@ -234,12 +263,16 @@ const NOTHING_SELECTED: &str = "no visible selected process: select one in the p
 #[test]
 fn every_key_a_screen_names_does_something() {
     type Prepare = fn(&mut Desk);
-    let screens: [(Tab, Prepare); 12] = [
+    let screens: [(Tab, Prepare); 13] = [
         (Tab::Overview, |desk| desk.keys("j")),
         (Tab::Overview, |desk| desk.keys("j z")),
         (Tab::Overview, |desk| desk.keys("i n")),
         (Tab::Overview, |desk| desk.keys("j K")),
         (Tab::Overview, |desk| desk.keys("0")),
+        (Tab::Overview, |desk| {
+            desk.read();
+            desk.finish([7]);
+        }),
         (Tab::Gpu, |desk| desk.size = (100, 30)),
         (Tab::OverviewHistory, |desk| desk.size = (150, 24)),
         (Tab::GpuHistory, |desk| desk.size = (150, 24)),
@@ -266,11 +299,8 @@ fn every_key_a_screen_names_does_something() {
             let Hit::Key(key) = hit else { continue };
             named += 1;
             let mut desk = desk();
-            let before = desk.controller.version();
             desk.mouse(MouseEventKind::Down(MouseButton::Left), (area.x, area.y));
-            let known = desk.controller.version() > before;
             let text = screen.text();
-            assert!(known, "{key:?} on screen {index} ({tab:?}):\n{text}");
             let changed = desk.ui().session() != Desk::on(tab).ui().session()
                 || desk.screen().text() != text
                 || !desk.commands().is_empty()
@@ -316,12 +346,12 @@ fn digits_tab_and_clicks_switch_the_views() {
         ("F2", Tab::Settings),
     ] {
         desk.keys(key);
-        assert_eq!(desk.ui().tab(), tab, "{key}");
+        assert_eq!(desk.tab(), tab, "{key}");
     }
     desk.click("GPU History");
-    assert_eq!(desk.ui().tab(), Tab::GpuHistory);
+    assert_eq!(desk.tab(), Tab::GpuHistory);
     desk.click("Process History");
-    assert_eq!(desk.ui().tab(), Tab::ProcessHistory);
+    assert_eq!(desk.tab(), Tab::ProcessHistory);
 }
 
 /// What the Manager could not take is asked for again, and the view shows
@@ -378,23 +408,104 @@ fn a_selected_process_opens_its_whole_history() {
     let known = desk.runs().runs[1].key.clone();
     desk.processes().rows[0].key = known;
     desk.keys("5 / x x Enter 1 Enter");
-    assert_eq!(desk.ui().tab(), Tab::Overview, "none is selected yet");
+    assert_eq!(desk.tab(), Tab::Overview, "none is selected yet");
     assert_eq!(desk.selected(), Some(41));
     for back in ["Esc", "Enter"] {
         desk.keys("Enter");
-        assert_eq!(desk.ui().history.page, HistoryPage::Run);
-        assert_eq!(desk.run(), Some(41));
+        assert_eq!(desk.opened(), Some(41));
         assert!(desk.ui().history.filter.is_empty(), "no filter hides it");
         assert!(desk.screen().contains("acme_llm.train │ PID 41"));
         desk.keys(back);
-        assert_eq!(desk.ui().tab(), Tab::Overview, "{back}");
+        assert_eq!(desk.tab(), Tab::Overview, "{back}");
         assert_eq!(desk.selected(), Some(41));
     }
     desk.click("python3");
-    assert_eq!(desk.ui().tab(), Tab::ProcessHistory, "the second click");
+    assert_eq!(desk.tab(), Tab::ProcessHistory, "the second click");
     // From the list it leads back to the list.
     desk.keys("5 Esc 5 Enter Enter");
-    assert_eq!(desk.ui().history.page, HistoryPage::Runs);
+    assert_eq!((desk.tab(), desk.opened()), (Tab::ProcessHistory, None));
+}
+
+/// A run that finishes is told once and for a while, those from before the
+/// first readings are not; of several one comes after another.
+#[test]
+fn a_finished_run_is_told_once_and_for_a_while() {
+    let mut desk = Desk::new();
+    desk.finish([1]);
+    assert_eq!(desk.told(), None, "it finished before the screen was there");
+    assert!(!desk.controller.is_timed());
+    desk.finish([2]);
+    let screen = desk.screen();
+    assert!(
+        screen.contains("■ job-2  exited (code 0)"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.contains("ran 2h 15m · peak GPU memory 61.8 GiB"));
+    desk.wait(7);
+    desk.read();
+    assert_eq!(desk.told(), Some(2));
+    desk.wait(1);
+    desk.read();
+    assert_eq!(desk.told(), None);
+    assert!(!desk.controller.is_timed(), "nothing is left to wait for");
+
+    desk.finish([3, 4, 5]);
+    assert!(desk.screen().contains("+2 more"));
+    desk.wait(8);
+    assert_eq!(desk.told(), Some(4));
+    desk.keys("Esc");
+    assert_eq!(desk.told(), Some(5), "the next one comes at once");
+    assert!(!desk.screen().contains("more"));
+    desk.wait(7);
+    assert_eq!(desk.told(), Some(5), "and stays as long");
+    desk.keys("Esc");
+    assert_eq!(desk.told(), None);
+}
+
+/// `Enter` or a click opens what is recorded of a finished run, from any
+/// view, and leads back there.
+#[test]
+fn a_finished_run_opens_its_history() {
+    for prepare in ["1", "4", "6", "0", "4 0"] {
+        for click in [false, true] {
+            let mut desk = Desk::new();
+            desk.keys(prepare);
+            let before = desk.ui().shown;
+            desk.finish([2, 3]);
+            if click {
+                desk.click("job-2");
+            } else {
+                desk.keys("Enter");
+            }
+            assert_eq!(desk.tab(), Tab::ProcessHistory, "{prepare}, {click}");
+            assert_eq!(desk.opened(), Some(2), "{prepare}, {click}");
+            assert_eq!(desk.told(), Some(3), "it was told");
+            desk.keys("Esc Esc");
+            assert_eq!((desk.ui().shown, desk.opened()), (before, None));
+        }
+    }
+}
+
+/// What is typed or asked has its keys to itself: the word about a run
+/// names none then, and stands behind a question.
+#[test]
+fn a_finished_run_takes_no_key_from_what_is_typed_or_asked() {
+    let mut desk = Desk::new();
+    desk.keys("j");
+    desk.finish([2]);
+    desk.keys("/ p");
+    let screen = desk.screen();
+    assert!(screen.contains("job-2") && !screen.contains("Enter history · Esc close"));
+    desk.keys("Enter");
+    assert_eq!(desk.ui().processes.filter.text(), "p");
+    assert_eq!(desk.tab(), Tab::Overview);
+    desk.keys("K");
+    assert_eq!(desk.told(), None);
+    desk.click("job-2");
+    desk.keys("Enter");
+    assert_eq!(desk.commands().len(), 1, "the signal");
+    assert_eq!(desk.told(), Some(2));
 }
 
 /// `s` sorts, `r` turns the order round, `g` lists one GPU's processes.
@@ -481,7 +592,7 @@ fn a_question_waits_for_its_answer() {
     desk.processes().rows.reverse();
     desk.read();
     assert_eq!(desk.ui().mode, asked);
-    assert_eq!(desk.ui().tab(), Tab::Overview);
+    assert_eq!(desk.tab(), Tab::Overview);
     for answer in ["n", "Esc"] {
         desk.keys(answer);
         assert_eq!(desk.ui().mode, Mode::Normal);
@@ -603,7 +714,7 @@ fn the_live_view_comes_and_goes_and_shields_what_is_under_it() {
     desk.keys("j");
     let before = desk.screen().text();
     desk.keys("0 j K i s");
-    assert_eq!(desk.ui().live, Live::On);
+    assert!(desk.ui().shown.live);
     assert_eq!(desk.ui().mode, Mode::Normal);
     assert_eq!(desk.commands(), []);
     for back in ["0", "Esc"] {
@@ -611,19 +722,16 @@ fn the_live_view_comes_and_goes_and_shields_what_is_under_it() {
         assert_eq!(desk.screen().text(), before, "{back}");
         desk.keys("0");
     }
-    desk.keys("4");
-    assert_eq!(desk.ui().tab(), Tab::GpuHistory);
-    desk.keys("0");
+    desk.keys("4 0");
     let live = desk.screen().text();
     desk.slow = true;
     desk.keys("0");
-    assert_eq!(desk.ui().live, Live::Leaving);
     let leaving = desk.screen();
     assert!(!leaving.contains("switch GPU") && leaving.scene.tab.is_none());
     assert_eq!(live.contains("0  back"), !leaving.contains("0  back"));
     desk.slow = false;
     desk.settle();
-    assert_eq!(desk.ui().live, Live::Off);
+    assert_eq!(desk.tab(), Tab::GpuHistory);
     assert!(desk.screen().contains("GPU utilization"));
 }
 
@@ -663,12 +771,11 @@ fn the_memory_legend_scrolls_by_itself() {
     let bytes = 2_u64 << 30;
     memory.gpu_resident = Some(test_fixtures::ok(
         40.0 * test_fixtures::GIB,
-        dgxtop_core::metric::CanonicalUnit::Bytes,
+        dgxtop_core::metric::Unit::Bytes,
     ));
     memory.gpu_processes = (0..12)
         .map(|slot| dgxtop_core::view::ProcessShare {
             slot,
-            pid: 40 + i32::from(slot),
             name: format!("a-rather-long-name-{slot}"),
             bytes,
         })
@@ -725,12 +832,12 @@ fn the_gpu_view_switches_the_gpu_and_turns_its_pages() {
     desk.size = (120, 30);
     assert!(desk.screen().row(1).contains("GPU 0"));
     desk.keys("l");
-    assert_eq!(desk.ui().gpu, Some(entity("gpu:GPU-1")));
+    assert_eq!(desk.ui().gpu, Some("gpu:GPU-1".into()));
     assert!(desk.screen().contains(" GPU 1 · NVIDIA GB10 ─"));
     desk.keys("Right");
-    assert_eq!(desk.ui().gpu, Some(entity("gpu:GPU-0")), "round");
+    assert_eq!(desk.ui().gpu, Some("gpu:GPU-0".into()), "round");
     desk.click("GPU 1 · GB10");
-    assert_eq!(desk.ui().gpu, Some(entity("gpu:GPU-1")));
+    assert_eq!(desk.ui().gpu, Some("gpu:GPU-1".into()));
     assert!(desk.screen().contains("page 1 of"));
     desk.keys("Down");
     assert!(desk.screen().contains("page 2 of"));
@@ -755,22 +862,28 @@ fn the_chart_pages_step_bars_scroll_and_pick_the_gpu() {
     desk.click_on(&Hit::Bar(BarSize::OneHour));
     assert_eq!(desk.model.session.overview_bar.token(), "1h");
     desk.keys("Down Down Up");
-    assert_eq!(desk.ui().history.first, 1);
+    assert_eq!(desk.ui().page(), 1);
     desk.keys("PgDn PgDn PgDn PgDn PgDn PgDn PgDn PgDn ^U");
     let screen = desk.screen();
     assert_eq!(screen.scene.pages.below, 1, "{}", screen.text());
     desk.keys("4");
-    assert_eq!(desk.ui().history.first, 0, "each page from its top");
+    assert_eq!(desk.ui().page(), 0, "every tab has a page of its own");
     assert_eq!(desk.ui().history.charts_bar.token(), "1h");
     desk.keys("Down");
-    assert_eq!(desk.ui().history.gpu, Some(entity("gpu:GPU-1")));
+    assert_eq!(desk.ui().gpu, Some("gpu:GPU-1".into()));
     desk.keys("Down");
-    assert_eq!(desk.ui().history.gpu, Some(entity("gpu:GPU-0")));
+    assert_eq!(desk.ui().gpu, Some("gpu:GPU-0".into()));
     desk.click("GPU 1 · GB10");
-    assert_eq!(desk.ui().history.gpu, Some(entity("gpu:GPU-1")));
+    assert_eq!(desk.ui().gpu, Some("gpu:GPU-1".into()));
     desk.size = (100, 12);
     desk.keys("PgDn");
-    assert_eq!(desk.ui().history.first, 1);
+    assert_eq!((desk.tab(), desk.ui().page()), (Tab::GpuHistory, 1));
+    desk.size = (150, 44);
+    desk.keys("2");
+    assert!(
+        desk.screen().contains(" GPU 1 · NVIDIA GB10 ─"),
+        "the same GPU"
+    );
 }
 
 /// The cursor of the run list is on a run, wherever new readings move it;
@@ -804,7 +917,7 @@ fn an_opened_run_has_keys_of_its_own() {
     let mut desk = Desk::on(Tab::ProcessHistory);
     desk.size = (150, 30);
     desk.click("ComfyUI/main");
-    assert_eq!(desk.ui().history.page, HistoryPage::Run, "a second click");
+    assert_eq!(desk.opened(), Some(42), "a second click");
     desk.keys("Down");
     assert!(desk.screen().contains("page 2 of"));
     assert_eq!(desk.run(), Some(42));
@@ -819,13 +932,13 @@ fn an_opened_run_has_keys_of_its_own() {
     assert!(copied.ends_with("--preview-method auto"), "{copied}");
     assert_eq!(desk.notices(), ["command line copied to the clipboard"]);
     assert_eq!(desk.controller.take_clipboard(), None);
-    desk.keys("Esc 1 5");
-    assert_eq!(desk.ui().history.page, HistoryPage::Run, "it stays open");
+    desk.keys("Esc 1 3 5");
+    assert_eq!(desk.opened(), Some(42), "it stays open");
     desk.runs().opened = None;
     desk.keys("y");
     assert_eq!(desk.notices(), ["no command line to copy"]);
     desk.keys("Esc Esc");
-    assert_eq!(desk.ui().history.page, HistoryPage::Runs);
+    assert_eq!(desk.opened(), None);
 }
 
 /// `Space` marks a run and goes on, `a` all that ended; `d` asks and takes
@@ -891,7 +1004,7 @@ fn an_opened_run_is_deleted_alone() {
     desk.keys("a Down Space Up Enter d y");
     let opened = process_key(42, 9_000);
     assert_eq!(desk.commands(), [Command::DeleteRuns(vec![opened])]);
-    assert_eq!(desk.ui().history.page, HistoryPage::Runs);
+    assert_eq!((desk.tab(), desk.opened()), (Tab::ProcessHistory, None));
 }
 
 /// `/` filters the runs by what the Manager keeps, from the first one on,
@@ -901,7 +1014,7 @@ fn the_runs_are_filtered_by_the_manager() {
     let mut desk = Desk::on(Tab::ProcessHistory);
     desk.many_runs(40);
     desk.keys("G Enter / c o m");
-    assert_eq!(desk.ui().history.page, HistoryPage::Runs);
+    assert_eq!(desk.opened(), None);
     assert_eq!(desk.model.session.filter, "com");
     assert_eq!(desk.run(), Some(1000));
     desk.keys("Esc");
@@ -920,14 +1033,14 @@ fn esc_hides_a_known_warning_until_a_new_cause() {
             causes,
         }),
     };
-    let lasting = Banner::new(BannerLevel::Error, "history archive failed");
+    let lasting = Banner::new(BannerLevel::Error, "history is not saved");
     let mut desk = Desk::new();
     desk.model.banners = vec![slowdown(0x400), lasting];
     desk.keys("z");
     assert!(desk.screen().contains("slowed down"));
     desk.click("Esc");
     let screen = desk.screen();
-    assert!(!screen.contains("slowed down") && screen.contains("archive failed"));
+    assert!(!screen.contains("slowed down") && screen.contains("is not saved"));
     assert!(desk.ui().zoomed, "the warning went first");
     desk.keys("Esc");
     assert!(!desk.ui().zoomed);

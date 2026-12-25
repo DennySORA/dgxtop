@@ -1,82 +1,56 @@
-//! The out-of-band shutdown request.
-//!
-//! The request is an atomic flag plus a one-slot wake channel: it never
-//! queues behind normal commands, so a command flood cannot starve it.
+//! The request to stop, which waits behind no command.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, OnceLock};
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender, bounded};
 use dgxtop_core::text::sanitize_display;
 
-/// Longest stored shutdown reason (matches the command schema limit).
+/// Longest reason kept.
 const MAX_REASON_BYTES: usize = 256;
 
-/// Shared shutdown flag; the first recorded reason wins.
+/// Stops the Manager from any thread; clones stop the same one.
+#[derive(Debug, Clone)]
+pub struct ShutdownTrigger(Arc<Request>);
+
 #[derive(Debug)]
-pub(crate) struct ShutdownSignal {
-    requested: AtomicBool,
-    reason: Mutex<Option<String>>,
+struct Request {
+    /// The first one asked for.
+    reason: OnceLock<String>,
     wake: Sender<()>,
 }
 
-impl ShutdownSignal {
-    pub(crate) const fn new(wake: Sender<()>) -> Self {
-        Self {
-            requested: AtomicBool::new(false),
-            reason: Mutex::new(None),
-            wake,
-        }
-    }
-
-    pub(crate) fn request(&self, reason: &str) {
-        {
-            let mut stored = self.reason.lock().unwrap_or_else(PoisonError::into_inner);
-            if stored.is_none() {
-                *stored = Some(sanitize_display(reason, MAX_REASON_BYTES));
-            }
-        }
-        self.requested.store(true, Ordering::Release);
-        self.wake();
-    }
-
-    pub(crate) fn is_requested(&self) -> bool {
-        self.requested.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn reason(&self) -> String {
-        self.reason
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .unwrap_or_else(|| "shutdown requested".to_owned())
-    }
-
-    /// Wakes the control loop; a full slot already guarantees a wake-up.
-    pub(crate) fn wake(&self) {
-        self.wake.try_send(()).unwrap_or_default();
-    }
-}
-
-/// Clonable shutdown handle for signal-flag watchers and frontends.
-#[derive(Debug, Clone)]
-pub struct ShutdownTrigger {
-    signal: Arc<ShutdownSignal>,
-}
-
 impl ShutdownTrigger {
-    pub(crate) const fn new(signal: Arc<ShutdownSignal>) -> Self {
-        Self { signal }
+    /// The trigger, and what the Manager sleeps on beside its other inputs.
+    pub(crate) fn new() -> (Self, Receiver<()>) {
+        let (wake, woken) = bounded(1);
+        let request = Request {
+            reason: OnceLock::new(),
+            wake,
+        };
+        (Self(Arc::new(request)), woken)
     }
 
-    /// Requests shutdown without blocking; safe to call repeatedly.
+    /// Asks the Manager to stop, without waiting for it.
     pub fn trigger(&self, reason: &str) {
-        self.signal.request(reason);
+        let reason = || sanitize_display(reason, MAX_REASON_BYTES);
+        self.0.reason.get_or_init(reason);
+        self.wake();
     }
 
     #[must_use]
     pub fn is_triggered(&self) -> bool {
-        self.signal.is_requested()
+        self.reason().is_some()
+    }
+
+    /// Why, once it is asked for.
+    pub(crate) fn reason(&self) -> Option<&str> {
+        self.0.reason.get().map(String::as_str)
+    }
+
+    /// Has the Manager look around. One that will do so anyway is not asked
+    /// twice.
+    pub(crate) fn wake(&self) {
+        self.0.wake.try_send(()).unwrap_or_default();
     }
 }
 
@@ -85,20 +59,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_reason_wins_and_wakes() {
-        let (wake, woken) = crossbeam_channel::bounded(1);
-        let signal = Arc::new(ShutdownSignal::new(wake));
-        let trigger = ShutdownTrigger::new(Arc::clone(&signal));
+    fn the_first_reason_counts_and_wakes() {
+        let (trigger, woken) = ShutdownTrigger::new();
         assert!(!trigger.is_triggered());
         trigger.trigger("signal\u{1b}[2J SIGTERM");
         trigger.trigger("second");
-        assert!(trigger.is_triggered());
-        assert_eq!(signal.reason(), "signal SIGTERM");
-        assert!(woken.try_recv().is_ok());
-        // The wake slot holds one token; repeated requests never block.
-        signal.wake();
-        signal.wake();
-        assert!(woken.try_recv().is_ok());
-        assert!(woken.try_recv().is_err());
+        assert_eq!(trigger.reason(), Some("signal SIGTERM"));
+        // However often it was asked, one look answers all.
+        assert_eq!(woken.try_iter().count(), 1);
     }
 }

@@ -6,7 +6,7 @@ use ratatui::style::{Color, Style};
 
 use super::*;
 use crate::color::Rgb;
-use crate::scene::{Above, BAR, Brand, Light, Paint};
+use crate::scene::{Above, BAR, Brand, HALF, Light, Meteors, Paint, Sky};
 
 const GROUND: Rgb = Rgb(0, 0, 0);
 const TRACK: Rgb = Rgb(40, 40, 40);
@@ -165,8 +165,8 @@ fn a_light_glides_to_the_row_that_is_chosen() {
 fn a_message_slides_in_and_out_again() {
     let mut stage = stage();
     let toast = |canvas: &mut Canvas<'_>| {
-        canvas.layer("one", Above::Toast, Rect::new(10, 1, 9, 1), |cells| {
-            cells.set_string(0, 0, "a message", Style::new());
+        canvas.layer("one", Above::Toast, Rect::new(10, 1, 9, 1), |card| {
+            card.write(card.area(), "a message", Style::new());
         });
     };
     let row =
@@ -244,6 +244,49 @@ fn the_motion_that_is_set_says_what_moves() {
     }
 }
 
+/// A shower falls once for each number, whether or not somebody watches,
+/// and nothing moves before or after it.
+#[test]
+fn a_shower_falls_once_for_each_number() {
+    const NIGHT: Rect = Rect::new(0, 0, 90, 24);
+    const FALLS: [(Need, bool); 2] = [(Need::Glide, true), (Need::Rest, false)];
+    const STILL: [(Need, bool); 2] = [(Need::Rest, false); 2];
+    let falls = |stage: &mut Stage, meteors, at| {
+        stage.draw(NIGHT, ms(at), |canvas| {
+            canvas.sky(Sky {
+                area: NIGHT,
+                reach: 0,
+                load: 0.0,
+                ground: GROUND,
+                hues: [FILL; 3],
+                meteors,
+            });
+            None
+        });
+        stage.frame(ms(at));
+        [2000, 6000].map(|later| {
+            let (frame, need) = stage.frame(ms(at + later));
+            let cells = &frame.cells().content;
+            (need, cells.iter().any(|cell| cell.symbol() == HALF))
+        })
+    };
+    let shower = |number| Meteors::Shower { number, hue: FILL };
+    let mut unwatched = stage();
+    for (meteors, at, expected) in [
+        (Meteors::Rare, 0, STILL),
+        (shower(1), 10_000, FALLS),
+        (shower(1), 20_000, STILL),
+        (Meteors::Rare, 30_000, STILL),
+        (shower(2), 40_000, FALLS),
+    ] {
+        assert_eq!(falls(&mut unwatched, meteors, at), expected, "{at} ms");
+    }
+    for motion in [Motion::Calm, Motion::Off] {
+        let mut stage = Stage::new(motion);
+        assert_eq!(falls(&mut stage, shower(1), 0), STILL, "{motion:?}");
+    }
+}
+
 /// The bar on its way stands at its place as soon as motion is switched
 /// off.
 #[test]
@@ -297,8 +340,8 @@ fn a_frame_from_some_rows_shows_what_a_whole_one_shows() {
             ink: None,
         });
         if step % 4 == 2 {
-            canvas.layer("one", Above::Toast, Rect::new(12, 2, 7, 1), |cells| {
-                cells.set_string(0, 0, "message", Style::new());
+            canvas.layer("one", Above::Toast, Rect::new(12, 2, 7, 1), |card| {
+                card.write(card.area(), "message", Style::new());
             });
         }
         Some(place(usize::from(step / 5)))

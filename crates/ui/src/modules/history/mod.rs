@@ -43,7 +43,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Span;
 
 use self::axis::{Tick, clock_ticks, render_axis};
-use self::layout::{AXIS_ROWS, BAR_ROWS, HistoryLayout, plan_folded};
+use self::layout::{AXIS_ROWS, HistoryLayout, plan};
 use self::panels::{HistoryGpu, Page, Panel, Strip, panels, shown_gpu};
 use self::runs::render_runs;
 use self::strip::{Window, plot_width, render_strip, tallest_column};
@@ -55,19 +55,22 @@ use crate::format::{clean, counted, display_width, format_span_ns};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
-use crate::views::HistoryPage;
+use crate::views::Tab;
 use crate::widgets::{
     Choice, RowCursor, Tail, draw_choices, draw_divider, draw_panel, draw_rule, say,
 };
 use dgxtop_core::num::ToF64Lossy;
 
+/// Rows of the bar-size row over the bands.
+const BAR_ROWS: u16 = 1;
 /// Share of the window below which the bar says how much is recorded.
 const FULL_COVERAGE: f64 = 0.99;
 
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let theme = show.theme;
     let modules = &show.model.modules;
-    let page = show.ui.history.page;
+    let tab = show.ui.shown.tab;
+    let opened = show.ui.history.opened_from.is_some();
     let history = modules.history.as_deref();
     let several_gpus = history.is_some_and(|history| history_gpus(history).len() > 1);
     // The runs' filter shows in the list's title (D-113).
@@ -77,16 +80,15 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     } else {
         format!("Process History · /{filter}")
     };
-    let (title, keys): (&str, &[&str]) = match page {
-        HistoryPage::Machine => ("Overview History", BAR_SIZE_KEYS),
-        HistoryPage::Gpu if several_gpus => ("GPU History", BAR_SIZE_AND_GPU_KEYS),
-        HistoryPage::Gpu => ("GPU History", BAR_SIZE_KEYS),
-        HistoryPage::Runs => (&list_title, PROCESS_LIST_KEYS),
+    let (title, keys): (&str, &[&str]) = match tab {
         // The keys turning a run's pages are on its divider (D-116).
-        HistoryPage::Run => ("Process History · run", PROCESS_DETAIL_KEYS),
+        Tab::ProcessHistory if opened => ("Process History · run", PROCESS_DETAIL_KEYS),
+        Tab::ProcessHistory => (&list_title, PROCESS_LIST_KEYS),
+        Tab::GpuHistory if several_gpus => (tab.title(), BAR_SIZE_AND_GPU_KEYS),
+        _ => (tab.title(), BAR_SIZE_KEYS),
     };
     let inner = draw_panel(canvas, area, title, keys, theme);
-    if !page.is_charts() {
+    if tab == Tab::ProcessHistory {
         if let Some(runs) = modules.process_history.as_deref() {
             render_runs(canvas, inner, runs, show);
         } else {
@@ -98,8 +100,8 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         say(canvas, inner, NOT_READ, theme);
         return;
     };
-    let gpu = shown_gpu(history, show.ui.history.gpu.as_ref());
-    let page = if page == HistoryPage::Gpu {
+    let gpu = shown_gpu(history, show.ui.gpu.as_ref());
+    let page = if tab == Tab::GpuHistory {
         Page::Gpu(gpu.as_ref())
     } else {
         Page::Overview
@@ -118,25 +120,24 @@ fn render_history(
     let settings = &*show.ui.settings;
     // Folded panels keep their title row, first, and give the others
     // their rows; the others pair up as if they were not there (D-114).
-    let (folded, open): (Vec<Panel<'_>>, Vec<Panel<'_>>) = panels(history, page)
+    let mut panels: Vec<Panel<'_>> = panels(history, page)
         .into_iter()
         .map(|panel| panel.with_strips_folded(settings))
-        .partition(|panel| is_folded(panel, settings));
-    let folded_count = folded.len();
-    let panels: Vec<Panel<'_>> = folded.into_iter().chain(open).collect();
-    let strips: Vec<u16> = panels
-        .iter()
-        .map(|panel| saturate_u16(panel.strips.len()))
         .collect();
+    panels.sort_by_key(|panel| !is_folded(panel, settings));
+    let strips_shown = |panel: &Panel<'_>| match panel.strips.len() {
+        _ if is_folded(panel, settings) => 0,
+        strips => saturate_u16(strips),
+    };
+    let strips: Vec<u16> = panels.iter().map(strips_shown).collect();
     let band_rows = inner.height.saturating_sub(BAR_ROWS + AXIS_ROWS);
-    let first = usize::from(show.ui.history.first);
-    let mut layout = plan_folded(inner.width, band_rows, (&strips, folded_count), first);
+    let first = show.ui.page();
+    let mut layout = plan(inner.width, band_rows, &strips, first);
     // Panels that do not all fit scroll under a divider (D-116), which
     // takes a row from them.
-    let scrolls = layout.bands_above + layout.bands_below > 0;
+    let scrolls = layout.above.bands + layout.below.bands > 0;
     if scrolls {
-        let band_rows = band_rows.saturating_sub(1);
-        layout = plan_folded(inner.width, band_rows, (&strips, folded_count), first);
+        layout = plan(inner.width, band_rows.saturating_sub(1), &strips, first);
     }
     let mut rows = RowCursor::new(inner);
     if let Some(row) = rows.next_row() {
@@ -164,7 +165,7 @@ fn render_history(
         return;
     }
     if scrolls && let Some(row) = rows.next_row() {
-        let forms = scroll_forms(layout.panels_above, layout.panels_below, scroll_keys(page));
+        let forms = scroll_forms(layout.above.panels, layout.below.panels, scroll_keys(page));
         draw_divider(canvas, row, &forms, show.theme);
     }
     let window = Window {
@@ -183,7 +184,7 @@ fn render_history(
             show.theme,
         );
     }
-    canvas.pages(layout.bands_above, layout.bands_below);
+    canvas.pages(layout.above.bands, layout.below.bands);
 }
 
 /// The GPUs of the bar-size row's picker and the one shown (D-107).
@@ -219,14 +220,13 @@ fn render_bands(
     window: Window,
     show: &Show<'_>,
 ) {
-    for (band, members) in layout.bands.iter().enumerate() {
-        let Some(area) = rows.take(layout.band_height(band)) else {
+    for band in &layout.bands {
+        let Some(area) = rows.take(band.rows) else {
             break;
         };
-        for (column, &position) in members.iter().enumerate() {
-            let x = area.x + layout.panel_offset(saturate_u16(column));
+        for (column, panel) in (0..).zip(&panels[band.panels.clone()]) {
+            let x = area.x + layout.panel_offset(column);
             let panel_area = Rect::new(x, area.y, layout.panel_width, area.height);
-            let panel = &panels[position];
             match panel.fold {
                 Some(fold) if show.ui.settings.folds(fold) => {
                     draw_folded(canvas, panel_area, &panel.title, fold, show.theme);
@@ -342,7 +342,8 @@ fn render_axes(
     ticks: impl Fn(u16) -> Vec<Tick>,
     theme: &ThemePalette,
 ) {
-    let columns = layout.bands.iter().map(Vec::len).max().unwrap_or(1);
+    let columns = layout.bands.iter().map(|band| band.panels.len());
+    let columns = columns.max().unwrap_or(1);
     for column in 0..saturate_u16(columns) {
         let x = row.x + layout.panel_offset(column) + HISTORY_GUTTER_COLUMNS;
         let width = plot_width(layout.panel_width);
@@ -435,7 +436,7 @@ fn render_bar_size_row(
     );
     let places = draw_choices(canvas, rest, "gpu", &picker.choices(theme), theme);
     for (place, gpu) in places.iter().zip(&picker.gpus) {
-        canvas.hit(*place, Hit::HistoryGpu(gpu.entity_id.clone()));
+        canvas.hit(*place, Hit::Gpu(gpu.entity_id.clone()));
     }
     let notes = bar_notes(recorded_note(history), why_partly(&history.disk));
     draw_note(canvas, right_of(&places, rest), &notes, theme);
@@ -487,9 +488,9 @@ fn draw_note(canvas: &mut Canvas<'_>, area: Rect, notes: &[String], theme: &Them
         .set_string(x, area.y, note, theme.muted_style());
 }
 
-/// Why a window is only partly recorded (D-51): without the archive the
-/// history starts with dgxtop; with it, it is recorded while dgxtop runs;
-/// an archive that cannot be read is said so.
+/// Why a window is only partly recorded (D-51): kept in memory only, the
+/// history starts with dgxtop; kept on disk, it lacks the times dgxtop did
+/// not run.
 const fn why_partly(disk: &DiskHistory) -> &'static str {
     match disk {
         DiskHistory::Off => "history starts with dgxtop",

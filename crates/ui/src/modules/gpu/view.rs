@@ -42,7 +42,7 @@ pub(super) fn render_gpu_view(
         .height
         .saturating_sub(1 + saturate_u16(readings.len()));
     let pages = paginate(&blocks, (inner.width, body_rows));
-    let page = usize::from(show.ui.gpu_page).min(pages.count() - 1);
+    let page = show.ui.page().min(pages.count() - 1);
     let title = format!("{} · {}", clean(&selected.label), clean(&selected.name));
     // The GPU's name in its color (D-123); the keys turning pages are on
     // the divider (D-116).
@@ -298,16 +298,13 @@ mod tests {
     use crate::modules::gpu::blocks::BlockRow;
     use crate::modules::gpu::draw_view;
     use crate::stage::Screen;
-    use crate::state::UiState;
-    use crate::test_fixtures::{drawn, view_model};
+    use crate::test_fixtures::{drawn, on};
+    use crate::views::Tab;
 
     /// The GPU view, its sections turned to page `page`.
-    fn shown(page: u16, size: (u16, u16)) -> Screen {
-        let model = view_model(dgxtop_core::commands::ViewKind::GpuDetail, 1);
-        let ui = UiState {
-            gpu_page: page,
-            ..UiState::default()
-        };
+    fn shown(page: usize, size: (u16, u16)) -> Screen {
+        let (model, mut ui) = on(Tab::Gpu);
+        ui.pages[Tab::Gpu as usize] = page;
         drawn(&model, &ui, size, draw_view)
     }
 

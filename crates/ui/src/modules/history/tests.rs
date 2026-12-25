@@ -19,22 +19,21 @@ use super::{
 use crate::scene::Hit;
 use crate::stage::Screen;
 use crate::state::UiState;
-use crate::test_fixtures::{drawn, history_view, process_history_view, view_model};
+use crate::test_fixtures::{self, drawn, history_view, process_history_view, view_model};
 use crate::theme::ThemePalette;
-use crate::views::HistoryPage;
+use crate::views::{Look, Tab};
 
 const SECOND: u64 = 1_000_000_000;
 
-fn on(page: HistoryPage) -> UiState {
-    let mut ui = UiState::default();
-    ui.history.page = page;
-    ui
+fn on(tab: Tab) -> UiState {
+    test_fixtures::on(tab).1
 }
 
 /// The page of the run the fixture has open.
 fn on_the_run() -> UiState {
-    let mut ui = on(HistoryPage::Run);
+    let mut ui = on(Tab::ProcessHistory);
     ui.history.run = Some(process_history_view().runs[0].key.clone());
+    ui.history.opened_from = Some(Look::default());
     ui
 }
 
@@ -54,10 +53,10 @@ fn shown_runs(runs: &ProcessHistoryView, ui: &UiState, size: (u16, u16)) -> Scre
     )
 }
 
-/// The opened run's page `first` of `view`.
-fn run_page_of(view: &ProcessHistoryView, first: u16, size: (u16, u16)) -> Screen {
+/// The opened run's page `page` of `view`.
+fn run_page_of(view: &ProcessHistoryView, page: usize, size: (u16, u16)) -> Screen {
     let mut ui = on_the_run();
-    ui.history.first = first;
+    ui.pages[Tab::ProcessHistory as usize] = page;
     shown_runs(view, &ui, size)
 }
 
@@ -65,7 +64,7 @@ fn run_page_of(view: &ProcessHistoryView, first: u16, size: (u16, u16)) -> Scree
 fn run_pages_of(view: &ProcessHistoryView, size: (u16, u16)) -> Vec<Screen> {
     let below = run_page_of(view, 0, size).scene.pages.below;
     (0..=below)
-        .map(|page| run_page_of(view, u16::try_from(page).unwrap(), size))
+        .map(|page| run_page_of(view, page, size))
         .collect()
 }
 
@@ -112,15 +111,15 @@ fn the_history_names_each_gpu_in_its_color() {
     let runs = process_history_view();
     let draw = |ui: &UiState| shown_runs(&runs, ui, (213, 70));
     let (first, second) = (theme.gpu_color(0), theme.gpu_color(1));
-    let gpu_page = draw(&on(HistoryPage::Gpu));
+    let gpu_page = draw(&on(Tab::GpuHistory));
     assert_eq!(colors_of(&gpu_page, " GPU 0 · GB10 "), vec![first]);
     assert_eq!(colors_of(&gpu_page, " GPU 1 · GB10 "), vec![second]);
     // The whole machine's temperature and power strips of each GPU.
-    let machine = draw(&on(HistoryPage::Machine));
+    let machine = draw(&on(Tab::OverviewHistory));
     assert_eq!(colors_of(&machine, " GPU 0┤"), vec![first, first]);
     assert_eq!(colors_of(&machine, " GPU 1┤"), vec![second, second]);
     assert_eq!(colors_of(&machine, " GPU 0 · GB10 ").len(), 0);
-    let mut listed = on(HistoryPage::Runs);
+    let mut listed = on(Tab::ProcessHistory);
     let list = draw(&listed);
     // The ended run on GPU 0, the training on GPU 0 and GPU 1.
     assert_eq!(colors_of(&list, "GPU 0 · GB10"), vec![first, first]);
@@ -140,7 +139,7 @@ fn the_history_names_each_gpu_in_its_color() {
     }
     // The run under the cursor keeps its process's swatch color too, as in
     // the process table (D-64).
-    let mut standing = on(HistoryPage::Runs);
+    let mut standing = on(Tab::ProcessHistory);
     standing.history.stand_on(1, &runs.runs);
     let cursor = draw(&standing);
     assert_eq!(colors_of(&cursor, "■"), vec![theme.process_color(0)]);
@@ -175,7 +174,7 @@ fn a_tall_run_page_has_full_legends_and_level_colors() {
 /// figures and how it ended.
 #[test]
 fn the_process_history_lists_the_runs_in_order() {
-    let ui = on(HistoryPage::Runs);
+    let ui = on(Tab::ProcessHistory);
     let list = shown_runs(&process_history_view(), &ui, (120, 30));
     let text = list.text();
     assert!(list.row(0).contains("Process History"), "{text}");
@@ -183,7 +182,7 @@ fn the_process_history_lists_the_runs_in_order() {
     assert!(list.row(1).contains("STARTED") && list.row(1).contains("STATUS"));
     let killed = list.row_of("ComfyUI/main").unwrap();
     let training = list.row_of("acme_llm.train").unwrap();
-    assert!(killed < training, "in the projection's order: {text}");
+    assert!(killed < training, "in the history's order: {text}");
     let (killed, training) = (list.row(killed), list.row(training));
     assert!(killed.contains("10-04 09:00"), "UTC+8: {killed}");
     assert!(killed.contains("SIGKILL by dgxtop"), "{killed}");
@@ -371,7 +370,7 @@ fn a_runs_gpu_panel_shows_each_gpu_it_used() {
 #[test]
 fn marked_runs_carry_a_mark() {
     let view = process_history_view();
-    let mut ui = on(HistoryPage::Runs);
+    let mut ui = on(Tab::ProcessHistory);
     ui.history.marked = BTreeSet::from([view.runs[0].key.clone()]);
     let list = shown_runs(&view, &ui, (120, 10));
     let marked = list.row(list.row_of("ComfyUI/main").unwrap());
@@ -389,7 +388,7 @@ fn the_title_keys_fit_the_width() {
     let view = process_history_view();
     // Tall enough for an opened run's charts on one page.
     let title_row = |ui: &UiState, width: u16| shown_runs(&view, ui, (width, 80)).row(0);
-    let list = on(HistoryPage::Runs);
+    let list = on(Tab::ProcessHistory);
     for (width, keys) in [
         (
             120,
@@ -441,9 +440,9 @@ fn the_title_keys_fit_the_width() {
 fn the_gpu_history_shows_the_gpu_picked_from_the_band_scrolled_to() {
     let history = history_view();
     let gpus = history_gpus(&history);
-    let mut ui = on(HistoryPage::Gpu);
-    ui.history.gpu = Some(gpus[1].entity_id.clone());
-    ui.history.first = 1;
+    let mut ui = on(Tab::GpuHistory);
+    ui.gpu = Some(gpus[1].entity_id.clone());
+    ui.pages[Tab::GpuHistory as usize] = 1;
     // Rows for two of the GPU's four panels.
     let screen = drawn(&model_of(Some(history), None), &ui, (100, 10), draw);
     let (rows, text) = (screen.rows(), screen.text());
@@ -466,7 +465,7 @@ fn the_gpu_history_shows_the_gpu_picked_from_the_band_scrolled_to() {
         assert!(!text.contains(machine), "{machine}: {text}");
     }
     for gpu in gpus {
-        assert!(screen.area_of(&Hit::HistoryGpu(gpu.entity_id)).is_some());
+        assert!(screen.area_of(&Hit::Gpu(gpu.entity_id)).is_some());
     }
     assert_eq!(screen.scene.pages.above, 1);
     assert!(screen.scene.pages.below > 0, "{text}");
@@ -477,7 +476,7 @@ fn the_gpu_history_shows_the_gpu_picked_from_the_band_scrolled_to() {
 #[test]
 fn the_run_filter_shows_in_the_list() {
     let shown = |filter: &str, runs: bool| {
-        let mut ui = on(HistoryPage::Runs);
+        let mut ui = on(Tab::ProcessHistory);
         ui.history.filter.paste(filter);
         let mut view = process_history_view();
         if !runs {
@@ -562,7 +561,7 @@ fn the_run_page_is_the_opened_runs() {
     ui.history.run = Some(view.runs[0].key.clone());
     let reading = shown_runs(&view, &ui, (120, 30));
     assert!(reading.contains("PID 41") && reading.contains("reading this run"));
-    ui.history.run = Some(crate::test_fixtures::process_key(7, 7));
+    ui.history.run = Some(test_fixtures::process_key(7, 7));
     let unknown = shown_runs(&view, &ui, (120, 30));
     assert!(unknown.contains("nothing is recorded of this run yet"));
 }
@@ -614,8 +613,8 @@ fn the_scroll_divider_tells_both_ways() {
     assert_eq!(machine[2], below("1 below", "j/k scroll"));
 }
 
-/// With the archive the gaps are the times dgxtop was not running; an
-/// archive that cannot be read is said so (D-51).
+/// On disk, only the times dgxtop was not running are missing; a file that
+/// cannot be used is said so (D-51).
 #[test]
 fn a_window_kept_on_disk_says_it_is_recorded_while_dgxtop_runs() {
     assert_eq!(why_partly(&DiskHistory::On), "only while dgxtop runs");
@@ -639,7 +638,7 @@ fn a_window_kept_on_disk_says_it_is_recorded_while_dgxtop_runs() {
 #[test]
 fn every_bar_size_is_a_button() {
     let view = process_history_view();
-    let charts = shown_runs(&view, &on(HistoryPage::Machine), (213, 40));
+    let charts = shown_runs(&view, &on(Tab::OverviewHistory), (213, 40));
     let run = run_page_of(&view, 0, (213, 40));
     for size in BarSize::fixed() {
         assert!(charts.area_of(&Hit::Bar(size)).is_some(), "{size:?}");

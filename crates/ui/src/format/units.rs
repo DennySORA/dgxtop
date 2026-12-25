@@ -2,9 +2,9 @@
 //! prefixes, %, MHz, ms, J, counts). A valid zero is printed as zero; absence
 //! is never formatted here (callers render the state text instead).
 
-use dgxtop_core::metric::{CanonicalUnit, Scalar, ScalarView};
+use dgxtop_core::metric::{Scalar, Unit};
 
-/// Text for a value the projection does not carry (never `0`, never blank).
+/// Text for a value nobody told (never `0`, never blank).
 pub const NOT_AVAILABLE: &str = "n/a";
 
 const BINARY_PREFIXES: [&str; 7] = ["", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"];
@@ -12,30 +12,30 @@ const SI_PREFIXES: [&str; 7] = ["", "k", "M", "G", "T", "P", "E"];
 
 /// Formats a scalar in its canonical unit. Exact `u64` counts stay exact.
 #[must_use]
-pub fn format_scalar(value: Scalar, unit: CanonicalUnit) -> String {
-    match value.view() {
-        ScalarView::U64(exact) if unit == CanonicalUnit::Count => exact.to_string(),
+pub fn format_scalar(value: Scalar, unit: Unit) -> String {
+    match value.whole() {
+        Some(exact) if unit == Unit::Count => exact.to_string(),
         _ => format_value(value.to_f64_lossy(), unit),
     }
 }
 
 /// Formats a finite value with the unit symbol.
 #[must_use]
-pub fn format_value(value: f64, unit: CanonicalUnit) -> String {
+pub fn format_value(value: f64, unit: Unit) -> String {
     if !value.is_finite() {
         return NOT_AVAILABLE.to_owned();
     }
     match unit {
-        CanonicalUnit::DegC => format!("{}°C", fixed(value, 0)),
-        CanonicalUnit::Watts => format!("{} W", magnitude_fixed(value)),
-        CanonicalUnit::Bytes => binary_scaled(value, "B"),
-        CanonicalUnit::BytesPerSecond => binary_scaled(value, "B/s"),
-        CanonicalUnit::Percent => format_percent(value),
-        CanonicalUnit::MHz => format!("{} MHz", fixed(value, 0)),
-        CanonicalUnit::Count => format_count(value),
-        CanonicalUnit::CountPerSecond => format!("{}/s", format_count(value)),
-        CanonicalUnit::Milliseconds => format!("{} ms", magnitude_fixed(value)),
-        CanonicalUnit::Joules => si_scaled(value, "J"),
+        Unit::DegC => format!("{}°C", fixed(value, 0)),
+        Unit::Watts => format!("{} W", magnitude_fixed(value)),
+        Unit::Bytes => binary_scaled(value, "B"),
+        Unit::BytesPerSecond => binary_scaled(value, "B/s"),
+        Unit::Percent => format_percent(value),
+        Unit::MHz => format!("{} MHz", fixed(value, 0)),
+        Unit::Count => format_count(value),
+        Unit::CountPerSecond => format!("{}/s", format_count(value)),
+        Unit::Milliseconds => format!("{} ms", magnitude_fixed(value)),
+        Unit::Joules => si_scaled(value, "J"),
     }
 }
 
@@ -52,7 +52,7 @@ pub fn format_percent(value: f64) -> String {
     }
 }
 
-/// Process-table percent where the projection may omit the value.
+/// A process's percent, which may not be known.
 pub fn format_optional_percent(value: Option<f64>) -> String {
     value.map_or_else(|| NOT_AVAILABLE.to_owned(), format_percent)
 }
@@ -60,10 +60,10 @@ pub fn format_optional_percent(value: Option<f64>) -> String {
 /// Exact byte count with binary prefixes (`1.5 GiB`).
 #[must_use]
 pub fn format_bytes(bytes: u64) -> String {
-    format_scalar(Scalar::from_u64(bytes), CanonicalUnit::Bytes)
+    format_scalar(Scalar::Whole(bytes), Unit::Bytes)
 }
 
-/// Process-table byte count where the projection may omit the value.
+/// A process's bytes, which may not be known.
 pub fn format_optional_bytes(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| NOT_AVAILABLE.to_owned(), format_bytes)
 }
@@ -201,55 +201,49 @@ fn scaled(value: f64, base: f64, prefixes: &[&str], suffix: &str) -> String {
 mod tests {
     use super::*;
 
-    fn value(number: f64, unit: CanonicalUnit) -> String {
+    fn value(number: f64, unit: Unit) -> String {
         format_value(number, unit)
     }
 
     #[test]
     fn temperatures_power_and_clocks() {
-        assert_eq!(value(68.4, CanonicalUnit::DegC), "68°C");
-        assert_eq!(value(-0.2, CanonicalUnit::DegC), "0°C");
-        assert_eq!(value(7.46, CanonicalUnit::Watts), "7.5 W");
-        assert_eq!(value(245.4, CanonicalUnit::Watts), "245 W");
-        assert_eq!(value(1980.0, CanonicalUnit::MHz), "1980 MHz");
-        assert_eq!(value(4.25, CanonicalUnit::Milliseconds), "4.2 ms");
+        assert_eq!(value(68.4, Unit::DegC), "68°C");
+        assert_eq!(value(-0.2, Unit::DegC), "0°C");
+        assert_eq!(value(7.46, Unit::Watts), "7.5 W");
+        assert_eq!(value(245.4, Unit::Watts), "245 W");
+        assert_eq!(value(1980.0, Unit::MHz), "1980 MHz");
+        assert_eq!(value(4.25, Unit::Milliseconds), "4.2 ms");
     }
 
     #[test]
     fn bytes_use_binary_prefixes() {
-        assert_eq!(value(0.0, CanonicalUnit::Bytes), "0 B");
-        assert_eq!(value(512.0, CanonicalUnit::Bytes), "512 B");
-        assert_eq!(value(1536.0, CanonicalUnit::Bytes), "1.5 KiB");
+        assert_eq!(value(0.0, Unit::Bytes), "0 B");
+        assert_eq!(value(512.0, Unit::Bytes), "512 B");
+        assert_eq!(value(1536.0, Unit::Bytes), "1.5 KiB");
         assert_eq!(
-            value(12.3 * 1024.0 * 1024.0 * 1024.0, CanonicalUnit::Bytes),
+            value(12.3 * 1024.0 * 1024.0 * 1024.0, Unit::Bytes),
             "12.3 GiB"
         );
+        assert_eq!(value(2.0 * 1024f64.powi(4), Unit::Bytes), "2.0 TiB");
         assert_eq!(
-            value(2.0 * 1024f64.powi(4), CanonicalUnit::Bytes),
-            "2.0 TiB"
-        );
-        assert_eq!(
-            value(1.25 * 1024.0 * 1024.0, CanonicalUnit::BytesPerSecond),
+            value(1.25 * 1024.0 * 1024.0, Unit::BytesPerSecond),
             "1.2 MiB/s"
         );
-        assert_eq!(value(0.0, CanonicalUnit::BytesPerSecond), "0 B/s");
+        assert_eq!(value(0.0, Unit::BytesPerSecond), "0 B/s");
         assert_eq!(format_bytes(u64::MAX), "16.0 EiB");
     }
 
     #[test]
     fn percent_and_counts() {
-        assert_eq!(value(45.26, CanonicalUnit::Percent), "45.3%");
-        assert_eq!(value(0.0, CanonicalUnit::Percent), "0.0%");
-        assert_eq!(value(100.0, CanonicalUnit::Percent), "100%");
-        assert_eq!(value(250.0, CanonicalUnit::Percent), "250%");
-        assert_eq!(value(0.52, CanonicalUnit::Count), "0.52");
-        assert_eq!(value(412.0, CanonicalUnit::Count), "412");
-        assert_eq!(value(4.5, CanonicalUnit::CountPerSecond), "4.50/s");
+        assert_eq!(value(45.26, Unit::Percent), "45.3%");
+        assert_eq!(value(0.0, Unit::Percent), "0.0%");
+        assert_eq!(value(100.0, Unit::Percent), "100%");
+        assert_eq!(value(250.0, Unit::Percent), "250%");
+        assert_eq!(value(0.52, Unit::Count), "0.52");
+        assert_eq!(value(412.0, Unit::Count), "412");
+        assert_eq!(value(4.5, Unit::CountPerSecond), "4.50/s");
         assert_eq!(
-            format_scalar(
-                Scalar::from_u64(18_446_744_073_709_551_615),
-                CanonicalUnit::Count
-            ),
+            format_scalar(Scalar::Whole(u64::MAX), Unit::Count),
             "18446744073709551615"
         );
     }
@@ -267,14 +261,14 @@ mod tests {
 
     #[test]
     fn energy_uses_si_prefixes() {
-        assert_eq!(value(123.4, CanonicalUnit::Joules), "123 J");
-        assert_eq!(value(12.34, CanonicalUnit::Joules), "12.3 J");
-        assert_eq!(value(4_560_000.0, CanonicalUnit::Joules), "4.6 MJ");
+        assert_eq!(value(123.4, Unit::Joules), "123 J");
+        assert_eq!(value(12.34, Unit::Joules), "12.3 J");
+        assert_eq!(value(4_560_000.0, Unit::Joules), "4.6 MJ");
     }
 
     #[test]
     fn non_finite_and_missing_values_are_not_zero() {
-        assert_eq!(value(f64::NAN, CanonicalUnit::Watts), NOT_AVAILABLE);
+        assert_eq!(value(f64::NAN, Unit::Watts), NOT_AVAILABLE);
         assert_eq!(format_percent(f64::INFINITY), NOT_AVAILABLE);
         assert_eq!(format_optional_percent(None), NOT_AVAILABLE);
         assert_eq!(format_optional_bytes(None), NOT_AVAILABLE);
@@ -283,8 +277,8 @@ mod tests {
 
     #[test]
     fn negative_values_keep_their_sign() {
-        assert_eq!(value(-5.0, CanonicalUnit::DegC), "-5°C");
-        assert_eq!(value(-2048.0, CanonicalUnit::Bytes), "-2.0 KiB");
+        assert_eq!(value(-5.0, Unit::DegC), "-5°C");
+        assert_eq!(value(-2048.0, Unit::Bytes), "-2.0 KiB");
         assert_eq!(fixed(-0.04, 1), "0.0");
     }
 }

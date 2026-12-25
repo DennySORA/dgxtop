@@ -187,7 +187,6 @@ mod tests {
     fn share(slot: u8, name: &str, gib: u64) -> ProcessShare {
         ProcessShare {
             slot,
-            pid: i32::from(slot) + 100,
             name: name.to_owned(),
             bytes: gib * GIB,
         }

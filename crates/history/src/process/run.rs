@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use dgxtop_collectors::probe::derive_probed;
 use dgxtop_compression::BarSeries;
 use dgxtop_core::action::Signal;
-use dgxtop_core::canonical::ProcessRow;
 use dgxtop_core::clock::NANOS_PER_SECOND;
 use dgxtop_core::identity::BootId;
 use dgxtop_core::num::{ToF64Lossy, sum_present};
@@ -16,6 +16,7 @@ use dgxtop_core::process_model::RunRow;
 use dgxtop_core::process_probe::{
     ProbeLiveness, ProbeReading, ProbeState, ProbeTarget, ProbedValues,
 };
+use dgxtop_core::process_table::ProcessRow;
 
 use super::ending::{EndEvidence, SIGNAL_WINDOW_NS, end_cause};
 use super::table::TableContext;
@@ -32,7 +33,8 @@ pub(super) struct Run {
     bars: BarSeries<RunBucket>,
     /// While it runs.
     live: Option<Live>,
-    /// The book's revision that last changed what is listed or kept of it.
+    /// The book's revision that last changed what is listed or kept of it;
+    /// 0 while that is what the file held.
     pub(super) revision: u64,
 }
 
@@ -91,7 +93,8 @@ impl Run {
     pub(super) fn restored(stored: StoredRun, boot_id: &BootId, shift_ns: i64, now: Now) -> Self {
         let StoredRun { mut info, buckets } = stored;
         let resumes = info.is_live() && info.key.boot_id == *boot_id;
-        if info.is_live() && !resumes {
+        let ended_with_its_boot = info.is_live() && !resumes;
+        if ended_with_its_boot {
             info.end = Some(RunEnd {
                 utc_ns: info.last_seen_utc_ns,
                 cause: EndCause::HostRestarted,
@@ -112,7 +115,7 @@ impl Run {
                 restored: true,
                 ..Live::default()
             }),
-            revision: 0,
+            revision: u64::from(ended_with_its_boot),
         }
     }
 
@@ -175,14 +178,14 @@ impl Run {
         })
     }
 
-    /// Takes a probe reading: the state `derive` makes of the last one's and
-    /// this, its texts once, and its end (the probe read the process itself:
-    /// gone is gone, also on a busy host whose tables are cut short).
-    /// Whether what is listed or kept of it changed.
+    /// Takes a probe reading made at `read_ns` (boot clock): the values of
+    /// the next samples, its texts once, and its end (the probe read the
+    /// process itself: gone is gone, also on a busy host whose tables are
+    /// cut short). Whether what is listed or kept of it changed.
     pub(super) fn take_reading(
         &mut self,
         reading: &ProbeReading,
-        derive: impl FnOnce(&ProbeState) -> ProbeState,
+        read_ns: u64,
         oom_rose: bool,
         now: Now,
     ) -> bool {
@@ -191,7 +194,7 @@ impl Run {
         };
         let status = match reading.liveness {
             ProbeLiveness::Running => {
-                live.probe = derive(&live.probe);
+                live.probe = derive_probed(&live.probe, reading, read_ns);
                 let reads_text = !std::mem::replace(&mut live.text_read, true);
                 if reads_text {
                     take_text(&mut Arc::make_mut(&mut self.row).info, reading);
@@ -249,7 +252,8 @@ impl Run {
 /// When a process started, on the boot clock; `None` where the host does
 /// not say how long a tick is.
 fn started_boot_ns(ticks: u64, clk_tck: Option<u64>) -> Option<u64> {
-    let ns = u128::from(ticks) * u128::from(NANOS_PER_SECOND) / u128::from(clk_tck?);
+    let ns = u128::from(ticks) * u128::from(NANOS_PER_SECOND);
+    let ns = ns.checked_div(u128::from(clk_tck?))?;
     Some(u64::try_from(ns).unwrap_or(u64::MAX))
 }
 
@@ -264,11 +268,8 @@ fn describe(info: &mut RunInfo, row: &ProcessRow, context: &TableContext) {
         info.command.clone_from(&row.command);
     }
     info.uid = info.uid.or(row.uid);
-    for gpu in row
-        .gpu
-        .iter()
-        .filter_map(|link| context.gpus.get(&link.gpu_entity_id))
-    {
+    let used = row.gpus.iter().map(|link| &link.gpu);
+    for gpu in used.filter_map(|gpu| context.gpus.get(gpu)) {
         if !info.gpus.contains(&gpu.label) {
             info.gpus.push(gpu.label.clone());
         }
@@ -300,9 +301,9 @@ fn sample_of(
     let bytes = |bytes: Option<u64>| bytes.map(ToF64Lossy::to_f64_lossy);
     sample.add(RunMetric::Cpu, row.cpu_percent);
     sample.add(RunMetric::Memory, bytes(row.rss_bytes));
-    let utilization = row.gpu.iter().map(|link| link.utilization_percent);
+    let utilization = row.gpus.iter().map(|link| link.utilization_percent);
     sample.add(RunMetric::GpuUtilization, sum_present(utilization));
-    let memory = row.gpu.iter().map(|link| bytes(link.memory_bytes));
+    let memory = row.gpus.iter().map(|link| bytes(link.memory_bytes));
     sample.add(RunMetric::GpuMemory, sum_present(memory));
     sample.add(RunMetric::DiskRead, probed.disk[0]);
     sample.add(RunMetric::DiskWrite, probed.disk[1]);
@@ -317,8 +318,8 @@ fn sample_of(
     }
     sample.add(RunMetric::Swap, probed.swap);
     sample.add(RunMetric::OpenFiles, probed.open_files);
-    for link in &row.gpu {
-        let Some(gpu) = context.gpus.get(&link.gpu_entity_id) else {
+    for link in &row.gpus {
+        let Some(gpu) = context.gpus.get(&link.gpu) else {
             continue;
         };
         let Some(slot) = gpus.iter().position(|label| *label == gpu.label) else {

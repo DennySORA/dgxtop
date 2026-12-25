@@ -1,7 +1,7 @@
 //! The file across restarts, its bounds, and the archive it takes over.
 
-use dgxtop_core::metric::ids;
-use dgxtop_core::testing::{MemoryLogger, metric_key};
+use dgxtop_core::entity;
+use dgxtop_core::testing::{MemoryLogger, host};
 use dgxtop_core::tiers::TIER_BUCKETS;
 
 use super::*;
@@ -12,13 +12,17 @@ const MINUTE: i64 = 60 * 1_000_000_000;
 const START: i64 = 1_794_052_200 * 1_000_000_000;
 
 fn open(folder: &Scratch) -> (OverviewDatabase, Arc<MemoryLogger>) {
-    let logger = Arc::new(MemoryLogger::default());
-    let path = folder.path("history_tiers.sqlite3");
-    (OverviewDatabase::new(path, logger.clone()), logger)
+    open_on(folder, host().id)
 }
 
-fn power(entity: &str) -> SeriesInEveryBoot {
-    SeriesInEveryBoot::from(&metric_key(entity, ids::GPU_POWER_DRAW, "gpu"))
+fn open_on(folder: &Scratch, host: HostId) -> (OverviewDatabase, Arc<MemoryLogger>) {
+    let logger = Arc::new(MemoryLogger::default());
+    let path = folder.path("history_tiers.sqlite3");
+    (OverviewDatabase::new(path, host, logger.clone()), logger)
+}
+
+fn power(entity: &str) -> Series {
+    Series::new(Metric::GpuPowerDraw, entity, entity::SCOPE_GPU)
 }
 
 fn bar(start: i64, value: f64) -> OverviewBucket {
@@ -68,6 +72,44 @@ fn bars_survive_a_restart_exactly() {
     assert_eq!(open(&folder).0.load().unwrap(), vec![expected, other]);
 }
 
+/// The file of another host, copied along with the folder, shows nothing of
+/// that host here, and nothing in it is lost.
+#[test]
+fn the_series_of_another_host_stay_its_own() {
+    let folder = Scratch::new();
+    let bars = |value| vec![stored("gpu:0", vec![(Tier::OneMinute, bar(START, value))])];
+    for (host, value) in [("host-a", 30.0), ("host-b", 70.0)] {
+        let (mut database, _) = open_on(&folder, host.into());
+        assert_eq!(database.load().unwrap(), []);
+        database.save(&bars(value)).unwrap();
+    }
+    let (mut first, _) = open_on(&folder, "host-a".into());
+    assert_eq!(first.load().unwrap(), bars(30.0));
+}
+
+/// A metric a later version names is left out, and its bars stay.
+#[test]
+fn an_unknown_metric_is_left_out() {
+    let folder = Scratch::new();
+    let (mut database, _) = open(&folder);
+    let known = stored("gpu:0", vec![(Tier::OneMinute, bar(START, 1.0))]);
+    let other = stored("gpu:1", vec![(Tier::OneMinute, bar(START, 2.0))]);
+    database.save(&[known.clone(), other]).unwrap();
+    let connection = database.database.connection().unwrap();
+    connection
+        .execute(
+            "UPDATE tier_series SET metric_id = 'gpu.later' WHERE entity_id = 'gpu:1'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(database.load().unwrap(), [known]);
+    let connection = database.database.connection().unwrap();
+    let series: i64 = connection
+        .query_row("SELECT count(*) FROM tier_series", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(series, 2);
+}
+
 /// The file keeps the latest bars of each size and the series read last.
 #[test]
 fn the_file_keeps_as_much_as_the_charts_show() {
@@ -89,7 +131,7 @@ fn the_file_keeps_as_much_as_the_charts_show() {
     }
     database.save(&all).unwrap();
     database.prune().unwrap();
-    let left = read(database.0.connection().unwrap()).unwrap();
+    let left = read(database.database.connection().unwrap(), &host().id).unwrap();
     assert_eq!(left.len(), MAX_OVERVIEW_SERIES);
     assert_eq!(left[0].buckets.len(), TIER_BUCKETS);
     assert_eq!(left[0].buckets[0].1.start_utc_ns, START + 60 * MINUTE);
@@ -120,9 +162,9 @@ fn write_archive(folder: &Scratch) {
                 "INSERT INTO history_segments VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     segment,
-                    series.host_id.as_str(),
+                    host().id.as_str(),
                     entity,
-                    series.metric_id.as_str(),
+                    series.metric.id(),
                     series.scope.as_str()
                 ],
             )

@@ -2,12 +2,14 @@
 //! and what is not as usual about it.
 
 use dgxtop_core::action::Stopping;
-use dgxtop_core::view::{MetricCell, OverloadState};
+use dgxtop_core::entity::attributes::DRIVER_VERSION;
+use dgxtop_core::reading::AdapterId;
+use dgxtop_core::view::{MetricCell, ReaderState};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
-use crate::format::{cell_tone, clean, format_age, format_span_seconds, value_text};
+use crate::format::{cell_tone, clean, counted, format_age, format_span_seconds, value_text};
 use crate::modules::Show;
 use crate::modules::gpu::busiest_gpu;
 use crate::num::saturate_u16;
@@ -24,8 +26,6 @@ const GAP: &str = "  ";
 /// say so.
 const OLD_INTERVALS: u64 = 3;
 const OLD_MS: u64 = 5_000;
-/// Metadata key of the GPU driver version.
-const DRIVER_VERSION_KEY: &str = "driver_version";
 
 /// The host keeps its room beside the tabs, and so does what ranks higher.
 const HOST_RANK: u8 = 95;
@@ -110,10 +110,9 @@ impl Header<'_> {
         let header = &model.header;
         let warning = Style::new().fg(theme.warning).add_modifier(Modifier::BOLD);
         let mut facts = Vec::new();
-        if let Some(namespace) = header.namespace_label.as_deref() {
-            let text = format!("[{} · simulated data]", clean(namespace).to_uppercase());
+        if header.is_replay {
             let style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
-            facts.push(Fact::new(text, style, 99));
+            facts.push(Fact::new("[REPLAY · recorded data]", style, 99));
         }
         if ui.settings.stopping == Stopping::Never {
             facts.push(Fact::new("READ-ONLY", warning, 98));
@@ -121,18 +120,10 @@ impl Header<'_> {
             // K/F9 reach every user's processes this run (D-127).
             facts.push(Fact::new("ANY-USER", warning, 98));
         }
-        if header.overload != OverloadState::Normal {
-            let text = format!("overload {}", header.overload.label());
-            facts.push(Fact::new(text, warning, 97));
+        if let Some(trouble) = trouble(&header.unwell) {
+            facts.push(Fact::new(trouble, warning, 97));
         }
-        if header.hosts_healthy < header.hosts_total {
-            let text = format!(
-                "hosts {}/{} healthy",
-                header.hosts_healthy, header.hosts_total
-            );
-            facts.push(Fact::new(text, warning, 96));
-        }
-        if is_old(self.age_ms, header.effective_interval_ms) {
+        if is_old(self.age_ms, model.settings.interval_ms) {
             let text = format!("updated {}", format_age(self.age_ms));
             facts.push(Fact::new(text, warning, 96));
         }
@@ -151,7 +142,7 @@ impl Header<'_> {
         let driver = cards
             .iter()
             .flat_map(|card| &card.metadata)
-            .find(|(key, _)| key == DRIVER_VERSION_KEY);
+            .find(|(key, _)| key == DRIVER_VERSION);
         if let Some((_, version)) = driver {
             let text = format!("drv:{}", clean(version));
             facts.push(Fact::new(text, theme.muted_style(), 40));
@@ -160,7 +151,7 @@ impl Header<'_> {
             let text = format!("up {}", format_span_seconds(uptime));
             facts.push(Fact::new(text, theme.muted_style(), 50));
         }
-        let version = format!("v{}", clean(&header.version));
+        let version = format!("v{}", dgxtop_core::VERSION);
         facts.push(Fact::new(version, theme.muted_style(), 20));
         facts
     }
@@ -266,6 +257,31 @@ fn total_power(cell: &MetricCell, theme: &ThemePalette) -> Option<Fact> {
         ],
         rank: TOTAL_POWER_RANK,
     })
+}
+
+/// `GPU reader not answering`, `… · 2 more readers`: which readings may be
+/// missing, and why.
+fn trouble(unwell: &[(AdapterId, ReaderState)]) -> Option<String> {
+    let ((adapter, state), others) = unwell.split_first()?;
+    let first = format!("{} {}", reader(*adapter), state.label());
+    Some(match others.len() {
+        0 => first,
+        more => format!("{first} · {}", counted(more, "more reader")),
+    })
+}
+
+/// The reader of `adapter`, named by what it reads.
+const fn reader(adapter: AdapterId) -> &'static str {
+    match adapter {
+        AdapterId::Procfs => "CPU and memory reader",
+        AdapterId::Hwmon => "sensor reader",
+        AdapterId::Thermal => "temperature reader",
+        AdapterId::Powercap => "CPU power reader",
+        AdapterId::Nvml => "GPU reader",
+        AdapterId::Network => "network reader",
+        AdapterId::Filesystem => "disk space reader",
+        AdapterId::Replay => "recording",
+    }
 }
 
 /// Whether the readings are older than a few sampling intervals.

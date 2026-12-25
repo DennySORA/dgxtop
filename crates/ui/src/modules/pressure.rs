@@ -64,7 +64,7 @@ pub(super) fn averages(cells: &[MetricCell; 3], theme: &ThemePalette) -> Vec<Spa
 mod tests {
     use super::*;
     use crate::test_fixtures::pressure_view;
-    use dgxtop_core::metric::CanonicalUnit;
+    use dgxtop_core::metric::Unit;
     use dgxtop_core::view::CellState;
 
     /// A pressure has a line while one of its averages reads above `0.0%`
@@ -79,7 +79,7 @@ mod tests {
         assert!(tells(&pressure_view([0.0, 0.0, 0.05], None)));
         assert!(tells(&pressure_view([0.0; 3], Some([0.0, 0.3, 0.0]))));
         let mut unread = pressure_view([0.0; 3], None);
-        unread.some[1] = MetricCell::missing(CanonicalUnit::Percent, CellState::ReadFailed);
+        unread.some[1] = MetricCell::missing(Unit::Percent, CellState::ReadFailed);
         assert!(tells(&unread), "a failed read says so");
     }
 }

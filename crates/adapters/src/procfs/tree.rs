@@ -1,70 +1,66 @@
-//! Who is whose child (D-77): the parent of every process on the machine,
-//! kept between the reads.
-//!
-//! A process keeps its parent until that parent dies, so only the processes
-//! new since the last read and the ones whose parent is gone are read
-//! again; the hundreds of others cost their line in the list of `/proc`.
+//! Who is whose child (D-77).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// Every process's parent, as last read.
+/// The parent of every process, as last read. A process keeps its parent
+/// until that one ends, and then one of its ancestors takes it over.
 #[derive(Debug, Default)]
-pub(crate) struct ProcessTree {
-    /// `None`: it could not be read, so it is nobody's child.
-    parents: HashMap<i32, Option<i32>>,
+pub(super) struct Tree {
+    parents: HashMap<i32, i32>,
+    /// The same as `(parent, child)`.
+    children: BTreeSet<(i32, i32)>,
 }
 
-impl ProcessTree {
-    /// Brings the tree up to `listed`, the PIDs running now, asking
-    /// `parent_of` for the ones it cannot know.
-    pub(crate) fn update(&mut self, listed: &[i32], mut parent_of: impl FnMut(i32) -> Option<i32>) {
-        let running: HashSet<i32> = listed.iter().copied().collect();
-        self.parents.retain(|pid, parent| {
-            running.contains(pid)
-                && parent.is_none_or(|parent| parent == 0 || running.contains(&parent))
-        });
-        for pid in listed {
-            self.parents.entry(*pid).or_insert_with(|| parent_of(*pid));
-        }
+impl Tree {
+    /// Forgets the processes that are not `running`, and those whose parent
+    /// is not: they have another one now.
+    pub(super) fn keep(&mut self, running: &[i32]) {
+        let running: HashSet<i32> = running.iter().copied().collect();
+        let is_running = |pid: i32| pid == 0 || running.contains(&pid);
+        self.parents
+            .retain(|pid, parent| is_running(*pid) && is_running(*parent));
+        let parents = &self.parents;
+        self.children
+            .retain(|(_, child)| parents.contains_key(child));
     }
 
-    /// `pid` was read again and has `parent` now.
-    pub(crate) fn correct(&mut self, pid: i32, parent: Option<i32>) {
-        self.parents.insert(pid, parent);
+    pub(super) fn knows(&self, pid: i32) -> bool {
+        self.parents.contains_key(&pid)
     }
 
-    /// Each parent's children.
-    pub(crate) fn children(&self) -> Children {
-        let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-        for (pid, parent) in &self.parents {
-            if let Some(parent) = parent {
-                children.entry(*parent).or_default().push(*pid);
-            }
+    /// Puts `pid` below `parent`, or nowhere once it ended. Whether that is
+    /// news.
+    pub(super) fn place(&mut self, pid: i32, parent: Option<i32>) -> bool {
+        let before = match parent {
+            Some(parent) => self.parents.insert(pid, parent),
+            None => self.parents.remove(&pid),
+        };
+        if before == parent {
+            return false;
         }
-        Children(children)
+        if let Some(before) = before {
+            self.children.remove(&(before, pid));
+        }
+        self.children.extend(parent.map(|parent| (parent, pid)));
+        true
     }
-}
 
-/// The tree seen from above, for one read.
-#[derive(Debug)]
-pub(crate) struct Children(HashMap<i32, Vec<i32>>);
-
-impl Children {
-    /// The descendants of `pid` at any depth, each once.
-    pub(crate) fn descendants_of(&self, pid: i32) -> Vec<i32> {
-        let mut seen = HashSet::from([pid]);
-        let mut found = Vec::new();
-        let mut pending = vec![pid];
-        while let Some(parent) = pending.pop() {
-            for child in self.0.get(&parent).into_iter().flatten() {
-                // A PID reused while the list was read could close a loop.
-                if seen.insert(*child) {
-                    found.push(*child);
-                    pending.push(*child);
-                }
-            }
+    /// `pid` and then its descendants, nearest first.
+    pub(super) fn family(&self, pid: i32) -> Vec<i32> {
+        let mut family = vec![pid];
+        let mut nth = 0;
+        while let Some(parent) = family.get(nth).copied() {
+            let children = self.children.range((parent, i32::MIN)..=(parent, i32::MAX));
+            // Each has one parent, so only `pid` itself could come again,
+            // where a number was given to another process meanwhile.
+            family.extend(
+                children
+                    .map(|(_, child)| *child)
+                    .filter(|child| *child != pid),
+            );
+            nth += 1;
         }
-        found
+        family
     }
 }
 
@@ -72,64 +68,42 @@ impl Children {
 mod tests {
     use super::*;
 
-    fn descendants(tree: &ProcessTree, pid: i32) -> Vec<i32> {
-        let mut found = tree.children().descendants_of(pid);
-        found.sort_unstable();
-        found
+    fn tree(links: &[(i32, i32)]) -> Tree {
+        let mut tree = Tree::default();
+        for (pid, parent) in links {
+            assert!(tree.place(*pid, Some(*parent)));
+        }
+        tree
     }
 
     #[test]
-    fn descendants_count_at_any_depth_and_other_branches_do_not() {
-        let mut tree = ProcessTree::default();
-        let parent = |pid| match pid {
-            10 | 20 => Some(1),
-            11 => Some(10),
-            12 => Some(11),
-            _ => Some(0),
-        };
-        tree.update(&[1, 10, 11, 12, 20], parent);
-        assert_eq!(descendants(&tree, 10), [11, 12]);
-        assert_eq!(descendants(&tree, 12), Vec::<i32>::new());
-        assert_eq!(descendants(&tree, 99), Vec::<i32>::new());
+    fn a_family_is_everything_below() {
+        let mut tree = tree(&[(1, 0), (10, 1), (20, 1), (11, 10), (12, 11)]);
+        assert_eq!(tree.family(10), [10, 11, 12]);
+        assert_eq!(tree.family(12), [12]);
+        assert_eq!(tree.family(99), [99]);
+        assert!(!tree.place(12, Some(11)), "it is there already");
+        assert!(tree.place(12, Some(20)));
+        assert_eq!(tree.family(10), [10, 11]);
+        assert_eq!(tree.family(20), [20, 12]);
+        assert!(tree.place(11, None));
+        assert!(!tree.place(11, None));
+        assert_eq!(tree.family(10), [10]);
     }
 
     #[test]
-    fn only_new_processes_and_orphans_are_read_again() {
-        let mut tree = ProcessTree::default();
-        tree.update(&[1, 10, 11, 12], |pid| match pid {
-            10 => Some(1),
-            11 | 12 => Some(10),
-            _ => Some(0),
-        });
-        let mut read = Vec::new();
-        // 10 is gone: its children moved to 1; 13 is new.
-        tree.update(&[1, 11, 12, 13], |pid| {
-            read.push(pid);
-            Some(if pid == 13 { 12 } else { 1 })
-        });
-        assert_eq!(read, [11, 12, 13]);
-        assert_eq!(descendants(&tree, 12), [13]);
-        read.clear();
-        tree.update(&[1, 11, 12, 13], |pid| {
-            read.push(pid);
-            None
-        });
-        assert!(read.is_empty(), "nothing changed: {read:?}");
+    fn an_orphan_is_unknown_again() {
+        let mut tree = tree(&[(1, 0), (10, 1), (11, 10), (12, 11)]);
+        tree.keep(&[1, 11, 12]);
+        assert!(tree.knows(1) && tree.knows(12));
+        assert!(!tree.knows(10), "it ended");
+        assert!(!tree.knows(11), "its parent ended");
+        assert_eq!(tree.family(1), [1]);
     }
 
     #[test]
     fn a_loop_ends() {
-        let mut tree = ProcessTree::default();
-        tree.update(&[10, 11], |pid| Some(if pid == 10 { 11 } else { 10 }));
-        assert_eq!(descendants(&tree, 10), [11]);
-    }
-
-    #[test]
-    fn a_process_read_with_another_parent_moves() {
-        let mut tree = ProcessTree::default();
-        tree.update(&[1, 10, 11], |pid| Some(if pid == 11 { 10 } else { 0 }));
-        tree.correct(11, Some(1));
-        assert_eq!(descendants(&tree, 10), Vec::<i32>::new());
-        assert_eq!(descendants(&tree, 1), [11]);
+        let tree = tree(&[(10, 11), (11, 10), (12, 11)]);
+        assert_eq!(tree.family(10), [10, 11, 12]);
     }
 }

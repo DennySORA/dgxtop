@@ -1,7 +1,7 @@
 //! The runs and their bars as rows of `schema.sql`.
 
 use dgxtop_core::action::Signal;
-use dgxtop_core::identity::{BootId, HostId, Pid, PidNamespace, ProcessKey};
+use dgxtop_core::identity::{Pid, ProcessKey};
 use dgxtop_core::process_history::{
     Aggregate, EndCause, RUN_METRICS, RunBucket, RunDetails, RunEnd, RunInfo, StoredRun,
 };
@@ -160,20 +160,21 @@ fn key_params(key: &ProcessKey) -> (&str, &str, &str, i32, i64) {
     )
 }
 
+/// `None` for a PID or a start time that no process can have.
 fn key_of(row: &Row<'_>) -> rusqlite::Result<Option<ProcessKey>> {
-    let (host, boot): (String, String) = (row.get("host_id")?, row.get("boot_id")?);
-    let namespace: String = row.get("pid_namespace")?;
-    let (pid, start): (i64, i64) = (row.get("pid")?, row.get("start_time_ticks")?);
-    let parsed = || {
-        Some(ProcessKey {
-            host_id: HostId::new(host).ok()?,
-            boot_id: BootId::new(boot).ok()?,
-            pid_namespace: PidNamespace::new(namespace).ok()?,
-            pid: Pid::new(pid).ok()?,
-            start_time_ticks: u64::try_from(start).ok()?,
-        })
+    let text = |column: &str| row.get::<_, String>(column);
+    let pid = Pid::new(row.get("pid")?).ok();
+    let start = u64::try_from(row.get::<_, i64>("start_time_ticks")?).ok();
+    let Some((pid, start_time_ticks)) = pid.zip(start) else {
+        return Ok(None);
     };
-    Ok(parsed())
+    Ok(Some(ProcessKey {
+        host_id: text("host_id")?.into(),
+        boot_id: text("boot_id")?.into(),
+        pid_namespace: text("pid_namespace")?.into(),
+        pid,
+        start_time_ticks,
+    }))
 }
 
 fn run_of(row: &Row<'_>) -> rusqlite::Result<Option<RunInfo>> {

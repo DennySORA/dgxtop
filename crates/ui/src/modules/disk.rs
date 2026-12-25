@@ -155,7 +155,7 @@ fn mounted_name(mount: &str, device: &str, width: usize) -> String {
     format!("[{}] {device}", truncate_middle(mount, room))
 }
 
-/// Devices in projection order, each with the first filesystem (by mount
+/// Devices in their order, each with the first filesystem (by mount
 /// point) it holds, then the filesystems no listed device holds.
 fn table_rows(disk: &DiskView) -> Vec<DiskRow<'_>> {
     let held_by = |device: &EntityId| {
@@ -263,7 +263,7 @@ mod tests {
     use super::*;
     use crate::stage::Screen;
     use crate::state::UiState;
-    use crate::test_fixtures::{self, disk_view, entity};
+    use crate::test_fixtures::{self, disk_view};
     use dgxtop_core::commands::ViewKind;
 
     /// A name column wide enough for any fixture's name.
@@ -358,7 +358,7 @@ mod tests {
         assert_eq!(cell.text, value_text(&disk.filesystems[0].use_percent));
         assert_eq!(cell.style.fg, Some(theme.level_color(0.451)));
         disk.filesystems[0].use_percent =
-            test_fixtures::stale(dgxtop_core::metric::CanonicalUnit::Percent, 45.1, 9_000);
+            test_fixtures::stale(dgxtop_core::metric::Unit::Percent, 45.1, 9_000);
         let cell = &row_cells(&table_rows(&disk)[0], WIDE, theme)[5];
         assert_eq!(cell.style, theme.tone_style(crate::format::CellTone::Stale));
     }
@@ -370,7 +370,7 @@ mod tests {
         let theme = ThemePalette::dark();
         let mut disk = disk_view();
         disk.devices[0].temperature = MetricCell::missing(
-            dgxtop_core::metric::CanonicalUnit::DegC,
+            dgxtop_core::metric::Unit::DegC,
             dgxtop_core::view::CellState::Unavailable,
         );
         let mut network = disk.filesystems[0].clone();
@@ -414,7 +414,7 @@ mod tests {
         let mut disk = disk_view();
         let mut boot = disk.filesystems[0].clone();
         boot.mount_point = "/boot".into();
-        boot.block_device = Some(entity("disk:nvme0n1p1"));
+        boot.block_device = Some("disk:nvme0n1p1".into());
         let mut network = disk.filesystems[0].clone();
         network.mount_point = "/net".into();
         network.block_device = None;
@@ -443,13 +443,12 @@ mod tests {
 
         let mut partition_only = listed;
         let mut partition = partition_only.devices[0].clone();
-        partition.entity_id = entity("disk:nvme0n1p2");
+        partition.entity_id = "disk:nvme0n1p2".into();
         partition.name = "nvme0n1p2".into();
-        partition.read_bps =
-            test_fixtures::ok(1024.0, dgxtop_core::metric::CanonicalUnit::BytesPerSecond);
+        partition.read_bps = test_fixtures::ok(1024.0, dgxtop_core::metric::Unit::BytesPerSecond);
         let row_read = value_text(&partition.read_bps);
         partition_only.devices = vec![partition];
-        partition_only.filesystems[0].block_device = Some(entity("disk:nvme0n1p2"));
+        partition_only.filesystems[0].block_device = Some("disk:nvme0n1p2".into());
         let charted_read = value_text(&partition_only.charted.as_ref().unwrap().read_bps);
         let screen = shown(partition_only, (130, 12));
         assert!(screen.contains("Disk I/O [nvme0n1]"));

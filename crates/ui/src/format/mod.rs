@@ -13,7 +13,7 @@ pub use age::{
     format_age, format_countdown_ms, format_interval_ms, format_span_ns, format_span_seconds,
 };
 pub use cell::{
-    CellDetail, CellTone, cell_tone, describe_cell, fitting_text, state_label_for_width, value_text,
+    CellTone, cell_tone, describe_cell, fitting_text, state_label_for_width, value_text,
 };
 pub use clock::{format_local_clock, format_local_date, format_local_datetime, format_local_short};
 pub use text::{

@@ -88,8 +88,8 @@ impl ThemePalette {
 
     /// The style a temperature's value is written in (D-104, D-126): its
     /// level color, green up to 50 °C and red at 100 °C, when it is read as
-    /// it should be, else the tone that says it is a fallback, stale,
-    /// conflicting or missing.
+    /// it should be, else the tone that says it is a fallback, stale or
+    /// missing.
     pub(crate) fn temperature_style(&self, cell: &MetricCell) -> Style {
         self.level_style(cell, LevelScale::TEMPERATURE)
     }
@@ -178,6 +178,14 @@ impl ThemePalette {
             .map_or(style, |color| style.fg(color))
     }
 
+    /// The color of a process that holds `slot`, or none of its own.
+    pub(crate) fn job_color(&self, slot: Option<u8>) -> Color {
+        slot.map_or_else(
+            || self.other_processes_color(),
+            |slot| self.process_color(slot),
+        )
+    }
+
     /// GPU processes without a color of their own.
     pub(crate) const fn other_processes_color(&self) -> Color {
         self.text_dim
@@ -204,7 +212,6 @@ impl ThemePalette {
             // Dim only: tmux with a `screen` terminal shows italic as
             // reverse video, a gray block over the padded cell.
             CellTone::Missing => Style::new().fg(self.text_dim),
-            CellTone::Conflict => Style::new().fg(self.danger).add_modifier(Modifier::BOLD),
         }
     }
 
@@ -249,6 +256,11 @@ impl ThemePalette {
 
     pub(crate) const fn text_style(&self) -> Style {
         Style::new().fg(self.text)
+    }
+
+    /// What was killed, and what cannot be undone.
+    pub(crate) const fn danger_style(&self) -> Style {
+        Style::new().fg(self.danger).add_modifier(Modifier::BOLD)
     }
 
     /// The text of a chosen row, on the light behind it.
@@ -366,7 +378,7 @@ mod tests {
     #[test]
     fn a_load_is_colored_by_the_cpus_it_keeps_busy() {
         let palette = ThemePalette::for_theme(Theme::Dark);
-        let load = |value: f64| test_fixtures::ok(value, dgxtop_core::metric::CanonicalUnit::Count);
+        let load = |value: f64| test_fixtures::ok(value, dgxtop_core::metric::Unit::Count);
         assert_eq!(
             palette.load_style(&load(10.0), 20).fg,
             Some(palette.warning)
@@ -446,7 +458,7 @@ mod tests {
             palette
                 .fan_style(&test_fixtures::ok(
                     percent,
-                    dgxtop_core::metric::CanonicalUnit::Percent,
+                    dgxtop_core::metric::Unit::Percent,
                 ))
                 .fg
         };
@@ -459,7 +471,7 @@ mod tests {
             palette
                 .pressure_style(&test_fixtures::ok(
                     percent,
-                    dgxtop_core::metric::CanonicalUnit::Percent,
+                    dgxtop_core::metric::Unit::Percent,
                 ))
                 .fg
         };
@@ -622,13 +634,5 @@ mod tests {
             assert_eq!(palette.gpu_style("GPU 1a2b3c4d", style), style);
             assert_eq!(palette.gpu_label_color("GPU 10"), Some(colors::GPUS[2]));
         }
-    }
-
-    #[test]
-    fn conflict_tone_is_emphasized() {
-        let palette = ThemePalette::dark();
-        let style = palette.tone_style(CellTone::Conflict);
-        assert!(style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(style.fg, Some(palette.danger));
     }
 }

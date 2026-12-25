@@ -6,12 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dgxtop_core::action::Signal;
-use dgxtop_core::canonical::{CatalogSnapshot, ImmutableSnapshot, ProcessTable};
 use dgxtop_core::clock::NANOS_PER_SECOND;
 use dgxtop_core::identity::{BootId, ProcessKey};
 use dgxtop_core::process_history::{MAX_LISTED_RUNS, MAX_LIVE_RUNS, StoredRun};
 use dgxtop_core::process_model::{ProcessHistoryModel, RunDetail, RunRequest, RunRow};
-use dgxtop_core::process_probe::{ProbeReading, ProbeReport, ProbeState, ProbeTarget};
+use dgxtop_core::process_probe::{ProbeReport, ProbeTarget};
+use dgxtop_core::process_table::ProcessTable;
+use dgxtop_core::reading::ReadGroup;
+use dgxtop_core::snapshot::Snapshot;
 use dgxtop_core::view::DiskHistory;
 
 use super::memory::MemoryRecord;
@@ -30,14 +32,15 @@ const MAX_FINISHED: usize = 8;
 /// What the process history holds in memory.
 #[derive(Debug)]
 pub(super) struct Book {
-    boot_id: BootId,
+    pub(super) boot_id: BootId,
     /// The local clock's offset from UTC, which the bars follow.
-    shift_ns: i64,
+    pub(super) shift_ns: i64,
     started_utc_ns: i64,
     runs: BTreeMap<ProcessKey, Run>,
     pub(super) memory: MemoryRecord,
-    /// The table taken last: its cycle and read time.
-    table: Option<(u64, u64)>,
+    /// When the processes of the table taken last were read (boot clock); 0
+    /// before the first.
+    read_ns: u64,
     clock: ClockWatch,
     /// The kernel's count of OOM kills at the last probe.
     oom_kills: Option<u64>,
@@ -58,7 +61,7 @@ impl Book {
             started_utc_ns: now.utc_ns,
             runs: BTreeMap::new(),
             memory: MemoryRecord::new(shift_ns),
-            table: None,
+            read_ns: 0,
             clock: ClockWatch::new(),
             oom_kills: None,
             opening: kept_on_disk,
@@ -104,36 +107,28 @@ impl Book {
         self.model = None;
     }
 
-    /// Starts following runs on top of what the file held; the table of the
-    /// last commit counts again, now for the runs too.
-    pub(super) fn open(&mut self, stored: Vec<StoredRun>, now: Now) {
+    /// Starts following runs on top of the ones the file held; the table
+    /// taken last counts again, now for the runs too.
+    pub(super) fn open(&mut self, kept: Vec<Run>) {
         self.change();
-        for stored in stored {
-            let had_ended = !stored.info.is_live();
-            let mut run = Run::restored(stored, &self.boot_id, self.shift_ns, now);
-            if !run.is_live() && !had_ended {
-                run.revision = self.revision;
-            }
-            self.runs.insert(run.info().key.clone(), run);
-        }
+        let by_key = |run: Run| (run.info().key.clone(), run);
+        self.runs = kept.into_iter().map(by_key).collect();
         self.make_room();
         self.opening = false;
-        self.table = None;
+        self.read_ns = 0;
     }
 
-    /// Takes the process table of `snapshot`; `false` when it was taken.
-    pub(super) fn record(
-        &mut self,
-        snapshot: &ImmutableSnapshot,
-        catalog: &CatalogSnapshot,
-        period_ms: u64,
-        now: Now,
-    ) -> bool {
-        let table = &snapshot.process_table;
-        let identity = (table.cycle_id, table.read_finished_boot_ns);
-        if table.read_finished_boot_ns == 0 || self.table.replace(identity) == Some(identity) {
+    /// Takes the process table of `snapshot`; whether its processes were
+    /// read since the last one. The GPUs' lists they are joined with may
+    /// arrive after them: what each process holds follows those at once,
+    /// while a run takes one sample of each reading of the processes.
+    pub(super) fn record(&mut self, snapshot: &Snapshot, now: Now) -> bool {
+        let table = &snapshot.processes;
+        let is_new = table.read_ns != self.read_ns;
+        if table.read_ns == 0 || !(is_new || self.memory.is_behind(table)) {
             return false;
         }
+        self.read_ns = table.read_ns;
         self.change();
         if self.clock.was_set_back(now) {
             self.memory.forget_after(now.utc_ns);
@@ -141,17 +136,18 @@ impl Book {
                 run.forget_after(now.utc_ns);
             }
         }
-        self.memory.record(table, period_ms, now);
-        if !self.opening {
-            self.follow(table, &TableContext::of(snapshot, catalog), now);
+        let until_ns = ReadGroup::GpuProcess.stale_ns(table.read_ns, snapshot.interval_ms);
+        self.memory.record(table, until_ns, now);
+        if is_new && !self.opening {
+            self.follow(table, &TableContext::of(snapshot, now.boot_ns), now);
         }
-        true
+        is_new
     }
 
     /// Adds a sample to each run the table lists, starts one for each GPU
     /// process not followed yet, and ends the ones it lost.
     fn follow(&mut self, table: &ProcessTable, context: &TableContext, now: Now) {
-        let at = now.utc_of(table.read_finished_boot_ns);
+        let at = now.utc_of(table.read_ns);
         let mut live: Vec<i32> = self
             .runs
             .iter()
@@ -161,11 +157,11 @@ impl Book {
         let known = self.runs.len();
         for row in &table.rows {
             let pid = row.key.pid.get();
-            if row.gpu.is_empty() && !live.contains(&pid) {
+            if row.gpus.is_empty() && !live.contains(&pid) {
                 continue;
             }
             if !self.runs.contains_key(&row.key) {
-                if row.gpu.is_empty() || live.len() >= MAX_LIVE_RUNS {
+                if row.gpus.is_empty() || live.len() >= MAX_LIVE_RUNS {
                     continue;
                 }
                 live.push(pid);
@@ -216,12 +212,7 @@ impl Book {
     }
 
     /// Takes what the probe read.
-    pub(super) fn take_probe(
-        &mut self,
-        report: &ProbeReport,
-        derive: impl Fn(&ProbeState, &ProbeReading, u64) -> ProbeState,
-        now: Now,
-    ) {
+    pub(super) fn take_probe(&mut self, report: &ProbeReport, now: Now) {
         let oom_rose = matches!(
             (self.oom_kills, report.oom_kills),
             (Some(before), Some(after)) if after > before
@@ -230,9 +221,8 @@ impl Book {
         let revision = self.revision + 1;
         let mut changed = false;
         for reading in &report.readings {
-            let derived = |last: &ProbeState| derive(last, reading, report.read_boot_ns);
             if let Some(run) = self.runs.get_mut(&reading.key)
-                && run.take_reading(reading, derived, oom_rose, now)
+                && run.take_reading(reading, report.read_boot_ns, oom_rose, now)
             {
                 run.revision = revision;
                 changed = true;

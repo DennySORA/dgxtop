@@ -1,8 +1,9 @@
 //! # dgxtop-history
 //!
-//! The history of dgxtop (D-79): it takes what the state committed, decides
-//! what is kept and for how long, and answers the Manager's reads. The bars
-//! of every size are `dgxtop-compression`'s; the files are the store's.
+//! The history of dgxtop (D-79): it takes what the state knows after each
+//! beat, decides what is kept and for how long, and answers the Manager's
+//! reads. The bars of every size are `dgxtop-compression`'s; the files are
+//! the store's.
 //!
 //! * [`OverviewHistory`] (D-82): the series of the history charts.
 //! * [`ProcessHistory`] (D-76): the GPU processes' runs, and what each

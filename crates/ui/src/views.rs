@@ -1,7 +1,7 @@
 //! The tabs of the interface, in the order of their digits (D-36, D-91),
-//! and the names of the Overview's panels.
+//! the live view over them, and the names of the Overview's panels.
 //!
-//! The three history tabs are one view on pages of its own: the whole
+//! The three history tabs are drawn from the same readings: the whole
 //! machine, one GPU (D-148), and the GPU processes with the run opened from
 //! their list (D-75). Work on a process (select, sort, filter, end) is on the
 //! Overview's table.
@@ -10,8 +10,11 @@ use crossterm::event::KeyCode;
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::OverviewPanel;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+use crate::num::beside;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Tab {
+    #[default]
     Overview,
     Gpu,
     OverviewHistory,
@@ -20,24 +23,30 @@ pub(crate) enum Tab {
     Settings,
 }
 
-/// What the history view shows.
+/// What the owner looks at: a tab, or the live view that covers it (D-161).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum HistoryPage {
-    /// The charts of the whole machine.
-    #[default]
-    Machine,
-    /// The charts of one GPU.
-    Gpu,
-    /// The list of GPU process runs.
-    Runs,
-    /// The run opened from it.
-    Run,
+pub(crate) struct Look {
+    pub tab: Tab,
+    pub live: bool,
 }
 
-impl HistoryPage {
-    /// Whether it charts the history's series rather than runs.
-    pub(crate) const fn is_charts(self) -> bool {
-        matches!(self, Self::Machine | Self::Gpu)
+impl Look {
+    /// The first tab drawn from the readings of `view`.
+    pub(crate) fn at(view: ViewKind) -> Self {
+        let tab = Tab::ALL.into_iter().find(|tab| tab.view() == view);
+        Self {
+            tab: tab.unwrap_or_default(),
+            live: false,
+        }
+    }
+
+    /// The readings it is drawn from: the live view has the Overview's.
+    pub(crate) const fn view(self) -> ViewKind {
+        if self.live {
+            ViewKind::Overview
+        } else {
+            self.tab.view()
+        }
     }
 }
 
@@ -63,7 +72,7 @@ impl Tab {
         Self::Settings,
     ];
 
-    pub(crate) const fn view(self) -> ViewKind {
+    const fn view(self) -> ViewKind {
         match self {
             Self::Overview => ViewKind::Overview,
             Self::Gpu => ViewKind::GpuDetail,
@@ -83,37 +92,9 @@ impl Tab {
         }
     }
 
-    /// The page the history view shows on this tab, coming from `page`: the
-    /// Process History keeps an open run open.
-    pub(crate) const fn history_page(self, page: HistoryPage) -> HistoryPage {
-        match self {
-            Self::OverviewHistory => HistoryPage::Machine,
-            Self::GpuHistory => HistoryPage::Gpu,
-            Self::ProcessHistory if page.is_charts() => HistoryPage::Runs,
-            _ => page,
-        }
-    }
-
-    /// The tab that shows `view`, the history view on `page`.
-    pub(crate) const fn of(view: ViewKind, page: HistoryPage) -> Self {
-        match (view, page) {
-            (ViewKind::Overview, _) => Self::Overview,
-            (ViewKind::GpuDetail, _) => Self::Gpu,
-            (ViewKind::History, HistoryPage::Machine) => Self::OverviewHistory,
-            (ViewKind::History, HistoryPage::Gpu) => Self::GpuHistory,
-            (ViewKind::History, HistoryPage::Runs | HistoryPage::Run) => Self::ProcessHistory,
-            (ViewKind::Settings, _) => Self::Settings,
-        }
-    }
-
-    fn index(self) -> usize {
-        let found = Self::ALL.iter().position(|tab| *tab == self);
-        found.unwrap_or(0)
-    }
-
     /// Its place in the header, from 1.
-    pub(crate) fn number(self) -> usize {
-        self.index() + 1
+    pub(crate) const fn number(self) -> usize {
+        self as usize + 1
     }
 
     /// The digit that shows it.
@@ -128,9 +109,8 @@ impl Tab {
     }
 
     /// The tab beside it, the last beside the first.
-    pub(crate) fn beside(self, forward: bool) -> Self {
-        let step = if forward { 1 } else { Self::ALL.len() - 1 };
-        Self::ALL[(self.index() + step) % Self::ALL.len()]
+    pub(crate) const fn beside(self, forward: bool) -> Self {
+        Self::ALL[beside(self as usize, Self::ALL.len(), forward)]
     }
 }
 
@@ -138,19 +118,14 @@ impl Tab {
 mod tests {
     use super::*;
 
-    /// The three history tabs are pages of one view (D-75, D-148).
     #[test]
-    fn a_tab_is_a_view_and_its_page() {
+    fn tabs_stand_in_a_ring_under_their_digits() {
         for tab in Tab::ALL {
-            let page = tab.history_page(HistoryPage::Machine);
-            assert_eq!(Tab::of(tab.view(), page), tab);
             assert_eq!(tab.beside(true).beside(false), tab);
+            assert_eq!(Tab::of_key(tab.key()), Some(tab));
         }
-        let open = Tab::ProcessHistory.history_page(HistoryPage::Run);
-        assert_eq!(open, HistoryPage::Run, "an open run stays open");
         assert_eq!(Tab::Overview.beside(false), Tab::Settings);
         assert_eq!(Tab::Settings.key(), KeyCode::Char('6'));
-        assert_eq!(Tab::of_key(KeyCode::Char('2')), Some(Tab::Gpu));
         assert_eq!(Tab::of_key(KeyCode::Char('7')), None);
     }
 }

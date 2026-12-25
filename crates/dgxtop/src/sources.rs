@@ -1,112 +1,112 @@
-//! Where each adapter runs.
+//! What a run reads, and where each adapter works.
 //!
-//! Most read /proc and /sys and run in the thread of their reader. A driver
-//! can hang or crash whoever calls it and a dead network mount never
-//! returns, so NVML and the file systems run in a child process: this
-//! program with `--adapter-host NAME`.
+//! Most of them read /proc and /sys and work in the thread of their reader.
+//! A driver can hang or take down whoever calls it and a dead network mount
+//! never returns, so NVML and the file systems have a process of their own:
+//! this program, started with `--adapter-host NAME`.
 
-use std::io::{stdin, stdout};
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 
-use dgxtop_adapters::registry::{AdapterOptions, build_live_adapter};
-use dgxtop_adapters::replay::ReplayAdapter;
+use crossbeam_channel::Sender;
+use dgxtop_adapters::replay::{Recording, Replay};
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{AdapterId, HostId};
-use dgxtop_core::naming::adapters;
-use dgxtop_core::ports::TelemetryPort;
-use dgxtop_runtime::clock::{BootClock, host_identity};
-use dgxtop_runtime::readers::{Source, become_child, serve, start_child};
+use dgxtop_core::ports::Logger;
+use dgxtop_core::reading::AdapterId;
+use dgxtop_core::schedule::{Delivery, Schedule};
+use dgxtop_core::snapshot::Host;
+use dgxtop_core::users::UserNames;
+use dgxtop_runtime::clock::BootClock;
+use dgxtop_runtime::host::{this_host, user_names};
+use dgxtop_runtime::readers::{Place, Readers, serve};
 
-use crate::modes::{EXIT_INVALID, fail};
+use crate::cli::Cli;
+use crate::failure::Failure;
 
-const IN_A_CHILD: [&str; 2] = [adapters::NVML, adapters::FILESYSTEM];
-
-/// An adapter and where it runs.
-pub type AdapterSource = (AdapterId, Source);
-
-/// The adapters of this host; NVML only where the GPUs are read.
-#[must_use]
-pub fn live(
-    gpu_enabled: bool,
-    clock: &Arc<dyn TimeProvider>,
-    host_id: &HostId,
-) -> Vec<AdapterSource> {
-    adapters::LIVE
-        .into_iter()
-        .filter(|name| gpu_enabled || *name != adapters::NVML)
-        .filter_map(|name| {
-            let source = if IN_A_CHILD.contains(&name) {
-                Source::Child(Box::new(move || start_child(this_program(name))))
-            } else {
-                let (clock, host_id) = (Arc::clone(clock), host_id.clone());
-                Source::Thread(Box::new(move || build(name, &clock, &host_id)))
-            };
-            Some((AdapterId::new(name).ok()?, source))
-        })
-        .collect()
+/// A host and what reads it.
+#[derive(Debug)]
+pub struct Sources {
+    pub host: Host,
+    /// By whom its processes are named.
+    pub users: UserNames,
+    places: Vec<(AdapterId, Place)>,
 }
 
-/// The program that is running, even where its file has been replaced since:
-/// both ends of the wire are then the same.
-fn this_program(adapter: &str) -> Command {
-    let mut program = Command::new("/proc/self/exe");
-    program.arg0("dgxtop").args(["--adapter-host", adapter]);
-    program
-}
-
-/// The adapter of a fixture file.
-///
-/// # Errors
-///
-/// Returns what is wrong with the fixture.
-pub fn replay(
-    fixture: PathBuf,
-    clock: &Arc<dyn TimeProvider>,
-    host_id: &HostId,
-) -> Result<AdapterSource, String> {
-    let adapter_id = AdapterId::new(adapters::REPLAY).map_err(|error| error.to_string())?;
-    let (clock, host_id) = (Arc::clone(clock), host_id.clone());
-    let build = {
-        let adapter_id = adapter_id.clone();
-        move || {
-            ReplayAdapter::from_path(&fixture, &adapter_id, Arc::clone(&clock), &host_id)
-                .map(|adapter| Box::new(adapter) as Box<dyn TelemetryPort>)
-                .map_err(|error| error.to_string())
-        }
-    };
-    // A bad file is reported before anything starts.
-    build()?;
-    Ok((adapter_id, Source::Thread(Box::new(build))))
-}
-
-fn build(
-    name: &str,
-    clock: &Arc<dyn TimeProvider>,
-    host_id: &HostId,
-) -> Result<Box<dyn TelemetryPort>, String> {
-    let options = AdapterOptions::default();
-    build_live_adapter(name, Arc::clone(clock), host_id.clone(), options)
-        .ok_or_else(|| format!("no adapter is called {name}"))
-}
-
-/// `--adapter-host NAME`: the child process of one adapter.
-pub fn run_child(name: &str) -> ExitCode {
-    if !IN_A_CHILD.contains(&name) {
-        return fail(
-            EXIT_INVALID,
-            "--adapter-host is how dgxtop starts its own child processes",
-        );
+impl Sources {
+    /// This host, or the recording the command line names.
+    pub fn of(cli: &Cli, clock: &Arc<dyn TimeProvider>) -> Result<Self, Failure> {
+        let recorded = |file| Self::recorded(file, clock);
+        cli.replay
+            .as_deref()
+            .map_or_else(|| Self::here(clock), recorded)
     }
-    let build_here = || {
-        let clock: Arc<dyn TimeProvider> =
-            Arc::new(BootClock::new().map_err(|error| error.to_string())?);
-        let host_id = host_identity(Path::new("/")).map_err(|error| error.to_string())?;
-        build(name, &clock, &host_id)
-    };
-    become_child();
-    serve(build_here, stdin().lock(), stdout().lock());
-    ExitCode::SUCCESS
+
+    pub fn here(clock: &Arc<dyn TimeProvider>) -> Result<Self, Failure> {
+        let place = |adapter| {
+            let place = if has_own_process(adapter) {
+                Place::Child
+            } else {
+                Place::Here(dgxtop_adapters::live(adapter, Arc::clone(clock))?)
+            };
+            Some((adapter, place))
+        };
+        Ok(Self {
+            host: this_host()?,
+            users: user_names(),
+            places: AdapterId::LIVE.into_iter().filter_map(place).collect(),
+        })
+    }
+
+    fn recorded(file: &Path, clock: &Arc<dyn TimeProvider>) -> Result<Self, Failure> {
+        let recording = Recording::read(file)
+            .map_err(|error| Failure::invalid(format!("--replay {}: {error}", file.display())))?;
+        Ok(Self {
+            host: recording.host(),
+            // The users of this host are not the recorded one's.
+            users: UserNames::default(),
+            places: vec![(
+                AdapterId::Replay,
+                Place::Here(Box::new(Replay::new(recording, Arc::clone(clock)))),
+            )],
+        })
+    }
+
+    pub fn adapters(&self) -> Vec<AdapterId> {
+        self.places.iter().map(|(adapter, _)| *adapter).collect()
+    }
+
+    /// Reads it from now on as `schedule` says.
+    pub fn read(
+        self,
+        schedule: &Arc<Schedule>,
+        deliveries: Sender<Delivery>,
+        clock: &Arc<dyn TimeProvider>,
+        logger: &Arc<dyn Logger>,
+    ) -> std::io::Result<Readers> {
+        Readers::start(
+            self.places,
+            Arc::clone(schedule),
+            deliveries,
+            Arc::clone(clock),
+            Arc::clone(logger),
+        )
+    }
+}
+
+const fn has_own_process(adapter: AdapterId) -> bool {
+    matches!(adapter, AdapterId::Nvml | AdapterId::Filesystem)
+}
+
+/// `--adapter-host NAME`: the process of one adapter, which its reader
+/// started.
+pub fn serve_one(name: &str) -> Result<ExitCode, Failure> {
+    let adapter = AdapterId::LIVE.into_iter().find(|id| id.name() == name);
+    let adapter = adapter.filter(|adapter| has_own_process(*adapter));
+    let adapter = adapter.ok_or_else(|| {
+        Failure::invalid("--adapter-host is how dgxtop starts its own child processes")
+    })?;
+    Ok(serve(adapter, |adapter| {
+        dgxtop_adapters::live(adapter, Arc::new(BootClock))
+    }))
 }

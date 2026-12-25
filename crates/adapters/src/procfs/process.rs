@@ -1,89 +1,35 @@
-//! `process` read group (paged, not catalogued): the processes the plan
-//! names (the ones a GPU lists and the runs still followed) and what their
-//! descendants use. One record per `ProcessKey` (D-79):
-//! `process.cpu.ticks` (utime + stime from one read: a lossless decode of
-//! two same-unit counters) carrying the rest as [`ProcessStat`] tags: RSS
-//! (pages × page size, bytes), the owner of `/proc/<pid>` (read once per
-//! process), the state and what its descendants use in sum (D-77).
-//!
-//! Convention for the process collector: the process's display name
-//! ([`command`](super::command), D-65) and its command line (D-73) travel
-//! in `provenance.channel` and `/proc/<pid>` in `provenance.device_path`.
-//! A process that vanishes mid-read is skipped, not reported as an error.
+//! The processes someone asks about: what they are called, what they use and
+//! what their descendants use together (D-65, D-73, D-77).
 
-use std::collections::{HashMap, HashSet};
-use std::io;
+use std::collections::HashMap;
 
-use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{EntityId, Pid, PidNamespace, ProcessKey, Scope};
-use dgxtop_core::metric::{ids, native};
-use dgxtop_core::naming::{self, entity, groups};
-use dgxtop_core::observation::{Observation, ReadPlan, SourceDescriptor};
-use dgxtop_core::process_stat::{self, DescendantStat, ProcessStat};
-use dgxtop_core::quality::{RawKind, ReadStatus};
-use dgxtop_core::text::sanitize_command_name;
+use dgxtop_core::identity::Pid;
+use dgxtop_core::reading::{DescendantFacts, Missing, ProcessFacts};
 
-use super::catalog::{CatalogConfig, KeyContext, SourceSpec, descriptor_for};
-use super::command::{Named, command_text, name_process, needs_command_line, read_argv};
-use super::mechanics::{ReadSnapshot, invariant, io_failure, joined_error_code};
-use super::parse::{Field, PidStat, parse_pid_stat};
-use super::records::{
-    DerivationFailure, FIELD_ABSENT, PARSE_ERROR, ReadWindow, u64_outcome_record,
-};
-use super::tree::{Children, ProcessTree};
-use crate::common::SystemFiles;
+use super::command::{Named, command_text, name_process, read_argv};
+use super::running::Running;
+use super::stat::Stat;
+use super::tree::Tree;
+use crate::files::{Root, missing};
 
-/// The deadline is checked every this many processes while the tree takes
-/// in the ones it does not know: the first read sees all of them.
-const DEADLINE_CHECK_INTERVAL: usize = 64;
-/// `ESRCH`: the process exited between open and read.
-const ESRCH: i32 = 3;
+/// The longest command line a table shows.
+const MAX_COMMAND_BYTES: usize = 159;
 
-/// Everything one process read needs.
-pub(crate) struct ProcessScan<'a> {
-    pub plan: &'a ReadPlan,
-    pub files: &'a dyn SystemFiles,
-    pub clock: &'a dyn TimeProvider,
-    pub config: &'a CatalogConfig,
-    pub keys: &'a KeyContext,
-    pub pid_namespace: &'a PidNamespace,
-    pub page_size: Option<u64>,
+#[derive(Debug)]
+pub(super) struct Processes {
+    root: Root,
+    page_bytes: u64,
+    running: Running,
+    tree: Tree,
+    /// By the number and the start of the process.
+    known: HashMap<(i32, u64), Known>,
+    /// Those read in this reading; `None` for one that ended.
+    stats: HashMap<i32, Option<Stat>>,
+    buffer: Vec<u8>,
 }
 
-/// Why a named process has no record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unread {
-    Vanished,
-    Denied,
-    Unreadable,
-    Unparsable,
-}
-
-impl Unread {
-    fn of(error: &io::Error) -> Self {
-        if is_vanished(error) {
-            Self::Vanished
-        } else if error.kind() == io::ErrorKind::PermissionDenied {
-            Self::Denied
-        } else {
-            Self::Unreadable
-        }
-    }
-
-    /// The batch's code for it; a process that ended is no error.
-    const fn code(self) -> Option<&'static str> {
-        match self {
-            Self::Vanished => None,
-            Self::Denied => Some("PROCESS_STAT_PERMISSION_DENIED"),
-            Self::Unreadable => Some("PROCESS_STAT_UNREADABLE"),
-            Self::Unparsable => Some("PROCESS_STAT_UNPARSABLE"),
-        }
-    }
-}
-
-/// What does not change while a process runs, so it is read once: its
-/// owner, and its name and command line (D-65, D-73) until its `comm`
-/// changes (a program setting its title).
+/// What stays the same while a process runs, so it is read once, and again
+/// when the process calls itself something else.
 #[derive(Debug)]
 struct Known {
     comm: String,
@@ -92,351 +38,371 @@ struct Known {
     uid: Option<u32>,
 }
 
-/// What the process read remembers between cycles.
-#[derive(Debug, Default)]
-pub(crate) struct ProcessMemo {
-    tree: ProcessTree,
-    known: HashMap<(i32, u64), Known>,
-}
-
-/// Reads the processes the plan names, in its order; problems are
-/// summarized in the final page's error code.
-pub(crate) fn scan(scan: &ProcessScan<'_>, memo: &mut ProcessMemo) -> ReadSnapshot {
-    let started_boot_ns = scan.clock.now_boot_ns();
-    let answer = |records, codes: &[String]| ReadSnapshot {
-        records,
-        started_boot_ns,
-        finished_boot_ns: scan.clock.now_boot_ns(),
-        final_error: joined_error_code(codes),
-    };
-    if scan.plan.processes.is_empty() {
-        *memo = ProcessMemo::default();
-        return answer(Vec::new(), &[]);
-    }
-    let listed = match list_pids(scan.files) {
-        Ok(listed) => listed,
-        Err(error) => {
-            let code = format!("PROC_UNREADABLE:{}", io_failure(&error).1);
-            return answer(Vec::new(), &[code]);
+impl Processes {
+    pub(super) fn new(root: &Root, page_bytes: u64) -> Self {
+        Self {
+            root: root.clone(),
+            page_bytes,
+            running: Running::new(root),
+            tree: Tree::default(),
+            known: HashMap::new(),
+            stats: HashMap::new(),
+            buffer: Vec::new(),
         }
-    };
-    let mut codes = Vec::new();
-    let children = take_in(scan, &mut memo.tree, &listed);
-    if children.is_none() {
-        codes.push("PROCESS_SCAN_DEADLINE".to_owned());
     }
-    let mut records = Vec::with_capacity(scan.plan.processes.len());
-    let mut seen = HashSet::new();
-    for pid in &scan.plan.processes {
-        match read_process(scan, memo, children.as_ref(), *pid) {
-            Ok(process) => {
-                seen.insert(process.key());
-                records.extend(process.record(scan));
+
+    /// Makes the next reading look at all processes, and so forget those
+    /// that ended.
+    pub(super) const fn begin_again(&mut self) {
+        self.running.begin_again();
+    }
+
+    /// The facts of those of the `wanted` processes that run.
+    pub(super) fn read(&mut self, wanted: &[Pid]) -> Vec<ProcessFacts> {
+        self.stats.clear();
+        let mut met = Vec::with_capacity(wanted.len());
+        for pid in wanted {
+            met.extend(self.meet(pid.get()).map(|stat| (*pid, stat)));
+        }
+        self.known.retain(|(number, start), _| {
+            met.iter()
+                .any(|(pid, stat)| pid.get() == *number && stat.start_ticks == *start)
+        });
+        let is_tree_known = !met.is_empty() && self.renew_tree();
+        let facts = |(pid, stat): (Pid, Stat)| {
+            let descendants = is_tree_known.then(|| self.descendants(&stat));
+            let known = self.known.get(&(stat.pid, stat.start_ticks))?;
+            Some(ProcessFacts {
+                pid,
+                start_ticks: stat.start_ticks,
+                name: known.name.clone(),
+                command: known.command.clone(),
+                uid: known.uid,
+                state: stat.state,
+                cpu_ticks: stat.own_ticks,
+                rss_bytes: stat.resident_pages.checked_mul(self.page_bytes),
+                descendants,
+            })
+        };
+        met.into_iter().filter_map(facts).collect()
+    }
+
+    /// Reads a wanted process, and what it is called where that is unknown.
+    fn meet(&mut self, pid: i32) -> Option<Stat> {
+        let (stat, comm) = Stat::read(&self.root, pid, &mut self.buffer)?;
+        let process = (pid, stat.start_ticks);
+        let known = self.known.get(&process);
+        if known.is_none_or(|known| known.comm != comm) {
+            let comm = comm.into_owned();
+            let known = Known::of(&self.root, &stat, comm, &mut self.buffer)?;
+            self.known.insert(process, known);
+        }
+        self.note(pid, Some(stat));
+        Some(stat)
+    }
+
+    /// Brings the tree up to the processes that run now. Whether `/proc`
+    /// lists them.
+    fn renew_tree(&mut self) -> bool {
+        let Ok(look) = self.running.look(&mut self.buffer) else {
+            return false;
+        };
+        if look.is_whole {
+            self.tree.keep(&look.pids);
+        }
+        for pid in look.pids {
+            if pid > look.before || !self.tree.knows(pid) {
+                self.find(pid);
             }
-            Err(unread) => codes.extend(unread.code().map(str::to_owned)),
+        }
+        true
+    }
+
+    /// What the descendants of `root` use together, now and, of the CPU,
+    /// since each started: the time of one that ended is its parent's then.
+    fn descendants(&mut self, root: &Stat) -> DescendantFacts {
+        let family = self.family(root.pid);
+        let ticks = family.iter().fold(root.reaped_ticks, |sum, stat| {
+            sum.saturating_add(stat.own_ticks)
+                .saturating_add(stat.reaped_ticks)
+        });
+        let pages = family
+            .iter()
+            .try_fold(0_u64, |sum, stat| sum.checked_add(stat.resident_pages));
+        DescendantFacts {
+            processes: family.len() as u64,
+            cpu_ticks: Some(ticks),
+            rss_bytes: pages.and_then(|pages| pages.checked_mul(self.page_bytes)),
         }
     }
-    memo.known.retain(|key, _| seen.contains(key));
-    answer(records, &codes)
-}
 
-/// Brings the tree up to the processes running now; `None` when the plan's
-/// deadline left no time for all of them.
-fn take_in(scan: &ProcessScan<'_>, tree: &mut ProcessTree, listed: &[i32]) -> Option<Children> {
-    let mut asked = 0usize;
-    let mut late = false;
-    tree.update(listed, |pid| {
-        if asked.is_multiple_of(DEADLINE_CHECK_INTERVAL) {
-            late |= scan.clock.now_boot_ns() > scan.plan.deadline_boot_ns;
+    /// The descendants of `pid`. When a process ends one of its ancestors
+    /// takes its children over, so a family is whole once none of its
+    /// members was found elsewhere than expected.
+    fn family(&mut self, pid: i32) -> Vec<Stat> {
+        loop {
+            let family = self.tree.family(pid);
+            let mut is_settled = true;
+            for member in &family {
+                is_settled &= !self.find(*member);
+            }
+            if is_settled {
+                let stat = |member| self.stats.get(member).copied().flatten();
+                return family.iter().skip(1).filter_map(stat).collect();
+            }
         }
-        asked += 1;
-        if late {
-            return None;
-        }
-        read_stat(scan.files, pid).ok()?.ppid
-    });
-    if late {
-        // Half a tree would report half a family.
-        *tree = ProcessTree::default();
-        return None;
     }
-    Some(tree.children())
+
+    /// Reads where a process is in the tree, once in a reading. Whether that
+    /// is news.
+    fn find(&mut self, pid: i32) -> bool {
+        if self.stats.contains_key(&pid) {
+            return false;
+        }
+        let read = Stat::read(&self.root, pid, &mut self.buffer);
+        let stat = read.map(|(stat, _)| stat);
+        self.note(pid, stat)
+    }
+
+    fn note(&mut self, pid: i32, stat: Option<Stat>) -> bool {
+        self.stats.insert(pid, stat);
+        self.tree.place(pid, stat.map(|stat| stat.parent))
+    }
 }
 
-/// Numeric `/proc` entries, ascending.
-fn list_pids(files: &dyn SystemFiles) -> io::Result<Vec<i32>> {
-    let mut pids: Vec<i32> = files
-        .read_dir("/proc")?
-        .into_iter()
-        .filter(|entry| entry.name.bytes().all(|byte| byte.is_ascii_digit()))
-        .filter_map(|entry| entry.name.parse().ok())
-        .collect();
-    pids.sort_unstable();
-    Ok(pids)
-}
-
-fn read_stat(files: &dyn SystemFiles, pid: i32) -> Result<PidStat, Unread> {
-    let text = files
-        .read_to_string(&format!("/proc/{pid}/stat"))
-        .map_err(|error| Unread::of(&error))?;
-    parse_pid_stat(&text)
-        .filter(|stat| stat.pid == pid)
-        .ok_or(Unread::Unparsable)
-}
-
-fn read_process<'m>(
-    scan: &ProcessScan<'_>,
-    memo: &'m mut ProcessMemo,
-    children: Option<&Children>,
-    pid: i32,
-) -> Result<SeenProcess<'m>, Unread> {
-    let started_boot_ns = scan.clock.now_boot_ns();
-    let stat = read_stat(scan.files, pid)?;
-    let identity = Pid::new(i64::from(pid))
-        .ok()
-        .and_then(|pid| ProcessIdentity::new(scan, pid, &stat))
-        .ok_or(Unread::Unparsable)?;
-    let descendants =
-        children.map(|children| descendants_of(scan, &mut memo.tree, children, &stat));
-    let key = (pid, stat.start_time_ticks);
-    let known = memo
-        .known
-        .remove(&key)
-        .filter(|known| known.comm == stat.comm);
-    let known = match known {
-        Some(known) => known,
-        None => first_look(scan.files, &stat)?,
-    };
-    let window = ReadWindow {
-        started_boot_ns,
-        finished_boot_ns: scan.clock.now_boot_ns().max(started_boot_ns),
-    };
-    Ok(SeenProcess {
-        known: memo.known.entry(key).or_insert(known),
-        stat,
-        descendants,
-        window,
-        identity,
-    })
-}
-
-/// What the descendants of the process of `root` use, each read now.
-fn descendants_of(
-    scan: &ProcessScan<'_>,
-    tree: &mut ProcessTree,
-    children: &Children,
-    root: &PidStat,
-) -> DescendantStat {
-    let mut used = DescendantStat {
-        processes: 0,
-        cpu_ticks: reaped_ticks(root),
-        rss_bytes: Some(0),
-    };
-    let family = children.descendants_of(root.pid);
-    let related: HashSet<i32> = family.iter().copied().chain([root.pid]).collect();
-    for pid in family {
-        // One that ended meanwhile is in its parent's reaped time soon.
-        let Ok(stat) = read_stat(scan.files, pid) else {
-            continue;
+impl Known {
+    /// `None` when the process just ended.
+    fn of(root: &Root, stat: &Stat, comm: String, buffer: &mut Vec<u8>) -> Option<Self> {
+        // The folder is its user's even where the kernel keeps all in it
+        // from that user.
+        let uid = match root.owner(&format!("/proc/{}", stat.pid)) {
+            Err(error) if missing(&error) == Missing::Removed => return None,
+            uid => uid.ok(),
         };
-        if stat.ppid.is_none_or(|parent| !related.contains(&parent)) {
-            tree.correct(pid, stat.ppid);
-            continue;
-        }
-        used.processes += 1;
-        used.cpu_ticks = used
-            .cpu_ticks
-            .zip(cpu_ticks(&stat).ok().zip(reaped_ticks(&stat)))
-            .map(|(sum, (own, reaped))| sum.saturating_add(own).saturating_add(reaped));
-        used.rss_bytes = used
-            .rss_bytes
-            .zip(rss_bytes(&stat, scan.page_size).ok())
-            .map(|(sum, bytes)| sum.saturating_add(bytes));
-    }
-    used
-}
-
-/// Owner, name and command line of a process first seen; one whose command
-/// line names no program takes its parent's name.
-fn first_look(files: &dyn SystemFiles, stat: &PidStat) -> Result<Known, Unread> {
-    let uid = match files.owner_uid(&format!("/proc/{}", stat.pid)) {
-        Err(error) if is_vanished(&error) => return Err(Unread::Vanished),
-        uid => uid.ok(),
-    };
-    let (named, command) = derive_name(files, stat.pid, &stat.comm);
-    let name = match named {
-        Named::Name(name) => name,
-        Named::Inherit { fallback } => stat
-            .ppid
-            .and_then(|parent| read_stat(files, parent).ok())
-            .and_then(
-                |parent| match derive_name(files, parent.pid, &parent.comm).0 {
-                    Named::Name(name) => Some(name),
-                    Named::Inherit { .. } => None,
-                },
-            )
-            .unwrap_or(fallback),
-    };
-    Ok(Known {
-        comm: stat.comm.clone(),
-        name,
-        command,
-        uid,
-    })
-}
-
-/// The name of process `pid` (its `comm`, or what its command line and
-/// working folder say when `comm` says too little) and its command line as
-/// shown (D-73), read once per process.
-fn derive_name(files: &dyn SystemFiles, pid: i32, comm: &str) -> (Named, String) {
-    let argv = read_argv(files, pid).unwrap_or_default();
-    let command = command_text(&argv, MAX_COMMAND_BYTES);
-    if !needs_command_line(comm) {
-        return (Named::Name(sanitize_command_name(comm)), command);
-    }
-    let named = name_process(comm, &argv, || {
-        files
-            .read_link(&format!("/proc/{pid}/cwd"))
-            .ok()
-            .and_then(|path| path.to_str().map(str::to_owned))
-    });
-    (named, command)
-}
-
-/// Room for a command line in a channel beside a name of at most
-/// `MAX_NAME_CHARS` characters (4 bytes each at most) and the separator.
-const MAX_COMMAND_BYTES: usize = naming::MAX_CHANNEL_BYTES
-    - 4 * super::command::MAX_NAME_CHARS
-    - naming::PROCESS_COMMAND_SEPARATOR.len_utf8();
-
-/// One process as read.
-struct SeenProcess<'m> {
-    known: &'m Known,
-    stat: PidStat,
-    descendants: Option<DescendantStat>,
-    window: ReadWindow,
-    identity: ProcessIdentity,
-}
-
-impl SeenProcess<'_> {
-    /// One instance of a PID: what is known of it is kept per start time.
-    const fn key(&self) -> (i32, u64) {
-        (self.stat.pid, self.stat.start_time_ticks)
-    }
-
-    /// Its one record (D-79): the CPU ticks as the value, the rest as
-    /// tags, the name and command line (D-73) in the channel.
-    fn record(&self, scan: &ProcessScan<'_>) -> Option<Observation> {
-        let channel = naming::process_channel(&self.known.name, &self.known.command);
-        let descriptor = self.identity.descriptor(scan, &channel)?;
-        let mut record =
-            u64_outcome_record(scan.plan, &descriptor, cpu_ticks(&self.stat), self.window)?;
-        let rss = rss_bytes(&self.stat, scan.page_size);
-        if let Err(code) = rss {
-            record.reason_codes.push(code.to_owned());
-        }
-        if self.known.uid.is_none() {
-            record.reason_codes.push(OWNER_UNREADABLE.to_owned());
-        }
-        let stat = ProcessStat {
-            rss_bytes: rss.ok(),
-            uid: self.known.uid,
-            state: self.stat.state,
-            descendants: self.descendants,
-        };
-        record.reason_codes.extend(stat.reason_codes());
-        Some(record)
-    }
-}
-
-fn is_vanished(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
-}
-
-/// Identity-derived fields of one process's record.
-struct ProcessIdentity {
-    entity_id: EntityId,
-    scope: Scope,
-    device_id: String,
-    device_path: String,
-}
-
-/// The source of the record: its CPU ticks, the value it carries.
-const CPU_TICKS_CHANNEL: &str = "cpu.ticks";
-
-impl ProcessIdentity {
-    fn new(scan: &ProcessScan<'_>, pid: Pid, stat: &PidStat) -> Option<Self> {
-        let key = ProcessKey {
-            host_id: scan.keys.host_id.clone(),
-            boot_id: scan.keys.boot_id.clone(),
-            pid_namespace: scan.pid_namespace.clone(),
-            pid,
-            start_time_ticks: stat.start_time_ticks,
+        let argv = read_argv(root, stat.pid).unwrap_or_default();
+        let name = match name_of(root, stat.pid, &comm, &argv) {
+            Named::Name(name) => name,
+            Named::Inherit { fallback } => own_name(root, stat.parent, buffer).unwrap_or(fallback),
         };
         Some(Self {
-            entity_id: key.entity_id().ok()?,
-            scope: invariant(Scope::new(entity::SCOPE_PROCESS), entity::SCOPE_PROCESS),
-            device_id: format!("pid{pid}.{}", stat.start_time_ticks),
-            device_path: format!("/proc/{pid}"),
+            comm,
+            name,
+            command: command_text(&argv, MAX_COMMAND_BYTES),
+            uid,
         })
     }
+}
 
-    fn descriptor(&self, scan: &ProcessScan<'_>, channel: &str) -> Option<SourceDescriptor> {
-        let origin = format!("procfs:{}/stat:{}", self.device_path, self.device_id);
-        let spec = SourceSpec {
-            device_id: &self.device_id,
-            channel: CPU_TICKS_CHANNEL,
-            entity: &self.entity_id,
-            scope: &self.scope,
-            metric_id: ids::PROCESS_CPU_TICKS,
-            group: groups::PROCESS,
-            native_unit: native::TICKS,
-            raw_kind: RawKind::Counter,
-            origin: &origin,
-            update_interval_ms: None,
-            rank: 0,
+/// What a process is called: its `comm`, or what it runs where that says too
+/// little.
+fn name_of(root: &Root, pid: i32, comm: &str, argv: &[String]) -> Named {
+    name_process(comm, argv, || {
+        let folder = root.link(&format!("/proc/{pid}/cwd")).ok()?;
+        folder.to_str().map(str::to_owned)
+    })
+}
+
+/// The name of `pid` where its own command line gives it one.
+fn own_name(root: &Root, pid: i32, buffer: &mut Vec<u8>) -> Option<String> {
+    let (_, comm) = Stat::read(root, pid, buffer)?;
+    let argv = read_argv(root, pid).unwrap_or_default();
+    match name_of(root, pid, &comm, &argv) {
+        Named::Name(name) => Some(name),
+        Named::Inherit { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::files::tests::Tree;
+    use crate::procfs::stat::field;
+    use crate::procfs::stat::tests::stat_line;
+
+    const PAGE_BYTES: u64 = 4_096;
+
+    struct Rig {
+        tree: Tree,
+        processes: Processes,
+    }
+
+    impl Rig {
+        fn new(name: &str) -> Self {
+            let tree = Tree::new(&format!("process-{name}"));
+            let processes = Processes::new(&tree.root(), PAGE_BYTES);
+            Self { tree, processes }
+        }
+
+        fn run(&self, pid: i32, comm: &str, parent: i32, fields: &[(usize, i64)]) {
+            let line = stat_line(pid, comm, parent, fields);
+            self.tree.write(&format!("/proc/{pid}/stat"), &line);
+        }
+
+        /// One that used so much CPU time, as did its children that ended,
+        /// and holds so many pages.
+        fn work(&self, pid: i32, parent: i32, own: i64, reaped: i64, pages: i64) {
+            let fields = [
+                (field::USER_TICKS, own),
+                (field::REAPED_SYSTEM_TICKS, reaped),
+                (field::RESIDENT_PAGES, pages),
+            ];
+            self.run(pid, "worker", parent, &fields);
+        }
+
+        fn end(&self, pid: i32) {
+            self.tree.remove(&format!("/proc/{pid}"));
+        }
+
+        fn command(&self, pid: i32, arguments: &str) {
+            let path = format!("/proc/{pid}/cmdline");
+            self.tree.write(&path, &arguments.replace(' ', "\0"));
+        }
+
+        fn read(&mut self, pids: &[i32]) -> Vec<ProcessFacts> {
+            let pid = |pid: &i32| Pid::new(i64::from(*pid)).unwrap();
+            let pids: Vec<Pid> = pids.iter().map(pid).collect();
+            self.processes.read(&pids)
+        }
+
+        fn name(&mut self, pid: i32) -> String {
+            self.read(&[pid]).remove(0).name
+        }
+
+        fn descendants(&mut self, pid: i32) -> DescendantFacts {
+            self.read(&[pid])[0].descendants.unwrap()
+        }
+    }
+
+    /// A training run (42) with two data loaders, one with a helper of its
+    /// own, beside another process (60).
+    fn training(name: &str) -> Rig {
+        let rig = Rig::new(name);
+        rig.work(1, 0, 9_999, 0, 1);
+        rig.work(42, 1, 500, 40, 1);
+        rig.work(50, 42, 120, 0, 1_000);
+        rig.work(51, 42, 200, 5, 2_000);
+        rig.work(52, 51, 7, 0, 10);
+        rig.work(60, 1, 77, 0, 5);
+        rig
+    }
+
+    #[test]
+    fn a_process_is_told_with_what_its_descendants_use() {
+        let mut rig = training("family");
+        let facts = rig.read(&[60, 42]);
+        assert_eq!(
+            facts[0].descendants,
+            Some(DescendantFacts {
+                cpu_ticks: Some(0),
+                rss_bytes: Some(0),
+                processes: 0,
+            })
+        );
+        let expected = ProcessFacts {
+            pid: Pid::new(42).unwrap(),
+            start_ticks: 0,
+            name: "worker".to_owned(),
+            command: String::new(),
+            uid: rig.tree.root().owner("/proc/42").ok(),
+            state: Some('S'),
+            cpu_ticks: 500,
+            rss_bytes: Some(PAGE_BYTES),
+            descendants: Some(DescendantFacts {
+                processes: 3,
+                cpu_ticks: Some(40 + 120 + 205 + 7),
+                rss_bytes: Some(3_010 * PAGE_BYTES),
+            }),
         };
-        let mut descriptor = descriptor_for(scan.config, scan.keys, &spec)?;
-        // Each ProcessKey is its own incarnation (the start time is part of
-        // the source id), so the generation never needs bumping.
-        descriptor.generation = 1;
-        channel.clone_into(&mut descriptor.channel);
-        Some(descriptor)
+        assert_eq!(facts[1], expected);
     }
-}
 
-/// Reason code of an owner that could not be read (the process stays).
-const OWNER_UNREADABLE: &str = "OWNER_UNREADABLE";
-
-/// utime + stime: two same-unit counters of one read, summed exactly.
-fn cpu_ticks(stat: &PidStat) -> Result<u64, DerivationFailure> {
-    match (stat.utime, stat.stime) {
-        (Field::Value(user), Field::Value(system)) => user
-            .checked_add(system)
-            .ok_or((ReadStatus::Error, "CPU_TICKS_OVERFLOW")),
-        (Field::Absent, _) | (_, Field::Absent) => Err((ReadStatus::Unsupported, FIELD_ABSENT)),
-        _ => Err((ReadStatus::Error, PARSE_ERROR)),
+    #[test]
+    fn a_family_is_who_belongs_to_it_now() {
+        let mut rig = training("moves");
+        assert_eq!(rig.descendants(42).processes, 3);
+        // A loader ended, so its time is 42's, and another one started.
+        rig.end(50);
+        rig.work(42, 1, 510, 165, 1);
+        rig.work(53, 42, 3, 0, 20);
+        let expected = DescendantFacts {
+            processes: 3,
+            cpu_ticks: Some(165 + 205 + 7 + 3),
+            rss_bytes: Some(2_030 * PAGE_BYTES),
+        };
+        assert_eq!(rig.descendants(42), expected);
+        // The other ended, and 1 took its helper.
+        rig.end(51);
+        rig.work(52, 1, 8, 0, 10);
+        assert_eq!(rig.descendants(42).processes, 1);
+        // 60 took one over while the run goes on.
+        rig.work(53, 60, 3, 0, 20);
+        assert_eq!(rig.descendants(42).processes, 0);
+        assert_eq!(rig.descendants(60).processes, 1);
     }
-}
 
-/// The reaped children's time (`cutime + cstime`); `None` when either
-/// column is missing or unparsable, so it is left out, never sent as zero.
-const fn reaped_ticks(stat: &PidStat) -> Option<u64> {
-    match (stat.cutime, stat.cstime) {
-        (Field::Value(user), Field::Value(system)) => Some(user.saturating_add(system)),
-        _ => None,
+    #[test]
+    fn a_process_is_named_once_until_it_calls_itself_something_else() {
+        let mut rig = Rig::new("names");
+        rig.run(42, "python3", 1, &[]);
+        rig.command(42, "python3 /work/lora/train.py --epochs 3 ");
+        let facts = rig.read(&[42]).remove(0);
+        assert_eq!(facts.name, "lora/train");
+        assert_eq!(facts.command, "python3 /work/lora/train.py --epochs 3");
+        rig.command(42, "python3 /work/lora/other.py ");
+        assert_eq!(rig.name(42), "lora/train", "nothing says it changed");
+        rig.run(42, "pt_main_thread", 1, &[]);
+        assert_eq!(rig.name(42), "other");
+        // Its number is another process's now.
+        rig.command(42, "sleep 9 ");
+        rig.run(42, "sleep", 1, &[(field::START_TICKS, 700)]);
+        let facts = rig.read(&[42]).remove(0);
+        assert_eq!((facts.name.as_str(), facts.start_ticks), ("sleep", 700));
+        assert_eq!(facts.command, "sleep 9");
+        assert_eq!(rig.processes.known.len(), 1);
     }
-}
 
-/// Resident pages × page size, without overflow and never guessed; the
-/// error is the reason code the record carries instead.
-fn rss_bytes(stat: &PidStat, page_size: Option<u64>) -> Result<u64, &'static str> {
-    let page_size = page_size.ok_or(process_stat::PAGE_SIZE_UNKNOWN)?;
-    match stat.rss_pages {
-        Field::Value(pages) => pages
-            .checked_mul(page_size)
-            .ok_or(process_stat::RSS_BYTES_OVERFLOW),
-        Field::Absent => Err(process_stat::RSS_FIELD_ABSENT),
-        Field::Invalid => Err(process_stat::RSS_PARSE_ERROR),
+    #[test]
+    fn a_process_without_a_name_of_its_own_has_its_parents() {
+        let mut rig = Rig::new("parents");
+        rig.run(42, "python3", 1, &[]);
+        rig.command(42, "python3 -m vllm.entrypoints.openai.api_server ");
+        for (pid, parent) in [(43, 42), (44, 43)] {
+            rig.run(pid, "python3", parent, &[]);
+            rig.command(pid, "python3 -c spawn_main() ");
+        }
+        rig.run(45, "evil\u{1b}[2Jname", 1, &[]);
+        assert_eq!(rig.name(43), "vllm.api_server");
+        assert_eq!(rig.name(44), "python", "its parent has none either");
+        assert_eq!(rig.name(45), "evilname");
+    }
+
+    #[test]
+    fn a_process_that_is_not_there_is_left_out() {
+        let mut rig = training("gone");
+        rig.tree.write("/proc/61/stat", "garbage");
+        rig.tree.write("/proc/62/status", "");
+        let facts = rig.read(&[61, 60, 62, 99, 42]);
+        let pids: Vec<i32> = facts.iter().map(|facts| facts.pid.get()).collect();
+        assert_eq!(pids, [60, 42]);
+        assert_eq!(rig.read(&[99]), []);
+    }
+
+    /// The kernel's own list is read from where the last look ended.
+    #[test]
+    fn a_child_is_counted_as_soon_as_it_runs() {
+        let mut processes = Processes::new(&Root::host(), PAGE_BYTES);
+        let own = Pid::new(i64::from(std::process::id())).unwrap();
+        let mut count = || {
+            let facts = processes.read(&[own]);
+            facts[0].descendants.unwrap().processes
+        };
+        assert_eq!(count(), 0);
+        let mut child = Command::new("sleep").arg("9").spawn().unwrap();
+        assert_eq!(count(), 1);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(count(), 0);
     }
 }

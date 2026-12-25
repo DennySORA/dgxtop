@@ -317,7 +317,7 @@ mod tests {
     use super::*;
 
     /// The header's rows as text.
-    fn rows(width: u16, expanded: bool, live: bool) -> Vec<String> {
+    fn rows(width: u16, expanded: bool, runs: bool) -> Vec<String> {
         let theme = ThemePalette::dark();
         let mut view = crate::test_fixtures::process_history_view();
         let mut run = view.runs[0].clone();
@@ -325,8 +325,7 @@ mod tests {
         detail.info.details.executable =
             "/home/u/.local/share/uv/python/cpython-3.13.15-linux-aarch64-gnu/bin/python3.13"
                 .to_owned();
-        if live {
-            run.live = true;
+        if runs {
             run.end = None;
         }
         header_lines((&run, Some(detail)), 8 * 3600, (width, expanded), theme)

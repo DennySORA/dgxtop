@@ -4,7 +4,7 @@
 //! readings under them, over its last minutes as a skyline. Behind it all
 //! hang the northern lights, which brighten with the load.
 
-use dgxtop_core::canonical::GpuUsageKind;
+use dgxtop_core::process_table::GpuUsageKind;
 use dgxtop_core::view::{GpuCard, ProcessRowView, ViewModel};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -15,9 +15,8 @@ use crate::format::{clean, format_bytes, gpu_with_model, truncate_to_width, valu
 use crate::modules::Show;
 use crate::modules::gpu::{busiest_gpu, draw_memory, live_facts};
 use crate::num::{mark, saturate_u16};
-use crate::scene::{Canvas, Figure, Sky};
+use crate::scene::{Canvas, Figure, Meteors, Sky};
 use crate::stage::{Place, rows_for_percent};
-use crate::state::Live;
 use crate::theme::ThemePalette;
 use crate::widgets::{Caps, Chart};
 
@@ -62,13 +61,19 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, show: &Show<'_>) -> Place {
     for (card, place) in cards.iter().zip(places(body, cards.len())) {
         draw_gpu(canvas, place, card, model, theme);
     }
+    // A run that finished is worth a shower in its color.
+    let told = show.ui.finished.told();
+    let meteors = told.map_or(Meteors::Rare, |told| Meteors::Shower {
+        number: told.turn,
+        hue: theme.job_color(told.run.slot).into(),
+    });
     canvas.sky(Sky {
         area: screen,
         reach: screen.height * SKY_SHARE / 100,
         load: mark(busiest),
         ground: theme.ground,
         hues: theme.brand,
-        meteors: true,
+        meteors,
     });
     Place {
         tab: 0,
@@ -181,10 +186,7 @@ fn job(
         .collect();
     jobs.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
     let (largest, bytes) = jobs.first()?;
-    let color = largest.color_slot.map_or_else(
-        || theme.other_processes_color(),
-        |slot| theme.process_color(slot),
-    );
+    let color = theme.job_color(largest.color_slot);
     let mut spans = vec![
         Span::styled("■ ", Style::new().fg(color)),
         Span::styled(
@@ -239,7 +241,7 @@ fn draw_machine(canvas: &mut Canvas<'_>, screen: Rect, model: &ViewModel, theme:
 fn draw_keys(canvas: &mut Canvas<'_>, screen: Rect, show: &Show<'_>) {
     let row = Rect::new(screen.x, screen.bottom() - 1, screen.width, 1);
     let mut caps = Caps::new(canvas, row, show.theme);
-    if show.ui.live == Live::On {
+    if show.ui.asked.live {
         caps.cap("0", "back");
     }
     caps.cap("1–6", "views");
@@ -283,7 +285,7 @@ mod tests {
     use super::*;
     use crate::scene::HALF;
     use crate::stage::{Screen, at_rest};
-    use crate::state::{Live, UiState};
+    use crate::state::UiState;
     use crate::test_fixtures::view_model;
     use dgxtop_core::commands::ViewKind;
 
@@ -309,12 +311,10 @@ mod tests {
         let gpu = std::sync::Arc::make_mut(model.modules.gpu.as_mut().unwrap());
         for card in &mut gpu.cards {
             card.utilization =
-                crate::test_fixtures::ok(percent, dgxtop_core::metric::CanonicalUnit::Percent);
+                crate::test_fixtures::ok(percent, dgxtop_core::metric::Unit::Percent);
         }
-        let ui = UiState {
-            live: Live::On,
-            ..UiState::default()
-        };
+        let mut ui = UiState::default();
+        ui.asked.live = true;
         let show = Show {
             model: &model,
             ui: &ui,

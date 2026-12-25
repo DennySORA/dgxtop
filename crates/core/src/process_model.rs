@@ -117,8 +117,8 @@ mod tests {
 
     #[test]
     fn colors_and_held_bytes_come_from_the_tracked_processes() {
-        let gpu = EntityId::new("gpu:GPU-aaaa").unwrap();
-        let other = EntityId::new("gpu:GPU-bbbb").unwrap();
+        let gpu = EntityId::from("gpu:GPU-aaaa");
+        let other = EntityId::from("gpu:GPU-bbbb");
         let tracked = TrackedProcess {
             slot: 2,
             key: key(9),

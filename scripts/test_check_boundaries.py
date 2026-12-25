@@ -1,48 +1,64 @@
-"""Tests of scripts/check_boundaries.py (D-79)."""
+"""Tests of scripts/check_boundaries.py."""
+import tempfile
 import unittest
+from pathlib import Path
 
 import check_boundaries
 
-
-def metadata(edges, names=check_boundaries.NAMES):
-    packages = []
-    for name in sorted(names):
-        packages.append({
-            'id': name,
-            'name': name,
-            'dependencies': [{'name': target, 'kind': kind} for source, target, kind in edges if source == name],
-        })
-    return {'workspace_members': sorted(names), 'packages': packages}
+CRATES = {'dgxtop', *check_boundaries.MAY_USE}
 
 
 class CheckBoundariesTest(unittest.TestCase):
-    def test_core_edges_pass(self):
-        edges = [(name, 'dgxtop-core', None) for name in check_boundaries.NAMES if name != 'dgxtop-core']
-        edges.append(('dgxtop', 'dgxtop-store', None))
-        self.assertEqual(check_boundaries.check(metadata(edges)), [])
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
 
-    def test_history_may_use_compression_and_nothing_else_may(self):
-        self.assertEqual(check_boundaries.check(metadata([('dgxtop-history', 'dgxtop-compression', None)])), [])
-        errors = check_boundaries.check(metadata([('dgxtop-ui', 'dgxtop-compression', None)]))
-        self.assertEqual(errors, ['dgxtop-ui must not depend on dgxtop-compression'])
-        errors = check_boundaries.check(metadata([('dgxtop-history', 'dgxtop-store', None)]))
-        self.assertEqual(errors, ['dgxtop-history must not depend on dgxtop-store'])
+    def check(self, *edges, crates=CRATES):
+        """The errors of a workspace in which `edges` are (crate, uses, kind)."""
+        return check_boundaries.check({
+            'workspace_members': sorted(crates),
+            'packages': [{
+                'id': name,
+                'name': name,
+                'manifest_path': str(self.root / name / 'Cargo.toml'),
+                'dependencies': [{'name': used, 'kind': kind} for user, used, kind in edges if user == name],
+            } for name in sorted(crates)],
+        })
 
-    def test_the_manager_uses_neither_compression_nor_store(self):
-        errors = check_boundaries.check(metadata([('dgxtop-manager', 'dgxtop-compression', None)]))
-        self.assertEqual(errors, ['dgxtop-manager must not depend on dgxtop-compression'])
-        errors = check_boundaries.check(metadata([('dgxtop-manager', 'dgxtop-store', None)]))
-        self.assertEqual(errors, ['dgxtop-manager must not depend on dgxtop-store'])
+    def write(self, path, text):
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).write_text(text)
 
-    def test_pure_components_refuse_drivers_and_sqlite(self):
-        for name in ('dgxtop-state', 'dgxtop-history', 'dgxtop-compression'):
-            errors = check_boundaries.check(metadata([(name, 'rusqlite', None)]))
-            self.assertEqual(errors, [f'{name} must not depend on rusqlite'])
+    def test_what_a_crate_builds_on_is_allowed(self):
+        edges = [(name, used, None) for name, uses in check_boundaries.MAY_USE.items()
+                 for used in uses | {'dgxtop-core', 'serde'}]
+        everything = [('dgxtop', name, None) for name in CRATES - {'dgxtop'}]
+        self.assertEqual(self.check(*edges, *everything), [])
+        self.assertEqual(self.check(('dgxtop-ui', 'dgxtop-store', 'dev')), [], 'a test may')
 
-    def test_dev_edges_and_the_crate_list(self):
-        self.assertEqual(check_boundaries.check(metadata([('dgxtop-ui', 'dgxtop-store', 'dev')])), [])
-        missing = check_boundaries.check(metadata([], names=check_boundaries.NAMES - {'dgxtop-state'}))
-        self.assertTrue(missing[0].startswith('workspace names mismatch'), missing)
+    def test_everything_else_is_an_error(self):
+        for name, used in [
+            ('dgxtop-ui', 'dgxtop-state'),
+            ('dgxtop-manager', 'dgxtop-store'),
+            ('dgxtop-store', 'dgxtop-history'),
+            ('dgxtop-core', 'dgxtop'),
+            ('dgxtop-history', 'rusqlite'),
+            ('dgxtop-ui', 'libc'),
+        ]:
+            for kind in (None, 'build'):
+                self.assertEqual(self.check((name, used, kind)), [f'{name} must not use {used}'])
+
+    def test_who_only_computes_reads_no_file(self):
+        self.write('dgxtop-state/src/live/mod.rs', '// std::fs is told of here\nuse std::fs::read;\n')
+        self.write('dgxtop-store/src/lib.rs', 'use std::fs::read;\n')
+        [error] = self.check()
+        self.assertTrue(error.startswith('dgxtop-state reaches the machine: '), error)
+        self.assertTrue(error.endswith('mod.rs:2: use std::fs::read;'), error)
+
+    def test_every_crate_has_a_rule(self):
+        for crates in (CRATES - {'dgxtop-state'}, CRATES | {'dgxtop-new'}):
+            self.assertEqual(len(self.check(crates=crates)), 1)
 
 
 if __name__ == '__main__':

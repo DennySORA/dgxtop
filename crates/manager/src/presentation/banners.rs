@@ -1,256 +1,40 @@
-//! Global banners ordered by priority: errors (a history that is not kept,
-//! quarantined hosts), then warnings (overload, conflicts, degraded hosts)
-//! and info.
+//! What every view says above its panels, the worst first: a history that is
+//! not kept, a reader in trouble, a GPU its driver slows down.
 
-use dgxtop_core::canonical::ImmutableSnapshot;
-use dgxtop_core::naming::adapters;
-use dgxtop_core::quality::SelectionState;
-use dgxtop_core::view::{
-    Banner, BannerLevel, DiskHistory, HostState, HostStatus, IntervalView, OverloadState,
-};
+use std::cmp::Reverse;
 
-use super::PresentationContext;
-use super::gpu_directory::GpuDirectory;
-use super::index::SnapshotLookup;
-use super::labels::{host_state_text, label_text, note_text};
+use dgxtop_core::view::{Banner, BannerLevel, DiskHistory, ReaderState, ReaderStatus};
+
+use super::Moment;
+use super::gpus::label_of;
+use super::labels::{note_text, reader_text};
 use super::slowdown_banner::slowdown_banner;
 
-/// Banners kept per projection, the most severe first.
-pub(crate) const MAX_BANNERS: usize = 8;
+const MAX_BANNERS: usize = 8;
 
-pub(crate) fn build_banners(context: &PresentationContext<'_>) -> Vec<Banner> {
+pub(crate) fn banners(moment: &Moment<'_>) -> Vec<Banner> {
     let mut banners = Vec::new();
-    if let DiskHistory::Failed(issue) = context.disk_history {
-        let text = format!("history is not saved: {issue}; it is kept in memory only");
-        push(&mut banners, BannerLevel::Error, note_text(&text));
+    if let DiskHistory::Failed(why) = moment.disk_history {
+        let text = format!("history is not saved: {why}; it is kept in memory only");
+        banners.push(Banner::new(BannerLevel::Error, note_text(&text)));
     }
-    host_banners(context.hosts, context.settings.reads_gpus, &mut banners);
-    slowdown_banners(context, &mut banners);
-    overload_banner(
-        context.overload,
-        context.intervals,
-        context.settings.current.interval_ms,
-        &mut banners,
-    );
-    let conflicts = count_conflicts(context.snapshot);
-    if conflicts > 0 {
-        push(
-            &mut banners,
-            BannerLevel::Warning,
-            format!("{conflicts} metric(s) in source conflict: values withheld"),
-        );
-    }
-    order_and_bound(banners)
-}
-
-/// A banner on every view for each GPU its driver slows down (D-146),
-/// in words the owner can act on and hide once known (D-147).
-fn slowdown_banners(context: &PresentationContext<'_>, banners: &mut Vec<Banner>) {
-    if context.slowdowns.is_empty() {
-        return;
-    }
-    let index = SnapshotLookup::new(context.snapshot);
-    let directory = GpuDirectory::new(context.catalog, index);
-    for slowdown in context.slowdowns {
-        let label = label_text(&directory.label_of(&slowdown.gpu));
-        banners.push(slowdown_banner(&label, slowdown));
-    }
-}
-
-/// Highest level first (stable within a level), at most [`MAX_BANNERS`].
-pub(crate) fn order_and_bound(mut banners: Vec<Banner>) -> Vec<Banner> {
-    banners.sort_by_key(|banner| std::cmp::Reverse(banner.level));
+    banners.extend(moment.unwell().map(reader_banner));
+    banners.extend(moment.slowdowns.iter().map(|slowdown| {
+        let gpu = label_of(moment.snapshot, &slowdown.gpu);
+        slowdown_banner(&gpu, slowdown)
+    }));
+    banners.sort_by_key(|banner| Reverse(banner.level));
     banners.truncate(MAX_BANNERS);
     banners
 }
 
-pub(crate) fn push(banners: &mut Vec<Banner>, level: BannerLevel, text: String) {
-    banners.push(Banner::new(level, text));
-}
-
-/// Quarantined hosts need intervention (error); degraded and circuit-open
-/// hosts are warnings. NVML is skipped when GPU sampling is off.
-fn host_banners(hosts: &[HostStatus], gpu_enabled: bool, banners: &mut Vec<Banner>) {
-    for host in hosts {
-        let level = match host.state {
-            HostState::Quarantined => BannerLevel::Error,
-            HostState::Degraded | HostState::CircuitOpen => BannerLevel::Warning,
-            HostState::Starting | HostState::Healthy => continue,
-        };
-        if host.adapter_id == adapters::NVML && !gpu_enabled {
-            continue;
-        }
-        let subject = format!("adapter {}", label_text(&host.adapter_id));
-        push(banners, level, host_state_text(&subject, host));
-    }
-}
-
-/// The slowest effective period is what the user must know about.
-fn overload_banner(
-    overload: OverloadState,
-    intervals: &[IntervalView],
-    configured_ms: u32,
-    banners: &mut Vec<Banner>,
-) {
-    if overload == OverloadState::Normal {
-        return;
-    }
-    let effective_ms = intervals
-        .iter()
-        .map(|interval| interval.effective_ms)
-        .max()
-        .unwrap_or(configured_ms);
-    push(
-        banners,
-        BannerLevel::Warning,
-        format!(
-            "overload {}: sampling every {effective_ms} ms (configured {configured_ms} ms)",
-            overload.label()
-        ),
-    );
-}
-
-/// Series whose independent sources currently disagree.
-pub(crate) fn count_conflicts(snapshot: &ImmutableSnapshot) -> usize {
-    snapshot
-        .domains
-        .values()
-        .flat_map(|domain| domain.samples.values())
-        .filter(|entry| entry.sample.selection_state == SelectionState::Conflict)
-        .count()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::presentation::testkit::{Fixture, host_status, sample};
-
-    fn build(fixture: &Fixture) -> Vec<Banner> {
-        build_banners(&fixture.context())
-    }
-
-    #[test]
-    fn errors_sort_before_warnings_and_info() {
-        let mut fixture = Fixture::new();
-        fixture.overload = OverloadState::Throttled;
-        fixture.intervals = vec![IntervalView {
-            adapter_id: "procfs".into(),
-            read_group: "cpu".into(),
-            configured_ms: 1000,
-            effective_ms: 2000,
-            reason: "overload".into(),
-        }];
-        fixture.hosts = vec![
-            host_status("hwmon", HostState::CircuitOpen, Some("3 timeouts")),
-            host_status("nvml", HostState::Quarantined, Some("child not reaped")),
-        ];
-        let conflicting = sample("cpu.temperature.package", "cpu:0", "package");
-        fixture.add("cpu", conflicting.state(SelectionState::Conflict));
-        let banners = build(&fixture);
-        let levels: Vec<BannerLevel> = banners.iter().map(|banner| banner.level).collect();
-        assert_eq!(
-            levels,
-            [
-                BannerLevel::Error,
-                BannerLevel::Warning,
-                BannerLevel::Warning,
-                BannerLevel::Warning,
-            ]
-        );
-        assert_eq!(
-            banners[0].text,
-            "adapter nvml quarantined (requires intervention): child not reaped"
-        );
-        assert_eq!(banners[1].text, "adapter hwmon circuit open: 3 timeouts");
-        assert_eq!(
-            banners[2].text,
-            "overload throttled: sampling every 2000 ms (configured 1000 ms)"
-        );
-        assert!(
-            banners[3]
-                .text
-                .starts_with("1 metric(s) in source conflict")
-        );
-    }
-
-    /// A GPU its driver slows down is told on every view (D-146, D-147):
-    /// each GPU once, heat as an error before a power cap's warning, and
-    /// each banner carries the topic `Esc` hides it by.
-    #[test]
-    fn a_slowed_gpu_is_told_on_every_view_and_can_be_hidden() {
-        use crate::slowdown::GpuSlowdown;
-        let gpu = |id: &str| dgxtop_core::identity::EntityId::new(id).unwrap();
-        let slowed = |id: &str, reasons| GpuSlowdown {
-            gpu: gpu(id),
-            reasons,
-            clock_mhz: None,
-            power_limit_w: None,
-            power_limit_maximum_w: None,
-            temperature_c: None,
-        };
-        let mut fixture = Fixture::new();
-        fixture.slowdowns = vec![
-            slowed("gpu:GPU-aaaa1111", 0x4),
-            slowed("gpu:GPU-bbbb2222", 0x20 | 0x4),
-        ];
-        let banners = build(&fixture);
-        assert_eq!(banners.len(), 2);
-        assert_eq!(banners[0].level, BannerLevel::Error);
-        assert!(
-            banners[0]
-                .text
-                .contains(" slowed down: power limit, too hot · "),
-            "{}",
-            banners[0].text
-        );
-        assert_eq!(banners[1].level, BannerLevel::Warning);
-        assert!(banners[1].text.starts_with("GPU"), "{}", banners[1].text);
-        assert!(
-            banners[1].text.ends_with("normal under load"),
-            "{}",
-            banners[1].text
-        );
-        let topic = banners[1].topic.as_ref().expect("a slowdown can be hidden");
-        assert_eq!(
-            (topic.subject.as_str(), topic.causes),
-            ("gpu-slowdown:gpu:GPU-aaaa1111", 0x4)
-        );
-    }
-
-    #[test]
-    fn a_history_that_cannot_be_kept_on_disk_is_told_while_it_fails() {
-        let mut fixture = Fixture::new();
-        for disk in [DiskHistory::On, DiskHistory::Off] {
-            fixture.disk_history = disk;
-            assert_eq!(build(&fixture).len(), 0);
-        }
-        fixture.disk_history = DiskHistory::Failed("no space left on the device".into());
-        let banners = build(&fixture);
-        assert_eq!(banners.len(), 1);
-        assert_eq!(banners[0].level, BannerLevel::Error);
-        assert_eq!(
-            banners[0].text,
-            "history is not saved: no space left on the device; it is kept in memory only"
-        );
-    }
-
-    #[test]
-    fn nvml_warning_respects_gpu_setting_and_banners_are_bounded() {
-        let mut fixture = Fixture::new();
-        fixture.hosts = vec![host_status(
-            "nvml",
-            HostState::CircuitOpen,
-            Some("no driver"),
-        )];
-        assert_eq!(
-            build(&fixture)[0].text,
-            "adapter nvml circuit open: no driver"
-        );
-        fixture.settings.gpu_enabled = false;
-        assert_eq!(build(&fixture).len(), 0);
-        fixture.hosts = (0..20)
-            .map(|index| host_status(&format!("host{index}"), HostState::Degraded, None))
-            .collect();
-        assert_eq!(build(&fixture).len(), MAX_BANNERS);
-    }
+/// A reader that hangs in the kernel stays so until something outside
+/// dgxtop ends it; the others are asked again.
+fn reader_banner(reader: &ReaderStatus) -> Banner {
+    let level = if reader.state == ReaderState::Stuck {
+        BannerLevel::Error
+    } else {
+        BannerLevel::Warning
+    };
+    Banner::new(level, reader_text(reader.adapter.name(), reader))
 }

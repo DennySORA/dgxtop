@@ -164,7 +164,7 @@ mod tests {
     use crate::state::UiState;
     use crate::test_fixtures::{drawn, exact, missing, view_model};
     use dgxtop_core::commands::ViewKind;
-    use dgxtop_core::metric::CanonicalUnit;
+    use dgxtop_core::metric::Unit;
     use dgxtop_core::view::CellState;
 
     fn header_and_first_row(width: u16) -> (String, String) {
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn drops_add_both_directions_in_amber() {
         let theme = ThemePalette::dark();
-        let count = |value: u64| exact(value, CanonicalUnit::Count);
+        let count = |value: u64| exact(value, Unit::Count);
         let none = drops_cell(&count(0), &count(0), theme);
         assert_eq!(none.text, "0");
         let some = drops_cell(&count(1), &count(2), theme);
@@ -216,22 +216,22 @@ mod tests {
     #[test]
     fn packets_show_each_direction_or_its_state() {
         let theme = ThemePalette::dark();
-        let count = |value: u64| exact(value, CanonicalUnit::Count);
+        let count = |value: u64| exact(value, Unit::Count);
         assert_eq!(
             packets_cell(&count(412), &count(12_345), theme).text,
             "412/12.3k"
         );
-        let unknown = missing(CanonicalUnit::Count, CellState::Unavailable);
+        let unknown = missing(Unit::Count, CellState::Unavailable);
         assert_eq!(packets_cell(&unknown, &count(0), theme).text, "unavail./0");
     }
 
     #[test]
     fn errors_add_both_directions_and_never_hide_a_missing_side() {
         let theme = ThemePalette::dark();
-        let count = |value: u64| exact(value, CanonicalUnit::Count);
+        let count = |value: u64| exact(value, Unit::Count);
         assert_eq!(errors_cell(&count(0), &count(0), theme).text, "0");
         assert_eq!(errors_cell(&count(2), &count(3), theme).text, "5");
-        let unknown = missing(CanonicalUnit::Count, CellState::Unavailable);
+        let unknown = missing(Unit::Count, CellState::Unavailable);
         assert_eq!(errors_cell(&count(2), &unknown, theme).text, "unavail.");
         assert_eq!(errors_cell(&unknown, &count(2), theme).text, "unavail.");
     }

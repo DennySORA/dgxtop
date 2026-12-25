@@ -1,528 +1,348 @@
-//! NVML telemetry adapter (`nvml`; read groups `fast`, `process`,
-//! `slow_health`, `counters` and `pcie`, all pageable).
+//! The NVIDIA GPUs, asked through the library of their driver.
 //!
-//! * `NvmlAdapter::new` never fails: the library is opened lazily on the
-//!   first `discover`. A failed open reports the adapter unavailable (or
-//!   permission denied) with a reason and every capability unsupported;
-//!   re-open attempts are throttled (default 60 s).
-//! * Entities are `gpu:<UUID>`; values are native (mW, mJ, MHz, percent,
-//!   degC, bytes, count). `PCIe` throughput keeps NVML's unproven "KB/s" as
-//!   `KB_unverified_per_second`, which the collector rejects on purpose.
-//! * Unsupported or denied queries yield `unsupported`/`permission_denied`
-//!   records (never 0) and are re-probed at most once per probe interval.
-//! * Metadata is cached per catalog generation; a GPU that is lost only turns
-//!   its own records into `removed`.
+//! Some answers take the driver a microsecond and others milliseconds, so
+//! each group asks only for its own values, one call for as many as it has.
+//! What never changes and what a GPU cannot do is asked once in a while and
+//! told from memory in between.
 
-mod backend;
-mod capabilities;
-mod catalog;
-mod channels;
-mod discovery;
-mod inventory;
-mod library;
+mod driver;
 mod processes;
-mod stack;
-mod telemetry;
-mod topology;
+mod questions;
+mod software;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::Arc;
 
-pub use backend::{
-    BackendConnector, BackendError, BackendResult, C2cLinks, ClockDomain, ConnectError,
-    DeviceDetails, EccCounterScope, EccErrorKind, FramebufferMemory, GpuBackend, GpuDeviceQueries,
-    GpuInventory, GpuProcessEntry, GpuProcessQueries, GpuTelemetry, HealthValue, PcieDirection,
-    PcieLink, ProcessUtilizationSample, RetiredPageCause, StaticFact, ThermalThreshold,
-    ThrottleCause, UtilizationRates,
+use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider};
+use dgxtop_core::entity::{self, Entity, EntityKind, SCOPE_GPU, attributes};
+use dgxtop_core::identity::{EntityId, Pid, Scope, Series};
+use dgxtop_core::metric::{Metric, Scalar};
+use dgxtop_core::reading::{
+    Adapter, Catalog, GpuProcess, GpuProcessList, Missing, ReadGroup, Readings, Source,
 };
-pub use capabilities::DEFAULT_UNSUPPORTED_PROBE_MS;
-pub use catalog::SOURCE_LIMIT;
-pub use library::{NvmlLibraryBackend, NvmlLibraryConnector};
-pub use processes::{MAX_PROCESSES_PER_GPU, UsageKind};
-pub use stack::{NoFiles, StackFiles, SystemFiles};
-pub use telemetry::PCIE_UNVERIFIED_REASON;
+use dgxtop_core::text::sanitize_display;
 
-use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{EntityId, HostId, SourceId};
-use dgxtop_core::naming;
-use dgxtop_core::observation::{
-    CatalogDelta, DiscoverRequest, MAX_RECORDS_PER_BATCH, Observation, ObservationBatch, ReadPlan,
-    split_page,
-};
-use dgxtop_core::ports::TelemetryPort;
-use dgxtop_core::quality::Availability;
+use self::driver::{Call, Description, Driver, Gpu, NO_GPU, Raw};
+use self::questions::{QUESTIONS, Question};
+use crate::files::Root;
 
-use crate::common::{Pager, ProbeThrottle, RecordFactory};
-use crate::registry::compile_time_adapter_id;
+/// How long "I cannot do that" holds: a driver that starts up says it too.
+const REFUSAL_HOLDS_NS: u64 = 60 * NANOS_PER_SECOND;
+/// How long something fixed holds.
+const FACT_HOLDS_NS: u64 = 600 * NANOS_PER_SECOND;
+const MAX_FANS: u32 = 16;
+const MAX_ATTRIBUTE_BYTES: usize = 256;
 
-use capabilities::CapabilityTracker;
-use catalog::{CatalogIdentity, PublishedSources, publish_sources};
-use channels::ChannelGroup;
-use discovery::{CatalogView, Tombstones, available_page, failed_page, unavailable_page};
-use inventory::{Enumeration, Inventory};
-use processes::{ProcessRead, ProcessSampler};
-use stack::read_stack;
-use telemetry::TelemetryRead;
+type Open = Box<dyn Fn() -> Result<Box<dyn Driver>, String> + Send>;
 
-/// Minimum spacing of library re-open attempts after a failure.
-pub const MIN_REINIT_INTERVAL_MS: u64 = 60_000;
-const INIT_PROBE_KEY: &str = "nvml.init";
-
-/// Tunable intervals (both clamped to their safe minimums).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NvmlSettings {
-    /// Re-probe interval of unsupported/denied capabilities (≥ 10 s).
-    pub unsupported_probe_ms: u64,
-    /// Re-open interval after a failed library open (≥ 60 s).
-    pub reinit_interval_ms: u64,
-}
-
-impl Default for NvmlSettings {
-    fn default() -> Self {
-        Self {
-            unsupported_probe_ms: DEFAULT_UNSUPPORTED_PROBE_MS,
-            reinit_interval_ms: MIN_REINIT_INTERVAL_MS,
-        }
-    }
-}
-
-/// Library session state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Connection {
-    NotAttempted,
-    Connected,
-    Failed {
-        availability: Availability,
-        reason: String,
-    },
-}
-
-/// NVML telemetry adapter.
-pub struct NvmlAdapter {
+/// Reads the GPUs. The driver is opened when they are first looked for, and
+/// again after it went away.
+pub struct Nvml {
+    root: Root,
     clock: Arc<dyn TimeProvider>,
-    host_id: HostId,
-    connector: Box<dyn BackendConnector>,
-    backend: Option<Box<dyn GpuBackend>>,
-    connection: Connection,
-    init_throttle: ProbeThrottle,
-    inventory: Inventory,
-    published: PublishedSources,
-    tracker: CapabilityTracker,
-    lost_devices: BTreeSet<String>,
-    processes: ProcessSampler,
-    /// One snapshot per read group, so interleaved groups never evict a
-    /// paged snapshot that is still being served.
-    pagers: BTreeMap<ChannelGroup, Pager>,
-    tombstones: Tombstones,
-    /// Where the kernel module and CUDA toolkits are read from.
-    stack_files: Box<dyn StackFiles>,
+    open: Open,
+    driver: Option<Box<dyn Driver>>,
+    /// `None` while something is to be looked at again.
+    seen: Option<Look>,
+    told: Option<Catalog>,
+    gpus: Vec<KnownGpu>,
 }
 
-impl std::fmt::Debug for NvmlAdapter {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("NvmlAdapter")
-            .finish_non_exhaustive()
+/// What the catalog follows from: the GPUs stay as they are described while
+/// it is the same.
+#[derive(Debug, PartialEq, Eq)]
+struct Look {
+    gpus: Vec<Gpu>,
+    software: Vec<(&'static str, String)>,
+}
+
+/// A GPU and what it answered last.
+#[derive(Debug)]
+struct KnownGpu {
+    gpu: Gpu,
+    entity: EntityId,
+    asked: Vec<Asked>,
+    /// The place of what its processes hold together.
+    process_memory: u32,
+    /// Of the newest sample of its processes, on the driver's clock.
+    sampled_us: u64,
+}
+
+#[derive(Debug)]
+struct Asked {
+    question: Question,
+    /// The place of its first value; the others follow.
+    place: u32,
+    answers: Vec<Raw>,
+    holds_until_ns: u64,
+}
+
+impl fmt::Debug for Nvml {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("Nvml");
+        debug.field("gpus", &self.gpus).finish_non_exhaustive()
     }
 }
 
-impl NvmlAdapter {
-    /// Production adapter on the system NVML library and the host's files;
-    /// never fails.
-    pub fn new(clock: Arc<dyn TimeProvider>, host_id: HostId) -> Self {
-        Self::with_connector(clock, host_id, Box::new(NvmlLibraryConnector))
-            .with_stack_files(Box::new(SystemFiles))
+impl Asked {
+    fn take(&mut self, answers: Vec<Raw>, now_ns: u64) {
+        let is_refusal =
+            |raw: &Raw| matches!(raw, Err(Missing::Unsupported | Missing::PermissionDenied));
+        let holds_ns = if answers.iter().all(is_refusal) {
+            REFUSAL_HOLDS_NS
+        } else if self.question.is_fixed && answers.iter().all(|it| it.is_ok() || is_refusal(it)) {
+            FACT_HOLDS_NS
+        } else {
+            0
+        };
+        self.holds_until_ns = now_ns.saturating_add(holds_ns);
+        self.answers = answers;
     }
 
-    /// Reads the software stack through `files` (an injected file tree in
-    /// tests; none by default).
-    #[must_use]
-    pub fn with_stack_files(mut self, files: Box<dyn StackFiles>) -> Self {
-        self.stack_files = files;
-        self
+    /// `gone` says why the GPU answers nothing at all.
+    fn tell(&self, gone: Option<Missing>, readings: &mut Readings) {
+        let values = (self.place..).zip(self.question.values);
+        for ((place, value), raw) in values.zip(&self.answers) {
+            let raw = gone.map_or(*raw, Err);
+            readings.level(place, raw.and_then(|raw| value.level(raw)));
+        }
     }
+}
 
-    /// Adapter on an injected backend connector (fakes in tests).
-    pub fn with_connector(
-        clock: Arc<dyn TimeProvider>,
-        host_id: HostId,
-        connector: Box<dyn BackendConnector>,
-    ) -> Self {
-        Self::with_settings(clock, host_id, connector, NvmlSettings::default())
-    }
-
-    pub fn with_settings(
-        clock: Arc<dyn TimeProvider>,
-        host_id: HostId,
-        connector: Box<dyn BackendConnector>,
-        settings: NvmlSettings,
-    ) -> Self {
+impl KnownGpu {
+    /// Adds what can be read of `gpu` to `found`.
+    fn added(gpu: Gpu, fans: u32, found: &mut Catalog) -> Self {
+        let entity = entity::gpu(&gpu.uuid);
+        let source = |channel: &str, metric, scope: Scope, group| {
+            let series = Series::new(metric, entity.clone(), scope);
+            Source::new(format!("nvml:{}:{channel}", gpu.uuid), series, group).usable()
+        };
+        let fans = (0..fans.min(MAX_FANS)).map(questions::fan);
+        let mut asked = Vec::new();
+        for question in QUESTIONS.iter().copied().chain(fans) {
+            let place = u32::try_from(found.sources.len()).unwrap_or(u32::MAX);
+            for value in question.values {
+                let (channel, scope) = match question.call {
+                    Call::Fan(fan) => (format!("fan.{fan}"), entity::scope_gpu_fan(fan)),
+                    _ => (value.channel.to_owned(), value.scope.into()),
+                };
+                found.add(source(&channel, value.metric, scope, question.group));
+            }
+            asked.push(Asked {
+                question,
+                place,
+                answers: vec![Err(Missing::Failed); question.values.len()],
+                holds_until_ns: 0,
+            });
+        }
+        let process_memory = source(
+            "process.memory_allocated",
+            Metric::GpuMemoryProcessAllocated,
+            SCOPE_GPU.into(),
+            ReadGroup::GpuProcess,
+        );
         Self {
-            clock,
-            host_id,
-            connector,
-            backend: None,
-            connection: Connection::NotAttempted,
-            init_throttle: ProbeThrottle::new(
-                settings.reinit_interval_ms.max(MIN_REINIT_INTERVAL_MS),
-            ),
-            inventory: Inventory::new(),
-            published: PublishedSources::default(),
-            tracker: CapabilityTracker::new(settings.unsupported_probe_ms.max(10_000)),
-            lost_devices: BTreeSet::new(),
-            processes: ProcessSampler::new(),
-            pagers: BTreeMap::new(),
-            tombstones: Tombstones::new(),
-            stack_files: Box::new(NoFiles),
+            process_memory: found.add(process_memory.derived()),
+            gpu,
+            entity,
+            asked,
+            sampled_us: 0,
         }
     }
 
-    fn identity(&self) -> CatalogIdentity {
-        CatalogIdentity {
-            host_id: self.host_id.clone(),
-            boot_id: self.clock.boot_id(),
-            adapter_id: compile_time_adapter_id(naming::adapters::NVML),
+    fn read(&mut self, driver: &dyn Driver, readings: &mut Readings) {
+        let now_ns = readings.at_ns;
+        let of_group = |it: &&mut Asked| it.question.group == readings.group;
+        let mut asked: Vec<&mut Asked> = self.asked.iter_mut().filter(of_group).collect();
+        let is_due = |it: &Asked| it.holds_until_ns <= now_ns;
+        let due = asked.iter().filter(|it| is_due(it));
+        let calls: Vec<Call> = due.map(|it| it.question.call).collect();
+        let answers = driver.ask(&self.gpu, &calls);
+        let gone = answers.as_ref().err().copied();
+        let due = asked.iter_mut().filter(|it| is_due(it));
+        for (asked, answers) in due.zip(answers.unwrap_or_default()) {
+            asked.take(answers, now_ns);
+        }
+        for asked in asked {
+            asked.tell(gone, readings);
         }
     }
 
-    /// Opens the library when needed and allowed by the re-open throttle.
-    fn ensure_connected(&mut self, now_boot_ns: u64) {
-        if self.backend.is_some() {
-            return;
-        }
-        if !self.init_throttle.should_probe(INIT_PROBE_KEY, now_boot_ns) {
-            return;
-        }
-        match self.connector.connect() {
-            Ok(backend) => {
-                self.backend = Some(backend);
-                self.connection = Connection::Connected;
-            }
-            Err(error) => {
-                let availability = match error {
-                    ConnectError::NoPermission => Availability::PermissionDenied,
-                    _ => Availability::Unavailable,
-                };
-                self.connection = Connection::Failed {
-                    availability,
-                    reason: error.reason_code(),
-                };
-            }
-        }
-    }
-
-    /// The library session died: forget devices, allow an immediate re-open.
-    fn drop_session(&mut self, reason: &str) {
-        self.backend = None;
-        self.connection = Connection::Failed {
-            availability: Availability::Unavailable,
-            reason: reason.to_owned(),
+    fn read_processes(&mut self, driver: &dyn Driver, readings: &mut Readings) {
+        let (held, processes) = match self.processes(driver) {
+            Ok((held, processes)) => (held, Ok(processes)),
+            Err(why) => (Err(why), Err(why)),
         };
-        self.init_throttle.reset();
-        let removed = self.inventory.invalidate();
-        self.forget_devices(&removed);
-        self.published = PublishedSources::default();
-        self.tracker.clear();
-        self.processes.reset();
-        self.lost_devices.clear();
+        readings.level(self.process_memory, held.map(Scalar::Whole));
+        readings.gpu_lists.push(GpuProcessList {
+            gpu: self.entity.clone(),
+            processes,
+        });
     }
 
-    fn forget_devices(&mut self, uuids: &[String]) {
-        let mut sources: Vec<SourceId> = Vec::new();
-        let mut entities: Vec<EntityId> = Vec::new();
-        for uuid in uuids {
-            sources.extend(self.published.source_ids_of(uuid));
-            if let Ok(entity) = naming::entity::gpu(uuid) {
-                entities.push(entity);
-            }
-        }
-        self.tombstones.bury(sources, entities);
-    }
-
-    fn unavailable_reason(&self) -> (Availability, String) {
-        match &self.connection {
-            Connection::Failed {
-                availability,
-                reason,
-            } => (*availability, reason.clone()),
-            Connection::NotAttempted => {
-                (Availability::Unavailable, "NVML_NOT_INITIALIZED".to_owned())
-            }
-            Connection::Connected => (Availability::Unavailable, "NVML_NO_GPU".to_owned()),
-        }
-    }
-
-    fn discover_connected(&mut self, request: &DiscoverRequest, now: u64) -> CatalogDelta {
-        let Some(backend) = self.backend.as_deref() else {
-            return self.unavailable_delta(request);
-        };
-        let enumeration = match Enumeration::read(backend) {
-            Ok(enumeration) => enumeration,
-            Err(BackendError::Uninitialized) => {
-                self.drop_session("NVML_SESSION_LOST");
-                return self.unavailable_delta(request);
-            }
-            Err(error) => {
-                // GPUs cannot be listed: keep the parent's catalog (incomplete
-                // page) but do not claim the adapter is available.
-                let availability = match error {
-                    BackendError::NoPermission => Availability::PermissionDenied,
-                    _ => Availability::Unavailable,
-                };
-                let reason = format!("NVML_ENUMERATION_FAILED:{}", error.reason_code());
-                return failed_page(self.inventory.generation(), availability, &reason);
-            }
-        };
-        let previous = self.published.clone();
-        let stack = read_stack(self.stack_files.as_ref());
-        let applied = self.inventory.apply(
-            backend,
-            (&enumeration, &stack),
-            request.previous_generation,
-            now,
-            &mut self.tracker,
-        );
-        let Ok(change) = applied else {
-            self.drop_session("NVML_SESSION_LOST");
-            return self.unavailable_delta(request);
-        };
-        self.lost_devices.clear();
-        if change.generation_changed
-            && let Err(error) = self.republish(&previous, &change.removed_uuids)
-        {
-            return failed_page(self.inventory.generation(), Availability::Available, &error);
-        }
-        if self.inventory.is_empty() {
-            self.connection = Connection::Failed {
-                availability: Availability::Unavailable,
-                reason: "NVML_NO_GPU".to_owned(),
-            };
-            return self.unavailable_delta(request);
-        }
-        self.connection = Connection::Connected;
-        self.catalog_page(request, discovery_warning(&enumeration, &self.published))
-    }
-
-    fn republish(&mut self, previous: &PublishedSources, removed: &[String]) -> Result<(), String> {
-        let identity = self.identity();
-        self.published = publish_sources(&self.inventory, &identity)
-            .map_err(|error| format!("NVML_CATALOG:{error}"))?;
-        let mut stale: Vec<SourceId> = removed
-            .iter()
-            .flat_map(|uuid| previous.source_ids_of(uuid))
-            .collect();
-        let live_sources: BTreeSet<SourceId> = self
-            .published
-            .descriptors()
-            .map(|descriptor| descriptor.source_id.clone())
-            .collect();
-        // Channels that vanished on a surviving device (e.g. fewer fans).
-        stale.extend(
-            previous
-                .descriptors()
-                .map(|descriptor| descriptor.source_id.clone())
-                .filter(|source| !live_sources.contains(source)),
-        );
-        let removed_entities = removed
-            .iter()
-            .filter_map(|uuid| naming::entity::gpu(uuid).ok())
-            .collect();
-        self.tombstones.bury(stale, removed_entities);
-        let live_entities: BTreeSet<EntityId> = self
-            .inventory
-            .devices()
-            .filter_map(|device| naming::entity::gpu(&device.uuid).ok())
-            .collect();
-        self.tombstones.revive(&live_sources, &live_entities);
-        self.processes.reset();
-        Ok(())
-    }
-
-    fn catalog_page(&self, request: &DiscoverRequest, warning: Option<String>) -> CatalogDelta {
-        let view = CatalogView {
-            inventory: &self.inventory,
-            published: &self.published,
-            tracker: &self.tracker,
-            tombstones: &self.tombstones,
-        };
-        available_page(&view, request, warning).unwrap_or_else(|error| {
-            failed_page(
-                self.inventory.generation(),
-                Availability::Available,
-                &format!("NVML_CATALOG:{error}"),
-            )
-        })
-    }
-
-    fn unavailable_delta(&self, request: &DiscoverRequest) -> CatalogDelta {
-        let (availability, reason) = self.unavailable_reason();
-        unavailable_page(
-            self.inventory.generation().max(request.previous_generation),
-            availability,
-            &reason,
-            &self.tombstones,
-        )
-    }
-
-    fn snapshot(
+    /// What the processes hold together, and the processes.
+    fn processes(
         &mut self,
-        plan: &ReadPlan,
-        group: ChannelGroup,
-    ) -> (Vec<Observation>, Option<String>) {
-        let Some(backend) = self.backend.as_deref() else {
-            return (Vec::new(), Some(self.unavailable_reason().1));
+        driver: &dyn Driver,
+    ) -> Result<(Result<u64, Missing>, Vec<GpuProcess>), Missing> {
+        let compute = driver.compute_processes(&self.gpu)?;
+        let graphics = match driver.graphics_processes(&self.gpu) {
+            // It only computes.
+            Err(Missing::Unsupported) => Vec::new(),
+            listed => listed?,
         };
-        let (records, session_lost, partial) = match group {
-            ChannelGroup::Fast
-            | ChannelGroup::SlowHealth
-            | ChannelGroup::Pcie
-            | ChannelGroup::Counters => {
-                let mut read = TelemetryRead {
-                    plan,
-                    clock: self.clock.as_ref(),
-                    published: &self.published,
-                    tracker: &mut self.tracker,
-                    lost_devices: &mut self.lost_devices,
-                };
-                let outcome = read.read_group(backend, &mut self.inventory, group);
-                (outcome.records, outcome.session_lost, false)
-            }
-            ChannelGroup::Process => {
-                let boot_id = self.clock.boot_id();
-                let mut read = ProcessRead {
-                    plan,
-                    clock: self.clock.as_ref(),
-                    host_id: &self.host_id,
-                    boot_id: &boot_id,
-                    published: &self.published,
-                    tracker: &mut self.tracker,
-                    lost_devices: &mut self.lost_devices,
-                };
-                let outcome = self.processes.read(backend, &self.inventory, &mut read);
-                (outcome.records, outcome.session_lost, outcome.partial)
-            }
-        };
-        if session_lost {
-            self.drop_session("NVML_SESSION_LOST");
-            return (records, Some("NVML_SESSION_LOST".to_owned()));
+        let mut processes = processes::merged(&compute, &graphics);
+        let held = processes::memory_held(compute.len() + graphics.len(), &processes);
+        if !processes.is_empty() {
+            // The list is right without them.
+            let samples = driver.samples(&self.gpu, self.sampled_us);
+            let samples = samples.unwrap_or_default();
+            let newest_us = samples.iter().map(|sample| sample.at_us).max();
+            self.sampled_us = self.sampled_us.max(newest_us.unwrap_or(0));
+            processes::take_samples(&mut processes, &samples);
         }
-        (
-            records,
-            partial.then(|| "NVML_PROCESS_LIST_PARTIAL".to_owned()),
-        )
+        Ok((held, processes))
     }
 }
 
-fn discovery_warning(enumeration: &Enumeration, published: &PublishedSources) -> Option<String> {
-    if published.truncated {
-        Some("NVML_SOURCE_LIMIT".to_owned())
-    } else if enumeration.truncated {
-        Some("NVML_GPU_LIMIT".to_owned())
-    } else if enumeration.unreadable_indices > 0 {
-        Some(format!(
-            "NVML_UNREADABLE_DEVICES:{}",
-            enumeration.unreadable_indices
-        ))
-    } else {
-        None
+impl Nvml {
+    #[must_use]
+    pub fn new(root: Root, clock: Arc<dyn TimeProvider>) -> Self {
+        Self::opened_by(Box::new(driver::open), root, clock)
     }
-}
 
-impl TelemetryPort for NvmlAdapter {
-    fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
-        let now = self.clock.now_boot_ns();
-        if request.page > 0 {
-            return if self.backend.is_some() && !self.inventory.is_empty() {
-                self.catalog_page(request, None)
-            } else {
-                self.unavailable_delta(request)
+    fn opened_by(open: Open, root: Root, clock: Arc<dyn TimeProvider>) -> Self {
+        Self {
+            root,
+            clock,
+            open,
+            driver: None,
+            seen: None,
+            told: None,
+            gpus: Vec::new(),
+        }
+    }
+
+    /// The GPUs the driver has now, or why there is no driver.
+    fn listed(&mut self) -> Result<Vec<Gpu>, String> {
+        if let Some(driver) = &self.driver {
+            let before = self.gpus.iter().map(|known| known.gpu.clone());
+            // One that gives no list this time still has the same.
+            let gpus = driver.gpus().unwrap_or_else(|_why| before.collect());
+            if !driver.is_lost() {
+                return Ok(gpus);
+            }
+            // It was replaced, and its library with it.
+            self.driver = None;
+            self.seen = None;
+        }
+        let driver = (self.open)()?;
+        let gpus = driver.gpus().unwrap_or_default();
+        self.driver = Some(driver);
+        Ok(gpus)
+    }
+
+    /// The GPUs of `look` with all that can be read of them.
+    fn describe(&mut self, look: Look) -> Catalog {
+        let mut found = Catalog::default();
+        self.gpus.clear();
+        let Some(driver) = &self.driver else {
+            return found;
+        };
+        let mut is_whole = true;
+        for gpu in &look.gpus {
+            let Ok(description) = driver.describe(gpu, &look.gpus) else {
+                is_whole = false;
+                continue;
             };
+            let memory = driver.ask(gpu, &[Call::Memory]);
+            let memory_model = match memory.map(|answers| answers.concat()).as_deref() {
+                Ok([Ok(_), ..]) => Some("framebuffer"),
+                // The memory of a GB10 is the system's.
+                Ok([Err(Missing::Unsupported), ..]) => Some("unified"),
+                _ => None,
+            };
+            is_whole &= memory_model.is_some();
+            let fans = description.fans;
+            let part = part(gpu, description, memory_model, &look.software);
+            found.entities.push(part);
+            let known = KnownGpu::added(gpu.clone(), fans, &mut found);
+            self.gpus.push(known);
         }
-        self.ensure_connected(now);
-        if self.backend.is_none() {
-            return self.unavailable_delta(request);
-        }
-        self.discover_connected(request, now)
-    }
-
-    fn read(&mut self, plan: &ReadPlan) -> ObservationBatch {
-        let now = self.clock.now_boot_ns();
-        if now >= plan.deadline_boot_ns {
-            return RecordFactory::failed_batch(plan, now, "NVML_DEADLINE_EXPIRED");
-        }
-        let (base_group, page) = split_page(plan.read_group.as_str());
-        let Some(group) = ChannelGroup::from_name(base_group) else {
-            return RecordFactory::failed_batch(plan, now, "NVML_UNKNOWN_READ_GROUP");
-        };
-        if page == 0 {
-            if self.backend.is_none() {
-                let reason = self.unavailable_reason().1;
-                return RecordFactory::failed_batch(plan, now, &reason);
-            }
-            let (records, error_code) = self.snapshot(plan, group);
-            let finished = self.clock.now_boot_ns();
-            self.pagers.entry(group).or_default().store(
-                plan.cycle_id,
-                group.name(),
-                records,
-                now,
-                finished,
-            );
-            return self.page_batch(plan, group, 0, error_code);
-        }
-        self.page_batch(plan, group, page, None)
+        self.seen = is_whole.then_some(look);
+        found
     }
 }
 
-impl NvmlAdapter {
-    fn page_batch(
-        &self,
-        plan: &ReadPlan,
-        group: ChannelGroup,
-        page: u32,
-        error_code: Option<String>,
-    ) -> ObservationBatch {
-        let served = self
-            .pagers
-            .get(&group)
-            .and_then(|pager| pager.page(plan.cycle_id, group.name(), page, MAX_RECORDS_PER_BATCH));
-        match served {
-            Some(served) => RecordFactory::batch(
-                plan,
-                served.records,
-                served.started_boot_ns,
-                served.finished_boot_ns,
-                served.continues,
-                error_code,
-            ),
-            None => RecordFactory::failed_batch(
-                plan,
-                self.clock.now_boot_ns(),
-                "NVML_PAGE_SNAPSHOT_MISSING",
-            ),
+/// The GPU with all that is known of it.
+fn part(
+    gpu: &Gpu,
+    description: Description,
+    memory_model: Option<&str>,
+    software: &[(&'static str, String)],
+) -> Entity {
+    let clean = |text: &str| {
+        let text = sanitize_display(text.trim(), MAX_ATTRIBUTE_BYTES);
+        Some(text).filter(|text| !text.is_empty())
+    };
+    let name = clean(&description.name).unwrap_or_else(|| gpu.uuid.clone());
+    let mut told = description.attributes;
+    told.extend(software.iter().cloned());
+    told.push((attributes::UUID, gpu.uuid.clone()));
+    told.push((attributes::NVML_INDEX, gpu.index.to_string()));
+    told.extend(memory_model.map(|it| (attributes::MEMORY_MODEL, it.to_owned())));
+    let mut part = Entity::new(entity::gpu(&gpu.uuid), EntityKind::Gpu, name);
+    for (key, value) in told {
+        if let Some(value) = clean(&value) {
+            part = part.with(key, value);
         }
+    }
+    part
+}
+
+impl Adapter for Nvml {
+    fn discover(&mut self) -> Option<Catalog> {
+        let gpus = self.listed().and_then(|gpus| {
+            let has_some = !gpus.is_empty();
+            has_some.then_some(gpus).ok_or_else(|| NO_GPU.to_owned())
+        });
+        let found = match gpus {
+            Ok(gpus) => {
+                let software = software::attributes(&self.root);
+                let look = Look { gpus, software };
+                if self.seen.as_ref() == Some(&look) {
+                    return None;
+                }
+                self.describe(look)
+            }
+            Err(why) => {
+                self.gpus.clear();
+                self.seen = None;
+                Catalog::nothing("nvml", why)
+            }
+        };
+        if self.told.as_ref() == Some(&found) {
+            return None;
+        }
+        self.told = Some(found.clone());
+        Some(found)
+    }
+
+    fn read(&mut self, group: ReadGroup, _processes: &[Pid]) -> Readings {
+        let mut readings = Readings::new(group, self.clock.now_boot_ns());
+        let Some(driver) = self.driver.as_deref() else {
+            return readings;
+        };
+        for gpu in &mut self.gpus {
+            if group == ReadGroup::GpuProcess {
+                gpu.read_processes(driver, &mut readings);
+            } else {
+                gpu.read(driver, &mut readings);
+            }
+        }
+        readings
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_are_clamped_to_safe_minimums() {
-        let clock = dgxtop_core::testing::FakeClock::new(0);
-        let adapter = NvmlAdapter::with_settings(
-            clock,
-            dgxtop_core::testing::host_id("h"),
-            Box::new(NvmlLibraryConnector),
-            NvmlSettings {
-                unsupported_probe_ms: 1,
-                reinit_interval_ms: 1,
-            },
-        );
-        assert_eq!(
-            adapter.unavailable_reason(),
-            (Availability::Unavailable, "NVML_NOT_INITIALIZED".to_owned())
-        );
-    }
-}
+mod tests;

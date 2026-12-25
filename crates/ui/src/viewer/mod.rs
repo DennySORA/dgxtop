@@ -4,6 +4,7 @@
 //! It is drawn from the readings and the state of the interface alone, once
 //! for each change of them.
 
+mod finished;
 mod footer;
 mod header;
 mod isolation;
@@ -12,14 +13,13 @@ mod messages;
 mod notes;
 mod overview;
 
-use dgxtop_core::commands::ViewKind;
 use dgxtop_core::view::{CellState, MetricCell, ViewModel};
 use ratatui::layout::Rect;
 
 use crate::modules::{Show, gpu, history, settings};
 use crate::scene::Canvas;
 use crate::stage::Place;
-use crate::state::{Live, Mode, UiState};
+use crate::state::{Mode, UiState};
 use crate::theme::ThemePalette;
 use crate::views::Tab;
 use header::Header;
@@ -57,13 +57,14 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, input: &Input<'_>) -> Option<Place> 
         return None;
     };
     let show = Show { model, ui, theme };
-    let overview = model.session.view == ViewKind::Overview;
-    let live = overview && (ui.live != Live::Off || !fits(area, SMALLEST_OVERVIEW));
+    let overview = ui.shown.tab == Tab::Overview;
+    let live = ui.shown.live || overview && !fits(area, SMALLEST_OVERVIEW);
     let place = if live {
         live::draw(canvas, &show)
     } else {
         draw_view(canvas, input.age_ms, &show)
     };
+    let body = finished::draw(canvas, place.body, ui, theme);
     let question = match &ui.mode {
         Mode::Asking(question) => Some(question),
         Mode::Normal | Mode::Filter => None,
@@ -71,7 +72,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, input: &Input<'_>) -> Option<Place> 
     if question.is_some() {
         canvas.cover();
     }
-    messages::draw_notices(canvas, place.body, &ui.notices, theme);
+    messages::draw_notices(canvas, body, &ui.notices, theme);
     if let Some(question) = question {
         messages::draw_question(canvas, place.body, question, theme);
     }
@@ -92,8 +93,8 @@ const fn last_row(area: Rect) -> Rect {
 /// The tab shown between the header and the footer.
 fn draw_view(canvas: &mut Canvas<'_>, age_ms: u64, show: &Show<'_>) -> Place {
     let area = canvas.area();
-    let (model, theme) = (show.model, show.theme);
-    let tab = Tab::of(model.session.view, show.ui.history.page);
+    let theme = show.theme;
+    let tab = show.ui.shown.tab;
     canvas.shows(tab);
     let header = Header {
         show: *show,

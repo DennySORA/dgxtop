@@ -1,5 +1,5 @@
 # The graph every check runs against: the two release targets, with every
-# feature (the benches and the test helpers included).
+# feature (the test helpers included).
 [graph]
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 all-features = true
@@ -43,11 +43,8 @@ skip = [
 [bans.build]
 executables = "deny"
 allow-build-scripts = [
-    "ahash@0.8.12",                   # probes the compiler for specialization; target cfgs
     "crossbeam-utils@0.8.23",         # target cfgs from its own tables
-    "getrandom@0.3.4",                # sanitizer cfg; the compiler version on Windows targets
     "getrandom@0.4.3",                # sanitizer cfg; the compiler version on Windows targets
-    "jsonschema-value@0.61.2",        # nothing without its pyo3 feature
     "libc@0.2.191",                   # compiler and target cfgs (freebsd-version and emcc only for those targets)
     "libsqlite3-sys@0.40.0",          # copies its bindings and compiles the bundled sqlite3.c with cc
     "nix@0.32.0",                     # cfg aliases
@@ -55,7 +52,6 @@ allow-build-scripts = [
     "parking_lot_core@0.9.12",        # sanitizer cfg
     "proc-macro2@1.0.107",            # probes the compiler
     "quote@1.0.47",                   # compiler version cfg
-    "ref-cast@1.0.27",                # compiler version cfg; private.rs in OUT_DIR
     "rustix@1.1.6",                   # probes the compiler; target cfgs
     "rustversion@1.0.23",             # writes the compiler version into OUT_DIR
     "serde@1.0.230",                  # compiler version cfgs; private.rs in OUT_DIR
@@ -64,8 +60,6 @@ allow-build-scripts = [
     "signal-hook@0.3.18",             # nothing without extended-siginfo-raw
     "thiserror@1.0.69",               # probes the compiler; private.rs in OUT_DIR
     "thiserror@2.0.21",               # probes the compiler; private.rs in OUT_DIR
-    "unicode-general-category@1.1.0", # generates its table into OUT_DIR
-    "zerocopy@0.8.63",                # compiler version cfgs from its Cargo.toml
     "zmij@1.0.23",                    # compiler version and opt-level cfgs
 ]
 

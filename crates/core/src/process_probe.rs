@@ -5,7 +5,7 @@
 //! group, the bytes a process read and wrote, its threads, swap and open
 //! files, and how it ended. Read of a few processes at a time, never of
 //! every process on the host. Its descendants come with the process table
-//! ([`crate::canonical::ProcessDescendants`], D-79).
+//! ([`crate::process_table::ProcessDescendants`], D-79).
 
 use crate::identity::ProcessKey;
 use crate::process_history::RunDetails;

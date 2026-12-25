@@ -112,11 +112,10 @@ fn raise_hint(slowdown: &GpuSlowdown) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dgxtop_core::identity::EntityId;
 
     fn slowed(reasons: u64) -> GpuSlowdown {
         GpuSlowdown {
-            gpu: EntityId::new("gpu:GPU-aaaa1111").unwrap(),
+            gpu: "gpu:GPU-aaaa1111".into(),
             reasons,
             clock_mhz: Some((2715.0, 3090.0)),
             power_limit_w: Some(360.0),

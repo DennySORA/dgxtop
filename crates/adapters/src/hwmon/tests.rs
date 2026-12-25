@@ -1,0 +1,346 @@
+use dgxtop_core::metric::Scalar;
+use dgxtop_core::reading::{Quality, Sample};
+use dgxtop_core::testing::FakeClock;
+
+use super::*;
+use crate::files::tests::Tree;
+
+const NVME0: &str = "pci0000:00/0000:00:06.0/0000:02:00.0/nvme/nvme0";
+
+/// A chip below `device`, a path below `/sys/devices`, with its files.
+fn chip(tree: &Tree, number: u32, device: &str, name: &str, files: &[(&str, &str)]) -> String {
+    let device = format!("/sys/devices/{device}");
+    let folder = format!("{device}/hwmon/hwmon{number}");
+    tree.write(&format!("{folder}/name"), &format!("{name}\n"));
+    for (file, text) in files {
+        tree.write(&format!("{folder}/{file}"), &format!("{text}\n"));
+    }
+    tree.link(&format!("{folder}/device"), &device);
+    tree.link(&format!("{CLASS}/hwmon{number}"), &folder);
+    folder
+}
+
+fn coretemp(tree: &Tree, number: u32, package: &str) -> String {
+    let files = [
+        ("temp1_label", format!("Package id {package}")),
+        ("temp1_input", "61000".to_owned()),
+        ("temp2_label", "Core 0".to_owned()),
+        ("temp2_input", "0".to_owned()),
+        ("temp38_label", "Core 36".to_owned()),
+        ("temp38_input", "not a number".to_owned()),
+        ("temp39_input", "1000".to_owned()),
+    ];
+    let files: Vec<_> = files
+        .iter()
+        .map(|(file, it)| (*file, it.as_str()))
+        .collect();
+    let device = format!("platform/coretemp.{package}");
+    chip(tree, number, &device, "coretemp", &files)
+}
+
+/// A disk or a partition below `parent`, a path below `/sys/devices`.
+fn block(tree: &Tree, parent: &str, name: &str, number: &str) -> String {
+    let folder = format!("/sys/devices/{parent}/{name}");
+    tree.write(&format!("{folder}/dev"), &format!("{number}\n"));
+    tree.link(&format!("{}/{name}", drives::CLASS), &folder);
+    folder
+}
+
+fn nvme(tree: &Tree, number: u32, device: &str, temperature: &str) {
+    let files = [
+        ("temp1_label", "Composite"),
+        ("temp1_input", temperature),
+        ("temp1_alarm", "0"),
+        ("temp2_label", "Sensor 1"),
+        ("temp2_input", "99000"),
+    ];
+    chip(tree, number, device, "nvme", &files);
+}
+
+fn hwmon(tree: &Tree) -> Hwmon {
+    Hwmon::new(tree.root(), FakeClock::new(1))
+}
+
+type Told = (String, String, Answer);
+
+/// The sources of both groups with what they tell, as
+/// `metric entity scope rank`.
+fn told_by(hwmon: &mut Hwmon, catalog: &Catalog) -> Vec<Told> {
+    let groups = [ReadGroup::Sensors, ReadGroup::DriveTemperature];
+    let readings = groups.map(|group| hwmon.read(group, &[]));
+    let mut told = Vec::new();
+    for (place, source) in (0..).zip(&catalog.sources) {
+        let read = readings.iter().find(|it| it.group == source.group).unwrap();
+        let mut values = read.values.iter().filter(|value| value.source == place);
+        let answer = match values.next().unwrap().sample {
+            Ok(Sample::Level(level)) => Ok(level),
+            Ok(other) => panic!("a sensor tells a level, not {other:?}"),
+            Err(why) => Err(why),
+        };
+        let series = &source.series;
+        let (metric, entity, scope) = (series.metric, &series.entity, &series.scope);
+        let what = format!("{metric} {entity} {scope} {}", source.rank);
+        told.push((source.id.to_string(), what, answer));
+    }
+    let values: usize = readings.iter().map(|it| it.values.len()).sum();
+    assert_eq!(values, told.len(), "each source is read in its group only");
+    told
+}
+
+fn told(hwmon: &mut Hwmon) -> Vec<Told> {
+    let catalog = hwmon.discover().unwrap();
+    told_by(hwmon, &catalog)
+}
+
+fn row(id: &str, what: &str, answer: Answer) -> Told {
+    (id.to_owned(), what.to_owned(), answer)
+}
+
+const fn level(level: f64) -> Scalar {
+    Scalar::Real(level)
+}
+
+#[test]
+fn an_intel_chip_names_its_package_and_its_cores() {
+    let tree = Tree::new("hwmon-intel");
+    coretemp(&tree, 1, "1");
+    let mut hwmon = hwmon(&tree);
+    let catalog = hwmon.discover().unwrap();
+    assert_eq!(
+        told_by(&mut hwmon, &catalog),
+        [
+            row(
+                "hwmon:coretemp@platform/coretemp.1:temp1",
+                "cpu.temperature.package cpu.package.1 package:1 0",
+                Ok(level(61.0))
+            ),
+            row(
+                "hwmon:coretemp@platform/coretemp.1:temp2",
+                "cpu.temperature.core cpu.package.1 core:0 0",
+                Ok(level(0.0))
+            ),
+            row(
+                "hwmon:coretemp@platform/coretemp.1:temp38",
+                "cpu.temperature.core cpu.package.1 core:36 0",
+                Err(Missing::Invalid)
+            ),
+        ]
+    );
+    assert_eq!(catalog.entities, [Entity::cpu_package(1)]);
+    let mut qualities = catalog.sources.iter().map(|source| source.quality);
+    assert!(qualities.all(|quality| quality == Quality::Verified));
+}
+
+/// A board's chip has a temperature for everything but says of none what it
+/// is, and a thermal zone is listed as a chip of its own.
+#[test]
+fn a_chip_nobody_knows_is_not_read() {
+    let tree = Tree::new("hwmon-unknown");
+    let board = [("temp1_input", "44000"), ("temp1_label", "CPUTIN")];
+    chip(&tree, 1, "platform/nct6775.656", "nct6798", &board);
+    let zone = [("temp1_input", "27800")];
+    chip(&tree, 2, "virtual/thermal/thermal_zone0", "acpitz", &zone);
+    let nameless = [("temp1_input", "50000")];
+    chip(&tree, 3, "platform/coretemp.0", "coretemp", &nameless);
+    let mut hwmon = hwmon(&tree);
+    let catalog = hwmon.discover().unwrap();
+    assert_eq!(catalog.sources, []);
+    assert_eq!(catalog.absent[0].what, "hwmon");
+    assert_eq!(hwmon.discover(), None);
+
+    let nothing = Tree::new("hwmon-none");
+    assert_eq!(told(&mut Hwmon::new(nothing.root(), FakeClock::new(1))), []);
+}
+
+#[test]
+fn a_broken_sensor_has_no_temperature() {
+    let tree = Tree::new("hwmon-fault");
+    let folder = coretemp(&tree, 1, "0");
+    tree.write(&format!("{folder}/temp1_fault"), "1\n");
+    let mut hwmon = hwmon(&tree);
+    assert_eq!(told(&mut hwmon)[0].2, Err(Missing::SensorFault));
+    tree.write(&format!("{folder}/temp1_fault"), "0\n");
+    let catalog = hwmon.told.clone().unwrap();
+    assert_eq!(told_by(&mut hwmon, &catalog)[0].2, Ok(level(61.0)));
+}
+
+/// The numbers are given anew with each start and each driver that is
+/// loaded; the sources stay the same and lead to the right chip.
+#[test]
+fn a_chip_is_followed_to_its_new_number() {
+    let tree = Tree::new("hwmon-numbers");
+    let folder = coretemp(&tree, 1, "0");
+    let mut hwmon = hwmon(&tree);
+    let before = told(&mut hwmon);
+    tree.remove(&format!("{CLASS}/hwmon1"));
+    tree.remove(&folder);
+    let board = [("temp1_input", "1000")];
+    chip(&tree, 1, "platform/nct6775.656", "nct6798", &board);
+    let folder = coretemp(&tree, 2, "0");
+    tree.write(&format!("{folder}/temp1_input"), "62000\n");
+    assert_eq!(hwmon.discover(), None, "the same sources");
+    let catalog = hwmon.told.clone().unwrap();
+    let after = told_by(&mut hwmon, &catalog);
+    assert_eq!(after[0].2, Ok(level(62.0)));
+    assert_eq!(after[1..], before[1..]);
+
+    tree.remove(&format!("{CLASS}/hwmon2"));
+    assert_eq!(hwmon.discover().unwrap().sources, [], "it is gone");
+}
+
+/// A chip is listed before its files are there.
+#[test]
+fn what_is_new_is_looked_at_twice() {
+    let tree = Tree::new("hwmon-late");
+    let folder = chip(&tree, 1, "platform/coretemp.0", "coretemp", &[]);
+    let mut hwmon = hwmon(&tree);
+    assert_eq!(told(&mut hwmon), []);
+    tree.write(&format!("{folder}/temp1_label"), "Package id 0\n");
+    tree.write(&format!("{folder}/temp1_input"), "40000\n");
+    assert_eq!(told(&mut hwmon).len(), 1);
+    assert_eq!(hwmon.discover(), None);
+}
+
+#[test]
+fn only_the_two_rails_together_are_a_gb10() {
+    let tree = Tree::new("hwmon-gb10");
+    let files = [
+        ("power1_label", "CPU_P"),
+        ("power1_input", "12000000"),
+        ("power1_average", "11500000"),
+        ("power2_label", "cpu_e"),
+        ("power2_input", "3500000"),
+        ("power3_label", "soc_pkg"),
+        ("power3_input", "30000000"),
+        ("power4_label", "dc_input"),
+        ("power4_input", "60000000"),
+    ];
+    chip(&tree, 4, "platform/gb10", "spbm", &files);
+    let id = |channel: &str| format!("hwmon:spbm@platform/gb10:{channel}");
+    let mut gb10 = hwmon(&tree);
+    let fast = "cpu.power.cluster cpu.package.0 cluster:p";
+    assert_eq!(
+        told(&mut gb10),
+        [
+            row(&id("power1_average"), &format!("{fast} 1"), Ok(level(11.5))),
+            row(&id("power1"), &format!("{fast} 0"), Ok(level(12.0))),
+            row(
+                &id("power2"),
+                "cpu.power.cluster cpu.package.0 cluster:e 0",
+                Ok(level(3.5))
+            ),
+            row(
+                &id("power3"),
+                "cpu.power.platform host platform 0",
+                Ok(level(30.0))
+            ),
+        ]
+    );
+    let sources = gb10.told.unwrap().sources;
+    assert!(sources.iter().all(|it| it.quality == Quality::Usable));
+
+    let other = Tree::new("hwmon-half-a-gb10");
+    chip(&other, 4, "platform/other", "other", &files[..3]);
+    assert_eq!(told(&mut hwmon(&other)), []);
+}
+
+#[test]
+fn an_amd_chip_counts_where_it_is_the_only_one() {
+    let tree = Tree::new("hwmon-amd");
+    let die = [
+        ("temp1_label", "Tctl"),
+        ("temp1_input", "80000"),
+        ("temp2_label", "Tdie"),
+        ("temp2_input", "60000"),
+        ("temp3_label", "Tccd1"),
+        ("temp3_input", "58000"),
+    ];
+    let device = "pci0000:00/0000:00:18.3";
+    chip(&tree, 1, device, "k10temp", &die);
+    let package = "cpu.temperature.package cpu.package.0 package:0";
+    let id = |channel: &str| format!("hwmon:k10temp@{device}:{channel}");
+    assert_eq!(
+        told(&mut hwmon(&tree)),
+        [row(&id("temp2"), &format!("{package} 0"), Ok(level(60.0)))]
+    );
+    chip(&tree, 2, "pci0000:00/0000:00:19.3", "zenpower", &die);
+    assert_eq!(told(&mut hwmon(&tree)), [], "which is in which package?");
+
+    let tree = Tree::new("hwmon-amd-control");
+    chip(&tree, 1, device, "k10temp", &die[..2]);
+    assert_eq!(
+        told(&mut hwmon(&tree)),
+        [row(&id("temp1"), &format!("{package} 1"), Ok(level(80.0)))]
+    );
+}
+
+#[test]
+fn a_drive_has_the_temperature_of_its_controller() {
+    let tree = Tree::new("hwmon-nvme");
+    nvme(&tree, 1, NVME0, "41850");
+    // Its name begins like the first one's.
+    let tenth = format!("{NVME0}0");
+    nvme(&tree, 2, &tenth, "45000");
+    block(&tree, NVME0, "nvme0n1", "259:0");
+    block(&tree, NVME0, "nvme0n2", "259:3");
+    let partition = block(&tree, &format!("{NVME0}/nvme0n1"), "nvme0n1p1", "259:1");
+    tree.write(&format!("{partition}/partition"), "1\n");
+    block(&tree, &tenth, "nvme00n1", "259:8");
+    block(&tree, "pci0000:00/ata1/block", "sda", "8:0");
+    let mut hwmon = hwmon(&tree);
+    let catalog = hwmon.discover().unwrap();
+    let id = |device: &str, disk: &str| format!("hwmon:nvme@{device}:temp1@{disk}");
+    let what = |disk: &str| format!("disk.temperature blockdev:{disk} device 0");
+    assert_eq!(
+        told_by(&mut hwmon, &catalog),
+        [
+            row(&id(NVME0, "259:0"), &what("259:0"), Ok(level(41.85))),
+            row(&id(NVME0, "259:3"), &what("259:3"), Ok(level(41.85))),
+            row(&id(&tenth, "259:8"), &what("259:8"), Ok(level(45.0))),
+        ]
+    );
+    assert_eq!(catalog.entities, [], "procfs tells what the disks are");
+}
+
+#[test]
+fn a_sata_disk_has_the_temperature_of_its_drive() {
+    let tree = Tree::new("hwmon-sata");
+    let drive = "pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0";
+    let files = [("temp1_input", "33000"), ("temp1_lowest", "20000")];
+    chip(&tree, 3, drive, "drivetemp", &files);
+    block(&tree, &format!("{drive}/block"), "sda", "8:0");
+    assert_eq!(
+        told(&mut hwmon(&tree)),
+        [row(
+            &format!("hwmon:drivetemp@{drive}:temp1@8:0"),
+            "disk.temperature blockdev:8:0 device 0",
+            Ok(level(33.0))
+        )]
+    );
+}
+
+/// The disk is then below no controller, and each way to it is a hidden disk
+/// of its own.
+#[test]
+fn a_disk_with_two_ways_to_it_has_a_temperature_only_from_one_controller() {
+    let tree = Tree::new("hwmon-ways");
+    nvme(&tree, 1, NVME0, "41850");
+    let head = block(
+        &tree,
+        "virtual/nvme-subsystem/nvme-subsys0",
+        "nvme0n1",
+        "259:0",
+    );
+    let way = |device: &str, name: &str, number: &str| {
+        let way = block(&tree, device, name, number);
+        tree.write(&format!("{way}/hidden"), "1\n");
+        tree.link(&format!("{head}/multipath/{name}"), &way);
+    };
+    way(NVME0, "nvme0c0n1", "259:6");
+    let disks = |tree: &Tree| told(&mut hwmon(tree)).len();
+    assert_eq!(disks(&tree), 1);
+    let second = "pci0000:00/0000:00:1c.0/0000:05:00.0/nvme/nvme1";
+    nvme(&tree, 2, second, "50000");
+    way(second, "nvme0c1n1", "259:7");
+    assert_eq!(disks(&tree), 0);
+}

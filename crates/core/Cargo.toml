@@ -1,6 +1,6 @@
 [package]
 name = "dgxtop-core"
-description = "dgxtop cross-layer contracts: identities, metrics, quality axes, commands, ports and byte budgets"
+description = "What the parts of dgxtop say to each other: identities, metrics, readings, views, commands and settings"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,6 @@ testing = []
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-uuid.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 

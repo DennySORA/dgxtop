@@ -1,48 +1,36 @@
 //! The thread that writes the settings' file.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender};
 use dgxtop_core::config::Settings;
-use dgxtop_core::ports::{ControlCompletion, LogLevel};
+use dgxtop_core::ports::{ControlCompletion, LogLevel, Logger};
 use dgxtop_store::settings::SettingsFile;
-
-use super::StartError;
-use super::assemble::Wiring;
-use super::workers::Workers;
 
 /// Least time between two writes: a key held down changes a setting thirty
 /// times a second.
 const PAUSE: Duration = Duration::from_secs(1);
 
-impl Wiring {
-    /// Writes to `file` what comes through the sender it returns, until that
-    /// is dropped, and tells `results` how each write went.
-    pub(super) fn save_settings(
-        &self,
-        mut file: SettingsFile,
-        results: Sender<ControlCompletion>,
-        workers: &mut Workers,
-    ) -> Result<Sender<Settings>, StartError> {
-        let (to_save, changes) = unbounded();
-        let logger = Arc::clone(&self.logger);
-        workers.looping("settings", move |_stop| {
-            write_changes(&changes, PAUSE, |settings| {
-                let saved = file
-                    .save(settings)
-                    .map_err(|error| format!("{}: {error}", file.path().display()));
-                if let Err(why) = &saved {
-                    logger.log(LogLevel::Error, "settings", &format!("not saved: {why}"));
-                }
-                // After the quit nobody is left to tell.
-                results
-                    .send(ControlCompletion::SettingsSaved(saved))
-                    .unwrap_or_default();
-            });
-        })?;
-        Ok(to_save)
-    }
+/// Writes `changes` to `file` until nobody can make another one, and tells
+/// `results` how each write went.
+pub(super) fn save_changes(
+    mut file: SettingsFile,
+    changes: &Receiver<Settings>,
+    results: &Sender<ControlCompletion>,
+    logger: &dyn Logger,
+) {
+    write_changes(changes, PAUSE, |settings| {
+        let saved = file
+            .save(settings)
+            .map_err(|error| format!("{}: {error}", file.path().display()));
+        if let Err(why) = &saved {
+            logger.log(LogLevel::Error, "settings", &format!("not saved: {why}"));
+        }
+        // After the quit nobody is left to tell.
+        results
+            .send(ControlCompletion::SettingsSaved(saved))
+            .unwrap_or_default();
+    });
 }
 
 /// Saves what changed, once each `pause` at most: the latest of what came
@@ -61,6 +49,8 @@ fn write_changes(changes: &Receiver<Settings>, pause: Duration, mut save: impl F
 
 #[cfg(test)]
 mod tests {
+    use crossbeam_channel::unbounded;
+
     use super::*;
 
     /// A writer on a thread of its own: where changes go, and the intervals

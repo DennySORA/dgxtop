@@ -1,6 +1,6 @@
 [package]
 name = "dgxtop-manager"
-description = "dgxtop manager: scheduling, catalog, policy, ingestion, history, configuration, process actions, presentation and sessions"
+description = "dgxtop manager: the thread that puts the readings together, does what the user asks for and builds what the screen shows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,22 +8,14 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[features]
-# Inert ports (`dgxtop_manager::testing`) for the suites that assemble a
-# Manager.
-testing = ["dgxtop-core/testing"]
-
 [dependencies]
 dgxtop-core.workspace = true
+dgxtop-history.workspace = true
+dgxtop-state.workspace = true
 crossbeam-channel.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 dgxtop-core = { workspace = true, features = ["testing"] }
-# Its own integration tests use the inert ports too.
-dgxtop-manager = { path = ".", features = ["testing"] }
 
 [lints]
 workspace = true

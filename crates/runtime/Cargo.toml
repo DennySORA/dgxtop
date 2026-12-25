@@ -1,6 +1,6 @@
 [package]
 name = "dgxtop-runtime"
-description = "dgxtop mechanics: the adapters' reader threads and child processes, worker pools, terminal, log file"
+description = "dgxtop mechanics: the adapters' readers, the terminal, the log file, the host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,7 +19,11 @@ serde_json.workspace = true
 
 [dev-dependencies]
 dgxtop-core = { workspace = true, features = ["testing"] }
-uuid.workspace = true
+
+# Its own `main`: the program is also the process of an adapter.
+[[test]]
+name = "readers"
+harness = false
 
 [lints]
 workspace = true

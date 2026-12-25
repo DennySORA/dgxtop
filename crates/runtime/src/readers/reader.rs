@@ -1,425 +1,642 @@
-//! The thread of one reader: it keeps its adapter running, asks it and
-//! tells how it stands.
+//! The thread of one reader: it asks its adapter whenever something is due,
+//! hands over what that gives and tells how the adapter does.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider};
-use dgxtop_core::identity::AdapterId;
-use dgxtop_core::isolated::isolated;
-use dgxtop_core::ports::{
-    AdapterFailure, AdapterJob, IngestionCompletion, LogLevel, Logger, TelemetryPort,
-};
+use crossbeam_channel::Sender;
+use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider, until};
+use dgxtop_core::ports::{LogLevel, Logger};
+use dgxtop_core::reading::{Adapter, AdapterId, Catalog, ReadGroup, Readings};
+use dgxtop_core::schedule::{Beat, Delivery, Look, Schedule, Wanted};
 use dgxtop_core::text::sanitize_message;
-use dgxtop_core::view::{HostState, HostStatus};
+use dgxtop_core::view::{ReaderState, ReaderStatus};
 
-use super::Source;
-use super::child::{ChildProcess, Pipes};
-use super::serve::ask;
-use super::wire::Answer;
+use super::Place;
+use super::child::{Pipes, Process, Silence};
+use super::rhythm::{NEVER, Rhythm};
+use super::serve::{Answer, Question, ask};
 
-/// Deadlines a child may miss in a row before it is killed.
+/// Answers a process may miss in a row before it is ended.
 const MAX_MISSED: u32 = 3;
-/// A driver may take longer to start than to answer: how long a child that
-/// has not answered yet may miss its deadlines.
+/// A driver may take longer to start than to answer.
 const START_PATIENCE: Duration = Duration::from_secs(10);
-/// An adapter stops reading at the deadline and sends what it has: the time
-/// that may take, and less than the Manager waits after a deadline.
-const ANSWER_GRACE: Duration = Duration::from_millis(100);
-/// The pause before a broken adapter is started again, twice as long each
-/// time until one answers.
-const FIRST_PAUSE: Duration = Duration::from_secs(1);
-const LONGEST_PAUSE: Duration = Duration::from_mins(1);
-/// A killed child is gone within this, or the kernel holds it.
-const GONE_WITHIN: Duration = Duration::from_secs(1);
-/// How often a child that was just killed is looked at, and one the kernel
-/// holds.
-const GONE_CHECK: Duration = Duration::from_millis(2);
-const HELD_CHECK: Duration = Duration::from_secs(1);
-/// That an adapter answered once more is news this often.
-const ANSWERED_NEWS_NS: u64 = 5 * NANOS_PER_SECOND;
+/// The pause before a broken adapter starts again, twice as long each time.
+const FIRST_PAUSE_NS: u64 = NANOS_PER_SECOND;
+/// The longest one. An adapter that worked for more than this begins with
+/// the first pause again.
+const LONGEST_PAUSE_NS: u64 = 60 * NANOS_PER_SECOND;
 
-/// Why an adapter gave no answer.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Silence {
-    /// None before the deadline; one may still come.
-    Late,
-    /// The child process ended.
-    Ended,
-    /// None will come: what the Manager is told, and what is wrong.
-    Broken(AdapterFailure, String),
+/// The adapter and how it is asked.
+enum Worker {
+    Here(Box<dyn Adapter>),
+    /// Without pipes the process does not run.
+    Child(Option<Pipes>),
 }
 
-/// Why an adapter has to be started again, and the question it left open.
-struct Breakdown {
-    why: Silence,
-    job: Option<AdapterJob>,
-}
-
-/// What the thread of a reader and its handle both reach.
-#[derive(Debug)]
-pub(super) struct Shared {
-    status: Mutex<Status>,
-    child: Mutex<Child>,
-}
-
-#[derive(Debug)]
-struct Status {
-    now: HostStatus,
-    told: Option<HostStatus>,
-}
-
-#[derive(Default)]
-struct Child {
-    process: Option<Box<dyn ChildProcess>>,
-    /// dgxtop ends: none may run any more.
-    stopped: bool,
-}
-
-impl std::fmt::Debug for Child {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Child")
-            .field("stopped", &self.stopped)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The locks guard plain values that no panic leaves half changed.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Shared {
-    pub(super) fn new(adapter_id: &AdapterId) -> Self {
-        Self {
-            status: Mutex::new(Status {
-                now: HostStatus {
-                    adapter_id: adapter_id.to_string(),
-                    state: HostState::Starting,
-                    generation: 0,
-                    pid: None,
-                    last_success_boot_ns: None,
-                    consecutive_failures: 0,
-                    backoff_until_boot_ns: None,
-                    detail: None,
-                },
-                told: None,
-            }),
-            child: Mutex::default(),
-        }
-    }
-
-    pub(super) fn status(&self) -> HostStatus {
-        lock(&self.status).now.clone()
-    }
-
-    /// Changes the status; returns it when the Manager has to hear of it.
-    pub(super) fn change(&self, change: impl FnOnce(&mut HostStatus)) -> Option<HostStatus> {
-        let mut status = lock(&self.status);
-        change(&mut status.now);
-        if status
-            .told
-            .as_ref()
-            .is_some_and(|told| !is_news(told, &status.now))
-        {
-            return None;
-        }
-        status.told = Some(status.now.clone());
-        status.told.clone()
-    }
-
-    /// Kills the child and lets none start any more.
-    pub(super) fn stop(&self) {
-        let mut child = lock(&self.child);
-        child.stopped = true;
-        if let Some(process) = &mut child.process {
-            process.kill();
-        }
-    }
-
-    fn is_stopped(&self) -> bool {
-        lock(&self.child).stopped
-    }
-
-    /// Takes charge of a new child; one that comes too late is killed.
-    fn keep(&self, mut process: Box<dyn ChildProcess>) {
-        let mut child = lock(&self.child);
-        if child.stopped {
-            process.kill();
-        }
-        child.process = Some(process);
-    }
-
-    /// Kills the child, if there is one, and waits a moment for its end.
-    fn end(&self) -> Option<String> {
-        if let Some(process) = &mut lock(&self.child).process {
-            process.kill();
-        }
-        let patience = Instant::now() + GONE_WITHIN;
-        loop {
-            let gone = self.gone();
-            if gone.is_some() || Instant::now() >= patience {
-                return gone;
+impl Worker {
+    /// Asks and waits for `patience`; what is said goes to `heard`.
+    fn ask(
+        &mut self,
+        question: &Question,
+        patience: Duration,
+        heard: &mut Vec<Answer>,
+    ) -> Result<(), Silence> {
+        match self {
+            Self::Here(adapter) => {
+                heard.push(ask(adapter.as_mut(), question).map_err(Silence::Broken)?);
+                Ok(())
             }
-            thread::sleep(GONE_CHECK);
-        }
-    }
-
-    /// How the last child ended; `None` while there still is one.
-    fn gone(&self) -> Option<String> {
-        let mut child = lock(&self.child);
-        let how = match &mut child.process {
-            Some(process) => process.ended()?,
-            None => String::new(),
-        };
-        child.process = None;
-        drop(child);
-        Some(how)
-    }
-}
-
-/// Every change is news, but that an adapter answered once more only now
-/// and then: the Settings view shows how long ago that was.
-fn is_news(told: &HostStatus, now: &HostStatus) -> bool {
-    let answered = |status: &HostStatus| status.last_success_boot_ns.unwrap_or(0);
-    let told_now = HostStatus {
-        last_success_boot_ns: now.last_success_boot_ns,
-        ..told.clone()
-    };
-    told_now != *now || answered(now).saturating_sub(answered(told)) >= ANSWERED_NEWS_NS
-}
-
-/// An adapter that is running.
-enum Running {
-    Thread(Box<dyn TelemetryPort>),
-    Child(Pipes),
-}
-
-impl Running {
-    fn ask(&mut self, job: &AdapterJob, deadline: Instant) -> Result<Answer, Silence> {
-        let answer = match self {
-            Self::Thread(adapter) => ask(adapter.as_mut(), job),
-            Self::Child(pipes) => pipes.ask(job, deadline)?,
-        };
-        match answer {
-            Answer::Failed(why) => Err(unavailable(why)),
-            answer => Ok(answer),
+            Self::Child(Some(pipes)) => pipes.ask(question, Instant::now() + patience, heard),
+            Self::Child(None) => Err(Silence::Ended),
         }
     }
 }
 
-const fn unavailable(why: String) -> Silence {
-    Silence::Broken(AdapterFailure::HostUnavailable, why)
+/// What the adapter does.
+#[derive(Debug, Clone, Copy)]
+enum Life {
+    /// It starts then: at once, or after a pause.
+    Down {
+        starts_ns: u64,
+    },
+    Up {
+        since_ns: u64,
+    },
+    /// Nobody wants to know what it reads.
+    Away,
+}
+
+/// What every reader is given.
+#[derive(Clone)]
+pub(super) struct Surroundings {
+    pub(super) schedule: Arc<Schedule>,
+    pub(super) deliveries: Sender<Delivery>,
+    pub(super) clock: Arc<dyn TimeProvider>,
+    pub(super) logger: Arc<dyn Logger>,
+    /// When the readers began, all together.
+    pub(super) started_ns: u64,
 }
 
 pub(super) struct Reader {
-    pub(super) adapter_id: AdapterId,
-    pub(super) source: Source,
-    pub(super) jobs: Receiver<AdapterJob>,
-    pub(super) shared: Arc<Shared>,
-    pub(super) completions: Sender<IngestionCompletion>,
-    pub(super) clock: Arc<dyn TimeProvider>,
-    pub(super) logger: Arc<dyn Logger>,
+    adapter: AdapterId,
+    worker: Worker,
+    process: Arc<Process>,
+    around: Surroundings,
+    rhythm: Rhythm,
+    life: Life,
+    /// Before it starts again the next time it breaks.
+    pause_ns: u64,
+    status: ReaderStatus,
+    told: Option<ReaderStatus>,
+    /// When the engine expects it next.
+    announced_ns: u64,
+    /// The last edition of the schedule it saw.
+    seen: u64,
 }
 
 impl Reader {
-    /// Answers questions until nobody can ask any more. The kernel ends a
-    /// child with the thread that started it, so this one lives as long.
-    pub(super) fn run(&self) {
-        let mut pause = FIRST_PAUSE;
-        while let Some(breakdown) = self.live(&mut pause) {
-            if !self.rest(breakdown, pause) {
-                return;
-            }
-            pause = LONGEST_PAUSE.min(pause * 2);
+    pub(super) fn new(
+        adapter: AdapterId,
+        place: Place,
+        process: Arc<Process>,
+        around: Surroundings,
+    ) -> Self {
+        Self {
+            adapter,
+            worker: match place {
+                Place::Here(adapter) => Worker::Here(adapter),
+                Place::Child => Worker::Child(None),
+            },
+            process,
+            rhythm: Rhythm::new(adapter, around.started_ns),
+            around,
+            life: Life::Down { starts_ns: 0 },
+            pause_ns: FIRST_PAUSE_NS,
+            status: ReaderStatus::starting(adapter),
+            told: None,
+            announced_ns: 0,
+            seen: 0,
         }
     }
 
-    /// Starts the adapter and answers with it until it breaks; `None` when
-    /// nobody asks any more.
-    fn live(&self, pause: &mut Duration) -> Option<Breakdown> {
-        let mut running = match self.start() {
-            Ok(running) => running,
-            Err(why) => return Some(Breakdown { why, job: None }),
-        };
-        let mut starts_until = Some(Instant::now() + START_PATIENCE);
-        let mut missed = 0;
-        while let Ok(job) = self.jobs.recv() {
-            let left = self.time_left(&job);
-            if left.is_zero() {
-                // It waited behind a read that took too long.
-                self.answer(&job, Err(AdapterFailure::TimedOut));
-                continue;
+    /// Reads until the schedule is stopped. The kernel ends a process with
+    /// the thread that started it, so this one lives as long.
+    pub(super) fn run(mut self) {
+        loop {
+            let look = self.around.schedule.look(self.seen);
+            if look.is_stopped {
+                break;
             }
-            let why = match running.ask(&job, Instant::now() + left + ANSWER_GRACE) {
-                Ok(answer) => {
-                    starts_until = None;
-                    missed = 0;
-                    *pause = FIRST_PAUSE;
-                    self.answered();
-                    self.answer(&job, Ok(answer));
-                    continue;
-                }
-                Err(Silence::Late) => {
-                    missed += 1;
-                    let starts = starts_until.is_some_and(|until| Instant::now() < until);
-                    if starts || missed < MAX_MISSED {
-                        self.missed(starts, left);
-                        self.answer(&job, Err(AdapterFailure::TimedOut));
-                        continue;
-                    }
-                    let why = format!("no answer to {missed} questions in a row");
-                    Silence::Broken(AdapterFailure::TimedOut, why)
-                }
-                Err(why) => why,
-            };
-            return Some(Breakdown {
-                why,
-                job: Some(job),
-            });
+            self.seen = look.edition;
+            let wakes_ns = self.turn(&look);
+            let sleep = until(self.now_ns(), wakes_ns);
+            self.around.schedule.wait(self.seen, sleep);
         }
-        None
+        self.process.end();
     }
 
-    fn start(&self) -> Result<Running, Silence> {
-        let mut pid = None;
-        let running = match &self.source {
-            Source::Thread(build) => {
-                Running::Thread(isolated(build).flatten().map_err(unavailable)?)
-            }
-            Source::Child(start) => {
-                let child =
-                    start().map_err(|error| unavailable(format!("cannot start: {error}")))?;
-                pid = child.process.pid();
-                self.shared.keep(child.process);
-                Running::Child(Pipes::new(child.questions, child.answers))
-            }
+    fn now_ns(&self) -> u64 {
+        self.around.clock.now_boot_ns()
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.around.schedule.look(self.seen).is_stopped
+    }
+
+    /// Does what is due; returns when there is something to do again.
+    fn turn(&mut self, look: &Look) -> u64 {
+        let has_process = matches!(self.worker, Worker::Child(_));
+        if has_process && self.adapter == AdapterId::Nvml && !look.wanted.gpus {
+            self.put_away();
+            return NEVER;
+        }
+        let result = match self.life {
+            Life::Down { starts_ns } if self.now_ns() < starts_ns => return starts_ns,
+            Life::Up { .. } => self.read_due(look),
+            Life::Down { .. } | Life::Away => self.start().and_then(|()| self.read_due(look)),
         };
-        self.tell(|status| {
-            status.state = HostState::Starting;
-            status.generation += 1;
-            status.pid = pid;
-            status.backoff_until_boot_ns = None;
-            status.detail = None;
-        });
-        Ok(running)
+        if let Err(why) = result {
+            if self.is_stopped() {
+                // Whoever ends dgxtop ended the process.
+                return NEVER;
+            }
+            if why != Silence::Late || !self.may_be_late() {
+                let ending = self.end_process();
+                return self.rest(why, ending);
+            }
+        }
+        let now_ns = self.now_ns();
+        let next_ns = self.rhythm.next_ns(now_ns, &look.wanted);
+        if next_ns != self.announced_ns {
+            // The schedule changed, or it did not read when it had said so.
+            self.beat(now_ns, next_ns, Vec::new());
+        }
+        self.rhythm.wakes_ns(now_ns, &look.wanted)
     }
 
-    /// Ends what is left of a broken adapter and waits until it may start
-    /// again: after the pause, and never beside its old process. `false`:
-    /// nobody needs it any more.
-    fn rest(&self, breakdown: Breakdown, pause: Duration) -> bool {
-        let gone = self.shared.end();
-        if self.shared.is_stopped() {
+    /// Reads what is due: first what every view shows, in one delivery, then
+    /// what a driver takes its time for, each by itself.
+    fn read_due(&mut self, look: &Look) -> Result<(), Silence> {
+        let mut due = self.rhythm.due(self.now_ns(), &look.wanted, &look.nudged);
+        if due.groups.is_empty() && self.rhythm.discovers(self.now_ns()) {
+            self.discover()?;
+            due = self.rhythm.due(self.now_ns(), &look.wanted, &look.nudged);
+        }
+        let (slow, quick): (Vec<_>, Vec<_>) =
+            due.groups.into_iter().partition(|group| group.is_slow());
+        if !quick.is_empty() {
+            self.read(quick, due.at_ns, &look.wanted)?;
+        }
+        for group in slow {
+            self.read(vec![group], due.at_ns, &look.wanted)?;
+        }
+        Ok(())
+    }
+
+    fn discover(&mut self) -> Result<(), Silence> {
+        let (readings, result) = self.ask(&Question::Discover);
+        if matches!(result, Ok(()) | Err(Silence::Late)) {
+            self.rhythm.discovered(self.now_ns());
+        }
+        if !readings.is_empty() {
+            // They came too late for their own beat.
+            self.beat(self.now_ns(), self.announced_ns, readings);
+        }
+        result
+    }
+
+    /// Reads `groups`, due at `due_ns`, and hands over what they gave.
+    fn read(
+        &mut self,
+        groups: Vec<ReadGroup>,
+        due_ns: u64,
+        wanted: &Wanted,
+    ) -> Result<(), Silence> {
+        let processes = if groups.contains(&ReadGroup::Process) {
+            wanted.processes.clone()
+        } else {
+            Vec::new()
+        };
+        let asked = groups.clone();
+        let (readings, result) = self.ask(&Question::Read { groups, processes });
+        let done_ns = self.now_ns();
+        for group in asked {
+            let read = readings.iter().rfind(|readings| readings.group == group);
+            self.rhythm
+                .done(group, due_ns, read, done_ns, wanted.interval_ms);
+        }
+        if result.is_ok() || !readings.is_empty() {
+            let next_ns = self.rhythm.next_ns(done_ns, wanted);
+            self.beat(due_ns, next_ns, readings);
+        }
+        result
+    }
+
+    // ----- the adapter ------------------------------------------------------
+
+    fn start(&mut self) -> Result<(), Silence> {
+        if let Worker::Child(pipes) = &mut self.worker {
+            if self.process.ending().is_none() {
+                return Err(Silence::Held);
+            }
+            let started = self.process.start(self.adapter);
+            *pipes =
+                Some(started.map_err(|error| Silence::Broken(format!("cannot start: {error}")))?);
+        }
+        self.life = Life::Up {
+            since_ns: self.now_ns(),
+        };
+        self.status = ReaderStatus {
+            pid: self.process.pid(),
+            last_answer_ns: self.status.last_answer_ns,
+            ..ReaderStatus::starting(self.adapter)
+        };
+        self.tell();
+        // The others may have been ended just before it was there.
+        if self.is_stopped() {
+            return Err(Silence::Ended);
+        }
+        Ok(())
+    }
+
+    /// Asks the adapter: what it read, also for an earlier question, and
+    /// whether it answered this one. What it found is handed over at once.
+    fn ask(&mut self, question: &Question) -> (Vec<Readings>, Result<(), Silence>) {
+        let patience = if self.status.state == ReaderState::Starting {
+            START_PATIENCE
+        } else {
+            question.patience()
+        };
+        let mut heard = Vec::new();
+        let result = self.worker.ask(question, patience, &mut heard);
+        let has_answered = !heard.is_empty();
+        let mut readings = Vec::new();
+        for answer in heard {
+            match answer {
+                Answer::Read(read) => readings.extend(read),
+                Answer::Found(Some(catalog)) => {
+                    // What was read before it names the sources of the last.
+                    readings.clear();
+                    self.found(catalog);
+                }
+                Answer::Found(None) => {}
+            }
+        }
+        // Whoever hears that it is well knows already what it found.
+        if has_answered {
+            self.answered(result.is_ok());
+        }
+        (readings, result)
+    }
+
+    /// The adapter said something; `in_time`, or to an earlier question.
+    fn answered(&mut self, in_time: bool) {
+        self.status.last_answer_ns = Some(self.now_ns());
+        self.status.missed = 0;
+        if in_time {
+            self.status.state = ReaderState::Healthy;
+            self.status.detail = None;
+            self.tell();
+        }
+    }
+
+    /// Whether the adapter is asked on although its answer did not come in
+    /// time: not when it never gave one, or missed too many.
+    fn may_be_late(&mut self) -> bool {
+        self.status.missed += 1;
+        if self.status.state == ReaderState::Starting || self.status.missed >= MAX_MISSED {
             return false;
         }
-        let (failure, why) = match (breakdown.why, &gone) {
-            (Silence::Broken(failure, why), _) => (failure, why),
-            (_, Some(how)) => (AdapterFailure::HostUnavailable, format!("it ended: {how}")),
-            (_, None) => (AdapterFailure::HostUnavailable, "it ended".to_owned()),
-        };
-        self.broke(sanitize_message(&why), gone.is_some(), pause);
-        if let Some(job) = &breakdown.job {
-            self.answer(job, Err(failure));
-        }
-        let mut until = Instant::now() + pause;
-        loop {
-            match self.jobs.recv_deadline(until) {
-                Ok(job) => self.answer(&job, Err(AdapterFailure::HostUnavailable)),
-                Err(RecvTimeoutError::Disconnected) => return false,
-                Err(RecvTimeoutError::Timeout) if self.shared.is_stopped() => return false,
-                Err(RecvTimeoutError::Timeout) if self.shared.gone().is_some() => return true,
-                Err(RecvTimeoutError::Timeout) => until += HELD_CHECK,
-            }
-        }
+        self.status.state = ReaderState::Failing;
+        self.status.detail = Some("no answer in time".to_owned());
+        self.tell();
+        true
     }
 
-    fn broke(&self, why: String, gone: bool, pause: Duration) {
-        self.logger.log(
-            LogLevel::Warn,
-            "readers",
-            &format!(
-                "{}: {why}; starts again in {} s",
-                self.adapter_id,
-                pause.as_secs()
-            ),
-        );
-        let pause_ns = u64::try_from(pause.as_nanos()).unwrap_or(u64::MAX);
-        let until_ns = self.clock.now_boot_ns().saturating_add(pause_ns);
-        self.tell(|status| {
-            status.state = if gone {
-                HostState::CircuitOpen
-            } else {
-                HostState::Quarantined
+    /// Ends the process, if there is one: how it was, or `None` while the
+    /// kernel does not let it go. The next one begins anew.
+    fn end_process(&mut self) -> Option<String> {
+        if let Worker::Child(pipes) = &mut self.worker {
+            *pipes = None;
+            self.rhythm = Rhythm::new(self.adapter, self.around.clock.now_boot_ns());
+        }
+        self.process.end()
+    }
+
+    /// Nobody wants to know: what it found is gone, and so is its process.
+    fn put_away(&mut self) {
+        if matches!(self.life, Life::Away) {
+            return;
+        }
+        self.end_process();
+        self.life = Life::Away;
+        self.pause_ns = FIRST_PAUSE_NS;
+        self.status = ReaderStatus {
+            state: ReaderState::Off,
+            last_answer_ns: self.status.last_answer_ns,
+            ..ReaderStatus::starting(self.adapter)
+        };
+        self.tell();
+        self.found(Catalog::default());
+        self.beat(self.now_ns(), NEVER, Vec::new());
+    }
+
+    /// The adapter broke and rests before it starts again; not beside its
+    /// old process, whose `ending` is `None` while the kernel holds it.
+    /// Returns when.
+    fn rest(&mut self, why: Silence, ending: Option<String>) -> u64 {
+        let now_ns = self.now_ns();
+        if let Life::Up { since_ns } = self.life
+            && now_ns.saturating_sub(since_ns) > LONGEST_PAUSE_NS
+        {
+            self.pause_ns = FIRST_PAUSE_NS;
+        }
+        let starts_ns = now_ns + self.pause_ns;
+        self.life = Life::Down { starts_ns };
+        self.status.restarts_at_ns = Some(starts_ns);
+        let pause_s = self.pause_ns / NANOS_PER_SECOND;
+        self.pause_ns = LONGEST_PAUSE_NS.min(self.pause_ns * 2);
+        self.status.state = if ending.is_some() {
+            self.status.pid = None;
+            ReaderState::Restarting
+        } else {
+            ReaderState::Stuck
+        };
+        let why = match why {
+            Silence::Broken(why) => Some(sanitize_message(&why)),
+            Silence::Late => Some(format!("{} answers missed in a row", self.status.missed)),
+            Silence::Ended => Some(format!("it ended: {}", ending.unwrap_or_default())),
+            // As told when it was to be ended.
+            Silence::Held => None,
+        };
+        if let Some(why) = why {
+            let told = format!(
+                "{}: {why}; starts again in {pause_s} s",
+                self.adapter.name()
+            );
+            self.around.logger.log(LogLevel::Warn, "readers", &told);
+            self.status.detail = Some(why);
+        }
+        self.tell();
+        // Nobody waits for it meanwhile.
+        self.beat(now_ns, NEVER, Vec::new());
+        starts_ns
+    }
+
+    // ----- what the engine hears --------------------------------------------
+
+    fn found(&mut self, catalog: Catalog) {
+        self.rhythm.offer(&catalog);
+        self.send(Delivery::Catalog(self.adapter, catalog));
+    }
+
+    fn beat(&mut self, due_ns: u64, next_ns: u64, readings: Vec<Readings>) {
+        self.announced_ns = next_ns;
+        self.send(Delivery::Beat(Beat {
+            adapter: self.adapter,
+            due_ns,
+            next_ns,
+            readings,
+        }));
+    }
+
+    /// Tells of the status when it changed. That the adapter answered once
+    /// more, its readings tell.
+    fn tell(&mut self) {
+        let is_news = self.told.as_ref().is_none_or(|told| {
+            let same_but_later = ReaderStatus {
+                last_answer_ns: self.status.last_answer_ns,
+                ..told.clone()
             };
-            if gone {
-                status.pid = None;
-            }
-            status.consecutive_failures += 1;
-            status.backoff_until_boot_ns = Some(until_ns);
-            status.detail = Some(why);
+            same_but_later != self.status
         });
-    }
-
-    fn time_left(&self, job: &AdapterJob) -> Duration {
-        let deadline_ns = match job {
-            AdapterJob::Read(plan) => plan.deadline_boot_ns,
-            AdapterJob::Discover(request) => request.deadline_boot_ns,
-        };
-        Duration::from_nanos(deadline_ns.saturating_sub(self.clock.now_boot_ns()))
-    }
-
-    /// A question was not answered in time; one that `starts` may take it.
-    fn missed(&self, starts: bool, waited: Duration) {
-        self.tell(|status| {
-            if !starts {
-                status.state = HostState::Degraded;
-            }
-            status.consecutive_failures += 1;
-            status.detail = Some(format!("no answer within {} ms", waited.as_millis()));
-        });
-    }
-
-    fn answered(&self) {
-        let now_ns = self.clock.now_boot_ns();
-        self.tell(|status| {
-            status.state = HostState::Healthy;
-            status.last_success_boot_ns = Some(now_ns);
-            status.consecutive_failures = 0;
-            status.detail = None;
-        });
-    }
-
-    /// Sends what came of `job`, after the status that belongs to it.
-    fn answer(&self, job: &AdapterJob, result: Result<Answer, AdapterFailure>) {
-        self.send(match job {
-            AdapterJob::Read(plan) => IngestionCompletion::Batch {
-                adapter_id: plan.adapter_id.clone(),
-                request_id: plan.request_id,
-                host_generation: plan.host_generation,
-                result: result.and_then(Answer::into_batch),
-            },
-            AdapterJob::Discover(request) => IngestionCompletion::Catalog {
-                adapter_id: request.adapter_id.clone(),
-                request_id: request.request_id,
-                host_generation: request.host_generation,
-                result: result.and_then(Answer::into_catalog),
-            },
-        });
-    }
-
-    fn tell(&self, change: impl FnOnce(&mut HostStatus)) {
-        if let Some(status) = self.shared.change(change) {
-            self.send(IngestionCompletion::HostStatus(status));
+        if is_news {
+            self.told = Some(self.status.clone());
+            self.send(Delivery::Status(self.status.clone()));
         }
     }
 
-    /// Waits while the Manager's inbox is full; without a Manager nobody is
-    /// left to tell.
-    fn send(&self, completion: IngestionCompletion) {
-        self.completions.send(completion).unwrap_or_default();
+    /// Without an engine nobody is left to tell.
+    fn send(&self, delivery: Delivery) {
+        self.around.deliveries.send(delivery).unwrap_or_default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crossbeam_channel::{Receiver, unbounded};
+    use dgxtop_core::clock::ms_to_ns;
+    use dgxtop_core::identity::{Pid, Series};
+    use dgxtop_core::metric::{Metric, Scalar};
+    use dgxtop_core::reading::{Sample, Source};
+    use dgxtop_core::testing::{FakeClock, MemoryLogger};
+
+    use super::*;
+
+    /// 300 ms after a full second.
+    const FULL_SECOND_MS: u64 = 1_000_000;
+
+    /// Gives a count for the CPU and levels for the rest.
+    struct Fake {
+        groups: Vec<ReadGroup>,
+        clock: Arc<FakeClock>,
+        breaks: Arc<AtomicBool>,
+        has_told: bool,
+    }
+
+    impl Fake {
+        fn may_break(&self) {
+            assert!(!self.breaks.load(Ordering::SeqCst), "the driver is gone");
+        }
+    }
+
+    impl Adapter for Fake {
+        fn discover(&mut self) -> Option<Catalog> {
+            self.may_break();
+            let mut catalog = Catalog::default();
+            for group in &self.groups {
+                let series = Series::new(Metric::MemoryTotal, "memory", "system");
+                catalog.add(Source::new("a:b", series, *group));
+            }
+            (!std::mem::replace(&mut self.has_told, true)).then_some(catalog)
+        }
+
+        fn read(&mut self, group: ReadGroup, _processes: &[Pid]) -> Readings {
+            self.may_break();
+            let mut readings = Readings::new(group, self.clock.now_boot_ns());
+            readings.tell(
+                0,
+                Ok(if group == ReadGroup::Cpu {
+                    Sample::Count(1)
+                } else {
+                    Sample::Level(Scalar::Whole(1))
+                }),
+            );
+            readings
+        }
+    }
+
+    struct Rig {
+        clock: Arc<FakeClock>,
+        logger: Arc<MemoryLogger>,
+        breaks: Arc<AtomicBool>,
+        reader: Reader,
+        deliveries: Receiver<Delivery>,
+    }
+
+    impl Rig {
+        fn new(groups: &[ReadGroup]) -> Self {
+            let clock = FakeClock::new(ms_to_ns(FULL_SECOND_MS + 300));
+            let logger = Arc::new(MemoryLogger::default());
+            let breaks = Arc::new(AtomicBool::new(false));
+            let (sender, deliveries) = unbounded();
+            let around = Surroundings {
+                schedule: Arc::new(Schedule::new(Wanted {
+                    interval_ms: 1_000,
+                    gpus: true,
+                    gpu_details: false,
+                    processes: Vec::new(),
+                })),
+                deliveries: sender,
+                clock: clock.clone(),
+                logger: logger.clone(),
+                started_ns: clock.now_boot_ns(),
+            };
+            let adapter = Fake {
+                groups: groups.to_vec(),
+                clock: clock.clone(),
+                breaks: Arc::clone(&breaks),
+                has_told: false,
+            };
+            let place = Place::Here(Box::new(adapter));
+            let process = Arc::new(Process::default());
+            Self {
+                clock,
+                logger,
+                breaks,
+                reader: Reader::new(AdapterId::Replay, place, process, around),
+                deliveries,
+            }
+        }
+
+        /// One turn at `ms` after the full second: when the next one is, and
+        /// what the engine heard, a beat as when it was due, when the next
+        /// is and what was read.
+        fn turn(&mut self, ms: u64) -> (u64, Vec<String>) {
+            let after = |ns: u64| (ns != NEVER).then(|| ns / 1_000_000 - FULL_SECOND_MS);
+            self.clock.set_boot_ns(ms_to_ns(FULL_SECOND_MS + ms));
+            let look = self.reader.around.schedule.look(self.reader.seen);
+            self.reader.seen = look.edition;
+            let wakes_ns = self.reader.turn(&look);
+            let heard = self.deliveries.try_iter().map(|delivery| match delivery {
+                Delivery::Catalog(_, catalog) => format!("{} sources", catalog.sources.len()),
+                Delivery::Beat(beat) => {
+                    let groups: Vec<ReadGroup> =
+                        beat.readings.iter().map(|read| read.group).collect();
+                    let next =
+                        after(beat.next_ns).map_or_else(|| "never".into(), |ms| ms.to_string());
+                    format!("{} > {next} {groups:?}", after(beat.due_ns).unwrap())
+                }
+                Delivery::Status(status) => format!("{:?}", status.state),
+            });
+            let heard = heard.collect();
+            (after(wakes_ns).unwrap_or(NEVER), heard)
+        }
+
+        fn change(&self, change: impl FnOnce(&mut Wanted)) {
+            self.reader.around.schedule.change(change);
+        }
+    }
+
+    #[test]
+    fn a_beat_is_what_every_view_shows_and_then_what_takes_long() {
+        use ReadGroup::{Cpu, GpuCounters, GpuHealth, Memory, Pcie};
+        let mut rig = Rig::new(&[GpuHealth, Memory, Pcie, Cpu, GpuCounters]);
+        let (next, heard) = rig.turn(300);
+        let expected = [
+            "Starting",
+            "5 sources",
+            "Healthy",
+            "300 > 550 [Cpu, Memory]",
+            "300 > 550 [GpuHealth]",
+        ];
+        assert_eq!((next, heard), (550, expected.map(str::to_owned).to_vec()));
+        assert_eq!(rig.turn(550), (1_000, vec!["550 > 1000 [Cpu]".into()]));
+        // It woke a little late; the engine is told when it was due.
+        assert_eq!(
+            rig.turn(1_002),
+            (2_000, vec!["1000 > 2000 [Cpu, Memory]".into()])
+        );
+        // What is asked for between two beats moves neither.
+        rig.reader.around.schedule.nudge(Memory);
+        assert_eq!(
+            rig.turn(1_400),
+            (2_000, vec!["1400 > 2000 [Memory]".into()])
+        );
+        rig.change(|wanted| wanted.gpu_details = true);
+        let (next, heard) = rig.turn(1_500);
+        let expected = ["1500 > 2000 [GpuCounters]", "1500 > 2000 [Pcie]"];
+        assert_eq!((next, heard), (2_000, expected.map(str::to_owned).to_vec()));
+        // Nothing to read now, but the engine must not wait at 2000.
+        rig.change(|wanted| wanted.interval_ms = 5_000);
+        assert_eq!(rig.turn(1_600), (5_000, vec!["1600 > 5000 []".into()]));
+    }
+
+    #[test]
+    fn an_adapter_that_panics_rests_and_is_asked_again() {
+        let mut rig = Rig::new(&[ReadGroup::Memory]);
+        rig.breaks.store(true, Ordering::SeqCst);
+        let expected = ["Starting", "Restarting", "300 > never []"];
+        let broke = (1_300, expected.map(str::to_owned).to_vec());
+        assert_eq!(rig.turn(300), broke);
+        let detail = rig.reader.status.detail.clone();
+        assert_eq!(detail.as_deref(), Some("panicked: the driver is gone"));
+        assert_eq!(rig.turn(800), (1_300, vec![]), "it rests");
+        // The next pause is twice as long.
+        assert_eq!(rig.turn(1_300).0, 3_300);
+        rig.breaks.store(false, Ordering::SeqCst);
+        let (next, heard) = rig.turn(3_300);
+        let expected = ["Starting", "1 sources", "Healthy", "3300 > 4000 [Memory]"];
+        assert_eq!((next, heard), (4_000, expected.map(str::to_owned).to_vec()));
+        assert_eq!(rig.reader.status.detail, None);
+        // It broke in a reading: what there is it has told already.
+        rig.breaks.store(true, Ordering::SeqCst);
+        assert_eq!(rig.turn(4_000).0, 8_000);
+        rig.breaks.store(false, Ordering::SeqCst);
+        let (_, heard) = rig.turn(8_000);
+        let expected = ["Starting", "Healthy", "8000 > 9000 [Memory]"];
+        assert_eq!(heard, expected);
+        let logged = rig.logger.records();
+        assert_eq!(logged.len(), 3);
+        assert_eq!(
+            logged[1].2,
+            "replay: panicked: the driver is gone; starts again in 2 s"
+        );
+    }
+
+    #[test]
+    fn no_process_starts_beside_one_the_kernel_holds() {
+        let mut rig = Rig::new(&[ReadGroup::Memory]);
+        rig.turn(300);
+        rig.reader.status.pid = Some(42);
+        rig.reader.status.missed = MAX_MISSED;
+        let now_ns = rig.clock.now_boot_ns();
+        assert_eq!(
+            rig.reader.rest(Silence::Late, None),
+            now_ns + FIRST_PAUSE_NS
+        );
+        assert_eq!(rig.reader.status.state, ReaderState::Stuck);
+        assert_eq!(rig.reader.status.pid, Some(42), "it is still there");
+        // Looked at again and again, it is told once.
+        rig.reader.rest(Silence::Held, None);
+        assert_eq!(rig.reader.status.state, ReaderState::Stuck);
+        assert_eq!(
+            rig.reader.status.detail.as_deref(),
+            Some("3 answers missed in a row")
+        );
+        assert_eq!(rig.logger.records().len(), 1);
     }
 }

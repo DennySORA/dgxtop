@@ -13,11 +13,11 @@ boundaries:
     cargo metadata --format-version 1 --locked > target/metadata.json
     python3 scripts/check_boundaries.py target/metadata.json
 
-# Hardware suites (real procfs/sysfs, NVML).
+# What only the real hardware shows: every adapter reads this machine.
 hardware:
     cargo test --workspace --all-features --locked -- --ignored hardware_
 
-# End-to-end suites, run on request (D-53): PTY sessions and fault injection.
+# The program on a terminal, run on request (D-53).
 e2e:
     cargo test --workspace --all-features --locked -- --ignored --skip hardware_
 

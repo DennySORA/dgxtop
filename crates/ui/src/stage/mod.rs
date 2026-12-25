@@ -11,6 +11,7 @@ mod figures;
 mod frame;
 mod glide;
 mod layers;
+mod meteors;
 mod sky;
 mod sweep;
 #[cfg(test)]
@@ -26,12 +27,13 @@ use ratatui::layout::Rect;
 
 use crate::color::Rgb;
 use crate::motion::{ease_out, progress};
-use crate::scene::{Canvas, Mark, Scene, paint_part};
+use crate::scene::{Canvas, Mark, Meteors, Scene, paint_part};
 use figures::Figures;
 pub(crate) use figures::rows_for_percent;
 pub(crate) use frame::Frame;
 use glide::Glides;
 use layers::Layers;
+use meteors::{Shower, paint_rare};
 use sky::Drift;
 use sweep::Sweep;
 #[cfg(test)]
@@ -83,6 +85,7 @@ pub(crate) struct Stage {
     layers: Layers,
     touches: Touches,
     drift: Drift,
+    shower: Shower,
     sweep: Option<Sweep>,
     place: Option<Place>,
     /// The frame composed last.
@@ -109,6 +112,7 @@ impl Stage {
             layers: Layers::default(),
             touches: Touches::default(),
             drift: Drift::default(),
+            shower: Shower::default(),
             sweep: None,
             place: None,
             frame: Frame::new(),
@@ -318,8 +322,18 @@ impl Stage {
         let drifts = self.drifts();
         self.drift.advance(now, drifts);
         if let Some(sky) = &self.scene.sky {
-            self.drift.paint_sky(&mut self.frame, sky, now);
-            if drifts && sky.meteors && self.drift.paint_meteor(&mut self.frame, sky) {
+            let frame = &mut self.frame;
+            self.drift.paint_sky(frame, sky, now);
+            let falls = match sky.meteors {
+                Meteors::Never => false,
+                Meteors::Rare => drifts && paint_rare(frame, sky, self.drift.seconds()),
+                // It says that something happened, so it waits for nobody
+                // to watch.
+                Meteors::Shower { number, hue } => {
+                    self.motion == Motion::Full && self.shower.paint(frame, sky, (number, hue), now)
+                }
+            };
+            if falls {
                 need = Need::Glide;
             }
         }

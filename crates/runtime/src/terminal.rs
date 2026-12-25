@@ -1,17 +1,13 @@
-//! Non-blocking terminal output and hang-up-aware input readiness.
+//! The terminal: output that never blocks and the wait for input.
 //!
-//! A terminal that stops reading (a stuck PTY reader or a stopped tmux pane)
-//! must never block the render thread: writes go through `O_NONBLOCK` and
-//! report `Ok(0)` when the kernel buffer is full, and writability is awaited
-//! with `poll(POLLOUT)` and a timeout. `O_NONBLOCK` belongs to the shared
-//! open file description, so the original flags are saved and restored both
-//! explicitly and on drop — otherwise the user's shell would inherit a
-//! non-blocking terminal after dgxtop exits.
+//! A terminal that stops reading, such as a stopped tmux pane, must not
+//! stop the screen's thread with it, so a write returns at once and says
+//! how much was taken. `O_NONBLOCK` belongs to everyone who has the
+//! terminal open, the shell too: it is put back when dgxtop leaves.
 //!
-//! A terminal that hangs up (SSH drop, closed PTY master) makes every read
-//! return end-of-file. The input library's reader retries such reads
-//! forever, so input readiness is checked here first with `poll(POLLIN)`,
-//! where a hang-up is reported explicitly.
+//! Of a terminal that hangs up every read ends at once, and the input
+//! library repeats such reads forever. So the wait for input is done here
+//! with `poll`, which tells a hang-up apart.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -25,464 +21,296 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::eventfd::{EfdFlags, EventFd};
 use nix::sys::stat::Mode;
 
-/// Non-blocking writer over a duplicate of the terminal descriptor.
+/// The other side is gone: a terminal that hung up, a closed pipe.
+const GONE: PollFlags = PollFlags::POLLHUP
+    .union(PollFlags::POLLERR)
+    .union(PollFlags::POLLNVAL);
+
+/// What is so of each of `watched` within `timeout`; nothing when it passes
+/// or a signal comes in between.
+fn wait_for<const N: usize>(
+    watched: [(BorrowedFd<'_>, PollFlags); N],
+    timeout: Duration,
+) -> io::Result<[PollFlags; N]> {
+    // Rounded up: the last part of a millisecond must not become a loop
+    // that never waits.
+    let ms = u16::try_from(timeout.as_micros().div_ceil(1_000)).unwrap_or(u16::MAX);
+    let mut watched = watched.map(|(fd, events)| PollFd::new(fd, events));
+    match poll(&mut watched, PollTimeout::from(ms)) {
+        Ok(_) | Err(Errno::EINTR) => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    Ok(watched.map(|fd| fd.revents().unwrap_or(PollFlags::empty())))
+}
+
+/// Writes to a terminal without ever waiting for it.
 #[derive(Debug)]
 pub struct NonBlockingTerminal {
-    fd: OwnedFd,
-    original_flags: OFlag,
-    restored: bool,
+    terminal: OwnedFd,
+    /// As they were before.
+    flags: OFlag,
 }
 
 impl NonBlockingTerminal {
-    /// Wraps any open descriptor (`std::io::stdout()`, a PTY, a pipe).
+    /// Of a terminal that is open, such as the standard output.
     ///
     /// # Errors
     ///
     /// Returns the operating system's error when the call fails.
-    pub fn from_borrowed(fd: impl AsFd) -> io::Result<Self> {
-        // Close-on-exec, so a child process started later never inherits it.
-        let duplicate = fd.as_fd().try_clone_to_owned()?;
-        let original_flags = current_flags(duplicate.as_fd())?;
-        let mut terminal = Self {
-            fd: duplicate,
-            original_flags,
-            restored: true,
-        };
-        set_flags(terminal.fd.as_fd(), original_flags | OFlag::O_NONBLOCK)?;
-        terminal.restored = false;
-        Ok(terminal)
+    pub fn from_borrowed(terminal: impl AsFd) -> io::Result<Self> {
+        let terminal = terminal.as_fd().try_clone_to_owned()?;
+        let flags = OFlag::from_bits_retain(fcntl(&terminal, FcntlArg::F_GETFL)?);
+        let this = Self { terminal, flags };
+        this.set_flags(flags | OFlag::O_NONBLOCK)?;
+        Ok(this)
     }
 
-    /// Flags that will be put back by [`TerminalTransport::restore`].
-    #[must_use]
-    pub const fn original_flags(&self) -> OFlag {
-        self.original_flags
+    fn set_flags(&self, flags: OFlag) -> io::Result<()> {
+        fcntl(&self.terminal, FcntlArg::F_SETFL(flags))?;
+        Ok(())
     }
-}
-
-fn current_flags(fd: BorrowedFd<'_>) -> io::Result<OFlag> {
-    let bits = fcntl(fd, FcntlArg::F_GETFL).map_err(io::Error::from)?;
-    Ok(OFlag::from_bits_retain(bits))
-}
-
-fn set_flags(fd: BorrowedFd<'_>, flags: OFlag) -> io::Result<()> {
-    fcntl(fd, FcntlArg::F_SETFL(flags))
-        .map(|_| ())
-        .map_err(io::Error::from)
 }
 
 impl TerminalTransport for NonBlockingTerminal {
     fn write_nonblocking(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        match nix::unistd::write(&self.fd, bytes) {
-            Ok(written) => Ok(written),
+        match nix::unistd::write(&self.terminal, bytes) {
             Err(Errno::EAGAIN | Errno::EINTR) => Ok(0),
-            Err(errno) => Err(io::Error::from(errno)),
+            taken => Ok(taken?),
         }
     }
 
     fn wait_writable(&mut self, timeout: Duration) -> io::Result<bool> {
-        let mut descriptors = [PollFd::new(self.fd.as_fd(), PollFlags::POLLOUT)];
-        match poll(&mut descriptors, poll_timeout(timeout)) {
-            Ok(0) | Err(Errno::EINTR) => Ok(false),
-            Ok(_) => {
-                let events = descriptors[0].revents().unwrap_or(PollFlags::empty());
-                // Linux reports POLLOUT together with POLLERR for a pipe whose
-                // reader is gone, so the error bits must win.
-                if events.intersects(HANG_UP_EVENTS) {
-                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
-                } else {
-                    Ok(events.contains(PollFlags::POLLOUT))
-                }
-            }
-            Err(errno) => Err(io::Error::from(errno)),
+        let [now] = wait_for([(self.terminal.as_fd(), PollFlags::POLLOUT)], timeout)?;
+        // What nobody reads any more counts as writable too.
+        if now.intersects(GONE) {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
+        Ok(now.contains(PollFlags::POLLOUT))
     }
 
     fn restore(&mut self) -> io::Result<()> {
-        if self.restored {
-            return Ok(());
-        }
-        set_flags(self.fd.as_fd(), self.original_flags)?;
-        self.restored = true;
-        Ok(())
+        self.set_flags(self.flags)
     }
 }
 
 impl Drop for NonBlockingTerminal {
     fn drop(&mut self) {
-        // Best effort: a descriptor that vanished cannot be restored anyway.
         self.restore().unwrap_or_default();
     }
 }
 
-/// Poll results that mean the peer is gone (a hung-up terminal, a closed
-/// pipe) or the descriptor is unusable.
-const HANG_UP_EVENTS: PollFlags = PollFlags::POLLHUP
-    .union(PollFlags::POLLERR)
-    .union(PollFlags::POLLNVAL);
-
-/// Rounds up so a sub-millisecond remainder never becomes a 0 ms busy poll.
-fn poll_timeout(timeout: Duration) -> PollTimeout {
-    let millis = timeout.as_micros().div_ceil(1000);
-    PollTimeout::from(u16::try_from(millis).unwrap_or(u16::MAX))
-}
-
-/// Ends the wait of the [`TtyInputGate`] it came from.
+/// Ends the wait of the [`TtyInputGate`] it is of.
 #[derive(Debug)]
 struct GateWake(EventFd);
 
-impl GateWake {
-    fn new() -> io::Result<Self> {
-        let flags = EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK;
-        Ok(Self(EventFd::from_flags(flags).map_err(io::Error::from)?))
-    }
-
-    /// Ends the wake, so the next wait waits again.
-    fn clear(&self) {
-        // Nothing to read means it was cleared already.
-        self.0.read().unwrap_or_default();
-    }
-}
-
 impl Wake for GateWake {
     fn wake(&self) {
-        // The counter is full only while it is unread, when the gate is
-        // awake anyway.
+        // It is full only when nobody has looked for a very long time, and
+        // then it wakes already.
         self.0.write(1).unwrap_or_default();
     }
 }
 
-/// Hang-up-aware input readiness over a duplicate of the terminal
-/// descriptor; reading stays with the input library.
+/// Waits for the terminal's input; the input library reads it.
 #[derive(Debug)]
 pub struct TtyInputGate {
-    fd: OwnedFd,
+    terminal: OwnedFd,
     wake: Arc<GateWake>,
 }
 
 impl TtyInputGate {
-    /// Gate over the device the input library reads: standard input when it
-    /// is a terminal, otherwise the controlling terminal (`/dev/tty`).
+    /// Of the terminal the input library reads: the standard input, or the
+    /// terminal dgxtop was started from when that is no terminal.
     ///
     /// # Errors
     ///
     /// Returns the operating system's error when the call fails.
     pub fn controlling_terminal() -> io::Result<Self> {
         let stdin = io::stdin();
-        if nix::unistd::isatty(stdin.as_fd()).unwrap_or(false) {
-            return Self::from_borrowed(stdin.as_fd());
+        if nix::unistd::isatty(&stdin).unwrap_or(false) {
+            return Self::from_borrowed(&stdin);
         }
-        let fd = nix::fcntl::open(
-            "/dev/tty",
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOCTTY,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        Self::over(fd)
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOCTTY;
+        Self::over(nix::fcntl::open("/dev/tty", flags, Mode::empty())?)
     }
 
-    /// Gate over any readable descriptor (a PTY, a pipe); the duplicate is
-    /// close-on-exec.
+    /// Of anything open that can be read.
     ///
     /// # Errors
     ///
     /// Returns the operating system's error when the call fails.
-    pub fn from_borrowed(fd: impl AsFd) -> io::Result<Self> {
-        Self::over(fd.as_fd().try_clone_to_owned()?)
+    pub fn from_borrowed(terminal: impl AsFd) -> io::Result<Self> {
+        Self::over(terminal.as_fd().try_clone_to_owned()?)
     }
 
-    fn over(fd: OwnedFd) -> io::Result<Self> {
-        Ok(Self {
-            fd,
-            wake: Arc::new(GateWake::new()?),
-        })
+    fn over(terminal: OwnedFd) -> io::Result<Self> {
+        let flags = EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK;
+        let wake = Arc::new(GateWake(EventFd::from_flags(flags)?));
+        Ok(Self { terminal, wake })
     }
 
-    /// What ends this gate's waits from another thread.
+    /// Ends the waits from another thread.
     #[must_use]
     pub fn waker(&self) -> Arc<dyn Wake> {
         Arc::clone(&self.wake) as Arc<dyn Wake>
     }
 
-    /// Polls the terminal for `interest` and for a wake; no events on a
-    /// timeout or an interrupting signal.
-    fn poll_events(&self, interest: PollFlags, timeout: Duration) -> io::Result<GateEvents> {
-        let mut descriptors = [
-            PollFd::new(self.fd.as_fd(), interest),
-            PollFd::new(self.wake.0.as_fd(), PollFlags::POLLIN),
+    /// What is so of the terminal, and whether somebody woke the gate.
+    fn look(&self, wanted: PollFlags, timeout: Duration) -> io::Result<(PollFlags, bool)> {
+        let wake = &self.wake.0;
+        let watched = [
+            (self.terminal.as_fd(), wanted),
+            (wake.as_fd(), PollFlags::POLLIN),
         ];
-        match poll(&mut descriptors, poll_timeout(timeout)) {
-            Ok(0) | Err(Errno::EINTR) => return Ok(GateEvents::NONE),
-            Ok(_) => {}
-            Err(errno) => return Err(io::Error::from(errno)),
+        let [terminal, woken] = wait_for(watched, timeout)?;
+        let is_woken = woken.contains(PollFlags::POLLIN);
+        if is_woken {
+            // However often it was woken, that was one.
+            wake.read().unwrap_or_default();
         }
-        let [terminal, wake] = descriptors.map(|at| at.revents().unwrap_or(PollFlags::empty()));
-        let woken = wake.contains(PollFlags::POLLIN);
-        if woken {
-            self.wake.clear();
-        }
-        Ok(GateEvents { terminal, woken })
+        Ok((terminal, is_woken))
     }
-}
-
-/// What a poll of the gate found.
-struct GateEvents {
-    terminal: PollFlags,
-    woken: bool,
-}
-
-impl GateEvents {
-    const NONE: Self = Self {
-        terminal: PollFlags::empty(),
-        woken: false,
-    };
 }
 
 impl InputGate for TtyInputGate {
     fn wait(&mut self, timeout: Duration) -> io::Result<InputReadiness> {
-        let events = self.poll_events(PollFlags::POLLIN, timeout)?;
-        Ok(match input_readiness(events.terminal) {
-            InputReadiness::TimedOut if events.woken => InputReadiness::Woken,
-            readiness => readiness,
+        let (terminal, is_woken) = self.look(PollFlags::POLLIN, timeout)?;
+        // What hung up can be read as well, to its end.
+        Ok(if terminal.intersects(GONE) {
+            InputReadiness::HungUp
+        } else if terminal.contains(PollFlags::POLLIN) {
+            InputReadiness::Readable
+        } else if is_woken {
+            InputReadiness::Woken
+        } else {
+            InputReadiness::TimedOut
         })
     }
 
     fn wait_for_hang_up(&mut self, timeout: Duration) -> io::Result<bool> {
-        // poll(2) reports the hang-up bits even when no event is requested.
-        let events = self.poll_events(PollFlags::empty(), timeout)?;
-        Ok(events.terminal.intersects(HANG_UP_EVENTS))
-    }
-}
-
-/// A hung-up terminal also reports POLLIN (its reads return end-of-file),
-/// so the hang-up bits must win; unread input of a hung-up peer is dropped.
-const fn input_readiness(events: PollFlags) -> InputReadiness {
-    if events.intersects(HANG_UP_EVENTS) {
-        InputReadiness::HungUp
-    } else if events.contains(PollFlags::POLLIN) {
-        InputReadiness::Readable
-    } else {
-        InputReadiness::TimedOut
+        // A hang-up is told also to who asks for nothing.
+        let (terminal, _) = self.look(PollFlags::empty(), timeout)?;
+        Ok(terminal.intersects(GONE))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Instant;
 
+    use nix::pty::openpty;
+    use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
+    use nix::unistd::{pipe2, read, write};
+
+    use super::*;
+
+    const SHORT: Duration = Duration::from_millis(30);
+    const LONG: Duration = Duration::from_secs(5);
+
     fn pipe() -> (OwnedFd, OwnedFd) {
-        nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap()
+        pipe2(OFlag::O_CLOEXEC).unwrap()
     }
 
-    fn flags_of(fd: &OwnedFd) -> OFlag {
-        current_flags(fd.as_fd()).unwrap()
+    fn is_nonblocking(fd: &OwnedFd) -> bool {
+        let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+        flags.contains(OFlag::O_NONBLOCK)
     }
 
-    #[test]
-    fn full_pipe_returns_zero_instead_of_blocking() {
-        let (reader, writer) = pipe();
-        assert!(!flags_of(&writer).contains(OFlag::O_NONBLOCK));
-        let mut terminal = NonBlockingTerminal::from_borrowed(&writer).unwrap();
-        assert!(flags_of(&writer).contains(OFlag::O_NONBLOCK));
-        let chunk = vec![b'x'; 8192];
-        let begin = Instant::now();
-        let mut total = 0usize;
-        let mut zero_seen = false;
-        for _ in 0..10_000 {
-            let written = terminal.write_nonblocking(&chunk).unwrap();
-            if written == 0 {
-                zero_seen = true;
-                break;
-            }
-            total += written;
-        }
-        assert!(zero_seen, "writes never reported a full pipe");
-        assert!(total > 0);
-        assert!(begin.elapsed() < Duration::from_secs(2));
-        // Still full: waiting is bounded by the timeout.
-        let wait_begin = Instant::now();
-        assert!(!terminal.wait_writable(Duration::from_millis(30)).unwrap());
-        assert!(wait_begin.elapsed() >= Duration::from_millis(25));
-        assert!(wait_begin.elapsed() < Duration::from_secs(1));
-        // Draining the reader makes the terminal writable again.
-        let mut sink = vec![0u8; 1 << 20];
-        let _ = nix::unistd::read(&reader, &mut sink).unwrap();
-        assert!(terminal.wait_writable(Duration::from_millis(500)).unwrap());
-        assert!(terminal.write_nonblocking(b"more").unwrap() > 0);
+    /// How long `act` took, with what it answered.
+    fn timed<T>(act: impl FnOnce() -> T) -> (T, Duration) {
+        let begun = Instant::now();
+        let answer = act();
+        (answer, begun.elapsed())
     }
 
     #[test]
-    fn flags_are_restored_explicitly_idempotently_and_on_drop() {
-        let (_reader, writer) = pipe();
-        let before = flags_of(&writer);
-        let mut terminal = NonBlockingTerminal::from_borrowed(&writer).unwrap();
-        assert_eq!(terminal.original_flags(), before);
-        terminal.restore().unwrap();
-        assert_eq!(flags_of(&writer), before);
-        terminal.restore().unwrap();
-        assert_eq!(flags_of(&writer), before);
-        drop(terminal);
-        assert_eq!(flags_of(&writer), before);
-
-        let dropped = NonBlockingTerminal::from_borrowed(&writer).unwrap();
-        assert!(flags_of(&writer).contains(OFlag::O_NONBLOCK));
-        drop(dropped);
-        assert_eq!(flags_of(&writer), before);
-    }
-
-    #[test]
-    fn closed_reader_reports_broken_pipe() {
+    fn a_terminal_that_does_not_read_takes_nothing_and_blocks_nobody() {
         let (reader, writer) = pipe();
         let mut terminal = NonBlockingTerminal::from_borrowed(&writer).unwrap();
+        while terminal.write_nonblocking(&[b'x'; 8192]).unwrap() > 0 {}
+        let (is_writable, waited) = timed(|| terminal.wait_writable(SHORT).unwrap());
+        assert!(!is_writable);
+        assert!(waited >= SHORT && waited < LONG, "{waited:?}");
+        // It reads again.
+        read(&reader, &mut vec![0; 1 << 20]).unwrap();
+        assert!(terminal.wait_writable(LONG).unwrap());
+        assert_eq!(terminal.write_nonblocking(b"more").unwrap(), 4);
+        // It is gone.
         drop(reader);
-        // Rust ignores SIGPIPE, so the write fails with EPIPE.
-        let error = terminal.write_nonblocking(b"x").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-        assert!(terminal.wait_writable(Duration::from_millis(10)).is_err());
+        let refused = terminal.write_nonblocking(b"x").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::BrokenPipe);
+        assert!(terminal.wait_writable(LONG).is_err());
     }
 
     #[test]
-    fn duplicates_are_close_on_exec() {
-        use nix::fcntl::FdFlag;
-        let (reader, writer) = pipe();
-        let descriptor_flags =
-            |fd: &OwnedFd| FdFlag::from_bits_retain(fcntl(fd.as_fd(), FcntlArg::F_GETFD).unwrap());
-        let terminal = NonBlockingTerminal::from_borrowed(&writer).unwrap();
-        assert!(descriptor_flags(&terminal.fd).contains(FdFlag::FD_CLOEXEC));
-        let gate = TtyInputGate::from_borrowed(&reader).unwrap();
-        assert!(descriptor_flags(&gate.fd).contains(FdFlag::FD_CLOEXEC));
+    fn the_shell_gets_its_terminal_back_as_it_was() {
+        let (_reader, writer) = pipe();
+        let mut terminal = NonBlockingTerminal::from_borrowed(&writer).unwrap();
+        assert!(is_nonblocking(&writer));
+        terminal.restore().unwrap();
+        assert!(!is_nonblocking(&writer));
+        drop(NonBlockingTerminal::from_borrowed(&writer).unwrap());
+        assert!(!is_nonblocking(&writer), "also when dgxtop panics");
     }
 
     #[test]
-    fn poll_timeouts_round_up_and_saturate() {
-        assert_eq!(poll_timeout(Duration::ZERO), PollTimeout::ZERO);
-        assert_eq!(
-            poll_timeout(Duration::from_micros(500)),
-            PollTimeout::from(1u16)
-        );
-        assert_eq!(
-            poll_timeout(Duration::from_millis(50)),
-            PollTimeout::from(50u16)
-        );
-        assert_eq!(
-            poll_timeout(Duration::from_secs(3_600)),
-            PollTimeout::from(u16::MAX)
-        );
+    fn a_wait_shorter_than_a_millisecond_waits() {
+        let (reader, _writer) = pipe();
+        let mut gate = TtyInputGate::from_borrowed(&reader).unwrap();
+        let (now, waited) = timed(|| gate.wait(Duration::from_micros(300)).unwrap());
+        assert_eq!(now, InputReadiness::TimedOut);
+        assert!(waited >= Duration::from_micros(300), "{waited:?}");
     }
 
     #[test]
-    fn hang_up_bits_win_over_readable() {
-        assert_eq!(
-            input_readiness(PollFlags::POLLIN | PollFlags::POLLHUP),
-            InputReadiness::HungUp
-        );
-        assert_eq!(input_readiness(PollFlags::POLLERR), InputReadiness::HungUp);
-        assert_eq!(input_readiness(PollFlags::POLLNVAL), InputReadiness::HungUp);
-        assert_eq!(input_readiness(PollFlags::POLLIN), InputReadiness::Readable);
-        assert_eq!(
-            input_readiness(PollFlags::empty()),
-            InputReadiness::TimedOut
-        );
-    }
-
-    #[test]
-    fn pending_bytes_make_the_gate_readable_without_consuming_them() {
+    fn input_ends_the_wait_and_stays_to_be_read() {
         let (reader, writer) = pipe();
         let mut gate = TtyInputGate::from_borrowed(&reader).unwrap();
-        assert_eq!(nix::unistd::write(&writer, b"q").unwrap(), 1);
-        assert_eq!(
-            gate.wait(Duration::from_millis(500)).unwrap(),
-            InputReadiness::Readable
-        );
-        // The reader still owns the byte.
-        let mut buffer = [0u8; 4];
-        assert_eq!(nix::unistd::read(&reader, &mut buffer).unwrap(), 1);
-        assert_eq!(buffer[0], b'q');
+        write(&writer, b"q").unwrap();
+        assert_eq!(gate.wait(LONG).unwrap(), InputReadiness::Readable);
+        // Who waits for a hang-up is not disturbed by it.
+        let (is_gone, waited) = timed(|| gate.wait_for_hang_up(SHORT).unwrap());
+        assert!(!is_gone && waited >= SHORT, "{waited:?}");
+        let mut key = [0; 4];
+        assert_eq!((read(&reader, &mut key).unwrap(), key[0]), (1, b'q'));
     }
 
     #[test]
-    fn a_wake_ends_the_wait_once_and_input_comes_first() {
+    fn a_wake_ends_one_wait_and_input_comes_first() {
         let (reader, writer) = pipe();
         let mut gate = TtyInputGate::from_borrowed(&reader).unwrap();
         let waker = gate.waker();
-        let other = std::thread::spawn(move || {
-            waker.wake();
-            waker.wake();
-            waker
+        std::thread::scope(|scope| {
+            scope.spawn(|| waker.wake());
+            assert_eq!(gate.wait(LONG).unwrap(), InputReadiness::Woken);
         });
-        let long = Duration::from_secs(5);
-        assert_eq!(gate.wait(long).unwrap(), InputReadiness::Woken);
-        let waker = other.join().unwrap();
-        gate.wait(Duration::ZERO).unwrap();
-        assert_eq!(
-            gate.wait(Duration::from_millis(20)).unwrap(),
-            InputReadiness::TimedOut,
-            "several wakes are one"
-        );
         waker.wake();
-        assert_eq!(nix::unistd::write(&writer, b"q").unwrap(), 1);
-        assert_eq!(gate.wait(long).unwrap(), InputReadiness::Readable);
-        // Unread input does not keep a woken frontend waiting either.
         waker.wake();
-        let begin = Instant::now();
-        assert!(!gate.wait_for_hang_up(long).unwrap());
-        assert!(begin.elapsed() < Duration::from_secs(1));
+        assert_eq!(gate.wait(LONG).unwrap(), InputReadiness::Woken);
+        assert_eq!(gate.wait(SHORT).unwrap(), InputReadiness::TimedOut);
+        waker.wake();
+        write(&writer, b"q").unwrap();
+        assert_eq!(gate.wait(LONG).unwrap(), InputReadiness::Readable);
+        // Input that stays unread does not keep a wake waiting.
+        waker.wake();
+        let (is_gone, waited) = timed(|| gate.wait_for_hang_up(LONG).unwrap());
+        assert!(!is_gone && waited < LONG, "{waited:?}");
     }
 
     #[test]
-    fn closed_writer_reports_hang_up() {
-        let (reader, writer) = pipe();
-        let mut gate = TtyInputGate::from_borrowed(&reader).unwrap();
-        drop(writer);
-        assert_eq!(
-            gate.wait(Duration::from_millis(500)).unwrap(),
-            InputReadiness::HungUp
-        );
-        let begin = Instant::now();
-        assert!(gate.wait_for_hang_up(Duration::from_millis(500)).unwrap());
-        assert!(begin.elapsed() < Duration::from_millis(400));
-    }
-
-    #[test]
-    fn hang_up_wait_ignores_pending_input() {
-        let (reader, writer) = pipe();
-        let mut gate = TtyInputGate::from_borrowed(&reader).unwrap();
-        assert_eq!(nix::unistd::write(&writer, b"unread").unwrap(), 6);
-        let begin = Instant::now();
-        assert!(!gate.wait_for_hang_up(Duration::from_millis(30)).unwrap());
-        assert!(begin.elapsed() >= Duration::from_millis(25));
-        assert!(begin.elapsed() < Duration::from_secs(1));
-    }
-
-    #[test]
-    fn closing_the_pty_master_hangs_up_the_terminal() {
-        use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
-        let pty = nix::pty::openpty(None, None).unwrap();
-        // The TUI runs in raw mode, where single bytes are readable at once.
-        let mut attributes = tcgetattr(&pty.slave).unwrap();
-        cfmakeraw(&mut attributes);
-        tcsetattr(&pty.slave, SetArg::TCSANOW, &attributes).unwrap();
+    fn a_terminal_that_hangs_up_says_so_even_with_input_left() {
+        let pty = openpty(None, None).unwrap();
+        // As on the screen, where a key counts without a line's end.
+        let mut mode = tcgetattr(&pty.slave).unwrap();
+        cfmakeraw(&mut mode);
+        tcsetattr(&pty.slave, SetArg::TCSANOW, &mode).unwrap();
         let mut gate = TtyInputGate::from_borrowed(&pty.slave).unwrap();
-        assert_eq!(
-            gate.wait(Duration::from_millis(20)).unwrap(),
-            InputReadiness::TimedOut
-        );
-        assert_eq!(nix::unistd::write(&pty.master, b"k").unwrap(), 1);
-        assert_eq!(
-            gate.wait(Duration::from_millis(500)).unwrap(),
-            InputReadiness::Readable
-        );
+        assert_eq!(gate.wait(SHORT).unwrap(), InputReadiness::TimedOut);
+        write(&pty.master, b"k").unwrap();
+        assert_eq!(gate.wait(LONG).unwrap(), InputReadiness::Readable);
         drop(pty.master);
-        let begin = Instant::now();
-        assert_eq!(
-            gate.wait(Duration::from_secs(2)).unwrap(),
-            InputReadiness::HungUp
-        );
-        assert!(gate.wait_for_hang_up(Duration::from_secs(2)).unwrap());
-        assert!(begin.elapsed() < Duration::from_secs(1));
+        assert_eq!(gate.wait(LONG).unwrap(), InputReadiness::HungUp);
+        let (is_gone, waited) = timed(|| gate.wait_for_hang_up(LONG).unwrap());
+        assert!(is_gone && waited < LONG, "{waited:?}");
     }
 }

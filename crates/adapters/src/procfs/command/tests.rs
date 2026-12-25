@@ -199,9 +199,9 @@ fn other_programs_keep_their_command_name() {
     );
     // Kernel threads have no command line.
     assert_eq!(name("kworker/0:1H", &[], None), "kworker/0:1H");
-    assert!(!needs_command_line("ollama"));
-    assert!(needs_command_line("python3.12") && needs_command_line("pt_main_thread"));
-    assert!(needs_command_line("acme-prepare-da"));
+    assert!(!says_too_little("ollama"));
+    assert!(says_too_little("python3.12") && says_too_little("pt_main_thread"));
+    assert!(says_too_little("acme-prepare-da"));
 }
 
 /// Code given on the command line names no program: the parent's name is
@@ -275,6 +275,10 @@ fn option_values_never_become_a_name() {
     assert_eq!(
         name("python", &["python", "evil\u{1b}[2Jname.py"], None),
         "evilname"
+    );
+    assert_eq!(
+        name("java", &["java", "com/example/Evil\u{1b}[2JName"], None),
+        "EvilName"
     );
 }
 

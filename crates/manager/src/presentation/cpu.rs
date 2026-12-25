@@ -1,764 +1,473 @@
-//! CPU module projection: host aggregate, logical cores, the current and
-//! maximum frequency of each kind of core, package, cluster and `SoC`
-//! temperatures, power, load, tasks and the CPU's stall pressure (D-135). Package, core, cluster and `SoC`
-//! temperatures are different metrics and are never substituted for one
-//! another.
+//! The CPU panel: the use of all cores and of each, the frequency of every
+//! kind of core, temperatures, power, load and stall pressure.
+//!
+//! The temperatures of a package, a core, a cluster and the `SoC` are
+//! different figures: none stands in for another.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use dgxtop_core::canonical::{CatalogSnapshot, SnapshotEntry};
-use dgxtop_core::identity::EntityId;
-use dgxtop_core::metric::Scalar;
-use dgxtop_core::metric::ids;
-use dgxtop_core::naming::{attributes, entity};
-use dgxtop_core::pressure::PressureResource;
-use dgxtop_core::quality::SampleKind;
-use dgxtop_core::view::{CellState, CoreView, CpuView, FrequencyGroup, LabeledCell, MetricCell};
-
-use super::cell::missing_cell;
-use super::labels::{humanize_scope, label_text};
-use super::pressure::pressure_view;
-use super::reader::MetricReader;
+use dgxtop_core::entity::{CPU, EntityKind, HOST, attributes, cpu_core, cpu_package, scope_core};
+use dgxtop_core::identity::{EntityId, Scope};
+use dgxtop_core::metric::{Metric, Scalar, Unit};
 use dgxtop_core::num::ToF64Lossy;
+use dgxtop_core::pressure::PressureResource;
+use dgxtop_core::reading::SampleKind;
+use dgxtop_core::snapshot::{Entry, Snapshot};
+use dgxtop_core::view::{CoreView, CpuView, FrequencyGroup, LabeledCell, MetricCell};
 
-/// Logical CPUs kept per projection (the largest reference hosts have 512).
-pub(crate) const MAX_CORES: usize = 512;
-/// Rows kept per labeled temperature/power list.
-const MAX_LABELED_ROWS: usize = 64;
-/// Logical CPU entity spelling (`naming::entity::cpu_core`).
-const CORE_ENTITY_PREFIX: &str = "cpu.core.";
-/// Physical core id of a logical CPU; proposed for `naming::attributes`.
-const CORE_ID_ATTRIBUTE: &str = "core_id";
+use super::cells::{Cells, nothing, worked_out};
+use super::labels::{label_text, scope_text};
+use super::pressure::pressure_view;
 
-pub(crate) fn build_cpu_view(
-    reader: &MetricReader<'_>,
-    fallback_model: Option<&str>,
-    trend_width: usize,
-) -> CpuView {
-    let aggregate = |metric: &str| reader.cell(metric, entity::CPU_AGGREGATE, entity::SCOPE_HOST);
-    let host = |metric: &str| reader.cell(metric, entity::HOST, entity::SCOPE_HOST);
-    let cores = core_views(reader);
-    let temperatures = temperature_rows(reader);
+/// Rows kept of a list of temperatures or powers.
+const MAX_ROWS: usize = 64;
+
+pub(crate) fn cpu_view(cells: &Cells<'_>, width: usize) -> CpuView {
+    let all = |metric| cells.cell(metric, CPU);
+    let host = |metric| cells.cell(metric, HOST);
+    let numbers = core_numbers(cells.snapshot);
+    let (package_temperatures, hottest_cluster) = temperatures(cells);
+    let mut power = rows_of(cells, Metric::CpuPowerPlatform);
+    power.append(&mut rows_of(cells, Metric::CpuPowerCluster));
     CpuView {
-        model: cpu_model(reader.catalog(), fallback_model),
-        total: aggregate(ids::CPU_UTILIZATION_TOTAL),
-        user: aggregate(ids::CPU_UTILIZATION_USER),
-        system: aggregate(ids::CPU_UTILIZATION_SYSTEM),
-        iowait: aggregate(ids::CPU_UTILIZATION_IOWAIT),
-        steal: aggregate(ids::CPU_UTILIZATION_STEAL),
-        frequencies: frequency_groups(reader, &cores),
-        cores,
-        package_temperatures: temperatures.rows,
-        hottest_cluster: temperatures.hottest_cluster,
-        soc_temperatures: labeled_rows(reader, ids::SOC_TEMPERATURE),
-        package_power: labeled_rows(reader, ids::CPU_POWER_PACKAGE),
-        power: power_rows(reader),
-        load: [
-            host(ids::CPU_LOAD_1M),
-            host(ids::CPU_LOAD_5M),
-            host(ids::CPU_LOAD_15M),
-        ],
-        tasks_running: host(ids::CPU_TASKS_RUNNING),
-        tasks_total: host(ids::CPU_TASKS_TOTAL),
-        pressure: pressure_view(
-            reader,
-            PressureResource::Cpu,
-            entity::HOST,
-            entity::SCOPE_HOST,
-        ),
-        utilization_trend: reader.trend_preferring(
-            ids::CPU_UTILIZATION_TOTAL,
-            entity::CPU_AGGREGATE,
-            entity::SCOPE_HOST,
-            trend_width,
-        ),
+        model: model(cells.snapshot),
+        total: all(Metric::CpuUtilizationTotal),
+        user: all(Metric::CpuUtilizationUser),
+        system: all(Metric::CpuUtilizationSystem),
+        iowait: all(Metric::CpuUtilizationIowait),
+        steal: all(Metric::CpuUtilizationSteal),
+        cores: numbers.iter().map(|core| core_view(cells, *core)).collect(),
+        frequencies: frequency_groups(cells, &numbers),
+        package_temperatures,
+        hottest_cluster,
+        soc_temperatures: rows_of(cells, Metric::SocTemperature),
+        package_power: rows_of(cells, Metric::CpuPowerPackage),
+        power,
+        load: [Metric::CpuLoad1m, Metric::CpuLoad5m, Metric::CpuLoad15m].map(host),
+        tasks_running: host(Metric::CpuTasksRunning),
+        tasks_total: host(Metric::CpuTasksTotal),
+        pressure: pressure_view(cells, PressureResource::Cpu, HOST),
+        utilization_trend: cells.trend(Metric::CpuUtilizationTotal, CPU, width),
     }
 }
 
-/// Catalog host (or CPU aggregate) attribute first; the static host facts
-/// only when discovery has not reported a model.
-fn cpu_model(catalog: &CatalogSnapshot, fallback: Option<&str>) -> Option<String> {
-    [entity::HOST, entity::CPU_AGGREGATE]
-        .iter()
-        .filter_map(|id| EntityId::new(*id).ok())
-        .find_map(|id| {
-            catalog
-                .entity(&id)
-                .and_then(|record| record.attribute(attributes::CPU_MODEL))
-                .map(str::to_owned)
-        })
-        .or_else(|| fallback.map(str::to_owned))
-        .map(|model| label_text(&model))
-        .filter(|model| !model.is_empty())
+fn model(snapshot: &Snapshot) -> Option<String> {
+    let host = snapshot.entity(&HOST.into())?;
+    let model = label_text(host.attribute(attributes::CPU_MODEL)?);
+    (!model.is_empty()).then_some(model)
 }
 
-fn parse_core_id(entity_id: &str) -> Option<u32> {
-    entity_id.strip_prefix(CORE_ENTITY_PREFIX)?.parse().ok()
+/// The host's logical CPUs.
+pub(crate) fn logical_cpus(snapshot: &Snapshot) -> usize {
+    core_numbers(snapshot).len()
 }
 
-/// Logical CPUs from samples and live catalog entries, numerically ordered
-/// (`cpu.core.2` before `cpu.core.10`), never by read order.
-/// The host's logical CPUs the snapshot knows of.
-pub(crate) fn logical_cpu_count(reader: &MetricReader<'_>) -> usize {
-    core_ids(reader).len()
+/// The numbers of the logical CPUs, in order: 2 before 10.
+fn core_numbers(snapshot: &Snapshot) -> Vec<u32> {
+    let cores = snapshot.entities.values();
+    let mut numbers: Vec<u32> = cores
+        .filter(|entity| entity.kind == EntityKind::CpuCore)
+        .filter_map(|core| core.id.as_str().rsplit_once('.')?.1.parse().ok())
+        .collect();
+    numbers.sort_unstable();
+    numbers
 }
 
-fn core_ids(reader: &MetricReader<'_>) -> BTreeSet<u32> {
-    let from_samples = reader
-        .index()
-        .entities_reporting(
-            &[ids::CPU_UTILIZATION_TOTAL, ids::CPU_FREQUENCY_CURRENT],
-            CORE_ENTITY_PREFIX,
-        )
-        .into_iter()
-        .filter_map(|entity_id| parse_core_id(entity_id.as_str()));
-    let from_catalog = reader
-        .catalog()
-        .entities
-        .values()
-        .filter(|record| record.removed_boot_ns.is_none())
-        .filter_map(|record| parse_core_id(record.entity_id.as_str()));
-    from_samples.chain(from_catalog).collect()
-}
-
-fn core_views(reader: &MetricReader<'_>) -> Vec<CoreView> {
-    core_ids(reader)
-        .into_iter()
-        .take(MAX_CORES)
-        .filter_map(|core| {
-            let entity_id = entity::cpu_core(core).ok()?;
-            let scope = entity::scope_core(core).ok()?;
-            Some(core_view(reader, core, entity_id.as_str(), scope.as_str()))
-        })
-        .collect()
-}
-
-fn core_view(reader: &MetricReader<'_>, core: u32, entity_id: &str, scope: &str) -> CoreView {
+fn core_view(cells: &Cells<'_>, number: u32) -> CoreView {
+    let core = cpu_core(number);
     CoreView {
-        core_id: core.to_string(),
-        utilization: reader.cell(ids::CPU_UTILIZATION_TOTAL, entity_id, scope),
-        frequency: reader.cell(ids::CPU_FREQUENCY_CURRENT, entity_id, scope),
-        temperature: core_temperature(reader, entity_id, scope),
+        core_id: number.to_string(),
+        utilization: cells.cell(Metric::CpuUtilizationTotal, core.as_str()),
+        frequency: cells.cell(Metric::CpuFrequencyCurrent, core.as_str()),
+        temperature: core_temperature(cells, &core),
     }
 }
 
-/// A logical CPU shows a core temperature only when it provably matches:
-/// reported on the logical CPU itself, or mapped through the catalog
-/// topology (`physical_package` + `core_id`) to a per-physical-core sensor.
-fn core_temperature(reader: &MetricReader<'_>, entity_id: &str, scope: &str) -> MetricCell {
-    let entry = reader
-        .index()
-        .find(ids::CPU_TEMPERATURE_CORE, entity_id, scope)
-        .or_else(|| physical_core_temperature(reader, entity_id));
-    reader.cell_or_missing(entry, ids::CPU_TEMPERATURE_CORE)
+/// What the sensor of the physical core a logical CPU is on tells.
+fn core_temperature(cells: &Cells<'_>, core: &EntityId) -> MetricCell {
+    let metric = Metric::CpuTemperatureCore;
+    let sensor = cells.snapshot.entity(core).and_then(|core| {
+        let number = |key| u32::try_from(core.number(key)?).ok();
+        let package = cpu_package(number(attributes::PHYSICAL_PACKAGE)?);
+        let scope = scope_core(number(attributes::CORE_ID)?);
+        let values = &cells.snapshot.values;
+        values.get(metric, package.as_str(), scope.as_str())
+    });
+    cells.cell_or_nothing(metric, sensor)
 }
 
-fn physical_core_temperature<'a>(
-    reader: &MetricReader<'a>,
-    logical_entity: &str,
-) -> Option<&'a SnapshotEntry> {
-    let record = reader
-        .catalog()
-        .entity(&EntityId::new(logical_entity).ok()?)?;
-    let package: u32 = record
-        .attribute(attributes::PHYSICAL_PACKAGE)?
-        .trim()
-        .parse()
-        .ok()?;
-    let core: u32 = record.attribute(CORE_ID_ATTRIBUTE)?.trim().parse().ok()?;
-    let package_entity = entity::cpu_package(package).ok()?;
-    let core_scope = entity::scope_physical_core(core).ok()?;
-    reader.index().get(
-        ids::CPU_TEMPERATURE_CORE,
-        package_entity.as_str(),
-        core_scope.as_str(),
-    )
-}
-
-/// One group per kind of core: the logical CPUs sharing a maximum
-/// frequency, by ascending maximum (hybrid ARM: efficiency then
-/// performance cores; x86: usually one group). Cores without a maximum
-/// form a last group, kept only when one of them reports a current
-/// frequency; without cpufreq there is no group.
-fn frequency_groups(reader: &MetricReader<'_>, cores: &[CoreView]) -> Vec<FrequencyGroup> {
-    let mut kinds: BTreeMap<(bool, u64), (MetricCell, Vec<&CoreView>)> = BTreeMap::new();
-    for core in cores {
-        let maximum = core_frequency(reader, core, ids::CPU_FREQUENCY_MAXIMUM);
-        let key = frequency_khz(&maximum).map_or((true, 0), |khz| (false, khz));
-        kinds
-            .entry(key)
-            .or_insert_with(|| (maximum, Vec::new()))
-            .1
-            .push(core);
+/// The kinds of core: the logical CPUs that share a maximum frequency, the
+/// lowest first (efficiency before performance cores). Those without one
+/// come last, while one of them tells its frequency.
+fn frequency_groups(cells: &Cells<'_>, numbers: &[u32]) -> Vec<FrequencyGroup> {
+    let mut kinds: BTreeMap<(bool, u64), Vec<EntityId>> = BTreeMap::new();
+    for number in numbers {
+        let core = cpu_core(*number);
+        let maximum = kilohertz(&cells.cell(Metric::CpuFrequencyMaximum, core.as_str()));
+        let kind = (maximum.is_none(), maximum.unwrap_or_default());
+        kinds.entry(kind).or_default().push(core);
     }
-    kinds
-        .into_iter()
-        .filter_map(|((unknown_maximum, _), (maximum, members))| {
-            let current = mean_frequency(&members);
-            (!unknown_maximum || current.value.is_some()).then(|| FrequencyGroup {
-                maximum,
-                limit: lowest_limit(reader, &members),
-                current,
-                cores: members.len(),
-            })
-        })
+    let groups = kinds.into_iter().map(|((has_no_maximum, _), cores)| {
+        let of = |metric| -> Vec<MetricCell> {
+            let cores = cores.iter();
+            cores
+                .map(|core| cells.cell(metric, core.as_str()))
+                .collect()
+        };
+        let group = FrequencyGroup {
+            maximum: first_of(&of(Metric::CpuFrequencyMaximum)),
+            limit: lowest(&of(Metric::CpuFrequencyLimit)),
+            current: mean(&of(Metric::CpuFrequencyCurrent)),
+            cores: cores.len(),
+        };
+        (has_no_maximum, group)
+    });
+    groups
+        .filter(|(has_no_maximum, group)| !has_no_maximum || group.current.value.is_some())
+        .map(|(_, group)| group)
         .collect()
 }
 
-/// The lowest limit the cpufreq policy sets among `cores` (D-136): the cap
-/// that binds their kind. Where every core reporting one agrees it is that
-/// reading; where they differ it is derived and says of how many cores it
-/// is the lowest. With none reporting, the first core's cell says why.
-fn lowest_limit(reader: &MetricReader<'_>, cores: &[&CoreView]) -> MetricCell {
-    let limits: Vec<MetricCell> = cores
-        .iter()
-        .map(|core| core_frequency(reader, core, ids::CPU_FREQUENCY_LIMIT))
-        .collect();
-    let reported: Vec<(u64, &MetricCell)> = limits
-        .iter()
-        .filter_map(|cell| Some((frequency_khz(cell)?, cell)))
-        .collect();
-    let Some((lowest_khz, lowest)) = reported.iter().min_by_key(|(khz, _)| *khz) else {
-        return limits
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| missing_cell(ids::CPU_FREQUENCY_LIMIT));
-    };
-    if reported.iter().all(|(khz, _)| khz == lowest_khz) {
-        return (*lowest).clone();
+/// A frequency in the unit the kernel tells it in, to compare it exactly.
+fn kilohertz(frequency: &MetricCell) -> Option<u64> {
+    let khz = (frequency.value_f64()? * 1000.0).round();
+    if khz < 0.0 {
+        return None;
     }
-    MetricCell {
-        kind: SampleKind::Derived,
-        source_label: Some(format!("lowest of {} cores", reported.len())),
-        conflict: None,
-        last_good: None,
-        ..(*lowest).clone()
-    }
-}
-
-/// A cpufreq figure of one logical CPU (its maximum or its limit).
-fn core_frequency(reader: &MetricReader<'_>, core: &CoreView, metric: &str) -> MetricCell {
-    let Some(cpu) = core.core_id.parse::<u32>().ok() else {
-        return missing_cell(metric);
-    };
-    match (entity::cpu_core(cpu), entity::scope_core(cpu)) {
-        (Ok(entity_id), Ok(scope)) => reader.cell(metric, entity_id.as_str(), scope.as_str()),
-        _ => missing_cell(metric),
-    }
-}
-
-/// A frequency in whole kHz (the unit cpufreq reports), so cores of one
-/// kind group exactly and limits compare exactly; `None` without a value.
-fn frequency_khz(frequency: &MetricCell) -> Option<u64> {
-    let mhz = frequency
-        .value_f64()
-        .filter(|_| frequency.state.has_value())?;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "finite, non-negative and far below u64::MAX for any real clock"
+        reason = "a clock is no negative number and far below 2^64 kHz"
     )]
-    let khz = (mhz * 1000.0).round().max(0.0) as u64;
+    let khz = khz as u64;
     Some(khz)
 }
 
-/// The mean current frequency of the cores that report one (D-67), a
-/// derived value: the oldest and least certain of them set its age and
-/// quality. An idle core reports no current frequency; with none reporting,
-/// the first core's cell says why.
-fn mean_frequency(cores: &[&CoreView]) -> MetricCell {
-    let current: Vec<&MetricCell> = cores
+/// The mean of the cells with a value (D-67): an idle core tells none.
+fn mean(cells: &[MetricCell]) -> MetricCell {
+    let told: Vec<&MetricCell> = cells
         .iter()
-        .map(|core| &core.frequency)
-        .filter(|cell| matches!(cell.state, CellState::Ok | CellState::Degraded))
         .filter(|cell| cell.value_f64().is_some())
         .collect();
-    let Some(first) = current.first() else {
-        return cores.first().map_or_else(
-            || missing_cell(ids::CPU_FREQUENCY_CURRENT),
-            |core| core.frequency.clone(),
-        );
-    };
-    let total: f64 = current.iter().filter_map(|cell| cell.value_f64()).sum();
-    let mean = total / current.len().to_f64_lossy();
-    MetricCell {
-        value: Scalar::from_f64(mean).ok(),
-        kind: SampleKind::Derived,
-        quality: current
-            .iter()
-            .map(|cell| cell.quality)
-            .max()
-            .unwrap_or(first.quality),
-        age_ms: current.iter().filter_map(|cell| cell.age_ms).max(),
-        source_label: Some(match current.len() {
-            1 => "1 core".to_owned(),
-            count => format!("mean of {count} cores"),
-        }),
-        conflict: None,
-        last_good: None,
-        ..(*first).clone()
+    if told.is_empty() {
+        return first_of(cells);
     }
+    worked_out(Unit::MHz, &told, || {
+        let sum: f64 = told.iter().filter_map(|cell| cell.value_f64()).sum();
+        Scalar::real(sum / told.len().to_f64_lossy())
+    })
 }
 
-/// The CPU's temperature rows and the cluster the first of them comes from.
-struct CpuTemperatures {
-    rows: Vec<LabeledCell>,
-    /// [`CpuView::hottest_cluster`].
-    hottest_cluster: Option<String>,
+/// The lowest limit of the cores, the one that binds their kind (D-136).
+fn lowest(limits: &[MetricCell]) -> MetricCell {
+    let told = limits.iter().filter(|limit| limit.value_f64().is_some());
+    told.min_by_key(|limit| kilohertz(limit))
+        .cloned()
+        .unwrap_or_else(|| first_of(limits))
 }
 
-/// Package temperatures first, then the cluster sensors a package's may be
-/// derived from (GB10, D-68). A package derived from its clusters names
-/// the hottest of them as its source (D-137), so the row says which
-/// cluster its temperature is.
-fn temperature_rows(reader: &MetricReader<'_>) -> CpuTemperatures {
-    let clusters = labeled_entries(reader, ids::CPU_TEMPERATURE_CLUSTER);
-    let mut hottest_cluster = None;
-    let mut rows: Vec<LabeledCell> = labeled_entries(reader, ids::CPU_TEMPERATURE_PACKAGE)
-        .into_iter()
-        .enumerate()
-        .map(|(position, (package, mut row))| {
-            if let Some((cluster, hottest)) = hottest_of(package, &row.cell, &clusters) {
-                row.cell.source_label = hottest.cell.source_label.clone();
-                if position == 0 {
-                    // Its own package is the CPU line's: the scope names it.
-                    hottest_cluster = Some(humanize_scope(cluster.sample.key.scope.as_str()));
-                }
-            }
-            row
-        })
-        .collect();
-    rows.extend(clusters.into_iter().map(|(_, row)| row));
-    rows.truncate(MAX_LABELED_ROWS);
-    CpuTemperatures {
-        rows,
-        hottest_cluster,
-    }
+/// The first cell, which says why there is no value where none has one.
+fn first_of(cells: &[MetricCell]) -> MetricCell {
+    cells.first().cloned().unwrap_or_else(|| nothing(Unit::MHz))
 }
 
-/// The hottest cluster of `package`, whose temperature `cell` is, when the
-/// package is derived from its clusters and has a value: the first in
-/// display order among equals. A package a sensor of its own reports has
-/// none.
-fn hottest_of<'r, 'a>(
-    package: &SnapshotEntry,
-    cell: &MetricCell,
-    clusters: &'r [(&'a SnapshotEntry, LabeledCell)],
-) -> Option<(&'a SnapshotEntry, &'r LabeledCell)> {
-    if cell.kind != SampleKind::Derived || cell.value_f64().is_none() {
-        return None;
-    }
-    let mut hottest: Option<(f64, &'a SnapshotEntry, &'r LabeledCell)> = None;
-    for (entry, row) in clusters {
-        if entry.sample.key.entity_id != package.sample.key.entity_id {
-            continue;
+/// The temperatures of the packages, then those of the clusters one of them
+/// may come from (GB10, D-68), and the cluster the first package's comes
+/// from (D-137).
+fn temperatures(cells: &Cells<'_>) -> (Vec<LabeledCell>, Option<String>) {
+    let clusters = cells.snapshot.values.of(Metric::CpuTemperatureCluster);
+    let packages = ordered(cells.snapshot, Metric::CpuTemperaturePackage);
+    let mut rows = Vec::new();
+    let mut told_first = None;
+    for package in &packages {
+        if rows.is_empty() {
+            let hottest = hottest_of(cells, package, clusters);
+            told_first = hottest.map(|cluster| scope_text(&cluster.series.scope));
         }
-        let Some(celsius) = row.cell.value_f64() else {
+        rows.push(labeled(cells, package, &packages));
+    }
+    rows.append(&mut rows_of(cells, Metric::CpuTemperatureCluster));
+    rows.truncate(MAX_ROWS);
+    (rows, told_first)
+}
+
+/// The cluster whose temperature `package` has, where no sensor tells the
+/// package's own.
+fn hottest_of<'a>(cells: &Cells<'_>, package: &Entry, clusters: &'a [Entry]) -> Option<&'a Entry> {
+    package.level(cells.now_ns)?;
+    let its_own = |cluster: &&Entry| cluster.series.entity == package.series.entity;
+    let mut hottest: Option<(f64, &Entry)> = None;
+    for cluster in clusters.iter().filter(its_own) {
+        let Some(celsius) = cluster.level(cells.now_ns) else {
             continue;
         };
-        if hottest.is_none_or(|(highest, _, _)| celsius > highest) {
-            hottest = Some((celsius, *entry, row));
+        if hottest.is_none_or(|(highest, _)| celsius > highest) {
+            hottest = Some((celsius, cluster));
         }
     }
-    hottest.map(|(_, entry, row)| (entry, row))
+    let (_, cluster) = hottest.filter(|_| package.kind == SampleKind::Derived)?;
+    Some(cluster)
 }
 
-/// The platform's power, then the CPU cluster components a package's may
-/// be derived from (GB10, D-10).
-fn power_rows(reader: &MetricReader<'_>) -> Vec<LabeledCell> {
-    [ids::CPU_POWER_PLATFORM, ids::CPU_POWER_CLUSTER]
-        .iter()
-        .flat_map(|metric| labeled_rows(reader, metric))
-        .take(MAX_LABELED_ROWS)
-        .collect()
+/// A row for everything `metric` is told of.
+fn rows_of(cells: &Cells<'_>, metric: Metric) -> Vec<LabeledCell> {
+    let entries = ordered(cells.snapshot, metric);
+    let rows = entries.iter().take(MAX_ROWS);
+    rows.map(|entry| labeled(cells, entry, &entries)).collect()
 }
 
-/// One labeled row per reported scope ("package 0", "`SoC`", "platform"),
-/// ordered by scope kind then numeric id; duplicates name their entity.
-fn labeled_rows(reader: &MetricReader<'_>, metric: &str) -> Vec<LabeledCell> {
-    labeled_entries(reader, metric)
-        .into_iter()
-        .map(|(_, row)| row)
-        .collect()
-}
-
-/// The rows of [`labeled_rows`], each with the entry it is of.
-fn labeled_entries<'a>(
-    reader: &MetricReader<'a>,
-    metric: &str,
-) -> Vec<(&'a SnapshotEntry, LabeledCell)> {
-    let mut entries: Vec<_> = reader.index().entries_of_metric(metric).collect();
-    entries.sort_by_cached_key(|entry| scope_order(entry));
-    let mut scope_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for entry in &entries {
-        *scope_counts
-            .entry(entry.sample.key.scope.as_str())
-            .or_default() += 1;
-    }
+/// What is told of `metric`, by the kind and the number of its scope:
+/// `core:2` before `core:10`.
+fn ordered(snapshot: &Snapshot, metric: Metric) -> Vec<&Entry> {
+    let mut entries: Vec<&Entry> = snapshot.values.of(metric).iter().collect();
+    entries.sort_by_cached_key(|entry| {
+        let (kind, number) = numbered(&entry.series.scope);
+        (kind.to_owned(), number, entry.series.clone())
+    });
     entries
-        .iter()
-        .take(MAX_LABELED_ROWS)
-        .map(|entry| {
-            let key = &entry.sample.key;
-            let scope_label = humanize_scope(key.scope.as_str());
-            let shared = scope_counts.get(key.scope.as_str()).copied().unwrap_or(0) > 1;
-            let label = if shared {
-                label_text(&format!("{scope_label} · {}", key.entity_id))
-            } else {
-                scope_label
-            };
-            let row = LabeledCell {
-                label,
-                cell: reader.cell_of(entry),
-            };
-            (*entry, row)
-        })
-        .collect()
 }
 
-fn scope_order(entry: &SnapshotEntry) -> (String, Option<u64>, String, String) {
-    let scope = entry.sample.key.scope.as_str();
-    let (kind, number) = match scope.rsplit_once(':') {
-        Some((kind, number)) => (kind, number.parse::<u64>().ok()),
-        None => (scope, None),
-    };
-    (
-        kind.to_owned(),
-        number,
-        scope.to_owned(),
-        entry.sample.key.entity_id.to_string(),
-    )
+fn numbered(scope: &Scope) -> (&str, Option<u64>) {
+    match scope.as_str().rsplit_once(':') {
+        Some((kind, number)) => (kind, number.parse().ok()),
+        None => (scope.as_str(), None),
+    }
+}
+
+/// `entry` by its scope, and by its entity too where another of `all` has
+/// the same scope.
+fn labeled(cells: &Cells<'_>, entry: &Entry, all: &[&Entry]) -> LabeledCell {
+    let scope = &entry.series.scope;
+    let is_shared = all
+        .iter()
+        .filter(|other| other.series.scope == *scope)
+        .count()
+        > 1;
+    let mut label = scope_text(scope);
+    if is_shared {
+        label = label_text(&format!("{label} · {}", entry.series.entity));
+    }
+    LabeledCell {
+        label,
+        cell: cells.cell_of(entry),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use dgxtop_core::entity::{Entity, SCOPE_HOST};
+    use dgxtop_core::reading::Missing;
+    use dgxtop_core::snapshot::Value;
+    use dgxtop_core::testing::{add, measured, missing, put, snapshot};
+    use dgxtop_core::view::CellState;
+    use dgxtop_state::Trends;
+
     use super::*;
-    use crate::presentation::testkit::{Fixture, NOW, entity_record, sample};
-    use dgxtop_core::observation::EntityKind;
 
-    fn build(fixture: &Fixture) -> CpuView {
-        let reader = MetricReader::new(&fixture.snapshot, &fixture.catalog, NOW)
-            .with_trends(&fixture.trends);
-        build_cpu_view(&reader, fixture.facts.cpu_model.as_deref(), 60)
+    const PACKAGE: &str = "cpu.package.0";
+
+    fn view(snapshot: &Snapshot) -> CpuView {
+        let trends = Trends::default();
+        let cells = Cells {
+            snapshot,
+            trends: &trends,
+            now_ns: 2,
+        };
+        cpu_view(&cells, 60)
     }
 
-    #[test]
-    fn aggregate_load_tasks_and_true_zero() {
-        let mut fixture = Fixture::new();
-        fixture.add(
-            "cpu",
-            sample("cpu.utilization.total", "cpu", "host").f64(37.5),
-        );
-        fixture.add(
-            "cpu",
-            sample("cpu.utilization.steal", "cpu", "host").f64(0.0),
-        );
-        fixture.add("cpu", sample("cpu.load.1m", "host", "host").f64(1.25));
-        fixture.add("cpu", sample("cpu.tasks.total", "host", "host").u64(812));
-        let view = build(&fixture);
-        assert_eq!(view.total.value_f64(), Some(37.5));
-        assert_eq!(view.steal.value_f64(), Some(0.0));
-        assert_eq!(view.steal.state, CellState::Ok);
-        assert_eq!(view.load[0].value_f64(), Some(1.25));
-        assert_eq!(view.load[1].state, CellState::Unavailable);
-        assert_eq!(view.load[1].value, None);
-        assert_eq!(view.tasks_total.value_f64(), Some(812.0));
-        assert_eq!(view.iowait.state, CellState::Unavailable);
+    /// Logical CPU `number`, on physical core `number / 2`.
+    fn add_core(snapshot: &mut Snapshot, number: u32) {
+        let core = Entity::new(cpu_core(number), EntityKind::CpuCore, "")
+            .with(attributes::PHYSICAL_PACKAGE, "0")
+            .with(attributes::CORE_ID, (number / 2).to_string());
+        add(snapshot, core);
     }
 
-    #[test]
-    fn cores_are_sorted_numerically_with_matching_temperatures_only() {
-        let mut fixture = Fixture::new();
-        for core in [10_u32, 2, 0] {
-            fixture.add(
-                "cpu",
-                sample(
-                    "cpu.utilization.total",
-                    &format!("cpu.core.{core}"),
-                    &format!("core:{core}"),
-                )
-                .f64(f64::from(core)),
-            );
-        }
-        fixture.add(
-            "cpu",
-            sample("cpu.frequency.current", "cpu.core.2", "core:2").f64(2400.0),
-        );
-        fixture.add(
-            "cpu",
-            sample("cpu.temperature.core", "cpu.core.2", "core:2").f64(55.0),
-        );
-        // A per-physical-core sensor without topology must not be guessed onto cpu.core.0.
-        fixture.add(
-            "cpu",
-            sample("cpu.temperature.core", "cpu.package.0", "core:0").f64(70.0),
-        );
-        let view = build(&fixture);
-        let ids: Vec<&str> = view
-            .cores
-            .iter()
-            .map(|core| core.core_id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["0", "2", "10"]);
-        assert_eq!(view.cores[1].frequency.value_f64(), Some(2400.0));
-        assert_eq!(view.cores[1].temperature.value_f64(), Some(55.0));
-        assert_eq!(view.cores[0].temperature.state, CellState::Unavailable);
-        assert_eq!(view.cores[0].temperature.value, None);
-        assert_eq!(view.cores[2].frequency.state, CellState::Unavailable);
-    }
-
-    fn frequency(fixture: &mut Fixture, metric: &str, core: u32, mhz: Option<f64>) {
-        let sample = sample(metric, &format!("cpu.core.{core}"), &format!("core:{core}"));
-        fixture.add(
-            "cpu",
-            match mhz {
-                Some(mhz) => sample.f64(mhz),
-                None => sample.unavailable(),
-            },
+    fn clock(snapshot: &mut Snapshot, metric: Metric, core: u32, mhz: f64) {
+        put(
+            snapshot,
+            metric,
+            cpu_core(core),
+            scope_core(core),
+            measured(mhz, 1),
         );
     }
 
-    /// `(current, maximum, cores)` per group.
-    fn groups(view: &CpuView) -> Vec<(Option<f64>, Option<f64>, usize)> {
-        view.frequencies
-            .iter()
-            .map(|group| {
+    fn heat(snapshot: &mut Snapshot, metric: Metric, scope: &str, value: Value) {
+        put(snapshot, metric, PACKAGE, scope, value);
+    }
+
+    /// `(current, maximum, cores)` of each kind.
+    fn kinds(view: &CpuView) -> Vec<(Option<f64>, Option<f64>, usize)> {
+        let kinds = view.frequencies.iter();
+        kinds
+            .map(|kind| {
                 (
-                    group.current.value_f64(),
-                    group.maximum.value_f64(),
-                    group.cores,
+                    kind.current.value_f64(),
+                    kind.maximum.value_f64(),
+                    kind.cores,
                 )
             })
             .collect()
     }
 
-    /// Each kind of core runs at the mean frequency of its cores reporting
-    /// one now (D-67), a derived value; a core reporting none (idle) is
-    /// left out. A hybrid CPU (GB10: ten 2.808 GHz and ten 3.9 GHz cores,
-    /// interleaved) shows one group per kind, slowest first.
     #[test]
-    fn hybrid_cores_group_by_their_maximum_frequency() {
-        let mut fixture = Fixture::new();
-        for core in 0..4_u32 {
-            let performance = core % 2 == 1;
-            let maximum = if performance { 3900.0 } else { 2808.0 };
-            frequency(
-                &mut fixture,
-                ids::CPU_FREQUENCY_MAXIMUM,
-                core,
-                Some(maximum),
-            );
-            let current = match core {
-                0 => Some(2100.0),
-                1 => Some(3300.0),
-                2 => Some(2300.0),
-                _ => None,
-            };
-            frequency(&mut fixture, ids::CPU_FREQUENCY_CURRENT, core, current);
-        }
-        let view = build(&fixture);
-        assert_eq!(
-            groups(&view),
-            vec![
-                (Some(2200.0), Some(2808.0), 2),
-                (Some(3300.0), Some(3900.0), 2)
-            ]
+    fn the_whole_cpu_keeps_zero_apart_from_nothing() {
+        let mut snapshot = snapshot();
+        put(
+            &mut snapshot,
+            Metric::CpuUtilizationSteal,
+            CPU,
+            SCOPE_HOST,
+            measured(0.0, 1),
         );
-        let efficiency = &view.frequencies[0].current;
-        assert_eq!(efficiency.kind, SampleKind::Derived);
-        assert_eq!(efficiency.source_label.as_deref(), Some("mean of 2 cores"));
-        assert_eq!(
-            view.frequencies[1].current.source_label.as_deref(),
-            Some("1 core")
+        put(
+            &mut snapshot,
+            Metric::CpuLoad5m,
+            HOST,
+            SCOPE_HOST,
+            measured(1.25, 1),
         );
+        let host = Entity::new(HOST, EntityKind::Host, "");
+        add(
+            &mut snapshot,
+            host.with(attributes::CPU_MODEL, "Xeon \u{1b}[31mW"),
+        );
+        let view = view(&snapshot);
+        assert_eq!(view.steal.value_f64(), Some(0.0));
+        assert_eq!(view.total.state, CellState::Unavailable);
+        assert_eq!(
+            view.load.map(|load| load.value_f64()),
+            [None, Some(1.25), None]
+        );
+        assert_eq!(view.model.as_deref(), Some("Xeon W"));
     }
 
-    /// A kind's limit is what its cores' cpufreq policies allow (D-136):
-    /// the reading they share, or the lowest where they differ, a derived
-    /// value that says of how many cores it is the lowest. A driver that
-    /// reports no limit leaves the group without one.
+    /// Two threads of a physical core share its sensor; a core whose place
+    /// the system does not tell gets no temperature of another.
     #[test]
-    fn a_kinds_limit_is_the_lowest_its_cores_report() {
-        let mut fixture = Fixture::new();
-        for core in 0..4_u32 {
-            let maximum = if core % 2 == 1 { 3900.0 } else { 2808.0 };
-            frequency(
-                &mut fixture,
-                ids::CPU_FREQUENCY_MAXIMUM,
-                core,
-                Some(maximum),
-            );
-            frequency(&mut fixture, ids::CPU_FREQUENCY_CURRENT, core, Some(2000.0));
+    fn cores_stand_by_number_with_the_heat_of_their_physical_core() {
+        let mut snapshot = snapshot();
+        for number in [10, 3, 2] {
+            add_core(&mut snapshot, number);
         }
-        let unreported = build(&fixture);
-        assert_eq!(unreported.frequencies[0].limit.value, None);
-        assert_eq!(
-            unreported.frequencies[0].limit.state,
-            CellState::Unavailable
+        add(
+            &mut snapshot,
+            Entity::new(cpu_core(0), EntityKind::CpuCore, ""),
         );
-        for (core, limit) in [(0, 2808.0), (2, 2808.0), (1, 3200.0), (3, 3000.0)] {
-            frequency(&mut fixture, ids::CPU_FREQUENCY_LIMIT, core, Some(limit));
-        }
-        let view = build(&fixture);
-        let efficiency = &view.frequencies[0].limit;
-        assert_eq!(efficiency.value_f64(), Some(2808.0));
-        assert_eq!(efficiency.kind, SampleKind::Measured);
-        let performance = &view.frequencies[1].limit;
-        assert_eq!(performance.value_f64(), Some(3000.0));
-        assert_eq!(performance.kind, SampleKind::Derived);
-        assert_eq!(
-            performance.source_label.as_deref(),
-            Some("lowest of 2 cores")
-        );
-        assert_eq!(view.frequencies[1].maximum.value_f64(), Some(3900.0));
-    }
-
-    /// One kind of core (plain x86) is one group; an idle group keeps its
-    /// maximum and its first core's cell says why it has no current value.
-    #[test]
-    fn one_kind_of_core_is_one_group_and_idle_keeps_the_maximum() {
-        let mut fixture = Fixture::new();
-        for core in 0..3_u32 {
-            frequency(&mut fixture, ids::CPU_FREQUENCY_MAXIMUM, core, Some(4500.0));
-            frequency(&mut fixture, ids::CPU_FREQUENCY_CURRENT, core, None);
-        }
-        let view = build(&fixture);
-        assert_eq!(groups(&view), vec![(None, Some(4500.0), 3)]);
-        assert_eq!(view.frequencies[0].current.state, CellState::Unavailable);
-    }
-
-    /// Without cpufreq there is no group; cores reporting a current
-    /// frequency without a maximum form one group without a maximum.
-    #[test]
-    fn missing_cpufreq_has_no_group() {
-        let mut fixture = Fixture::new();
-        fixture.add(
-            "cpu",
-            sample("cpu.utilization.total", "cpu.core.0", "core:0").f64(5.0),
-        );
-        assert_eq!(build(&fixture).frequencies.len(), 0);
-        assert_eq!(build(&Fixture::new()).frequencies.len(), 0);
-        frequency(&mut fixture, ids::CPU_FREQUENCY_CURRENT, 0, Some(1800.0));
-        let view = build(&fixture);
-        assert_eq!(groups(&view), vec![(Some(1800.0), None, 1)]);
-        assert_eq!(view.frequencies[0].maximum.value, None);
-    }
-
-    /// The package temperature leads, and the cluster sensors it may come
-    /// from follow it (D-68).
-    #[test]
-    fn cluster_temperatures_follow_the_package() {
-        let mut fixture = Fixture::new();
-        for (scope, celsius) in [("cluster:1p", 87.6), ("cluster:0e", 74.8)] {
-            fixture.add(
-                "cpu",
-                sample("cpu.temperature.cluster", "cpu.package.0", scope).f64(celsius),
-            );
-        }
-        fixture.add(
-            "cpu",
-            sample("cpu.temperature.package", "cpu.package.0", "package:0").f64(87.6),
-        );
-        let view = build(&fixture);
-        let rows: Vec<(&str, Option<f64>)> = view
-            .package_temperatures
-            .iter()
-            .map(|row| (row.label.as_str(), row.cell.value_f64()))
+        let metric = Metric::CpuTemperatureCore;
+        heat(&mut snapshot, metric, "core:0", measured(70.0, 1));
+        heat(&mut snapshot, metric, "core:1", measured(55.0, 1));
+        let cores: Vec<(String, Option<f64>)> = view(&snapshot)
+            .cores
+            .into_iter()
+            .map(|core| (core.core_id, core.temperature.value_f64()))
             .collect();
+        let row = |id: &str, celsius| (id.to_owned(), celsius);
         assert_eq!(
-            rows,
-            vec![
-                ("package 0", Some(87.6)),
-                ("cluster 0e", Some(74.8)),
-                ("cluster 1p", Some(87.6)),
+            cores,
+            [
+                row("0", None),
+                row("2", Some(55.0)),
+                row("3", Some(55.0)),
+                row("10", None),
             ]
         );
     }
 
-    /// A package whose temperature is derived from its clusters (GB10,
-    /// D-68) names the hottest of them as its source (D-137), the first in
-    /// display order among equals, and the view names that cluster for the
-    /// CPU line. A package a sensor reports itself keeps that sensor, and
-    /// another package's clusters are never taken for its own.
+    /// The GB10 has ten cores of 2.808 GHz and ten of 3.9 GHz, by turns. A
+    /// kind runs at the mean of its cores that tell a frequency (D-67): an
+    /// idle one tells none.
     #[test]
-    fn a_derived_package_names_its_hottest_cluster() {
-        let cluster = |fixture: &mut Fixture, package: u32, scope: &str, celsius: f64| {
-            fixture.add(
-                "cpu",
-                sample(
-                    "cpu.temperature.cluster",
-                    &format!("cpu.package.{package}"),
-                    scope,
-                )
-                .source(&format!("thermal:acpitz:{package}.{scope}"))
-                .f64(celsius),
-            );
-        };
-        let mut fixture = Fixture::new();
+    fn cores_of_a_kind_share_their_maximum_frequency() {
+        let mut snapshot = snapshot();
+        for (core, now, maximum) in [
+            (0, Some(2100.0), 2808.0),
+            (1, Some(3300.0), 3900.0),
+            (2, Some(2300.0), 2808.0),
+            (3, None, 3900.0),
+        ] {
+            add_core(&mut snapshot, core);
+            clock(&mut snapshot, Metric::CpuFrequencyMaximum, core, maximum);
+            if let Some(mhz) = now {
+                clock(&mut snapshot, Metric::CpuFrequencyCurrent, core, mhz);
+            }
+        }
+        let slow = (Some(2200.0), Some(2808.0), 2);
+        let fast = (Some(3300.0), Some(3900.0), 2);
+        assert_eq!(kinds(&view(&snapshot)), [slow, fast]);
+
+        // One without a maximum is a kind of its own, once it tells a
+        // frequency.
+        add_core(&mut snapshot, 4);
+        assert_eq!(kinds(&view(&snapshot)), [slow, fast]);
+        clock(&mut snapshot, Metric::CpuFrequencyCurrent, 4, 1800.0);
+        let unknown = (Some(1800.0), None, 1);
+        assert_eq!(kinds(&view(&snapshot)), [slow, fast, unknown]);
+    }
+
+    /// What binds a kind is the lowest of the limits set for its cores
+    /// (D-136).
+    #[test]
+    fn the_limit_of_a_kind_is_the_lowest_of_its_cores() {
+        let mut snapshot = snapshot();
+        for core in 0..2 {
+            add_core(&mut snapshot, core);
+            clock(&mut snapshot, Metric::CpuFrequencyMaximum, core, 3900.0);
+        }
+        let limit = |snapshot: &Snapshot| view(snapshot).frequencies[0].limit.clone();
+        assert_eq!(limit(&snapshot).state, CellState::Unavailable);
+        clock(&mut snapshot, Metric::CpuFrequencyLimit, 0, 3200.0);
+        clock(&mut snapshot, Metric::CpuFrequencyLimit, 1, 3000.0);
+        assert_eq!(limit(&snapshot).value_f64(), Some(3000.0));
+    }
+
+    /// The temperature of the GB10's package is that of its hottest cluster
+    /// (D-68, D-137), which the CPU line names; where a sensor tells the
+    /// package's own, no cluster stands for it.
+    #[test]
+    fn a_package_names_the_cluster_its_heat_is_of() {
+        let mut snapshot = snapshot();
+        let (cluster, package) = (Metric::CpuTemperatureCluster, Metric::CpuTemperaturePackage);
         for (scope, celsius) in [
+            ("cluster:1p", 87.6),
             ("cluster:0e", 74.8),
             ("cluster:0p", 87.6),
-            ("cluster:1e", 70.0),
-            ("cluster:1p", 87.6),
         ] {
-            cluster(&mut fixture, 0, scope, celsius);
+            heat(&mut snapshot, cluster, scope, measured(celsius, 1));
         }
-        cluster(&mut fixture, 1, "cluster:0p", 99.0);
-        fixture.add(
-            "cpu",
-            sample("cpu.temperature.package", "cpu.package.0", "package:0")
-                .f64(87.6)
-                .derived(),
-        );
-        let view = build(&fixture);
-        assert_eq!(view.hottest_cluster.as_deref(), Some("cluster 0p"));
-        let package = &view.package_temperatures[0];
-        assert_eq!(package.label, "package 0");
-        let hottest = view
+        let other = measured(99.0, 1);
+        put(&mut snapshot, cluster, "cpu.package.1", "cluster:0p", other);
+        let derived = Value {
+            kind: SampleKind::Derived,
+            ..measured(87.6, 1)
+        };
+        heat(&mut snapshot, package, "package:0", derived);
+        let told = view(&snapshot);
+        assert_eq!(told.hottest_cluster.as_deref(), Some("cluster 0p"));
+        let labels: Vec<&str> = told
             .package_temperatures
             .iter()
-            .find(|row| row.label.starts_with("cluster 0p") && row.cell.value_f64() == Some(87.6))
-            .unwrap();
-        assert!(hottest.cell.source_label.is_some());
-        assert_eq!(package.cell.source_label, hottest.cell.source_label);
-        // A sensor of the package itself is its own source.
-        let mut measured = Fixture::new();
-        cluster(&mut measured, 0, "cluster:0p", 87.6);
-        measured.add(
-            "cpu",
-            sample("cpu.temperature.package", "cpu.package.0", "package:0").f64(87.6),
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "package 0",
+                "cluster 0e",
+                "cluster 0p · cpu.package.0",
+                "cluster 1p",
+                "cluster 0p · cpu.package.1",
+            ]
         );
-        let view = build(&measured);
-        assert_eq!(view.hottest_cluster, None);
-        // A derived package without a value names none.
-        let mut missing = Fixture::new();
-        cluster(&mut missing, 0, "cluster:0p", 87.6);
-        missing.add(
-            "cpu",
-            sample("cpu.temperature.package", "cpu.package.0", "package:0")
-                .derived()
-                .unavailable(),
-        );
-        assert_eq!(build(&missing).hottest_cluster, None);
-    }
 
-    #[test]
-    fn topology_maps_physical_core_temperature_to_logical_cpu() {
-        let mut fixture = Fixture::new();
-        fixture.add_entity(entity_record(
-            "cpu.core.5",
-            EntityKind::CpuCore,
-            "cpu5",
-            &[(attributes::PHYSICAL_PACKAGE, "1"), ("core_id", "3")],
-        ));
-        fixture.add(
-            "cpu",
-            sample("cpu.temperature.core", "cpu.package.1", "core:3").f64(61.0),
-        );
-        let view = build(&fixture);
-        assert_eq!(view.cores.len(), 1);
-        assert_eq!(view.cores[0].core_id, "5");
-        assert_eq!(view.cores[0].temperature.value_f64(), Some(61.0));
-        assert_eq!(view.cores[0].utilization.state, CellState::Unavailable);
+        for (value, why) in [
+            (measured(87.6, 1), "its own sensor"),
+            (missing(Missing::NoInput, 1), "no temperature"),
+        ] {
+            heat(&mut snapshot, package, "package:0", value);
+            assert_eq!(view(&snapshot).hottest_cluster, None, "{why}");
+        }
     }
 }

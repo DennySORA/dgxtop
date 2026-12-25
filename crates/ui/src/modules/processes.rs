@@ -11,7 +11,7 @@
 //! charts. The selected row is marked with `▶` (not only by color): `K`
 //! ends the process drawn so, `Enter` opens its history.
 
-use dgxtop_core::canonical::GpuUsageKind;
+use dgxtop_core::process_table::GpuUsageKind;
 use dgxtop_core::view::{ProcessGpuView, ProcessRowView, ProcessesView};
 use ratatui::layout::Rect;
 
@@ -22,7 +22,7 @@ use crate::format::{
     CellTone, NOT_AVAILABLE, clean, format_optional_bytes, format_optional_percent,
 };
 use crate::num::{mark, saturate_u16};
-use crate::scene::{Canvas, Hit, Sky};
+use crate::scene::{Canvas, Hit, Meteors, Sky};
 use crate::state::ProcessList;
 use crate::theme::ThemePalette;
 use crate::widgets::{
@@ -114,7 +114,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
             load: mark(busiest_gpu(show.model)),
             ground: theme.surface,
             hues: theme.brand,
-            meteors: false,
+            meteors: Meteors::Never,
         });
     }
 }

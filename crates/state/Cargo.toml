@@ -1,6 +1,6 @@
 [package]
 name = "dgxtop-state"
-description = "dgxtop in-memory live state: the committed snapshot and collector state; cleared on restart"
+description = "dgxtop in-memory live state: the latest reading of every series, the process table and the short trends; cleared on restart"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 dgxtop-core.workspace = true
-uuid.workspace = true
+dgxtop-collectors.workspace = true
 
 [dev-dependencies]
 dgxtop-core = { workspace = true, features = ["testing"] }

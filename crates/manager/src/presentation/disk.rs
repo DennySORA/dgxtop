@@ -1,635 +1,386 @@
-//! Disk module projection: the I/O of the block devices that hold a mounted
-//! filesystem (largest first) with each drive's temperature, mounted
-//! filesystems (by mount point), the lately busiest whole disk, whose rate
-//! trends feed the panel chart, and the host's I/O stall pressure (D-135).
-//! A mount is never presented as a device.
+//! The Disk panel: the devices that hold a filesystem with the temperature
+//! of their drive, the mounted filesystems, the busiest whole disk for the
+//! chart, and the host's I/O stall pressure (D-135).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
-use dgxtop_core::canonical::{CatalogSnapshot, SnapshotEntry};
+use dgxtop_core::entity::{Entity, EntityKind, HOST, attributes, block_layer};
 use dgxtop_core::identity::EntityId;
-use dgxtop_core::metric::ids;
-use dgxtop_core::naming::{attributes, block_layer, entity};
-use dgxtop_core::observation::EntityRecord;
+use dgxtop_core::metric::Metric;
 use dgxtop_core::pressure::PressureResource;
+use dgxtop_core::snapshot::{Entry, Snapshot};
 use dgxtop_core::view::{DiskDeviceView, DiskView, FilesystemView, Trend};
 
+use super::cells::Cells;
 use super::labels::label_text;
-use super::ordering::{busier, descending_present};
 use super::pressure::pressure_view;
-use super::reader::MetricReader;
+use super::ranking::{busier, larger};
 
-/// Device and filesystem rows kept per projection.
-pub(crate) const MAX_DISK_ROWS: usize = 32;
-/// The most devices a drive's temperature is looked for through: a volume
-/// on an encrypted mapping on a partition of a disk is four.
+/// Rows of devices, and of filesystems, kept.
+const MAX_ROWS: usize = 32;
+/// Devices a drive's temperature is looked for through: a volume on an
+/// encrypted mapping on a partition of a disk is four.
 const MAX_STACK_DEPTH: usize = 8;
-const BLOCK_DEVICE_PREFIX: &str = "blockdev:";
-const FILESYSTEM_PREFIX: &str = "fs:";
-const UNKNOWN_TEXT: &str = "unknown";
-const DEVICE_METRICS: [&str; 5] = [
-    ids::DISK_READ_BPS,
-    ids::DISK_WRITE_BPS,
-    ids::DISK_READ_IOPS,
-    ids::DISK_WRITE_IOPS,
-    ids::DISK_AWAIT,
-];
-const FILESYSTEM_METRICS: [&str; 5] = [
-    ids::FS_TOTAL,
-    ids::FS_USED,
-    ids::FS_FREE,
-    ids::FS_AVAILABLE,
-    ids::FS_USE_PERCENT,
-];
+const UNKNOWN: &str = "unknown";
+const RATES: [Metric; 2] = [Metric::DiskReadBps, Metric::DiskWriteBps];
 
-pub(crate) fn build_disk_view(reader: &MetricReader<'_>, trend_width: usize) -> DiskView {
-    let filesystems = filesystem_views(reader);
-    let devices = listed_devices(reader, &filesystems);
-    let charted = charted_of(reader, &devices);
-    let trend = |metric: &str| {
-        charted.as_ref().map_or_else(Trend::default, |device| {
-            reader.trend_preferring(
-                metric,
-                device.entity_id.as_str(),
-                entity::SCOPE_DEVICE,
-                trend_width,
-            )
+pub(crate) fn disk_view(cells: &Cells<'_>, width: usize) -> DiskView {
+    let filesystems = filesystems(cells);
+    let listed = listed_devices(cells, &filesystems);
+    let charted = busiest_disk(cells, &listed);
+    let trend = |metric| {
+        charted.map_or_else(Trend::default, |disk| {
+            cells.trend(metric, disk.id.as_str(), width)
         })
     };
     DiskView {
-        read_trend: trend(ids::DISK_READ_BPS),
-        write_trend: trend(ids::DISK_WRITE_BPS),
-        pressure: pressure_view(
-            reader,
-            PressureResource::Io,
-            entity::HOST,
-            entity::SCOPE_HOST,
-        ),
-        devices,
-        filesystems,
-        charted,
+        read_trend: trend(Metric::DiskReadBps),
+        write_trend: trend(Metric::DiskWriteBps),
+        pressure: pressure_view(cells, PressureResource::Io, HOST),
+        devices: listed
+            .iter()
+            .take(MAX_ROWS)
+            .map(|device| device_view(cells, device))
+            .collect(),
+        filesystems: filesystems
+            .iter()
+            .take(MAX_ROWS)
+            .map(|filesystem| filesystem_view(cells, filesystem))
+            .collect(),
+        charted: charted.map(|disk| device_view(cells, disk)),
     }
 }
 
-/// The device the Disk panel charts ([`charted_of`]).
-pub(crate) fn charted_device(reader: &MetricReader<'_>) -> Option<DiskDeviceView> {
-    charted_of(reader, &listed_devices(reader, &filesystem_views(reader)))
+/// The device the panel charts.
+pub(crate) fn charted_disk<'a>(cells: &Cells<'a>) -> Option<&'a Entity> {
+    busiest_disk(cells, &listed_devices(cells, &filesystems(cells)))
 }
 
-/// The lately busiest whole disk (D-124), the bottom of its stack, so its
-/// rates count every partition and volume on it; where no whole disk
-/// reports (sysfs unreadable), the busiest of the `listed` devices.
-fn charted_of(reader: &MetricReader<'_>, listed: &[DiskDeviceView]) -> Option<DiskDeviceView> {
-    let catalog = reader.catalog();
-    let busiest =
-        |include: &dyn Fn(&EntityId) -> bool| ranked_devices(reader, include).into_iter().next();
-    busiest(&|entity_id| is_whole_disk(catalog, entity_id))
-        .or_else(|| busiest(&|entity_id| listed.iter().any(|row| row.entity_id == *entity_id)))
+/// The lately busiest whole disk (D-124): the bottom of its stack, so its
+/// rates count every partition and volume on it. Where the system names no
+/// whole disk, the busiest of the `listed` devices.
+fn busiest_disk<'a>(cells: &Cells<'a>, listed: &[&'a Entity]) -> Option<&'a Entity> {
+    let is_whole =
+        |device: &Entity| device.attribute(attributes::BLOCK_LAYER) == Some(block_layer::DISK);
+    let is_listed = |device: &Entity| listed.iter().any(|other| other.id == device.id);
+    let busiest = ranked_devices(cells, is_whole).into_iter().next();
+    busiest.or_else(|| ranked_devices(cells, is_listed).into_iter().next())
 }
 
-fn is_whole_disk(catalog: &CatalogSnapshot, entity_id: &EntityId) -> bool {
-    catalog
-        .entity(entity_id)
-        .and_then(|record| record.attribute(attributes::BLOCK_LAYER))
-        == Some(block_layer::DISK)
+/// The devices the panel lists (D-124), the one with the largest filesystem
+/// first, so a row keeps its place.
+///
+/// A device without a filesystem repeats what others tell (a whole disk
+/// counts its partitions, an encrypted or LVM container the volumes on it)
+/// or has no size to show (swap, an unused partition). Every device is
+/// listed while none is known to hold a filesystem, and while the device
+/// number of one is anonymous (btrfs, ZFS, bcachefs): its disks could
+/// otherwise be the hidden ones.
+fn listed_devices<'a>(cells: &Cells<'a>, filesystems: &[&'a Entity]) -> Vec<&'a Entity> {
+    let mut sizes: BTreeMap<&EntityId, Option<f64>> = BTreeMap::new();
+    let mut is_one_unplaced = false;
+    for filesystem in filesystems {
+        if let Some(device) = device_of(cells.snapshot, filesystem) {
+            let size = cells.cell(Metric::FsTotal, filesystem.id.as_str());
+            sizes.insert(&device.id, size.value_f64());
+        } else {
+            is_one_unplaced |= has_anonymous_device(filesystem);
+        }
+    }
+    let is_every = sizes.is_empty() || is_one_unplaced;
+    let size_of = |device: &Entity| sizes.get(&device.id).copied().flatten();
+    let is_listed = |device: &Entity| is_every || sizes.contains_key(&device.id);
+    let mut listed = ranked_devices(cells, is_listed);
+    listed.sort_by(|left, right| larger(size_of(left), size_of(right)));
+    listed
 }
 
-/// The devices the panel lists ([`ListedDevices`]), the one holding the
-/// largest filesystem first, so a row keeps its place; the ones holding none
-/// last, the lately busiest of them first.
-fn listed_devices(
-    reader: &MetricReader<'_>,
-    filesystems: &[FilesystemView],
-) -> Vec<DiskDeviceView> {
-    let listed = ListedDevices::of(reader.catalog(), filesystems);
-    let capacity = |device: &DiskDeviceView| {
-        filesystems
-            .iter()
-            .find(|filesystem| filesystem.block_device.as_ref() == Some(&device.entity_id))
-            .and_then(|filesystem| filesystem.total.value_f64())
-    };
-    let mut devices = ranked_devices(reader, |entity_id| listed.includes(entity_id));
-    devices.sort_by(|left, right| descending_present(capacity(left), capacity(right)));
-    devices.truncate(MAX_DISK_ROWS);
-    devices
-}
-
-/// The reporting devices `include` keeps, the lately busier first (missing
-/// last), then by name.
-fn ranked_devices(
-    reader: &MetricReader<'_>,
-    include: impl Fn(&EntityId) -> bool,
-) -> Vec<DiskDeviceView> {
-    let mut ranked: Vec<(Option<f64>, DiskDeviceView)> = reader
-        .index()
-        .entities_reporting(&DEVICE_METRICS, BLOCK_DEVICE_PREFIX)
-        .into_iter()
-        .filter(|entity_id| include(entity_id))
-        .map(|entity_id| {
-            let rates = [ids::DISK_READ_BPS, ids::DISK_WRITE_BPS];
-            let rate = reader.recent_rate(rates, entity_id.as_str(), entity::SCOPE_DEVICE);
-            (rate, device_view(reader, entity_id))
-        })
+/// The block devices with rates that `include` keeps, the lately busier
+/// first, then by name.
+fn ranked_devices<'a>(cells: &Cells<'a>, include: impl Fn(&Entity) -> bool) -> Vec<&'a Entity> {
+    let mut ranked: Vec<(Option<f64>, &Entity)> = cells
+        .snapshot
+        .entities
+        .values()
+        .filter(|entity| entity.kind == EntityKind::BlockDevice && include(entity))
+        .filter(|device| cells.has_any(&RATES, device.id.as_str()))
+        .map(|device| (cells.recent_rate(RATES, device.id.as_str()), device))
         .collect();
     ranked.sort_by(|(left_rate, left), (right_rate, right)| {
-        busier(*left_rate, *right_rate)
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.entity_id.cmp(&right.entity_id))
+        busier(*left_rate, *right_rate).then_with(|| left.name.cmp(&right.name))
     });
-    ranked.into_iter().map(|(_, view)| view).collect()
+    ranked.into_iter().map(|(_, device)| device).collect()
 }
 
-/// The block devices the panel lists (D-124): those holding a filesystem.
-/// Any other device either repeats I/O already listed (a whole disk counts
-/// its partitions', an encrypted or LVM container the volumes' on it) or
-/// has no capacity to show (swap, an unused partition). Every device is
-/// listed while no filesystem is placed on one (a container's overlay
-/// root, an unreadable mount table) or while a filesystem's device number
-/// is anonymous (btrfs, ZFS, bcachefs), so its disk is unknown and could
-/// otherwise be hidden.
-enum ListedDevices<'a> {
-    Holding(BTreeSet<&'a EntityId>),
-    Every,
+/// The block device a filesystem is on, by the number both have.
+fn device_of<'a>(snapshot: &'a Snapshot, filesystem: &Entity) -> Option<&'a Entity> {
+    let number = filesystem.attribute(attributes::MAJOR_MINOR)?;
+    snapshot.entity(&format!("blockdev:{number}").into())
 }
 
-impl<'a> ListedDevices<'a> {
-    fn of(catalog: &CatalogSnapshot, filesystems: &'a [FilesystemView]) -> Self {
-        let holding: BTreeSet<&EntityId> = filesystems
-            .iter()
-            .filter_map(|filesystem| filesystem.block_device.as_ref())
-            .collect();
-        let unplaced = filesystems.iter().any(|filesystem| {
-            filesystem.block_device.is_none()
-                && has_anonymous_device(catalog, &filesystem.entity_id)
-        });
-        if holding.is_empty() || unplaced {
-            Self::Every
-        } else {
-            Self::Holding(holding)
-        }
-    }
-
-    fn includes(&self, device: &EntityId) -> bool {
-        match self {
-            Self::Holding(holding) => holding.contains(device),
-            Self::Every => true,
-        }
-    }
+/// Whether the system gives it a device number of no disk (major 0).
+fn has_anonymous_device(filesystem: &Entity) -> bool {
+    let number = filesystem.attribute(attributes::MAJOR_MINOR);
+    number.is_some_and(|number| number.starts_with("0:"))
 }
 
-/// Whether a filesystem's mount reports an anonymous device number (major
-/// 0), which names none of the disks it lives on.
-fn has_anonymous_device(catalog: &CatalogSnapshot, filesystem: &EntityId) -> bool {
-    catalog
-        .entity(filesystem)
-        .and_then(|record| record.attribute(attributes::MAJOR_MINOR))
-        .and_then(|major_minor| major_minor.split_once(':'))
-        .is_some_and(|(major, _)| major == "0")
-}
-
-fn device_view(reader: &MetricReader<'_>, entity_id: &EntityId) -> DiskDeviceView {
-    let id = entity_id.as_str();
-    let cell = |metric: &str| reader.cell_preferring(metric, id, entity::SCOPE_DEVICE);
+fn device_view(cells: &Cells<'_>, device: &Entity) -> DiskDeviceView {
+    let cell = |metric| cells.cell(metric, device.id.as_str());
     DiskDeviceView {
-        entity_id: entity_id.clone(),
-        name: device_name(reader.catalog(), entity_id),
-        read_bps: cell(ids::DISK_READ_BPS),
-        write_bps: cell(ids::DISK_WRITE_BPS),
-        read_iops: cell(ids::DISK_READ_IOPS),
-        write_iops: cell(ids::DISK_WRITE_IOPS),
-        await_ms: cell(ids::DISK_AWAIT),
-        temperature: reader
-            .cell_or_missing(drive_temperature(reader, entity_id), ids::DISK_TEMPERATURE),
+        entity_id: device.id.clone(),
+        name: label_text(&device.name),
+        read_bps: cell(Metric::DiskReadBps),
+        write_bps: cell(Metric::DiskWriteBps),
+        read_iops: cell(Metric::DiskReadIops),
+        write_iops: cell(Metric::DiskWriteIops),
+        await_ms: cell(Metric::DiskAwait),
+        temperature: cells
+            .cell_or_nothing(Metric::DiskTemperature, drive_temperature(cells, device)),
     }
 }
 
-/// The temperature of the drive a block device is on (D-92, D-124): its
-/// own, or the first along the block devices the catalog names as parents
-/// (a partition's disk, the one device a mapping is built on).
-fn drive_temperature<'a>(
-    reader: &MetricReader<'a>,
-    entity_id: &EntityId,
-) -> Option<&'a SnapshotEntry> {
-    let mut device = entity_id;
+/// The temperature of the drive a device is on (D-92, D-124): its own, or
+/// that of the first device below it with a sensor.
+fn drive_temperature<'a>(cells: &Cells<'a>, device: &'a Entity) -> Option<&'a Entry> {
+    let mut device = device;
     for _ in 0..MAX_STACK_DEPTH {
-        let own = reader
-            .index()
-            .find(ids::DISK_TEMPERATURE, device.as_str(), entity::SCOPE_DEVICE);
-        if own.is_some() {
-            return own;
+        let told = cells.entry(Metric::DiskTemperature, device.id.as_str());
+        if told.is_some() {
+            return told;
         }
-        let parent = reader.catalog().entity(device)?.parent_id.as_ref()?;
-        if !parent.as_str().starts_with(BLOCK_DEVICE_PREFIX) {
+        device = cells.snapshot.entity(device.parent.as_ref()?)?;
+        if device.kind != EntityKind::BlockDevice {
             return None;
         }
-        device = parent;
     }
     None
 }
 
-fn device_name(catalog: &CatalogSnapshot, entity_id: &EntityId) -> String {
-    let record = catalog.entity(entity_id);
-    let named = record
-        .map(|record| record.display_name.as_str())
-        .filter(|name| !name.is_empty())
-        .or_else(|| record.and_then(|record| record.attribute(attributes::DEVICE)))
-        .or_else(|| record.and_then(|record| record.attribute(attributes::MAJOR_MINOR)));
-    label_text(named.unwrap_or(entity_id.as_str()))
-}
-
-fn filesystem_views(reader: &MetricReader<'_>) -> Vec<FilesystemView> {
-    let mut views: Vec<FilesystemView> = reader
-        .index()
-        .entities_reporting(&FILESYSTEM_METRICS, FILESYSTEM_PREFIX)
-        .into_iter()
-        .map(|entity_id| filesystem_view(reader, entity_id))
+/// The mounted filesystems with a size, by where they are mounted.
+fn filesystems<'a>(cells: &Cells<'a>) -> Vec<&'a Entity> {
+    let mut filesystems: Vec<&Entity> = cells
+        .snapshot
+        .entities
+        .values()
+        .filter(|entity| entity.kind == EntityKind::Filesystem)
+        .filter(|filesystem| cells.has_any(&[Metric::FsTotal], filesystem.id.as_str()))
         .collect();
-    views.sort_by(|left, right| {
-        left.mount_point
-            .cmp(&right.mount_point)
-            .then_with(|| left.entity_id.cmp(&right.entity_id))
-    });
-    views.truncate(MAX_DISK_ROWS);
-    views
+    filesystems.sort_by_key(|filesystem| filesystem.attribute(attributes::MOUNT_POINT));
+    filesystems
 }
 
-fn filesystem_view(reader: &MetricReader<'_>, entity_id: &EntityId) -> FilesystemView {
-    let id = entity_id.as_str();
-    let cell = |metric: &str| reader.cell_preferring(metric, id, entity::SCOPE_FILESYSTEM);
-    let record = reader.catalog().entity(entity_id).map(AsRef::as_ref);
+fn filesystem_view(cells: &Cells<'_>, filesystem: &Entity) -> FilesystemView {
+    let cell = |metric| cells.cell(metric, filesystem.id.as_str());
+    let text = |key| label_text(filesystem.attribute(key).unwrap_or(UNKNOWN));
     FilesystemView {
-        entity_id: entity_id.clone(),
-        mount_point: attribute_text(record, attributes::MOUNT_POINT),
-        device: attribute_text(record, attributes::DEVICE),
-        block_device: block_device_of(reader.catalog(), record),
-        fs_type: attribute_text(record, attributes::FS_TYPE),
-        total: cell(ids::FS_TOTAL),
-        used: cell(ids::FS_USED),
-        free: cell(ids::FS_FREE),
-        available: cell(ids::FS_AVAILABLE),
-        use_percent: cell(ids::FS_USE_PERCENT),
+        mount_point: text(attributes::MOUNT_POINT),
+        block_device: device_of(cells.snapshot, filesystem).map(|device| device.id.clone()),
+        fs_type: text(attributes::FS_TYPE),
+        used: cell(Metric::FsUsed),
+        free: cell(Metric::FsFree),
+        available: cell(Metric::FsAvailable),
+        use_percent: cell(Metric::FsUsePercent),
     }
-}
-
-/// The block device a filesystem lives on: `blockdev:MAJ:MIN` from the
-/// mount's device number, when the catalog lists that device.
-fn block_device_of(catalog: &CatalogSnapshot, record: Option<&EntityRecord>) -> Option<EntityId> {
-    let major_minor = record?.attribute(attributes::MAJOR_MINOR)?;
-    let device = EntityId::new(format!("{BLOCK_DEVICE_PREFIX}{major_minor}")).ok()?;
-    catalog.entity(&device).is_some().then_some(device)
-}
-
-fn attribute_text(record: Option<&EntityRecord>, key: &str) -> String {
-    label_text(
-        record
-            .and_then(|record| record.attribute(key))
-            .unwrap_or(UNKNOWN_TEXT),
-    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::presentation::testkit::{Fixture, NOW, entity_record, sample};
-    use dgxtop_core::observation::EntityKind;
-    use dgxtop_core::testing::metric_key;
+    use dgxtop_core::entity::{SCOPE_DEVICE, SCOPE_FILESYSTEM, SOC};
+    use dgxtop_core::reading::Missing;
+    use dgxtop_core::testing::{add, measured, missing, put, snapshot};
     use dgxtop_core::view::CellState;
+    use dgxtop_state::Trends;
 
-    const TREND_WIDTH: usize = 60;
+    use super::*;
 
-    fn build(fixture: &Fixture) -> DiskView {
-        let reader = MetricReader::new(&fixture.snapshot, &fixture.catalog, NOW)
-            .with_trends(&fixture.trends);
-        build_disk_view(&reader, TREND_WIDTH)
-    }
-
-    #[test]
-    fn devices_sort_by_throughput_then_name_with_missing_last() {
-        let mut fixture = Fixture::new();
-        fixture.add_entity(entity_record(
-            "blockdev:259:0",
-            EntityKind::BlockDevice,
-            "nvme0n1",
-            &[],
-        ));
-        fixture.add_entity(entity_record(
-            "blockdev:8:0",
-            EntityKind::BlockDevice,
-            "sda",
-            &[],
-        ));
-        fixture.add_entity(entity_record(
-            "blockdev:8:16",
-            EntityKind::BlockDevice,
-            "sdb",
-            &[],
-        ));
-        fixture.add(
-            "disk",
-            sample("disk.read.bytes_per_second", "blockdev:8:0", "device").f64(10.0),
-        );
-        fixture.add(
-            "disk",
-            sample("disk.write.bytes_per_second", "blockdev:259:0", "device").f64(500.0),
-        );
-        fixture.add(
-            "disk",
-            sample("disk.read.bytes_per_second", "blockdev:8:16", "device")
-                .unavailable()
-                .reason("WARMUP"),
-        );
-        let view = build(&fixture);
-        let names: Vec<&str> = view
-            .devices
-            .iter()
-            .map(|device| device.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["nvme0n1", "sda", "sdb"]);
-        assert_eq!(view.devices[2].read_bps.state, CellState::Warmup);
-        assert_eq!(view.devices[0].read_bps.state, CellState::Unavailable);
-    }
-
-    /// Where sysfs names no whole disk, the busiest listed device is
-    /// charted.
-    #[test]
-    fn the_busiest_device_carries_its_read_and_write_trends() {
-        let mut fixture = Fixture::new();
-        for (entity, read, write) in [("blockdev:8:0", 10.0, 0.0), ("blockdev:259:0", 1.0, 500.0)] {
-            fixture.add(
-                "disk",
-                sample("disk.read.bytes_per_second", entity, "device").f64(read),
-            );
-            fixture.add(
-                "disk",
-                sample("disk.write.bytes_per_second", entity, "device").f64(write),
-            );
-        }
-        let busiest_read = metric_key("blockdev:259:0", "disk.read.bytes_per_second", "device");
-        let busiest_write = metric_key("blockdev:259:0", "disk.write.bytes_per_second", "device");
-        let other_read = metric_key("blockdev:8:0", "disk.read.bytes_per_second", "device");
-        fixture.trends.push(&busiest_read, Some(1.0));
-        fixture.trends.push(&busiest_write, None);
-        fixture.trends.push(&busiest_write, Some(500.0));
-        fixture.trends.push(&other_read, Some(10.0));
-        let view = build(&fixture);
-        assert_eq!(view.devices[0].entity_id.as_str(), "blockdev:259:0");
-        assert_eq!(view.charted.as_ref(), view.devices.first());
-        assert_eq!(view.read_trend.points, vec![Some(1.0)]);
-        assert_eq!(view.write_trend.points, vec![None, Some(500.0)]);
-    }
-
-    #[test]
-    fn idle_zero_device_ranks_above_unreadable_device() {
-        let mut fixture = Fixture::new();
-        fixture.add(
-            "disk",
-            sample("disk.read.bytes_per_second", "blockdev:8:0", "device")
-                .unavailable()
-                .reason("TIMEOUT"),
-        );
-        fixture.add(
-            "disk",
-            sample("disk.read.bytes_per_second", "blockdev:8:16", "device").f64(0.0),
-        );
-        let view = build(&fixture);
-        assert_eq!(view.devices[0].entity_id.as_str(), "blockdev:8:16");
-        assert_eq!(view.devices[0].read_bps.value_f64(), Some(0.0));
-        assert_eq!(view.devices[1].name, "blockdev:8:0");
-    }
-
-    fn block_device(fixture: &mut Fixture, id: &str, name: &str, parent: Option<&str>) {
-        let mut record = entity_record(id, EntityKind::BlockDevice, name, &[]);
-        record.parent_id = parent.map(|parent| EntityId::new(parent).unwrap());
-        fixture.add_entity(record);
-        fixture.add(
-            "disk",
-            sample("disk.read.bytes_per_second", id, "device").f64(1.0),
-        );
-    }
-
-    /// A drive's temperature shows on its disk and on the partitions and
-    /// volumes the catalog stacks on that disk (D-92, D-124); a device
-    /// without one, or below a parent that is no block device, shows none
-    /// (never 0).
-    #[test]
-    fn devices_show_their_drives_temperature() {
-        let mut fixture = Fixture::new();
-        block_device(&mut fixture, "blockdev:259:0", "nvme0n1", Some("host"));
-        for (id, name, parent) in [
-            ("blockdev:259:1", "nvme0n1p1", "blockdev:259:0"),
-            // A volume (dm-2) on an encrypted mapping (dm-1) on nvme0n1p5.
-            ("blockdev:259:5", "nvme0n1p5", "blockdev:259:0"),
-            ("blockdev:254:0", "dm-1", "blockdev:259:5"),
-            ("blockdev:254:1", "dm-2", "blockdev:254:0"),
-        ] {
-            block_device(&mut fixture, id, name, Some(parent));
-        }
-        block_device(&mut fixture, "blockdev:8:0", "sda", Some("host"));
-        block_device(&mut fixture, "blockdev:8:1", "sda1", Some("blockdev:8:0"));
-        block_device(&mut fixture, "blockdev:253:0", "dm-0", Some("soc"));
-        fixture.add(
-            "disk",
-            sample("disk.temperature", "blockdev:259:0", "device").f64(58.85),
-        );
-        fixture.add(
-            "disk",
-            sample("disk.temperature", "soc", "device").f64(90.0),
-        );
-        let view = build(&fixture);
-        let temperature = |name: &str| {
-            let device = view
-                .devices
-                .iter()
-                .find(|device| device.name == name)
-                .unwrap();
-            (device.temperature.value_f64(), device.temperature.state)
+    fn view(snapshot: &Snapshot) -> DiskView {
+        let mut trends = Trends::default();
+        trends.record(snapshot);
+        let cells = Cells {
+            snapshot,
+            trends: &trends,
+            now_ns: 2,
         };
-        assert_eq!(temperature("nvme0n1"), (Some(58.85), CellState::Ok));
-        assert_eq!(temperature("nvme0n1p1"), (Some(58.85), CellState::Ok));
-        assert_eq!(temperature("dm-2"), (Some(58.85), CellState::Ok));
-        assert_eq!(temperature("sda"), (None, CellState::Unavailable));
-        assert_eq!(temperature("sda1"), (None, CellState::Unavailable));
-        assert_eq!(temperature("dm-0"), (None, CellState::Unavailable));
-    }
-
-    fn device_with_rates(
-        fixture: &mut Fixture,
-        (id, name, scope, layer): (&str, &str, &str, &str),
-        (read, write): (f64, f64),
-    ) {
-        fixture.add_entity(entity_record(
-            id,
-            EntityKind::BlockDevice,
-            name,
-            &[(attributes::BLOCK_LAYER, layer)],
-        ));
-        fixture.add(
-            "disk",
-            sample("disk.read.bytes_per_second", id, scope).f64(read),
-        );
-        fixture.add(
-            "disk",
-            sample("disk.write.bytes_per_second", id, scope).f64(write),
-        );
-    }
-
-    fn mounted(fixture: &mut Fixture, id: &str, mount_point: &str, major_minor: &str) {
-        fixture.add_entity(entity_record(
-            id,
-            EntityKind::Filesystem,
-            "",
-            &[
-                (attributes::MOUNT_POINT, mount_point),
-                (attributes::MAJOR_MINOR, major_minor),
-            ],
-        ));
-        fixture.add(
-            "disk",
-            sample("filesystem.total", id, "filesystem").u64(1000),
-        );
-    }
-
-    /// Only devices holding a filesystem are listed (D-124): the whole
-    /// disk repeats its partitions' I/O, the encrypted partition and its
-    /// mapping that of the volumes on them, and swap or an unused partition
-    /// has no capacity. The chart follows the busiest whole disk, which
-    /// counts all of them though it is no row; a filesystem on a device
-    /// never listed (a loop image) changes neither.
-    #[test]
-    fn only_filesystem_devices_are_listed_and_the_whole_disk_is_charted() {
-        let mut fixture = Fixture::new();
-        // nvme0n1 = p3 + p5; p5 = dm-0 = dm-1 (/) + dm-2 (swap).
-        for (device, rates) in [
-            (
-                ("blockdev:259:0", "nvme0n1", "device", "disk"),
-                (300.0, 80.0),
-            ),
-            (("blockdev:8:0", "sda", "device", "disk"), (0.0, 0.0)),
-            (
-                ("blockdev:259:2", "nvme0n1p2", "partition", "partition"),
-                (0.0, 0.0),
-            ),
-            (
-                ("blockdev:259:3", "nvme0n1p3", "partition", "partition"),
-                (200.0, 0.0),
-            ),
-            (
-                ("blockdev:259:5", "nvme0n1p5", "partition", "partition"),
-                (100.0, 80.0),
-            ),
-            (
-                ("blockdev:254:0", "dm-0", "device", "stacked"),
-                (100.0, 80.0),
-            ),
-            (
-                ("blockdev:254:1", "dm-1", "device", "stacked"),
-                (100.0, 76.0),
-            ),
-            (("blockdev:254:2", "dm-2", "device", "stacked"), (0.0, 4.0)),
-        ] {
-            device_with_rates(&mut fixture, device, rates);
-        }
-        mounted(&mut fixture, "fs:mnt:1", "/", "254:1");
-        mounted(&mut fixture, "fs:mnt:2", "/mnt/data", "259:3");
-        mounted(&mut fixture, "fs:mnt:3", "/mnt/image", "7:0");
-        let whole_disk = metric_key("blockdev:259:0", "disk.read.bytes_per_second", "device");
-        let busiest_row = metric_key("blockdev:259:3", "disk.read.bytes_per_second", "partition");
-        fixture.trends.push(&whole_disk, Some(300.0));
-        fixture.trends.push(&busiest_row, Some(200.0));
-        let view = build(&fixture);
-        let names: Vec<&str> = view
-            .devices
-            .iter()
-            .map(|device| device.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["dm-1", "nvme0n1p3"]);
-        assert_eq!(view.filesystems.len(), 3);
-        let charted = view.charted.as_ref().unwrap();
-        assert_eq!(charted.name, "nvme0n1");
-        assert_eq!(charted.write_bps.value_f64(), Some(80.0));
-        assert_eq!(view.read_trend.points, vec![Some(300.0)]);
-        let reader = MetricReader::new(&fixture.snapshot, &fixture.catalog, NOW);
+        let view = disk_view(&cells, 60);
         assert_eq!(
-            charted_device(&reader).map(|device| device.name).as_deref(),
-            Some("nvme0n1")
+            charted_disk(&cells).map(|disk| &disk.id),
+            view.charted.as_ref().map(|disk| &disk.entity_id)
+        );
+        view
+    }
+
+    fn names(view: &DiskView) -> Vec<&str> {
+        view.devices.iter().map(|device| &*device.name).collect()
+    }
+
+    /// A device of a layer of the stack, on `parent`, with its read and
+    /// write rates.
+    fn device(
+        snapshot: &mut Snapshot,
+        (number, name): (&str, &str),
+        layer: &str,
+        parent: &str,
+        rates: [f64; 2],
+    ) {
+        let id = format!("blockdev:{number}");
+        let device = Entity::new(&*id, EntityKind::BlockDevice, name).within(parent);
+        add(snapshot, device.with(attributes::BLOCK_LAYER, layer));
+        for (metric, rate) in RATES.into_iter().zip(rates) {
+            put(snapshot, metric, &*id, SCOPE_DEVICE, measured(rate, 1));
+        }
+    }
+
+    fn mount(snapshot: &mut Snapshot, mount_point: &str, number: &str, size: f64) {
+        let id = format!("fs:mnt:{mount_point}");
+        let filesystem = Entity::new(&*id, EntityKind::Filesystem, mount_point)
+            .with(attributes::MOUNT_POINT, mount_point)
+            .with(attributes::MAJOR_MINOR, number);
+        add(snapshot, filesystem);
+        put(
+            snapshot,
+            Metric::FsTotal,
+            &*id,
+            SCOPE_FILESYSTEM,
+            measured(size, 1),
         );
     }
 
-    /// A row keeps its place, whatever the device does: the largest
-    /// filesystem first, a device without one last.
-    #[test]
-    fn rows_are_in_the_order_of_their_sizes() {
-        let names_at = |efi_rate: f64| -> Vec<String> {
-            let mut fixture = Fixture::new();
-            for (id, name, rate) in [
-                ("blockdev:259:1", "nvme0n1p1", efi_rate),
-                ("blockdev:259:2", "nvme0n1p2", 1.0),
-                ("blockdev:0:9", "zram0", 5e6),
-            ] {
-                let device = (id, name, "partition", "partition");
-                device_with_rates(&mut fixture, device, (rate, 0.0));
-            }
-            for (id, mount_point, device, bytes) in [
-                ("fs:mnt:1", "/boot/efi", "259:1", 500),
-                ("fs:mnt:2", "/", "259:2", 9_000),
-                ("fs:mnt:3", "/pool", "0:45", 100),
-            ] {
-                mounted(&mut fixture, id, mount_point, device);
-                fixture.add(
-                    "disk",
-                    sample("filesystem.total", id, "filesystem").u64(bytes),
-                );
-            }
-            let devices = build(&fixture).devices;
-            devices.into_iter().map(|device| device.name).collect()
-        };
-        assert_eq!(names_at(0.0), ["nvme0n1p2", "nvme0n1p1", "zram0"]);
-        assert_eq!(names_at(1e9), names_at(0.0));
+    fn heat(snapshot: &mut Snapshot, entity: &str, celsius: f64) {
+        let metric = Metric::DiskTemperature;
+        put(snapshot, metric, entity, SCOPE_DEVICE, measured(celsius, 1));
     }
 
-    /// Every device stays listed while a filesystem cannot be placed
-    /// (D-124): a btrfs root's anonymous device number names none of its
-    /// disks, whose I/O would otherwise be hidden. With no filesystem at
-    /// all every device is listed too (the tests above).
-    #[test]
-    fn every_device_is_listed_while_a_filesystem_cannot_be_placed() {
-        let mut fixture = Fixture::new();
-        for device in [
-            ("blockdev:259:0", "nvme0n1", "device", "disk"),
-            ("blockdev:259:1", "nvme0n1p1", "partition", "partition"),
-            ("blockdev:259:2", "nvme0n1p2", "partition", "partition"),
+    /// nvme0n1 = p2 + p3 + p5; p5 = dm-0 = dm-1 (/) + dm-2 (swap).
+    fn encrypted_disk() -> Snapshot {
+        let mut snapshot = snapshot();
+        let disk = "blockdev:259:0";
+        for (named, layer, parent, rates) in [
+            (("259:0", "nvme0n1"), "disk", HOST, [300.0, 80.0]),
+            (("8:0", "sda"), "disk", HOST, [0.0, 0.0]),
+            (("259:2", "nvme0n1p2"), "partition", disk, [0.0, 0.0]),
+            (("259:3", "nvme0n1p3"), "partition", disk, [200.0, 0.0]),
+            (("259:5", "nvme0n1p5"), "partition", disk, [100.0, 80.0]),
+            (
+                ("254:0", "dm-0"),
+                "stacked",
+                "blockdev:259:5",
+                [100.0, 80.0],
+            ),
+            (
+                ("254:1", "dm-1"),
+                "stacked",
+                "blockdev:254:0",
+                [100.0, 76.0],
+            ),
+            (("254:2", "dm-2"), "stacked", "blockdev:254:0", [0.0, 4.0]),
         ] {
-            device_with_rates(&mut fixture, device, (1.0, 0.0));
+            device(&mut snapshot, named, layer, parent, rates);
         }
-        mounted(&mut fixture, "fs:mnt:1", "/boot/efi", "259:1");
-        assert_eq!(build(&fixture).devices.len(), 1);
-        mounted(&mut fixture, "fs:mnt:2", "/", "0:45");
-        assert_eq!(build(&fixture).devices.len(), 3);
+        mount(&mut snapshot, "/", "254:1", 1000.0);
+        mount(&mut snapshot, "/mnt/data", "259:3", 1000.0);
+        mount(&mut snapshot, "/mnt/image", "7:0", 1000.0);
+        snapshot
     }
 
+    /// Only devices with a filesystem are listed; the chart follows the
+    /// busiest whole disk, which counts them all though it is no row. A
+    /// filesystem on a device that is never listed (a loop image) changes
+    /// neither.
     #[test]
-    fn a_filesystem_links_to_the_block_device_with_its_device_number() {
-        let mut fixture = Fixture::new();
-        fixture.add_entity(entity_record(
-            "blockdev:254:1",
-            EntityKind::BlockDevice,
-            "dm-1",
-            &[(attributes::MAJOR_MINOR, "254:1")],
-        ));
-        for (id, mount, major_minor) in [
-            ("fs:mnt:1", "/", "254:1"),
-            ("fs:mnt:2", "/srv", "8:17"),
-            ("fs:mnt:3", "/proc-like", "0:23"),
-        ] {
-            mounted(&mut fixture, id, mount, major_minor);
-        }
-        let view = build(&fixture);
+    fn devices_with_a_filesystem_are_listed_and_the_whole_disk_is_charted() {
+        let view = view(&encrypted_disk());
+        assert_eq!(names(&view), ["dm-1", "nvme0n1p3"]);
         let links: Vec<Option<&str>> = view
             .filesystems
             .iter()
-            .map(|fs| fs.block_device.as_ref().map(EntityId::as_str))
+            .map(|filesystem| filesystem.block_device.as_ref().map(EntityId::as_str))
             .collect();
-        // Only a device the catalog lists is linked.
-        assert_eq!(links, vec![Some("blockdev:254:1"), None, None]);
+        assert_eq!(
+            links,
+            [Some("blockdev:254:1"), Some("blockdev:259:3"), None]
+        );
+        let charted = view.charted.unwrap();
+        assert_eq!(charted.name, "nvme0n1");
+        assert_eq!(charted.write_bps.value_f64(), Some(80.0));
+        assert_eq!(view.read_trend.points, [Some(300.0)]);
+    }
+
+    /// The device number of a btrfs root names none of its disks, whose I/O
+    /// would otherwise be hidden; and without any filesystem (a container's
+    /// overlay root) there is nothing to choose by.
+    #[test]
+    fn every_device_is_listed_while_a_filesystem_has_no_place() {
+        let mut snapshot = encrypted_disk();
+        mount(&mut snapshot, "/pool", "0:45", 9.0);
+        assert_eq!(view(&snapshot).devices.len(), 8);
+        snapshot
+            .entities
+            .retain(|_, entity| entity.kind != EntityKind::Filesystem);
+        assert_eq!(view(&snapshot).devices.len(), 8);
+    }
+
+    #[test]
+    fn a_row_keeps_its_place_whatever_the_device_does() {
+        let at = |efi_rate| {
+            let mut snapshot = snapshot();
+            for (named, rate) in [
+                (("259:1", "nvme0n1p1"), efi_rate),
+                (("259:2", "nvme0n1p2"), 1.0),
+                (("0:9", "zram0"), 5e6),
+            ] {
+                device(&mut snapshot, named, "partition", HOST, [rate, 0.0]);
+            }
+            mount(&mut snapshot, "/boot/efi", "259:1", 500.0);
+            mount(&mut snapshot, "/", "259:2", 9_000.0);
+            mount(&mut snapshot, "/pool", "0:45", 100.0);
+            names(&view(&snapshot)).join(" ")
+        };
+        assert_eq!(at(0.0), "nvme0n1p2 nvme0n1p1 zram0");
+        assert_eq!(at(1e9), at(0.0));
+    }
+
+    /// Without the layers of the stack the busiest device is charted, and
+    /// one that cannot be read is no idle one.
+    #[test]
+    fn the_busiest_device_is_charted_where_no_whole_disk_is_known() {
+        let mut snapshot = snapshot();
+        for (named, rates) in [
+            (("8:0", "sda"), [10.0, 0.0]),
+            (("259:0", "nvme0n1"), [1.0, 500.0]),
+            (("8:16", "sdb"), [0.0, 0.0]),
+        ] {
+            device(&mut snapshot, named, "", HOST, rates);
+        }
+        for metric in RATES {
+            let failed = missing(Missing::TimedOut, 1);
+            put(&mut snapshot, metric, "blockdev:8:16", SCOPE_DEVICE, failed);
+        }
+        let view = view(&snapshot);
+        assert_eq!(names(&view), ["nvme0n1", "sda", "sdb"]);
+        assert_eq!(view.devices[2].read_bps.state, CellState::ReadFailed);
+        assert_eq!(view.charted.as_ref(), view.devices.first());
+    }
+
+    /// A drive's temperature is that of its partitions and of the volumes
+    /// on them (D-92, D-124); a device on no drive with a sensor has none.
+    #[test]
+    fn devices_show_the_temperature_of_their_drive() {
+        let mut snapshot = encrypted_disk();
+        add(&mut snapshot, Entity::new(SOC, EntityKind::Soc, "SoC"));
+        device(&mut snapshot, ("253:0", "vda"), "disk", SOC, [0.0, 0.0]);
+        heat(&mut snapshot, "blockdev:259:0", 58.85);
+        heat(&mut snapshot, SOC, 90.0);
+        snapshot
+            .entities
+            .retain(|_, entity| entity.kind != EntityKind::Filesystem);
+        let view = view(&snapshot);
+        let heat_of = |name: &str| {
+            let device = view.devices.iter().find(|device| device.name == name);
+            device.unwrap().temperature.value_f64()
+        };
+        for on_the_drive in ["nvme0n1", "nvme0n1p5", "dm-2"] {
+            assert_eq!(heat_of(on_the_drive), Some(58.85), "{on_the_drive}");
+        }
+        assert_eq!((heat_of("sda"), heat_of("vda")), (None, None));
     }
 }

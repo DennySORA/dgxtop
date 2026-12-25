@@ -6,36 +6,36 @@
 //! saw: it was that process's when the row was drawn, so if the start time
 //! matches after the open, the descriptor holds the very same process.
 
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::time::{Duration, Instant};
+use std::os::fd::{AsFd, OwnedFd};
 
-use dgxtop_core::action::{Refusal, Signal, StopOutcome, StopRequest};
+use dgxtop_core::action::{Refusal, Signal, StopRequest};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal};
 
 const INIT_PID: i32 = 1;
 
-/// Sends the signal of `request` if its rules allow it and its target is
-/// still the process that was drawn, then waits up to `watch` for the exit.
-///
-/// `report` hears of the signal at once, and of the exit once it is known.
-pub fn stop(request: &StopRequest, watch: Duration, mut report: impl FnMut(StopOutcome)) {
-    match send(request) {
-        Err(refusal) => report(StopOutcome::Refused(refusal)),
-        Ok(pidfd) => {
-            report(StopOutcome::Sent);
-            report(if exits_within(pidfd.as_fd(), watch) {
-                StopOutcome::Exited
-            } else {
-                StopOutcome::StillRunning
-            });
-        }
+/// A process that was sent a signal.
+#[derive(Debug)]
+pub struct Signaled(OwnedFd);
+
+impl Signaled {
+    /// Whether it has ended: the kernel makes the descriptor readable the
+    /// moment it does.
+    #[must_use]
+    pub fn has_exited(&self) -> bool {
+        let mut exit = [PollFd::new(self.0.as_fd(), PollFlags::POLLIN)];
+        poll(&mut exit, PollTimeout::ZERO).is_ok_and(|ready| ready > 0)
     }
 }
 
-/// Checks the target and signals it; the descriptor watches its exit.
-fn send(request: &StopRequest) -> Result<OwnedFd, Refusal> {
+/// Sends the signal of `request` if its rules allow it and its target is
+/// still the process that was drawn.
+///
+/// # Errors
+///
+/// Returns why nothing was sent.
+pub fn signal(request: &StopRequest) -> Result<Signaled, Refusal> {
     let StopRequest {
         target,
         signal,
@@ -61,7 +61,7 @@ fn send(request: &StopRequest) -> Result<OwnedFd, Refusal> {
     if pid == actor.pid {
         return Err(Refusal::Dgxtop);
     }
-    let pidfd = open(pid)?;
+    let process = Signaled(open(pid)?);
     let stat = Stat::read(pid)?;
     if stat.start_time_ticks != target.start_time_ticks {
         return Err(Refusal::IdentityChanged);
@@ -70,7 +70,7 @@ fn send(request: &StopRequest) -> Result<OwnedFd, Refusal> {
         return Err(Refusal::Dgxtop);
     }
     // A process that ended and waits for its parent still takes signals.
-    if exits_within(pidfd.as_fd(), Duration::ZERO) {
+    if process.has_exited() {
         return Err(Refusal::Exited);
     }
     if !actor.any_user {
@@ -89,8 +89,8 @@ fn send(request: &StopRequest) -> Result<OwnedFd, Refusal> {
         Signal::Sigterm => rustix::process::Signal::TERM,
         Signal::Sigkill => rustix::process::Signal::KILL,
     };
-    match pidfd_send_signal(&pidfd, signal) {
-        Ok(()) => Ok(pidfd),
+    match pidfd_send_signal(&process.0, signal) {
+        Ok(()) => Ok(process),
         Err(Errno::SRCH) => Err(Refusal::Exited),
         Err(Errno::PERM) => Err(Refusal::Denied),
         Err(error) => Err(Refusal::Errno(error.raw_os_error())),
@@ -105,23 +105,6 @@ fn open(pid: i32) -> Result<OwnedFd, Refusal> {
         Errno::NOSYS | Errno::INVAL => Refusal::PidfdUnsupported,
         other => Refusal::Errno(other.raw_os_error()),
     })
-}
-
-/// Whether the process of `pidfd` ends within `watch`: the kernel makes the
-/// descriptor readable the moment it does.
-fn exits_within(pidfd: BorrowedFd<'_>, watch: Duration) -> bool {
-    let deadline = Instant::now() + watch;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let timeout = PollTimeout::try_from(left).unwrap_or(PollTimeout::MAX);
-        match poll(&mut [PollFd::new(pidfd, PollFlags::POLLIN)], timeout) {
-            Ok(ready) if ready > 0 => return true,
-            // The timeout is cut to whole milliseconds, and a signal to
-            // dgxtop itself ends the wait early.
-            Ok(_) | Err(nix::errno::Errno::EINTR) if !left.is_zero() => {}
-            Ok(_) | Err(_) => return false,
-        }
-    }
 }
 
 /// What `/proc/<pid>/stat` says of the process.

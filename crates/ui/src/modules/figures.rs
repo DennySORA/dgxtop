@@ -4,26 +4,15 @@ use dgxtop_core::view::MetricCell;
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-use crate::format::{CellDetail, describe_cell};
+use crate::format::describe_cell;
 use crate::theme::ThemePalette;
 
 /// What stands in a panel until its first readings.
 pub(crate) const NOT_READ: &str = "no readings yet";
 
-/// A reading in `style`, then what is to be told with it, for a line read at
-/// a glance.
+/// A reading in `style`, then what is to be told with it.
 pub(crate) fn glance(cell: &MetricCell, style: Style, theme: &ThemePalette) -> Vec<Span<'static>> {
-    told(cell, CellDetail::Glance, style, theme)
-}
-
-/// A reading in `style`, then as much about it as `detail` asks for.
-pub(crate) fn told(
-    cell: &MetricCell,
-    detail: CellDetail,
-    style: Style,
-    theme: &ThemePalette,
-) -> Vec<Span<'static>> {
-    let text = describe_cell(cell, detail);
+    let text = describe_cell(cell);
     let mut spans = vec![Span::styled(text.primary, style)];
     for annotation in text.annotations {
         spans.push(Span::styled(" · ", theme.muted_style()));

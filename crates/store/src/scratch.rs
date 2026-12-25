@@ -1,14 +1,15 @@
 //! A private folder for one test, like the state directory.
 
 use std::path::{Path, PathBuf};
-
-use uuid::Uuid;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
     pub(crate) fn new() -> Self {
-        let name = format!("dgxtop-store-{}", Uuid::new_v4().simple());
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let number = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("dgxtop-store-{}-{number}", std::process::id());
         let folder = std::env::temp_dir().join(name);
         std::fs::create_dir(&folder).unwrap();
         Self(folder)

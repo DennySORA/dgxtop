@@ -1,12 +1,12 @@
-//! What the owner made of the screen: the view shown, what is picked,
-//! opened, folded, marked or scrolled on it, what is typed and what is
-//! asked.
+//! What the owner made of the screen: where it is, what is picked, opened,
+//! folded, marked or scrolled on it, what is typed and what is asked.
 //!
 //! The controller changes it and the views draw it. Everything about the
 //! screen has its one place here; [`UiState::session`] is the part of it
 //! that changes what the Manager reads.
 
 mod filter;
+mod finished;
 mod hidden_banners;
 mod notices;
 mod processes;
@@ -21,32 +21,36 @@ use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{RunRowView, SessionState};
 
 pub(crate) use filter::FilterText;
+pub(crate) use finished::FinishedRuns;
 pub(crate) use hidden_banners::HiddenBanners;
 pub(crate) use notices::Notices;
 pub(crate) use processes::ProcessList;
 pub(crate) use settings::ShownSettings;
 
-use crate::views::{HistoryPage, Tab};
+use crate::views::{Look, Tab};
 
 /// Everything of the screen that is not a reading.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UiState {
-    /// The view asked for. It shows once its readings are there.
-    pub view: ViewKind,
-    pub live: Live,
+    /// Where the owner went, and what shows until its readings are there.
+    pub asked: Look,
+    pub shown: Look,
+    /// The page of every tab, or the first of the panels in sight (D-107,
+    /// D-110, D-112).
+    pub pages: [usize; Tab::ALL.len()],
+    /// The GPU of the GPU view and of the GPU History; the first until one
+    /// is picked (D-107).
+    pub gpu: Option<EntityId>,
     pub mode: Mode,
     pub notices: Notices,
+    pub finished: FinishedRuns,
     /// The CPU panel shows its sensors and cores.
     pub cpu_open: bool,
     /// The processes have the Overview to themselves (D-121).
     pub zoomed: bool,
     /// Lines the memory panel's GPU processes are scrolled by (D-70).
-    pub memory_scroll: u16,
+    pub memory_scroll: usize,
     pub processes: ProcessList,
-    /// The GPU of the GPU view; the first until one is picked.
-    pub gpu: Option<EntityId>,
-    /// The page of its sections (D-110).
-    pub gpu_page: u16,
     pub history: HistoryState,
     pub settings: ShownSettings,
     /// The row under the cursor of their form.
@@ -56,22 +60,32 @@ pub(crate) struct UiState {
 }
 
 impl UiState {
-    /// The tab asked for.
-    pub(crate) const fn tab(&self) -> Tab {
-        Tab::of(self.view, self.history.page)
+    /// The readings are of `view`: what was asked for shows once they are
+    /// its own. Those of a view left again meanwhile show their first tab.
+    pub(crate) fn arrive(&mut self, view: ViewKind) {
+        if self.asked.view() == view {
+            self.shown = self.asked;
+        } else if self.shown.view() != view {
+            self.shown = Look::at(view);
+        }
+    }
+
+    /// The page of the tab shown.
+    pub(crate) const fn page(&self) -> usize {
+        self.pages[self.shown.tab as usize]
     }
 
     /// The filter of the list on this tab: the runs' on the Process
     /// History, else the processes'.
     pub(crate) const fn filter(&self) -> &FilterText {
-        match self.tab() {
+        match self.asked.tab {
             Tab::ProcessHistory => &self.history.filter,
             _ => &self.processes.filter,
         }
     }
 
     pub(crate) const fn filter_mut(&mut self) -> &mut FilterText {
-        match self.tab() {
+        match self.asked.tab {
             Tab::ProcessHistory => &mut self.history.filter,
             _ => &mut self.processes.filter,
         }
@@ -80,11 +94,7 @@ impl UiState {
     /// What the Manager is to read for this screen.
     pub(crate) fn session(&self) -> SessionState {
         SessionState {
-            view: if self.live == Live::On {
-                ViewKind::Overview
-            } else {
-                self.view
-            },
+            view: self.asked.view(),
             selected_process: self.history.run.clone(),
             filter: self.history.filter.text().to_owned(),
             overview_bar: self.history.charts_bar,
@@ -93,27 +103,9 @@ impl UiState {
     }
 }
 
-/// Whether the live view, which stands on the Overview's readings, covers
-/// the screen (D-161).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Live {
-    #[default]
-    Off,
-    On,
-    /// It goes once the readings of the view under it are there.
-    Leaving,
-}
-
-/// What the history view shows.
+/// What the history tabs show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HistoryState {
-    pub page: HistoryPage,
-    /// The first band of panels in sight, or the page of an opened run
-    /// (D-107, D-112).
-    pub first: u16,
-    /// The GPU the GPU History charts; the first until one is picked
-    /// (D-107).
-    pub gpu: Option<EntityId>,
     /// What one bar covers on the chart pages, and in an opened run (D-78,
     /// D-80).
     pub charts_bar: BarSize,
@@ -122,8 +114,9 @@ pub(crate) struct HistoryState {
     /// one takes when it goes.
     pub run: Option<ProcessKey>,
     pub row: usize,
-    /// It was opened from the Overview's table, where closing it leads.
-    pub from_overview: bool,
+    /// Where that run was opened, and where closing it leads; the list of
+    /// runs shows while none is.
+    pub opened_from: Option<Look>,
     /// Keeps the runs whose name or PID hold it (D-113).
     pub filter: FilterText,
     /// The runs marked in the list (D-108).
@@ -135,14 +128,11 @@ pub(crate) struct HistoryState {
 impl Default for HistoryState {
     fn default() -> Self {
         Self {
-            page: HistoryPage::default(),
-            first: 0,
-            gpu: None,
             charts_bar: BarSize::overview_default(),
             run_bar: BarSize::default(),
             run: None,
             row: 0,
-            from_overview: false,
+            opened_from: None,
             filter: FilterText::default(),
             marked: BTreeSet::new(),
             whole_command: false,
@@ -151,15 +141,6 @@ impl Default for HistoryState {
 }
 
 impl HistoryState {
-    /// Shows `page`, from its top when it is another.
-    pub(crate) fn turn_to(&mut self, page: HistoryPage) {
-        if self.page != page {
-            self.page = page;
-            self.first = 0;
-            self.from_overview = false;
-        }
-    }
-
     /// The row of the run under the cursor among `runs`; `None` when there
     /// are none.
     pub(crate) fn row_in(&self, runs: &[RunRowView]) -> Option<usize> {
@@ -222,8 +203,8 @@ impl Question {
 pub(crate) enum RunSet {
     /// The marked ones listed, or the one under the cursor.
     Listed(Vec<ProcessKey>),
-    /// Every ended run `filter` keeps (D-128): `count` of them as far as
-    /// the projection says, most beyond its rows.
+    /// Every ended run `filter` keeps (D-128), listed or not: `count` of
+    /// them when it was asked.
     Every { filter: String, count: usize },
 }
 

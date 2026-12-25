@@ -1,33 +1,48 @@
-//! dgxtop binary entry point.
+//! dgxtop: the program that puts the crates of the workspace together.
+//!
+//! | Started | It is |
+//! |---|---|
+//! | by itself | the [`monitor`] |
+//! | with `--snapshot-json` | one look at everything ([`snapshot`]) |
+//! | with `--diagnostics-json` | what it finds to read here ([`diagnostics`]) |
+//! | with `--version`, `--check-config` | a short answer ([`modes`]) |
+//! | by a reader of its own | the process of one adapter ([`sources`]) |
 
-// The executable is the one crate nothing depends on: a `pub` item left
-// unused in it is dead.
+// Nothing depends on the executable: a `pub` item left unused in it is dead.
 #![deny(dead_code_pub_in_binary)]
+
+mod cli;
+mod diagnostics;
+mod failure;
+mod modes;
+mod monitor;
+#[cfg(test)]
+mod provenance;
+mod snapshot;
+mod sources;
+mod startup;
+mod version;
 
 use std::process::ExitCode;
 
 use clap::Parser;
-use dgxtop::{cli, diagnostics, legacy, modes, monitor, sources};
+
+use crate::cli::Cli;
 
 fn main() -> ExitCode {
-    let cli = cli::Cli::parse();
-    if let Some(adapter) = &cli.adapter_host {
-        return sources::run_child(adapter);
-    }
-    if cli.version {
-        return modes::print_version(cli.verbose);
-    }
-    if cli.check_config {
-        return modes::check_config(&cli);
-    }
-    if let Some(file) = &cli.import_legacy {
-        return legacy::import(&cli, file);
-    }
-    if cli.diagnostics_json {
-        return diagnostics::run(&cli);
-    }
-    if cli.snapshot_json {
-        return monitor::snapshot(&cli);
-    }
-    monitor::run(&cli)
+    let cli = Cli::parse();
+    let done = if let Some(adapter) = &cli.adapter_host {
+        sources::serve_one(adapter)
+    } else if cli.version {
+        Ok(modes::print_version(cli.verbose))
+    } else if cli.check_config {
+        modes::check_config(&cli)
+    } else if cli.diagnostics_json {
+        diagnostics::print_document(&cli)
+    } else if cli.snapshot_json {
+        snapshot::print_document(&cli)
+    } else {
+        monitor::run(&cli)
+    };
+    done.unwrap_or_else(|failure| failure.tell())
 }

@@ -11,7 +11,7 @@
 //! - the legend: the value now (or a run's last), the mean and the peak
 //!   (and for power the energy), as many as the strip has rows.
 
-use dgxtop_core::metric::CanonicalUnit;
+use dgxtop_core::metric::Unit;
 use dgxtop_core::view::{HISTORY_GUTTER_COLUMNS, HISTORY_LEGEND_COLUMNS, HistoryPointView};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -199,7 +199,7 @@ fn legend_lines(strip: &Strip<'_>, rows: u16, theme: &ThemePalette) -> Vec<Line<
 fn own_levels(strip: &Strip<'_>) -> Option<LevelScale> {
     match strip.paint {
         Paint::Pressure => Some(LevelScale::PRESSURE),
-        Paint::Levels if strip.series.unit == CanonicalUnit::DegC => Some(LevelScale::TEMPERATURE),
+        Paint::Levels if strip.series.unit == Unit::DegC => Some(LevelScale::TEMPERATURE),
         _ => None,
     }
 }
@@ -234,16 +234,16 @@ fn legend_entry(
 /// A scale's top in the gutter's few columns: `100%`, `2.4%` (a stall
 /// pressure's peak, below 10 % with its tenth), `80G`, `2.8M/s`, `100°C`,
 /// `250W`.
-pub(super) fn axis_value(value: f64, unit: CanonicalUnit) -> String {
+pub(super) fn axis_value(value: f64, unit: Unit) -> String {
     match unit {
-        CanonicalUnit::Percent if value < 10.0 && value.fract() != 0.0 => {
+        Unit::Percent if value < 10.0 && value.fract() != 0.0 => {
             format!("{}%", fixed(value, 1))
         }
-        CanonicalUnit::Percent => format!("{}%", fixed(value, 0)),
-        CanonicalUnit::DegC => format!("{}°C", fixed(value, 0)),
-        CanonicalUnit::Watts => format!("{}W", fixed(value, 0)),
-        CanonicalUnit::Bytes => binary_compact(value, ""),
-        CanonicalUnit::BytesPerSecond => binary_compact(value, "/s"),
+        Unit::Percent => format!("{}%", fixed(value, 0)),
+        Unit::DegC => format!("{}°C", fixed(value, 0)),
+        Unit::Watts => format!("{}W", fixed(value, 0)),
+        Unit::Bytes => binary_compact(value, ""),
+        Unit::BytesPerSecond => binary_compact(value, "/s"),
         _ => format_value(value, unit),
     }
 }
@@ -382,7 +382,6 @@ mod tests {
             start_utc_ns: start_s * SECOND,
             end_utc_ns: end_s * SECOND,
             mean,
-            min: None,
             max,
         }
     }
@@ -574,10 +573,10 @@ mod tests {
         assert!(is(columns.first(), theme.success));
         assert!(is(columns.last(), now_color));
         // A bounded strip's scale keeps its whole percent.
-        assert_eq!(axis_value(100.0, CanonicalUnit::Percent), "100%");
-        assert_eq!(axis_value(1.0, CanonicalUnit::Percent), "1%");
-        assert_eq!(axis_value(0.4, CanonicalUnit::Percent), "0.4%");
-        assert_eq!(axis_value(12.5, CanonicalUnit::Percent), "12%");
+        assert_eq!(axis_value(100.0, Unit::Percent), "100%");
+        assert_eq!(axis_value(1.0, Unit::Percent), "1%");
+        assert_eq!(axis_value(0.4, Unit::Percent), "0.4%");
+        assert_eq!(axis_value(12.5, Unit::Percent), "12%");
     }
 
     #[test]

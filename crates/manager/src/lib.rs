@@ -1,46 +1,29 @@
 //! # dgxtop-manager
 //!
-//! Application layer: sampling scheduler, device catalog, quality policy,
-//! ingestion (single logical writer), history, settings, ending a process
-//! and what the screen shows — all driven by one control thread that never
-//! blocks on I/O. Depends only on `dgxtop-core` ports; the composition
-//! root supplies the implementations.
+//! What dgxtop does with what it reads: one thread that takes in the
+//! readers' beats, keeps the state and the histories, does what the user
+//! asks for and builds what the screen shows.
 //!
-//! Entry points: [`Manager::new`] (with [`ManagerSetup`] and
-//! [`ManagerPorts`]), [`Manager::session`] (a [`SessionHandle`]
-//! implementing `dgxtop_core::ports::SessionPort`),
-//! [`Manager::shutdown_trigger`] and [`Manager::run`].
+//! [`Manager`] is that thread and [`SessionHandle`] the screen's end of it.
+//! [`Telemetry`] is its picture of the host, which a single look at the host
+//! uses without the rest.
 
-mod catalog;
-mod control;
-mod error;
-mod followed;
+#![forbid(unsafe_code)]
+
+mod commands;
 mod history;
-mod hosts;
-mod ingestion;
 mod manager;
-mod overload;
-mod pacing;
-mod policy;
-pub mod presentation;
-mod projection;
-mod scheduler;
-mod screen;
+mod presentation;
 mod session;
 mod settings;
-mod setup;
 mod shutdown;
 mod slowdown;
+mod telemetry;
 #[cfg(test)]
-mod test_support;
-#[cfg(any(test, feature = "testing"))]
-pub mod testing;
+mod tests;
 
-pub use error::ManagerError;
-pub use manager::{Manager, ManagerChannels};
+pub use manager::{Inbox, Manager, ManagerPorts, ManagerSetup};
 pub use session::SessionHandle;
 pub use settings::StartSettings;
-pub use setup::{
-    CONTROL_INBOX_CAPACITY, INGESTION_INBOX_CAPACITY, ManagerInboxes, ManagerPorts, ManagerSetup,
-};
 pub use shutdown::ShutdownTrigger;
+pub use telemetry::Telemetry;

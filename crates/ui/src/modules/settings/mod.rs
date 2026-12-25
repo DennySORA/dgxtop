@@ -69,11 +69,11 @@ fn lines(roomy: bool) -> Vec<Line> {
 
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let view = show.model.modules.settings.as_deref();
-    let hosts = view.map_or(&[][..], |view| &view.hosts);
+    let readers = view.map_or(&[][..], |view| &view.readers);
     let trouble = usize::from(show.model.settings_trouble.is_some());
     let height = |lines: &[Line]| saturate_u16(lines.len() + trouble + 2);
     let (roomy, tight) = (lines(true), lines(false));
-    let sources = sources::rows(hosts);
+    let sources = sources::rows(readers);
     let lines = if height(&roomy) + sources <= area.height {
         roomy
     } else {
@@ -90,7 +90,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
             height: left,
             ..area
         };
-        sources::draw(canvas, under, hosts, show);
+        sources::draw(canvas, under, readers, show);
     } else {
         form.height = area.height;
     }

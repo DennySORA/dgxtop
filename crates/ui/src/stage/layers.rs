@@ -48,7 +48,7 @@ impl Layers {
             }
         }
         for layer in layers.drain(..) {
-            let top = f32::from(layer.area.y);
+            let top = f32::from(layer.area().y);
             if let Some(shown) = self.0.iter_mut().find(|shown| shown.layer.of == layer.of) {
                 shown.layer = layer;
                 shown.leaving = false;
@@ -70,7 +70,7 @@ impl Layers {
             self.0.retain(|shown| !shown.leaving);
             for shown in &mut self.0 {
                 shown.open.settle_on(1.0);
-                shown.top.settle_on(f32::from(shown.layer.area.y));
+                shown.top.settle_on(f32::from(shown.layer.area().y));
             }
         }
     }
@@ -101,8 +101,9 @@ impl Layers {
 
 /// Paints a message `open` of the way in from the right edge.
 fn slide(frame: &mut Frame, layer: &Layer, open: f32, top: f32) {
-    let away = f32::from(frame.area().right() - layer.area.x);
-    let left = layer.area.x.saturating_add(cells((1.0 - open) * away));
+    let x = layer.area().x;
+    let away = f32::from(frame.area().right() - x);
+    let left = x.saturating_add(cells((1.0 - open) * away));
     let top = cells(top);
     for (y, row) in (top..frame.area().bottom()).zip(rows(&layer.cells)) {
         for (x, cell) in (left..frame.area().right()).zip(row) {
@@ -115,15 +116,16 @@ fn slide(frame: &mut Frame, layer: &Layer, open: f32, top: f32) {
 
 /// Paints a question opened `open` of the way from its middle row.
 fn unfold(frame: &mut Frame, layer: &Layer, open: f32) {
-    let hidden = cells((1.0 - open) * f32::from(layer.area.height) / 2.0);
-    let shown = usize::from(layer.area.height.saturating_sub(2 * hidden));
+    let area = layer.area();
+    let hidden = cells((1.0 - open) * f32::from(area.height) / 2.0);
+    let shown = usize::from(area.height.saturating_sub(2 * hidden));
     for (index, row) in rows(&layer.cells).enumerate() {
         let index = u16::try_from(index).unwrap_or(u16::MAX);
         if index < hidden || usize::from(index - hidden) >= shown {
             continue;
         }
-        for (x, cell) in (layer.area.x..).zip(row) {
-            if let Some(under) = frame.cell_mut((x, layer.area.y + index)) {
+        for (x, cell) in (area.x..).zip(row) {
+            if let Some(under) = frame.cell_mut((x, area.y + index)) {
                 lay(under, cell);
             }
         }

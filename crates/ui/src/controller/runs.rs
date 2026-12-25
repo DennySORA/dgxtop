@@ -7,53 +7,45 @@ use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::view::{BannerLevel, RunRowView, ViewModel};
 
 use super::steps::Step;
-use super::{Controller, Seen};
+use super::{Controller, Seen, longer_bar};
 use crate::state::{FilterText, Mode, Question, RunSet};
-use crate::views::{HistoryPage, Tab};
+use crate::views::Tab;
 
 impl Controller {
-    pub(super) fn key_on_runs(&mut self, key: KeyCode, seen: &Seen<'_>) -> bool {
-        let opened = self.ui.history.page == HistoryPage::Run;
+    pub(super) fn key_on_runs(&mut self, key: KeyCode, seen: &Seen<'_>) {
+        let history = &mut self.ui.history;
+        let opened = history.opened_from.is_some();
         match key {
-            KeyCode::Enter if opened => self.close_run(),
-            KeyCode::Enter if self.ui.history.run.is_some() => {
-                self.ui.history.turn_to(HistoryPage::Run);
-            }
+            KeyCode::Enter if opened => self.close_run(seen),
+            KeyCode::Enter if history.run.is_some() => self.open_run(seen),
             KeyCode::Char('/') => {
-                self.ui.history.turn_to(HistoryPage::Runs);
+                history.opened_from = None;
                 self.start_typing();
             }
             KeyCode::Char('d') | KeyCode::Delete => self.ask_deletion(seen),
-            KeyCode::Char('e') if opened => {
-                self.ui.history.whole_command = !self.ui.history.whole_command;
-            }
+            KeyCode::Char('e') if opened => history.whole_command = !history.whole_command,
             KeyCode::Char('y') if opened => self.copy_command(seen),
             KeyCode::Char(' ') if !opened => self.mark_and_go_on(seen),
             KeyCode::Char('a') if !opened => self.mark_all(seen),
-            _ => {
-                return (opened && self.change_bar(key))
-                    || Step::of(key).is_some_and(|step| self.go(step, seen));
-            }
+            _ if opened && let Some(longer) = longer_bar(key) => self.change_bar(longer),
+            _ => self.go(key, seen),
         }
-        true
     }
 
-    pub(super) fn go_to_run(&mut self, step: Step, seen: &Seen<'_>) -> bool {
+    pub(super) fn step_to_run(&mut self, step: Step, seen: &Seen<'_>) {
         let runs = seen.runs().map_or(&[][..], |view| &view.runs);
         let history = &mut self.ui.history;
         let shown = seen.scene.runs().count();
-        let row = step.row(history.row_in(runs), runs.len(), shown);
-        if let Some(row) = row {
+        if let Some(row) = step.row(history.row_in(runs), runs.len(), shown) {
             history.stand_on(row, runs);
         }
-        row.is_some()
     }
 
     /// The first click puts the cursor on a run, the second opens it.
     pub(super) fn click_run(&mut self, key: &ProcessKey, seen: &Seen<'_>) {
         let history = &mut self.ui.history;
         if history.run.as_ref() == Some(key) {
-            history.turn_to(HistoryPage::Run);
+            self.open_run(seen);
         } else if let Some(view) = seen.runs()
             && let Some(row) = view.runs.iter().position(|run| run.key == *key)
         {
@@ -63,30 +55,38 @@ impl Controller {
 
     /// Opens the whole history of the process selected in the Overview's
     /// table; selects the first one while none is in sight.
-    pub(super) fn open_selected_process(&mut self, seen: &Seen<'_>) -> bool {
-        let selected = self.ui.processes.selected.as_ref();
-        let Some(key) = selected.filter(|key| seen.scene.processes().any(|drawn| drawn == *key))
-        else {
-            return self.go(Step::Down, seen);
-        };
-        let history = &mut self.ui.history;
-        history.run = Some(key.clone());
-        // A filter could keep it out of the list it is opened from.
-        history.filter = FilterText::default();
-        history.turn_to(HistoryPage::Run);
-        history.first = 0;
-        history.from_overview = true;
-        self.every = None;
-        self.show(Tab::ProcessHistory);
-        true
+    pub(super) fn open_selected_process(&mut self, seen: &Seen<'_>) {
+        match self.selected_process(seen).cloned() {
+            Some(key) => self.open(key, seen),
+            None => self.step(Step::Down, seen),
+        }
     }
 
-    /// Leads back to where the run was opened.
-    pub(super) fn close_run(&mut self) {
-        let from_overview = self.ui.history.from_overview;
-        self.ui.history.turn_to(HistoryPage::Runs);
-        if from_overview {
-            self.show(Tab::Overview);
+    /// Opens the history of the run that the screen says has finished.
+    pub(super) fn open_finished(&mut self, run: &ProcessKey, seen: &Seen<'_>) {
+        self.ui.finished.close(run, seen.now);
+        self.open(run.clone(), seen);
+    }
+
+    /// Opens the history of `run`, which was chosen on no list of runs.
+    fn open(&mut self, run: ProcessKey, seen: &Seen<'_>) {
+        self.ui.history.run = Some(run);
+        // A filter could keep it out of the list.
+        self.ui.history.filter = FilterText::default();
+        self.every = None;
+        self.open_run(seen);
+    }
+
+    /// Opens the run under the cursor from its top; closing it leads back.
+    fn open_run(&mut self, seen: &Seen<'_>) {
+        self.ui.history.opened_from = Some(self.ui.asked);
+        self.ui.pages[Tab::ProcessHistory as usize] = 0;
+        self.show(Tab::ProcessHistory, seen);
+    }
+
+    pub(super) fn close_run(&mut self, seen: &Seen<'_>) {
+        if let Some(back) = self.ui.history.opened_from.take() {
+            self.look_at(back, seen);
         }
     }
 
@@ -95,7 +95,8 @@ impl Controller {
     pub(super) fn settle_run(&mut self, model: &ViewModel) {
         let history = &mut self.ui.history;
         if let Some(view) = model.modules.process_history.as_deref()
-            && history.page == HistoryPage::Runs
+            && self.ui.asked.tab == Tab::ProcessHistory
+            && history.opened_from.is_none()
             && history.filter.text() == model.session.filter
             && let Some(row) = history.row_in(&view.runs)
         {
@@ -114,7 +115,7 @@ impl Controller {
         if !marked.remove(&run) {
             marked.insert(run);
         }
-        self.go_to_run(Step::Down, seen);
+        self.step_to_run(Step::Down, seen);
     }
 
     /// `a`: marks every ended run the filter keeps, listed or not (D-128),
@@ -147,7 +148,7 @@ impl Controller {
     fn ask_deletion(&mut self, seen: &Seen<'_>) {
         let Some(view) = seen.runs() else { return };
         let history = &self.ui.history;
-        let listed = history.page == HistoryPage::Runs;
+        let listed = history.opened_from.is_none();
         let every = self.every.clone().filter(|_| listed);
         let marked = |run: &&RunRowView| match &history.run {
             _ if every.is_some() => true,
@@ -182,7 +183,7 @@ impl Controller {
     /// The deletion of `runs` was sent; an opened run closes.
     pub(super) fn runs_leave(&mut self, runs: RunSet) {
         self.deleting = Some(runs);
-        self.ui.history.turn_to(HistoryPage::Runs);
+        self.ui.history.opened_from = None;
     }
 
     /// The deletion was answered: the marks of runs that are `gone` go with

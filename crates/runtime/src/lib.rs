@@ -6,18 +6,19 @@
 //!
 //! | Module | What it does |
 //! |---|---|
-//! | [`readers`] | one thread per adapter; the adapters that can hang run in a child process |
-//! | [`queues`] | fixed worker pools behind bounded queues |
+//! | [`readers`] | one thread per adapter; what can hang works in a process of its own |
 //! | [`terminal`] | non-blocking terminal output and the wait for input |
 //! | [`logger`] | the log file, written by its own thread |
-//! | [`signals`] | the termination flag |
-//! | [`clock`], [`timezone`], [`users`] | the boot clock, the host's identity, the local time and login names |
+//! | [`signals`] | what asks dgxtop to end from outside |
+//! | [`host`] | which machine this is, its users and as whom dgxtop runs |
+//! | [`clock`] | the boot clock and the local time |
 
 pub mod clock;
+pub mod host;
 pub mod logger;
-pub mod queues;
 pub mod readers;
 pub mod signals;
 pub mod terminal;
-pub mod timezone;
-pub mod users;
+
+#[cfg(test)]
+mod scratch;

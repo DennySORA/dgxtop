@@ -4,14 +4,14 @@
 
 use crossterm::event::KeyCode;
 use dgxtop_core::action::Signal;
-use dgxtop_core::view::{Banner, BannerLevel, OverloadState, ViewModel};
+use dgxtop_core::view::{Banner, BannerLevel, ViewModel};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Offset, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::color::Rgb;
-use crate::format::{clean, counted, display_width, format_interval_ms, wrap_words};
+use crate::format::{clean, counted, display_width, wrap_words};
 use crate::modules::Show;
 use crate::num::saturate_u16;
 use crate::scene::{Above, Canvas, Hit};
@@ -96,30 +96,9 @@ pub(super) fn draw_warnings(canvas: &mut Canvas<'_>, body: Rect, show: &Show<'_>
 fn warnings(model: &ViewModel, hidden: &HiddenBanners) -> Vec<Warning> {
     let shown = model.banners.iter().filter(|banner| hidden.shows(banner));
     let mut warnings: Vec<Warning> = shown.map(Warning::of).collect();
-    warnings.extend(overload(model));
     warnings.sort_by_key(|warning| std::cmp::Reverse(warning.level));
     warnings.truncate(MAX_WARNINGS);
     warnings
-}
-
-/// Says that readings are taken less often than asked, unless a banner of
-/// the Manager already does.
-fn overload(model: &ViewModel) -> Option<Warning> {
-    let header = &model.header;
-    let told = |banner: &Banner| banner.text.to_ascii_lowercase().contains("overload");
-    if header.overload == OverloadState::Normal || model.banners.iter().any(told) {
-        return None;
-    }
-    Some(Warning {
-        level: BannerLevel::Warning,
-        text: format!(
-            "overload {}: effective interval {} (configured {})",
-            header.overload.label(),
-            format_interval_ms(header.effective_interval_ms),
-            format_interval_ms(model.settings.interval_ms)
-        ),
-        hides: false,
-    })
 }
 
 /// Stacks the messages at the bottom right of `body`, the newest lowest.
@@ -146,15 +125,15 @@ pub(super) fn draw_notices(
             format!("notice {}", notice.id),
             Above::Toast,
             area,
-            |cells| {
-                draw_toast(cells, notice.level, &lines, theme);
+            |card| {
+                draw_notice(card.buffer_mut(), notice.level, &lines, theme);
+                card.hit(area, Hit::Notice(notice.id));
             },
         );
-        canvas.hit(area, Hit::Notice(notice.id));
     }
 }
 
-fn draw_toast(cells: &mut Buffer, level: BannerLevel, lines: &[String], theme: &ThemePalette) {
+fn draw_notice(cells: &mut Buffer, level: BannerLevel, lines: &[String], theme: &ThemePalette) {
     let color = theme.banner_color(level);
     let mark = match level {
         BannerLevel::Info => "●",
@@ -162,9 +141,10 @@ fn draw_toast(cells: &mut Buffer, level: BannerLevel, lines: &[String], theme: &
         BannerLevel::Error => "✕",
     };
     paint_card(cells, color.into(), theme);
-    cells.set_string(2, 1, mark, Style::new().fg(color));
-    for (y, line) in (1..).zip(lines) {
-        cells.set_string(4, y, line, theme.text_style());
+    let (x, top) = (cells.area.x, cells.area.y + 1);
+    cells.set_string(x + 2, top, mark, Style::new().fg(color));
+    for (y, line) in (top..).zip(lines) {
+        cells.set_string(x + 4, y, line, theme.text_style());
     }
 }
 
@@ -218,50 +198,37 @@ pub(super) fn draw_question(
         width,
         height,
     );
-    let mut buttons = [Rect::ZERO; 2];
-    canvas.layer("question", Above::Question(theme.ground), area, |cells| {
-        buttons = draw_dialog(cells, &dialog, &lines, theme);
+    canvas.layer("question", Above::Question(theme.ground), area, |card| {
+        draw_dialog(card, &dialog, &lines, theme);
     });
-    let lights = [Rgb::from(theme.danger), theme.track];
-    for ((button, key), light) in buttons.into_iter().zip(['y', 'n']).zip(lights) {
-        let place = button.offset(Offset::new(area.x.into(), area.y.into()));
-        canvas.key(Rect { width: 3, ..place }, KeyCode::Char(key), light);
-        canvas.hit(place, Hit::Key(KeyCode::Char(key)));
-    }
 }
 
-/// Fills the card; its two buttons, `y` and `n`, from the card's corner.
-fn draw_dialog(
-    cells: &mut Buffer,
-    dialog: &Dialog,
-    lines: &[Line<'_>],
-    theme: &ThemePalette,
-) -> [Rect; 2] {
-    let area = cells.area;
-    paint_card(cells, theme.danger.into(), theme);
-    let title = Style::new().fg(theme.danger).add_modifier(Modifier::BOLD);
-    cells.set_string(3, 1, &dialog.title, title);
-    for (y, line) in (3..area.height.saturating_sub(3)).zip(lines) {
-        cells.set_line(3, y, line, area.width.saturating_sub(6));
+fn draw_dialog(card: &mut Canvas<'_>, dialog: &Dialog, lines: &[Line<'_>], theme: &ThemePalette) {
+    let area = card.area();
+    paint_card(card.buffer_mut(), theme.danger.into(), theme);
+    let text = Rect::new(area.x + 3, area.y + 1, area.width.saturating_sub(6), 1);
+    card.write(text, &dialog.title, theme.danger_style());
+    for (y, line) in (area.y + 3..area.bottom().saturating_sub(3)).zip(lines) {
+        card.line(Rect { y, ..text }, line);
     }
-    let yes = Style::new()
-        .fg(theme.ground.into())
-        .bg(theme.danger)
-        .add_modifier(Modifier::BOLD);
-    let no = theme
-        .text_style()
-        .bg(theme.track.into())
-        .add_modifier(Modifier::BOLD);
-    let y = area.height.saturating_sub(2);
-    let mut x = 3;
-    [(" y ", yes, dialog.yes), (" n ", no, "cancel")].map(|(key, style, action)| {
+    let y = area.bottom().saturating_sub(2);
+    let mut x = text.x;
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let yes = bold.fg(theme.ground.into()).bg(theme.danger);
+    let no = bold.fg(theme.text).bg(theme.track.into());
+    for (key, style, light, action) in [
+        ('y', yes, theme.danger.into(), dialog.yes),
+        ('n', no, theme.track, "cancel"),
+    ] {
         let first = x;
-        (x, _) = cells.set_stringn(x, y, key, 3, style);
+        let cells = card.buffer_mut();
+        (x, _) = cells.set_stringn(x, y, format!(" {key} "), 3, style);
         (x, _) = cells.set_stringn(x + 1, y, action, 40, theme.text_style());
         let button = Rect::new(first, y, x - first, 1);
+        card.key(Rect { width: 3, ..button }, KeyCode::Char(key), light);
+        card.hit(button, Hit::Key(KeyCode::Char(key)));
         x += 3;
-        button
-    })
+    }
 }
 
 fn dialog(question: &Question) -> Dialog {
@@ -349,7 +316,7 @@ mod tests {
         let mut model = test_fixtures::view_model(ViewKind::Overview, 1);
         model.banners = vec![
             slowdown(),
-            Banner::new(BannerLevel::Error, "history not kept"),
+            Banner::new(BannerLevel::Error, "history is not saved"),
         ];
         let mut hidden = HiddenBanners::default();
         let texts = |hidden: &HiddenBanners| {
@@ -358,9 +325,12 @@ mod tests {
                 .map(|warning| warning.text)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(texts(&hidden), ["history not kept", "GPU 0 slowed down"]);
+        assert_eq!(
+            texts(&hidden),
+            ["history is not saved", "GPU 0 slowed down"]
+        );
         assert!(hidden.hide_all(&[slowdown()]));
-        assert_eq!(texts(&hidden), ["history not kept"]);
+        assert_eq!(texts(&hidden), ["history is not saved"]);
     }
 
     /// The question about deleting runs (D-108, D-128) says how many go and

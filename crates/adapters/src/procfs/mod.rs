@@ -1,317 +1,183 @@
-//! Procfs adapter (`procfs`).
-//!
-//! Read groups `cpu` (`/proc/stat`, `/proc/loadavg`, cpufreq), `memory`
-//! (`/proc/meminfo`, `/proc/vmstat`), `disk` (`/proc/diskstats`) and
-//! `process` (`/proc/<pid>`), each with the pressure averages of its
-//! resource (`/proc/pressure/*`, D-135). It only reads files under `/proc`
-//! and `/sys` (resolved under the configured root), returns native units
-//! with provenance and never substitutes 0 for a missing value.
-//!
-//! The submodules `catalog`, `mechanics` and `records` are shared with the
-//! network and filesystem adapters.
-
-pub(crate) mod catalog;
-pub(crate) mod mechanics;
-pub(crate) mod records;
+//! What the kernel says of the host, its CPUs, its memory, its disks and its
+//! processes, in `/proc` and the parts of `/sys` that belong to it.
 
 mod arm_cores;
 mod command;
 mod cpu;
 mod disk;
 mod host;
-mod locator;
 mod memory;
-mod parse;
 mod pressure;
 mod probe;
 mod process;
+mod running;
+mod stat;
 mod tree;
+mod vmstat;
 
-use std::io;
+use std::fmt;
 use std::sync::Arc;
 
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{HostId, PidNamespace};
-use dgxtop_core::naming::{adapters, groups};
-use dgxtop_core::observation::{
-    Capability, CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan,
-};
-use dgxtop_core::ports::TelemetryPort;
-use dgxtop_core::quality::{Availability, Support};
+use dgxtop_core::identity::Pid;
+use dgxtop_core::pressure::PressureResource;
+use dgxtop_core::reading::{Adapter, Catalog, ReadGroup, Readings};
 
-use self::catalog::{CatalogBook, CatalogConfig, KeyContext};
-use self::cpu::{CpuDiscovery, CpuRead, CpufreqCache};
-use self::disk::DiskScopeCache;
-use self::host::{HostMetadata, PID_NAMESPACE_PATH, load_host_metadata};
-use self::locator::ProcfsLocator;
-use self::mechanics::{
-    GroupPagers, PlanTarget, ReprobeGate, namespace_link, plan_target, rejected_discovery,
-    rejected_plan,
-};
-use self::memory::MemoryRead;
-use self::process::{ProcessMemo, ProcessScan};
-use crate::common::{RecordFactory, SystemFiles, read_status_of};
-use crate::registry::{AdapterOptions, compile_time_adapter_id};
-
-#[cfg(any(test, feature = "testing"))]
-pub use self::catalog::CatalogStats;
-pub use self::host::HostConstants;
+use self::cpu::Cpus;
+use self::disk::Disks;
+use self::host::Host;
+use self::memory::Memory;
+use self::pressure::Pressure;
 pub use self::probe::ProcfsProcessProbe;
+use self::process::Processes;
+use crate::files::Root;
+use crate::told::Told;
 
-/// Read-only procfs telemetry adapter.
-pub struct ProcfsAdapter {
+/// Reads `/proc`.
+pub struct Procfs {
+    root: Root,
     clock: Arc<dyn TimeProvider>,
-    host_id: HostId,
-    files: Arc<dyn SystemFiles>,
-    options: AdapterOptions,
-    constants: HostConstants,
-    book: CatalogBook<ProcfsLocator>,
-    metadata: Option<HostMetadata>,
-    pid_namespace: Option<PidNamespace>,
-    cpufreq: CpufreqCache,
-    disk_scopes: DiskScopeCache,
-    read_gate: ReprobeGate,
-    pagers: GroupPagers,
-    process_memo: ProcessMemo,
+    page_bytes: u64,
+    host: Host,
+    cpus: Cpus,
+    cpu_pressure: Pressure,
+    memory: Memory,
+    memory_pressure: Pressure,
+    disks: Disks,
+    io_pressure: Pressure,
+    /// `None` while nobody asks about one.
+    processes: Option<Processes>,
+    told: Told,
+    buffer: Vec<u8>,
 }
 
-impl std::fmt::Debug for ProcfsAdapter {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProcfsAdapter")
-            .finish_non_exhaustive()
+impl fmt::Debug for Procfs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("Procfs");
+        debug.field("root", &self.root).finish_non_exhaustive()
     }
 }
 
-impl ProcfsAdapter {
-    pub fn new(
-        clock: Arc<dyn TimeProvider>,
-        host_id: HostId,
-        files: Arc<dyn SystemFiles>,
-        options: AdapterOptions,
-    ) -> Self {
-        Self::with_host_constants(
-            clock,
-            host_id,
-            files,
-            options,
-            HostConstants::from_sysconf(),
-        )
-    }
-
-    /// Like [`ProcfsAdapter::new`] with explicit tick rate and page size
-    /// (deterministic tests, foreign roots).
-    pub fn with_host_constants(
-        clock: Arc<dyn TimeProvider>,
-        host_id: HostId,
-        files: Arc<dyn SystemFiles>,
-        options: AdapterOptions,
-        constants: HostConstants,
-    ) -> Self {
-        let config = CatalogConfig {
-            adapter_id: compile_time_adapter_id(adapters::PROCFS),
-            source_limit: usize::try_from(options.source_limit()).unwrap_or(usize::MAX),
-            page_size: options.effective_page_size(),
-        };
-        Self {
-            clock,
-            host_id,
-            files,
-            constants,
-            book: CatalogBook::new(config),
-            metadata: None,
-            pid_namespace: None,
-            cpufreq: CpufreqCache::new(options.unsupported_probe_ms),
-            disk_scopes: DiskScopeCache::default(),
-            read_gate: ReprobeGate::new(options.unsupported_probe_ms),
-            pagers: GroupPagers::default(),
-            process_memo: ProcessMemo::default(),
-            options,
-        }
-    }
-
-    /// Size of the catalog bookkeeping (boundedness tests).
-    #[cfg(any(test, feature = "testing"))]
+impl Procfs {
     #[must_use]
-    pub fn catalog_stats(&self) -> CatalogStats {
-        self.book.stats()
+    pub fn new(root: Root, clock: Arc<dyn TimeProvider>) -> Self {
+        let page_bytes = rustix::param::page_size() as u64;
+        Self {
+            host: Host::new(&root),
+            cpus: Cpus::new(&root),
+            cpu_pressure: Pressure::new(&root, PressureResource::Cpu),
+            memory: Memory::new(&root, page_bytes),
+            memory_pressure: Pressure::new(&root, PressureResource::Memory),
+            disks: Disks::new(&root),
+            io_pressure: Pressure::new(&root, PressureResource::Io),
+            processes: None,
+            told: Told::default(),
+            buffer: Vec::new(),
+            page_bytes,
+            root,
+            clock,
+        }
     }
 
-    fn discover_snapshot(&mut self, request: &DiscoverRequest) -> CatalogDelta {
-        let keys = KeyContext {
-            host_id: self.host_id.clone(),
-            boot_id: self.clock.boot_id(),
-        };
-        let metadata = self
-            .metadata
-            .get_or_insert_with(|| load_host_metadata(&*self.files))
-            .clone();
-        if self.pid_namespace.is_none() {
-            self.pid_namespace = namespace_link(&*self.files, PID_NAMESPACE_PATH)
-                .and_then(|namespace| PidNamespace::new(namespace).ok());
+    fn read_processes(&mut self, wanted: &[Pid], readings: &mut Readings) {
+        if wanted.is_empty() {
+            self.processes = None;
+            return;
         }
-        let namespace_known = self.pid_namespace.is_some();
-        let Self {
-            book,
-            files,
-            clock,
-            cpufreq,
-            disk_scopes,
-            constants,
-            ..
-        } = self;
-        let mut builder = book.begin_snapshot();
-        host::add_host(&mut builder, &keys, &metadata, constants, &**files);
-        let discovery = CpuDiscovery {
-            keys: &keys,
-            files: &**files,
-            clock: &**clock,
-        };
-        let cpu_result = cpu::discover(&mut builder, &discovery, cpufreq);
-        // Memory and disk failures are carried over and reported in the
-        // delta's error code; only /proc/stat decides availability.
-        memory::discover(&mut builder, &keys, &**files);
-        disk::discover(&mut builder, &keys, &**files, disk_scopes);
-        builder.capability(process_capability(namespace_known));
-        let availability = availability_of(cpu_result.as_ref().err());
-        builder.finish(request, availability)
+        let new = || Processes::new(&self.root, self.page_bytes);
+        readings.processes = self.processes.get_or_insert_with(new).read(wanted);
+    }
+}
+
+impl Adapter for Procfs {
+    fn discover(&mut self) -> Option<Catalog> {
+        let mut found = Catalog::default();
+        let buffer = &mut self.buffer;
+        self.host.discover(&mut found);
+        self.cpus.discover(&self.root, buffer, &mut found);
+        self.cpu_pressure.discover(buffer, &mut found);
+        self.memory.discover(buffer, &mut found);
+        self.memory_pressure.discover(buffer, &mut found);
+        self.disks.discover(&self.root, buffer, &mut found);
+        self.io_pressure.discover(buffer, &mut found);
+        if let Some(processes) = &mut self.processes {
+            processes.begin_again();
+        }
+        self.told.news(found)
     }
 
-    fn read_catalogued(
-        &mut self,
-        plan: &ReadPlan,
-        target: &PlanTarget,
-        now_boot_ns: u64,
-    ) -> ObservationBatch {
-        if !self.book.is_discovered() {
-            return RecordFactory::failed_batch(plan, now_boot_ns, "CATALOG_NOT_DISCOVERED");
-        }
-        let page_size = self.options.effective_page_size();
-        let Self {
-            pagers,
-            book,
-            files,
-            clock,
-            read_gate,
-            constants,
-            ..
-        } = self;
-        pagers.serve(plan, target, page_size, now_boot_ns, || {
-            let sources = book.sources_of(&target.group);
-            match target.group.as_str() {
-                groups::CPU => {
-                    let context = CpuRead {
-                        plan,
-                        files: &**files,
-                        clock: &**clock,
-                    };
-                    cpu::read(&context, &sources, read_gate)
-                }
-                groups::MEMORY => {
-                    let context = MemoryRead {
-                        plan,
-                        files: &**files,
-                        clock: &**clock,
-                        page_size: constants.page_size,
-                    };
-                    memory::read(&context, &sources)
-                }
-                _ => disk::read(plan, &sources, &**files, &**clock),
+    fn read(&mut self, group: ReadGroup, processes: &[Pid]) -> Readings {
+        let mut readings = Readings::new(group, self.clock.now_boot_ns());
+        let buffer = &mut self.buffer;
+        match group {
+            ReadGroup::Cpu => {
+                self.cpus.read(buffer, &mut readings);
+                self.host.read(buffer, &mut readings);
+                self.cpu_pressure.read(buffer, &mut readings);
             }
-        })
-    }
-
-    fn read_processes(
-        &mut self,
-        plan: &ReadPlan,
-        target: &PlanTarget,
-        now_boot_ns: u64,
-    ) -> ObservationBatch {
-        if self.pid_namespace.is_none() {
-            self.pid_namespace = namespace_link(&*self.files, PID_NAMESPACE_PATH)
-                .and_then(|namespace| PidNamespace::new(namespace).ok());
-        }
-        let Some(namespace) = self.pid_namespace.clone() else {
-            return RecordFactory::failed_batch(plan, now_boot_ns, "PID_NAMESPACE_UNKNOWN");
-        };
-        let keys = KeyContext {
-            host_id: self.host_id.clone(),
-            boot_id: self.clock.boot_id(),
-        };
-        let page_size = self.options.effective_page_size();
-        let Self {
-            pagers,
-            book,
-            files,
-            clock,
-            constants,
-            process_memo,
-            ..
-        } = self;
-        pagers.serve(plan, target, page_size, now_boot_ns, || {
-            process::scan(
-                &ProcessScan {
-                    plan,
-                    files: &**files,
-                    clock: &**clock,
-                    config: book.config(),
-                    keys: &keys,
-                    pid_namespace: &namespace,
-                    page_size: constants.page_size,
-                },
-                process_memo,
-            )
-        })
-    }
-}
-
-/// Availability from the essential enumeration file's read outcome.
-pub(crate) fn availability_of(error: Option<&io::Error>) -> Availability {
-    match error.map(read_status_of) {
-        None => Availability::Available,
-        Some(dgxtop_core::quality::ReadStatus::PermissionDenied) => Availability::PermissionDenied,
-        Some(_) => Availability::Unavailable,
-    }
-}
-
-fn process_capability(namespace_known: bool) -> Capability {
-    let (support, reason) = if namespace_known {
-        (Support::Supported, None)
-    } else {
-        (Support::Unknown, Some("PID_NAMESPACE_UNKNOWN".to_owned()))
-    };
-    Capability {
-        capability_id: "process.scan".to_owned(),
-        entity_id: None,
-        support,
-        reason,
-    }
-}
-
-impl TelemetryPort for ProcfsAdapter {
-    fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
-        let now_boot_ns = self.clock.now_boot_ns();
-        if let Some(code) = rejected_discovery(request, now_boot_ns) {
-            return self.book.unavailable_page(code);
-        }
-        if request.page > 0 {
-            return self.book.serve_page(request);
-        }
-        self.discover_snapshot(request)
-    }
-
-    fn read(&mut self, plan: &ReadPlan) -> ObservationBatch {
-        let now_boot_ns = self.clock.now_boot_ns();
-        if let Some(rejected) = rejected_plan(plan, now_boot_ns) {
-            return rejected;
-        }
-        let target = plan_target(plan);
-        match target.group.as_str() {
-            groups::CPU | groups::MEMORY | groups::DISK => {
-                self.read_catalogued(plan, &target, now_boot_ns)
+            ReadGroup::Memory => {
+                self.memory.read(buffer, &mut readings);
+                self.memory_pressure.read(buffer, &mut readings);
             }
-            groups::PROCESS => self.read_processes(plan, &target, now_boot_ns),
-            _ => RecordFactory::failed_batch(plan, now_boot_ns, "UNKNOWN_READ_GROUP"),
+            ReadGroup::Disk => {
+                self.disks.read(buffer, &mut readings);
+                self.io_pressure.read(buffer, &mut readings);
+            }
+            ReadGroup::Process => self.read_processes(processes, &mut readings),
+            _ => {}
         }
+        readings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dgxtop_core::testing::FakeClock;
+
+    use super::*;
+    use crate::files::tests::Tree;
+    use crate::procfs::stat::tests::stat_line;
+
+    #[test]
+    fn a_group_tells_what_was_found_for_it() {
+        let tree = Tree::new("procfs");
+        for (path, text) in [
+            ("sys/kernel/hostname", "spark\n"),
+            ("loadavg", "0.5 0.4 0.3 2/300 42\n"),
+            ("stat", "cpu  1 1 1 1 1 1 1 1\ncpu0 1 1 1 1 1 1 1 1\n"),
+            ("meminfo", "MemTotal: 8 kB\n"),
+            ("diskstats", " 8 0 sda 1 0 1 1 1 0 1 1 0 0 0\n"),
+            ("42/stat", &stat_line(42, "a", 1, &[])),
+        ] {
+            tree.write(&format!("/proc/{path}"), text);
+        }
+        for resource in ["cpu", "memory", "io"] {
+            let row = "some avg10=0 avg60=0 avg300=0 total=0\n";
+            tree.write(&format!("/proc/pressure/{resource}"), row);
+        }
+        let clock = FakeClock::new(5);
+        let mut procfs = Procfs::new(tree.root(), clock.clone());
+        let found = procfs.discover().unwrap();
+        assert_eq!(procfs.discover(), None, "no news");
+        assert_eq!(found.entities[0].name, "spark");
+        let mut told = 0;
+        for group in [ReadGroup::Cpu, ReadGroup::Memory, ReadGroup::Disk] {
+            clock.advance_ns(1);
+            let readings = procfs.read(group, &[]);
+            assert_eq!(readings.at_ns, clock.now_boot_ns());
+            for reading in &readings.values {
+                let source = &found.sources[reading.source as usize];
+                assert_eq!(source.group, group, "{}", source.id);
+            }
+            told += readings.values.len();
+        }
+        assert_eq!(told, found.sources.len(), "each once");
+        let pid = Pid::new(42).unwrap();
+        let readings = procfs.read(ReadGroup::Process, &[pid]);
+        assert_eq!(readings.processes[0].pid, pid);
+        assert!(procfs.processes.is_some());
+        let readings = procfs.read(ReadGroup::Process, &[]);
+        assert_eq!(readings.processes, []);
+        assert!(procfs.processes.is_none(), "nobody asks for any");
     }
 }

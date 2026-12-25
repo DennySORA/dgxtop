@@ -8,10 +8,10 @@
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use dgxtop_adapters::process_action::stop;
-use dgxtop_core::action::{Actor, Refusal, Signal, StopOutcome, StopRequest, Stopping};
+use dgxtop_adapters::process_action::signal;
+use dgxtop_core::action::{Actor, Refusal, Signal, StopRequest, Stopping};
 use dgxtop_core::identity::{BootId, HostId, Pid, PidNamespace, ProcessKey};
 
 /// Long enough for a child to end on a busy machine.
@@ -70,7 +70,7 @@ fn own_pid() -> i32 {
 
 fn namespace() -> PidNamespace {
     let link = std::fs::read_link("/proc/self/ns/pid").unwrap();
-    PidNamespace::new(link.to_str().unwrap()).unwrap()
+    PidNamespace::from(link.to_str().unwrap())
 }
 
 /// Field 22 of `/proc/<pid>/stat`; the children's names hold no spaces.
@@ -82,8 +82,8 @@ fn start_time_ticks(pid: i32) -> u64 {
 /// SIGTERM to `pid` by its own user; dgxtop is another process than this
 /// one, whose children would be protected.
 fn request(pid: i32) -> StopRequest {
-    let host_id = HostId::new("test-host").unwrap();
-    let boot_id = BootId::new("test-boot").unwrap();
+    let host_id = HostId::from("test-host");
+    let boot_id = BootId::from("test-boot");
     StopRequest {
         target: ProcessKey {
             host_id: host_id.clone(),
@@ -105,19 +105,21 @@ fn request(pid: i32) -> StopRequest {
     }
 }
 
-fn outcomes(request: &StopRequest, watch: Duration) -> Vec<StopOutcome> {
-    let mut outcomes = Vec::new();
-    stop(request, watch, |outcome| outcomes.push(outcome));
-    outcomes
+/// Whether the process ends within `watch` of its signal, or why it was
+/// sent none.
+fn ends_within(watch: Duration, request: &StopRequest) -> Result<bool, Refusal> {
+    let signaled = signal(request)?;
+    let until = Instant::now() + watch;
+    while !signaled.has_exited() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(signaled.has_exited())
 }
 
 #[test]
 fn the_process_that_was_drawn_is_signaled_and_its_exit_seen() {
     let mut child = Disposable::sleeping();
-    assert_eq!(
-        outcomes(&request(child.pid()), WATCH),
-        [StopOutcome::Sent, StopOutcome::Exited]
-    );
+    assert_eq!(ends_within(WATCH, &request(child.pid())), Ok(true));
     assert_eq!(child.ended_by(), Some(SIGTERM));
 }
 
@@ -125,16 +127,10 @@ fn the_process_that_was_drawn_is_signaled_and_its_exit_seen() {
 fn a_process_that_ignores_sigterm_is_told_running_and_sigkill_ends_it() {
     let mut child = Disposable::run("trap '' TERM; echo ready; exec sleep 60");
     let mut request = request(child.pid());
-    assert_eq!(
-        outcomes(&request, Duration::from_millis(100)),
-        [StopOutcome::Sent, StopOutcome::StillRunning]
-    );
+    assert_eq!(ends_within(Duration::from_millis(100), &request), Ok(false));
     assert!(child.is_alive());
     request.signal = Signal::Sigkill;
-    assert_eq!(
-        outcomes(&request, WATCH),
-        [StopOutcome::Sent, StopOutcome::Exited]
-    );
+    assert_eq!(ends_within(WATCH, &request), Ok(true));
     assert_eq!(child.ended_by(), Some(SIGKILL));
 }
 
@@ -187,17 +183,17 @@ fn a_refused_target_gets_no_signal() {
         ),
         (
             "of another host",
-            |request| request.target.host_id = HostId::new("other-host").unwrap(),
+            |request| request.target.host_id = HostId::from("other-host"),
             Refusal::OtherHost,
         ),
         (
             "of an earlier boot",
-            |request| request.target.boot_id = BootId::new("other-boot").unwrap(),
+            |request| request.target.boot_id = BootId::from("other-boot"),
             Refusal::OtherHost,
         ),
         (
             "its PID is numbered elsewhere",
-            |request| request.target.pid_namespace = PidNamespace::new("pid:[1]").unwrap(),
+            |request| request.target.pid_namespace = PidNamespace::from("pid:[1]"),
             Refusal::OtherNamespace,
         ),
         ("in a container", in_a_container, Refusal::OtherNamespace),
@@ -219,11 +215,7 @@ fn a_refused_target_gets_no_signal() {
     for (why, change, refusal) in refused {
         let mut request = request(child.pid());
         change(&mut request);
-        assert_eq!(
-            outcomes(&request, WATCH),
-            [StopOutcome::Refused(refusal)],
-            "{why}"
-        );
+        assert_eq!(ends_within(WATCH, &request), Err(refusal), "{why}");
     }
     std::thread::sleep(Duration::from_millis(50));
     assert!(child.is_alive());
@@ -232,7 +224,7 @@ fn a_refused_target_gets_no_signal() {
 /// The child as a container's process: numbered where dgxtop runs, living
 /// in a namespace of its own.
 fn in_a_container(request: &mut StopRequest) {
-    let dgxtops = PidNamespace::new("pid:[1]").unwrap();
+    let dgxtops = PidNamespace::from("pid:[1]");
     request.target.pid_namespace = dgxtops.clone();
     request.actor.pid_namespace = dgxtops;
 }
@@ -246,10 +238,7 @@ fn any_user_reaches_containers_and_other_users() {
     in_a_container(&mut request);
     request.actor.uid = None;
     request.actor.any_user = true;
-    assert_eq!(
-        outcomes(&request, WATCH),
-        [StopOutcome::Sent, StopOutcome::Exited]
-    );
+    assert_eq!(ends_within(WATCH, &request), Ok(true));
     assert_eq!(child.ended_by(), Some(SIGTERM));
 }
 
@@ -265,8 +254,8 @@ fn a_process_that_ended_is_told_as_exited() {
     {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let exited = [StopOutcome::Refused(Refusal::Exited)];
-    assert_eq!(outcomes(&request, WATCH), exited);
+    let exited = Err(Refusal::Exited);
+    assert_eq!(ends_within(WATCH, &request), exited);
     assert_eq!(child.ended_by(), Some(SIGKILL));
-    assert_eq!(outcomes(&request, WATCH), exited);
+    assert_eq!(ends_within(WATCH, &request), exited);
 }

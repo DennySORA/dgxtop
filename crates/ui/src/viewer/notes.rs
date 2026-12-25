@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use super::SMALLEST;
 use super::header::draw_brand;
 use crate::format::wrap_words;
-use crate::scene::{Canvas, Sky};
+use crate::scene::{Canvas, Meteors, Sky};
 use crate::state::{Mode, UiState};
 use crate::theme::ThemePalette;
 
@@ -22,7 +22,7 @@ pub(super) fn draw_waiting(canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePal
         load: 0.35,
         ground: theme.ground,
         hues: theme.brand,
-        meteors: false,
+        meteors: Meteors::Never,
     });
     let text = "reading the sensors…";
     canvas.buffer_mut().set_stringn(

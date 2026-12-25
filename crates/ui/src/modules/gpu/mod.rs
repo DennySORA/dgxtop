@@ -320,7 +320,7 @@ mod tests {
     use super::*;
     use crate::state::UiState;
     use crate::test_fixtures::{drawn, gpu_view, missing, ok, text_of};
-    use dgxtop_core::metric::CanonicalUnit;
+    use dgxtop_core::metric::Unit;
     use dgxtop_core::view::CellState;
     use ratatui::style::Modifier;
 
@@ -362,8 +362,8 @@ mod tests {
     fn a_headline_leaves_out_what_the_gpu_does_not_report() {
         let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(1);
-        card.power_limit = missing(CanonicalUnit::Watts, CellState::Unsupported);
-        card.fan = missing(CanonicalUnit::Percent, CellState::Unavailable);
+        card.power_limit = missing(Unit::Watts, CellState::Unsupported);
+        card.fan = missing(Unit::Percent, CellState::Unavailable);
         let headline = text_of(&headline(&card, theme));
         assert!(headline.contains("120 W"), "{headline}");
         for text in [" / ", "fan", "unsupported", "unavailable"] {
@@ -377,7 +377,7 @@ mod tests {
         let mut card = gpu_view().cards.remove(0);
         // The fan speed in its level color, green up to 50 % (D-126).
         for (speed, color) in [(45.0, theme.success), (75.0, theme.warning)] {
-            card.fan = ok(speed, CanonicalUnit::Percent);
+            card.fan = ok(speed, Unit::Percent);
             let headline = headline(&card, theme);
             let line = text_of(&headline);
             assert!(line.contains("120 W / 250 W"), "{line}");
@@ -440,7 +440,7 @@ mod tests {
     fn a_headline_says_when_the_gpu_is_slowed_down() {
         let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(0);
-        let bits = |bits: u64| crate::test_fixtures::exact(bits, CanonicalUnit::Count);
+        let bits = |bits: u64| crate::test_fixtures::exact(bits, Unit::Count);
         let notice = |card: &GpuCard| -> Option<(String, Style)> {
             headline(card, theme)
                 .spans
@@ -467,7 +467,7 @@ mod tests {
         for quiet in [
             bits(0),
             bits(0x1 | 0x2),
-            missing(CanonicalUnit::Count, CellState::Unsupported),
+            missing(Unit::Count, CellState::Unsupported),
         ] {
             card.throttle_reasons = quiet;
             assert!(notice(&card).is_none());
@@ -480,7 +480,7 @@ mod tests {
     fn headlines_keep_a_limit_that_failed_to_read() {
         let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(0);
-        card.power_limit = missing(CanonicalUnit::Watts, CellState::ReadFailed);
+        card.power_limit = missing(Unit::Watts, CellState::ReadFailed);
         let headline = text_of(&headline(&card, theme));
         assert!(headline.contains("120 W / "), "{headline}");
     }

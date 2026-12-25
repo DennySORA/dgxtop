@@ -8,11 +8,6 @@ license.workspace = true
 repository.workspace = true
 publish = false
 build = "build.rs"
-autotests = false
-
-[lib]
-name = "dgxtop"
-path = "src/lib.rs"
 
 [[bin]]
 name = "dgxtop"
@@ -22,8 +17,6 @@ path = "src/main.rs"
 dgxtop-core.workspace = true
 dgxtop-runtime.workspace = true
 dgxtop-adapters.workspace = true
-dgxtop-collectors.workspace = true
-dgxtop-state.workspace = true
 dgxtop-history.workspace = true
 dgxtop-store.workspace = true
 dgxtop-manager.workspace = true
@@ -33,43 +26,10 @@ crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 dgxtop-core = { workspace = true, features = ["testing"] }
-dgxtop-manager = { workspace = true, features = ["testing"] }
-jsonschema.workspace = true
 nix.workspace = true
-libc.workspace = true
-# The PTY suite sets its terminal's size.
-rustix = { workspace = true, features = ["termios"] }
-
-# Integration suites live at the repository root;
-# the composition root owns them so they may assemble several concrete crates
-# without adding production dependency edges.
-[[test]]
-name = "contracts"
-path = "../../tests/contracts/main.rs"
-
-[[test]]
-name = "cli"
-path = "../../tests/cli/main.rs"
-
-[[test]]
-name = "replay"
-path = "../../tests/replay/main.rs"
-
-[[test]]
-name = "pty"
-path = "../../tests/pty/main.rs"
-
-[[test]]
-name = "fault_injection"
-path = "../../tests/fault_injection/main.rs"
-
-[[test]]
-name = "hardware"
-path = "../../tests/hardware/main.rs"
 
 [lints]
 workspace = true

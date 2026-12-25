@@ -125,9 +125,27 @@ pub(crate) struct Layer {
     /// What it is; the same thing keeps its place while its text changes.
     pub of: String,
     pub above: Above,
-    pub area: Rect,
-    /// Its cells, from its own corner.
+    /// Its cells, at their place on the screen.
     pub cells: Buffer,
+}
+
+impl Layer {
+    pub(crate) const fn area(&self) -> Rect {
+        self.cells.area
+    }
+}
+
+/// What falls from a sky.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Meteors {
+    Never,
+    /// One now and then.
+    Rare,
+    /// A shower whose trails glow in `hue`, once for each `number`.
+    Shower {
+        number: u64,
+        hue: Rgb,
+    },
 }
 
 /// A blank stretch of a view, given to the northern lights.
@@ -141,8 +159,7 @@ pub(crate) struct Sky {
     pub ground: Rgb,
     /// Their colors, from calm to busy.
     pub hues: [Rgb; 3],
-    /// Whether a meteor falls now and then.
-    pub meteors: bool,
+    pub meteors: Meteors,
 }
 
 /// The brand's letters, which the light drifts across.
@@ -173,14 +190,14 @@ pub(crate) enum Hit {
     Tab(Tab),
     /// Selects this process.
     Process(ProcessKey),
-    /// Shows this GPU in the GPU view.
+    /// Picks this GPU; on the Overview it shows in the GPU view.
     Gpu(EntityId),
-    /// Charts this GPU on the GPU History.
-    HistoryGpu(EntityId),
     /// Lets a bar of the history cover so much.
     Bar(BarSize),
     /// Selects this run, or opens the selected one.
     Run(ProcessKey),
+    /// Opens this run, which just finished.
+    Finished(ProcessKey),
     /// Opens the CPU panel, or closes it.
     Cpu,
     /// Nothing, but the wheel scrolls the memory panel's GPU processes.
@@ -202,6 +219,8 @@ pub(crate) struct Pages {
     pub below: usize,
 }
 
+/// The fewest rows a sky is worth.
+const LOWEST_SKY: u16 = 3;
 /// The upper half of a cell; the lower half is its background.
 pub(crate) const HALF: &str = "▀";
 /// A star of the sky.
@@ -269,6 +288,14 @@ impl Scene {
             _ => None,
         })
     }
+
+    /// The run it says has finished.
+    pub(crate) fn finished(&self) -> Option<&ProcessKey> {
+        self.hits.iter().find_map(|(_, hit)| match hit {
+            Hit::Finished(key) => Some(key),
+            _ => None,
+        })
+    }
 }
 
 /// How much a scene held at some moment.
@@ -295,7 +322,7 @@ impl<'a> Canvas<'a> {
         Self { cells, scene }
     }
 
-    /// The whole screen.
+    /// The whole screen, or the layer above it.
     pub(crate) const fn area(&self) -> Rect {
         self.cells.area
     }
@@ -383,33 +410,33 @@ impl<'a> Canvas<'a> {
         self.scene.keys.push(KeyCap { area, key, light });
     }
 
-    /// Puts something above the view: `draw` fills its cells, which begin
-    /// at its own corner.
+    /// Puts something above the view: `draw` draws it on a canvas that ends
+    /// where `area` does.
     pub(crate) fn layer(
         &mut self,
         of: impl Into<String>,
         above: Above,
         area: Rect,
-        draw: impl FnOnce(&mut Buffer),
+        draw: impl FnOnce(&mut Canvas<'_>),
     ) {
         let area = self.on_screen(area);
         if area.is_empty() {
             return;
         }
-        let mut cells = Buffer::empty(Rect::new(0, 0, area.width, area.height));
-        draw(&mut cells);
+        let mut cells = Buffer::empty(area);
+        draw(&mut Canvas::new(&mut cells, self.scene));
         self.scene.layers.push(Layer {
             of: of.into(),
             above,
-            area,
             cells,
         });
     }
 
-    /// Gives a blank stretch to the northern lights; a screen has one.
+    /// Gives a blank stretch to the northern lights, unless it is too low
+    /// for them; a screen has one.
     pub(crate) fn sky(&mut self, sky: Sky) {
         let area = self.on_screen(sky.area);
-        if !area.is_empty() {
+        if area.height >= LOWEST_SKY {
             self.scene.sky = Some(Sky { area, ..sky });
         }
     }

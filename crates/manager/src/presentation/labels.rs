@@ -1,17 +1,14 @@
-//! Display text helpers shared by the module builders.
-//!
-//! Strings from drivers, the catalog and processes are untrusted: every one
-//! that reaches a projection is sanitized and bounded here so frames stay
-//! terminal-safe and projections stay small.
+//! Text on its way to the terminal. What drivers, files and processes call
+//! themselves is untrusted: every piece of it is cleaned and cut here.
 
-use dgxtop_core::clock::NANOS_PER_MILLI;
-use dgxtop_core::naming::entity::SCOPE_SOC;
+use dgxtop_core::entity::SCOPE_SOC;
+use dgxtop_core::identity::Scope;
 use dgxtop_core::text::sanitize_display;
-use dgxtop_core::view::HostStatus;
+use dgxtop_core::view::ReaderStatus;
 
-/// Longest label kept for names coming from drivers, the catalog or processes.
+/// Longest name kept.
 pub(crate) const MAX_LABEL_BYTES: usize = 128;
-/// Longest free-form note, detail or banner text kept in a projection.
+/// Longest sentence kept.
 pub(crate) const MAX_NOTE_BYTES: usize = 256;
 
 pub(crate) fn label_text(raw: &str) -> String {
@@ -22,47 +19,21 @@ pub(crate) fn note_text(raw: &str) -> String {
     sanitize_display(raw, MAX_NOTE_BYTES)
 }
 
-/// `package:0` becomes `package 0`: scopes are spelled `kind:id` by the
-/// naming contract and are shown as words.
-pub(crate) fn humanize_scope(scope: &str) -> String {
-    if scope == SCOPE_SOC {
-        return "SoC".to_owned();
+/// `package:0` in words: `package 0`.
+pub(crate) fn scope_text(scope: &Scope) -> String {
+    if scope.as_str() == SCOPE_SOC {
+        "SoC".to_owned()
+    } else {
+        label_text(&scope.as_str().replace(':', " "))
     }
-    label_text(&scope.replace(':', " "))
 }
 
-/// Adapter part of an `adapter:device:channel` source id.
-pub(crate) fn adapter_prefix(source_id: &str) -> &str {
-    source_id.split(':').next().unwrap_or(source_id)
-}
-
-/// Milliseconds between a boot-clock instant and `now` (0 for future instants).
-pub(crate) const fn age_ms(now_boot_ns: u64, instant_boot_ns: u64) -> u64 {
-    now_boot_ns.saturating_sub(instant_boot_ns) / NANOS_PER_MILLI
-}
-
-/// "adapter nvml quarantined (requires intervention): <detail>".
-pub(crate) fn host_state_text(subject: &str, status: &HostStatus) -> String {
-    let text = status.detail.as_ref().map_or_else(
-        || format!("{subject} {}", status.state.label()),
-        |detail| format!("{subject} {}: {detail}", status.state.label()),
+/// `nvml: hangs in the kernel (no answer for 2 s)`.
+pub(crate) fn reader_text(name: &str, reader: &ReaderStatus) -> String {
+    let state = reader.state.label();
+    let text = reader.detail.as_ref().map_or_else(
+        || format!("{name}: {state}"),
+        |detail| format!("{name}: {state} ({detail})"),
     );
     note_text(&text)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn untrusted_text_is_stripped_and_bounded() {
-        assert_eq!(label_text("ev\u{1b}[31mil"), "evil");
-        assert!(note_text(&"x".repeat(1000)).len() <= MAX_NOTE_BYTES);
-    }
-
-    #[test]
-    fn age_saturates_for_future_instants() {
-        assert_eq!(age_ms(5_000_000_000, 4_000_000_000), 1000);
-        assert_eq!(age_ms(1, 2), 0);
-    }
 }

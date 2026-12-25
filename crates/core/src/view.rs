@@ -1,44 +1,38 @@
-//! Immutable view projections produced by the Manager's `PresentationService`
-//! and consumed by the Viewer.
+//! What the screen draws, made by the Manager from what it knows at one
+//! moment.
 //!
-//! A projection is a small, bounded, already arbitrated sub-view: the Viewer
-//! only formats it and never recomputes authoritative values, queries a store
-//! or samples hardware.
+//! Only what the shown view needs is filled in. The screen formats it; it
+//! never works a value out again, reads a store or asks the hardware.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::budget::BytePermit;
-use crate::canonical::GpuUsageKind;
 use crate::commands::ViewKind;
 use crate::config::{HeldByCommandLine, Settings};
-use crate::identity::{EntityId, MetricKey, ProcessKey};
-use crate::metric::{CanonicalUnit, Scalar};
+use crate::identity::{EntityId, ProcessKey, Series};
+use crate::metric::{Scalar, Unit};
 use crate::process_history::{RunEnd, RunInfo, RunMetric};
-use crate::quality::{Quality, SampleKind};
+use crate::process_table::GpuUsageKind;
+use crate::reading::AdapterId;
 use crate::tiers::BarSize;
 
-/// Why a cell has (or lacks) a value; always rendered as text, never only color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Why a cell has a value or none; always told in words, never by a color
+/// alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CellState {
-    /// Selected healthy source.
     Ok,
-    /// Valid fallback source in use.
+    /// The best source of the series gives nothing; the next one does.
     Degraded,
-    /// Capability reported as unsupported.
+    /// The device does not tell it.
     Unsupported,
-    /// Read failed (timeout/error/removed).
     ReadFailed,
     PermissionDenied,
-    /// Independent sources disagree beyond tolerance.
-    Conflict,
-    /// Last value is stale; not authoritative.
+    /// The last value read is too old to tell the present.
     Stale,
-    /// Counter-derived metric waiting for a second sample.
+    /// A rate waits for the second reading it needs.
     Warmup,
-    /// No eligible candidate / not reported.
+    /// Nothing tells it, or nothing follows from what was read.
     Unavailable,
 }
 
@@ -57,7 +51,6 @@ impl CellState {
             Self::Unsupported => "unsupported",
             Self::ReadFailed => "read failed",
             Self::PermissionDenied => "permission denied",
-            Self::Conflict => "source conflict",
             Self::Stale => "stale",
             Self::Warmup => "warming up",
             Self::Unavailable => "unavailable",
@@ -65,14 +58,8 @@ impl CellState {
     }
 }
 
-/// Conflict details for one cell (e.g. "A 68°C / B 42°C").
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ConflictView {
-    pub entries: Vec<(String, Scalar)>,
-}
-
-/// Last good annotation, displayed next to (not instead of) the current state.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The last value there was, shown beside the state and never for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LastGoodView {
     pub value: Scalar,
     pub age_ms: u64,
@@ -83,34 +70,23 @@ pub struct LastGoodView {
 /// wherever it is written.
 pub const TEMPERATURE_SCALE_C: f64 = 100.0;
 
-/// One displayable metric value with its evidence.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One value to show and what there is to know about it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct MetricCell {
     pub value: Option<Scalar>,
-    pub unit: CanonicalUnit,
+    pub unit: Unit,
     pub state: CellState,
-    pub kind: SampleKind,
-    pub quality: Quality,
-    pub age_ms: Option<u64>,
-    /// Short source label, e.g. "package 0 · hwmon".
-    pub source_label: Option<String>,
-    pub conflict: Option<ConflictView>,
     pub last_good: Option<LastGoodView>,
 }
 
 impl MetricCell {
     /// A cell with no value in the given state.
     #[must_use]
-    pub const fn missing(unit: CanonicalUnit, state: CellState) -> Self {
+    pub const fn missing(unit: Unit, state: CellState) -> Self {
         Self {
             value: None,
             unit,
             state,
-            kind: SampleKind::Measured,
-            quality: Quality::Unknown,
-            age_ms: None,
-            source_label: None,
-            conflict: None,
             last_good: None,
         }
     }
@@ -134,7 +110,7 @@ impl MetricCell {
 }
 
 /// Trend points for sparklines; `None` is a gap and is drawn as a break.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Trend {
     pub points: Vec<Option<f64>>,
 }
@@ -151,17 +127,16 @@ pub const PROCESS_COLOR_SLOTS: usize = 8;
 /// `slot` (`0..PROCESS_COLOR_SLOTS`) picks its color: it stays with the
 /// process while it is tracked and follows from its name when it can
 /// (D-65), so the process has the same color on every bar, chart and table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessShare {
     pub slot: u8,
-    pub pid: i32,
     pub name: String,
     pub bytes: u64,
 }
 
 /// A tracked GPU process's part of every point of a trend, aligned with
 /// the trend at its newest end (D-64); `None` where the process held none.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessTrend {
     pub slot: u8,
     pub trend: Trend,
@@ -172,7 +147,7 @@ pub struct ProcessTrend {
 /// kernel averages it.
 ///
 /// It is time lost waiting, never how much of the resource is in use.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PressureView {
     /// While at least one task stalled.
     pub some: [MetricCell; 3],
@@ -181,7 +156,7 @@ pub struct PressureView {
     pub full: Option<[MetricCell; 3]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoreView {
     pub core_id: String,
     pub utilization: MetricCell,
@@ -192,7 +167,7 @@ pub struct CoreView {
 /// The cores of one kind: the logical CPUs sharing one maximum frequency
 /// (`cpuinfo_max_freq`), such as the efficiency or the performance cores of
 /// a hybrid CPU.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FrequencyGroup {
     /// The group's maximum frequency; missing when cpufreq reports none.
     pub maximum: MetricCell,
@@ -208,13 +183,13 @@ pub struct FrequencyGroup {
     pub cores: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LabeledCell {
     pub label: String,
     pub cell: MetricCell,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CpuView {
     pub model: Option<String>,
     pub total: MetricCell,
@@ -248,7 +223,7 @@ pub struct CpuView {
     pub utilization_trend: Trend,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GpuCard {
     pub entity_id: EntityId,
     /// Display label (NVML index as shown by the driver); identity is `entity_id`.
@@ -298,9 +273,6 @@ pub struct GpuCard {
     /// Deep data for the GPU view (D-48); `None` elsewhere, so the overview
     /// carries none of it.
     pub details: Option<Box<GpuDetails>>,
-    /// The device was removed: its values are the last ones read and no
-    /// longer refresh.
-    pub removed: bool,
     pub metadata: Vec<(String, String)>,
     /// The utilization's last minutes, for the overview's chart.
     pub utilization_trend: Trend,
@@ -316,14 +288,14 @@ pub struct GpuCard {
 
 /// What the GPU view shows of one GPU beyond its card (D-48): its
 /// capabilities, slow health, bandwidths, identity and software stack.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GpuDetails {
     /// Per-direction capacity of the `PCIe` link now and at its best, from
     /// its generation and width (derived, theoretical).
     pub pcie_bandwidth: MetricCell,
     pub pcie_bandwidth_max: MetricCell,
-    /// The driver's `PCIe` throughput in its own "KB/s" while that unit is
-    /// not verified (D-11); `None` once the canonical value exists.
+    /// The driver's `PCIe` throughput in its own "KB/s", whose unit it does
+    /// not tell (D-11).
     pub pcie_tx_driver_kb: Option<f64>,
     pub pcie_rx_driver_kb: Option<f64>,
     pub pcie_replays: MetricCell,
@@ -359,14 +331,14 @@ pub struct GpuDetails {
     /// (D-135); `None` on a GPU with a framebuffer of its own.
     pub unified_memory: Option<UnifiedMemoryView>,
     /// Identity, firmware and the driver and CUDA stack, by attribute key
-    /// (`dgxtop_core::naming::attributes`).
+    /// ([`crate::entity::attributes`]).
     pub attributes: Vec<(String, String)>,
 }
 
 /// The system memory a unified-memory GPU allocates from (D-135): such a
 /// GPU has no memory of its own to run out of, so the room it has left and
 /// the health of its memory are the system's.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedMemoryView {
     /// RAM the kernel could still hand out (`MemAvailable`): the room left
     /// for the GPU's next allocation as much as for a process's.
@@ -377,14 +349,14 @@ pub struct UnifiedMemoryView {
     pub pressure: Option<PressureView>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GpuView {
     pub cards: Vec<GpuCard>,
     /// Why no GPU data is shown (disabled, NVML unavailable, quarantined ...).
     pub unavailable_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MemoryView {
     pub total: MetricCell,
     pub available: MetricCell,
@@ -419,13 +391,12 @@ pub struct MemoryView {
     /// rest of `gpu_resident`, which is read at another moment, it does not
     /// move while a tracked process's memory does. `None` while those lists
     /// are not known; the rest of `gpu_resident` then stands for it.
-    #[serde(default)]
     pub gpu_other_bytes: Option<u64>,
     /// Each tracked process's part of the points of `used_trend`.
     pub gpu_process_trends: Vec<ProcessTrend>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiskDeviceView {
     pub entity_id: EntityId,
     pub name: String,
@@ -439,23 +410,20 @@ pub struct DiskDeviceView {
     pub temperature: MetricCell,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FilesystemView {
-    pub entity_id: EntityId,
     pub mount_point: String,
-    pub device: String,
     /// The listed block device this filesystem lives on (same device
     /// number), so the disk table can show capacity beside its I/O.
     pub block_device: Option<EntityId>,
     pub fs_type: String,
-    pub total: MetricCell,
     pub used: MetricCell,
     pub free: MetricCell,
     pub available: MetricCell,
     pub use_percent: MetricCell,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiskView {
     /// The block devices the Disk panel lists, busiest first: those
     /// holding a filesystem (D-124).
@@ -474,7 +442,7 @@ pub struct DiskView {
     pub write_trend: Trend,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InterfaceView {
     pub entity_id: EntityId,
     pub name: String,
@@ -489,7 +457,7 @@ pub struct InterfaceView {
     pub tx_drops: MetricCell,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NetworkView {
     pub interfaces: Vec<InterfaceView>,
     pub max_visible: u32,
@@ -499,7 +467,7 @@ pub struct NetworkView {
     pub tx_trend: Trend,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessGpuView {
     pub gpu_entity_id: EntityId,
     pub gpu_label: String,
@@ -508,24 +476,20 @@ pub struct ProcessGpuView {
     pub utilization_percent: Option<f64>,
     /// The share of the GPU's video encoder the process used (D-139);
     /// left out of the projection while the driver sampled none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_percent: Option<f64>,
     /// The same of the GPU's video decoder.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoder_percent: Option<f64>,
     pub memory_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessRowView {
     pub key: ProcessKey,
     pub name: String,
     /// Numeric uid, or a cached user name when resolution already happened off the hot path.
     pub user: String,
-    pub state: Option<char>,
     pub cpu_percent: Option<f64>,
     pub rss_bytes: Option<u64>,
-    pub missing_reason: Option<String>,
     pub gpus: Vec<ProcessGpuView>,
     /// The process's color slot when it is tracked (D-64), so the table
     /// names the colors of the memory bars and charts.
@@ -541,22 +505,21 @@ impl ProcessRowView {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessesView {
     /// Every process on a GPU; the screen sorts and filters them.
     pub rows: Vec<ProcessRowView>,
-    /// Processes were left out at the collector's limit.
+    /// Processes were left out at the table's bound.
     pub truncated: bool,
 }
 
 /// One point of a history chart, on the wall clock (D-51), so every boot
 /// shares the chart's time axis.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HistoryPointView {
     pub start_utc_ns: u64,
     pub end_utc_ns: u64,
     pub mean: Option<f64>,
-    pub min: Option<f64>,
     pub max: Option<f64>,
 }
 
@@ -591,7 +554,7 @@ pub const fn history_plot_columns(columns: u16) -> u16 {
 }
 
 /// What a history chart shows (D-46); the Viewer picks its words and colors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryChartKind {
     CpuUtilization,
     MemoryUsed,
@@ -637,14 +600,14 @@ impl HistoryChartKind {
 }
 
 /// One chart of the history view: a series over the requested window.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HistoryChartView {
     pub kind: HistoryChartKind,
     /// The device charted (`GPU 0 · NVIDIA GB10`, `nvme0n1`); empty for the
     /// host's CPU and memory.
     pub subject: String,
-    pub series: MetricKey,
-    pub unit: CanonicalUnit,
+    pub series: Series,
+    pub unit: Unit,
     /// Fixed top of the scale (100 %, the RAM total); `None` scales the
     /// chart to its peak.
     pub scale_max: Option<f64>,
@@ -668,7 +631,7 @@ pub struct HistoryChartView {
 ///
 /// A time it was not listed counts as 0; `None` where no process list was
 /// recorded (before this run).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HistoryPart {
     pub slot: u8,
     pub means: Vec<Option<f64>>,
@@ -680,30 +643,26 @@ pub const MAX_RUN_ROWS: usize = 200;
 
 /// The Process History tab (D-76, D-77): GPU process runs, the newest
 /// start first, and the run the session opened.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessHistoryView {
     pub runs: Vec<RunRowView>,
     /// Runs the filter keeps beyond [`MAX_RUN_ROWS`].
     pub more_runs: usize,
     pub opened: Option<RunDetailView>,
-    /// Runs outlive dgxtop (its stores are on).
-    pub kept_on_disk: bool,
     /// Local time's offset from UTC, seconds east.
     pub utc_offset_s: i32,
-    /// The bar size the session chose (`Auto` among them).
-    pub bar: BarSize,
     /// The CPU's whole: 100 % for each of the host's logical CPUs.
     pub cpu_scale: Option<f64>,
 }
 
 /// One run in the list.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunRowView {
     pub key: ProcessKey,
     pub name: String,
     pub started_utc_ns: i64,
     pub runtime_ns: u64,
-    pub live: bool,
+    /// `None` while it runs.
     pub end: Option<RunEnd>,
     pub gpus: Vec<String>,
     /// Each of `gpus`' model now (`NVIDIA GeForce RTX 5080`), in their
@@ -721,27 +680,25 @@ pub struct RunRowView {
 }
 
 /// A run of five minutes or longer that ended since dgxtop started.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FinishedRun {
     pub key: ProcessKey,
     pub name: String,
-    /// The GPUs it used, by their labels (`GPU 0`).
-    pub gpus: Vec<String>,
     pub runtime_ns: u64,
     pub peak_gpu_memory: Option<f64>,
     pub end: RunEnd,
+    /// Its color while it holds one (D-64).
+    pub slot: Option<u8>,
 }
 
 /// The run opened: everything known of it, and its charts as bars of one
 /// size (D-77), the latest bar at the right.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunDetailView {
     pub info: RunInfo,
     /// The login name of the run's owner, where the host's passwd file
     /// names its uid now (D-138); the run itself keeps the uid.
     pub user: Option<String>,
-    pub live: bool,
-    pub slot: Option<u8>,
     /// The bar size drawn: the session's, or the one `Auto` chose.
     pub bar: BarSize,
     /// The time the charts span, UTC: as many bars as a plot has columns,
@@ -749,15 +706,13 @@ pub struct RunDetailView {
     pub window_start_utc_ns: u64,
     pub window_end_utc_ns: u64,
     pub charts: Vec<RunChartView>,
-    /// Its buckets are being read from the long-term store.
-    pub loading: bool,
 }
 
 /// One chart of a run: a point per bar, and the run's mean and peak.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunChartView {
     pub metric: RunMetric,
-    pub unit: CanonicalUnit,
+    pub unit: Unit,
     /// Top of the scale: the host's CPUs or RAM, the GPUs' memory or
     /// utilization; `None` scales the chart to what it draws.
     pub scale_max: Option<f64>,
@@ -771,7 +726,7 @@ pub struct RunChartView {
 }
 
 /// Where the history before this run comes from (D-51, D-82).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiskHistory {
     /// Nothing is kept: the history starts with dgxtop.
     Off,
@@ -783,9 +738,8 @@ pub enum DiskHistory {
 
 /// The history view (D-46): the overview's charts over a longer window, one
 /// below the other on one time axis.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HistoryView {
-    pub window_label: String,
     pub requested_span_ns: u64,
     /// The time axis every chart shares, on the wall clock (D-51):
     /// `[start_utc_ns, end_utc_ns)`, a bar for each plot column on the
@@ -794,102 +748,106 @@ pub struct HistoryView {
     pub end_utc_ns: u64,
     /// Local time's offset from UTC, seconds east: the axis reads the
     /// local clock the bars follow (D-82).
-    #[serde(default)]
     pub utc_offset_s: i32,
     pub charts: Vec<HistoryChartView>,
     pub disk: DiskHistory,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HostState {
+/// How the reader of one adapter does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum ReaderState {
+    /// Nobody wants its readings: what it reads is turned off.
+    #[serde(rename = "off")]
+    Off,
+    /// It has not answered yet.
+    #[serde(rename = "starting")]
     Starting,
+    #[serde(rename = "healthy")]
     Healthy,
-    Degraded,
-    CircuitOpen,
-    Quarantined,
+    /// It missed answers, and is asked on.
+    #[serde(rename = "degraded")]
+    Failing,
+    /// It broke, and starts again after a pause.
+    #[serde(rename = "circuit_open")]
+    Restarting,
+    /// Its process does not end; no other is started beside it.
+    #[serde(rename = "quarantined")]
+    Stuck,
 }
 
-impl HostState {
+impl ReaderState {
+    /// Whether it needs a word: it answers no more, or not yet again.
+    #[must_use]
+    pub const fn is_unwell(self) -> bool {
+        matches!(self, Self::Failing | Self::Restarting | Self::Stuck)
+    }
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Off => "off",
             Self::Starting => "starting",
             Self::Healthy => "healthy",
-            Self::Degraded => "degraded",
-            Self::CircuitOpen => "circuit open",
-            Self::Quarantined => "quarantined (requires intervention)",
+            Self::Failing => "not answering",
+            Self::Restarting => "broke, starts again soon",
+            Self::Stuck => "hangs in the kernel",
         }
     }
 }
 
-/// How the reader of one adapter stands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostStatus {
-    pub adapter_id: String,
-    pub state: HostState,
-    pub generation: u32,
+/// The reader of one adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderStatus {
+    pub adapter: AdapterId,
+    pub state: ReaderState,
+    /// Of its own process, for an adapter that has one.
     pub pid: Option<i32>,
-    pub last_success_boot_ns: Option<u64>,
-    pub consecutive_failures: u32,
-    pub backoff_until_boot_ns: Option<u64>,
+    pub last_answer_ns: Option<u64>,
+    /// Answers missed in a row.
+    pub missed: u32,
+    /// When it starts again.
+    pub restarts_at_ns: Option<u64>,
+    /// What went wrong last.
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IntervalView {
-    pub adapter_id: String,
-    pub read_group: String,
-    pub configured_ms: u32,
-    pub effective_ms: u32,
-    pub reason: String,
+impl ReaderStatus {
+    /// A reader that was just started.
+    #[must_use]
+    pub const fn starting(adapter: AdapterId) -> Self {
+        Self {
+            adapter,
+            state: ReaderState::Starting,
+            pid: None,
+            last_answer_ns: None,
+            missed: 0,
+            restarts_at_ns: None,
+            detail: None,
+        }
+    }
 }
 
 /// What the Settings view shows beside the settings themselves, which are in
 /// every projection ([`ViewModel::settings`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsView {
     /// How the reader of each source does (D-91).
-    pub hosts: Vec<HostStatus>,
+    pub readers: Vec<ReaderStatus>,
 }
 
-/// Overload state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OverloadState {
-    Normal,
-    Pressured,
-    Throttled,
-    Recovering,
-}
-
-impl OverloadState {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Pressured => "pressured",
-            Self::Throttled => "throttled",
-            Self::Recovering => "recovering",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BannerLevel {
     Info,
     Warning,
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Banner {
     pub level: BannerLevel,
     pub text: String,
     /// What the banner tells about, for a banner the user may hide once it
     /// is known (`Esc`); `None` for one that stays until its cause ends.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<BannerTopic>,
 }
 
@@ -907,7 +865,7 @@ impl Banner {
 /// The subject of a banner the user may hide and the causes it told
 /// (D-147): hidden causes stay hidden, and a cause not hidden yet shows
 /// the banner again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BannerTopic {
     /// Stable within a run, e.g. `gpu-slowdown:gpu:GPU-…`.
     pub subject: String,
@@ -915,17 +873,15 @@ pub struct BannerTopic {
     pub causes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HeaderView {
     pub host_name: String,
     pub kernel: Option<String>,
     pub uptime_s: Option<u64>,
-    pub version: String,
-    pub namespace_label: Option<String>,
-    pub overload: OverloadState,
-    pub effective_interval_ms: u32,
-    pub hosts_healthy: u32,
-    pub hosts_total: u32,
+    /// What is shown is a recording, not this host.
+    pub is_replay: bool,
+    /// The readers that do not answer as they should, and how they are.
+    pub unwell: Vec<(AdapterId, ReaderState)>,
     /// What the CPU packages and every GPU draw together
     /// (`host.power.total`, D-106); missing while any of them does not
     /// report, and then left out of the header.
@@ -934,7 +890,7 @@ pub struct HeaderView {
 
 /// What the Manager is to read for the screen. Selections and orders that
 /// need no other readings are the screen's own.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionState {
     pub view: ViewKind,
     /// The run under the Process History's cursor, of any boot, which is
@@ -962,7 +918,7 @@ impl Default for SessionState {
 }
 
 /// Module-level sub-projections (only subscribed/visible topics are filled).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModuleViews {
     pub cpu: Option<Arc<CpuView>>,
     pub gpu: Option<Arc<GpuView>>,
@@ -976,11 +932,11 @@ pub struct ModuleViews {
     pub settings: Option<Arc<SettingsView>>,
 }
 
-/// One immutable projection.
-#[derive(Debug, Serialize)]
+/// Everything one frame is drawn from.
+#[derive(Debug, Clone)]
 pub struct ViewModel {
+    /// Counts the models, so a later one is told from an earlier one.
     pub frame_revision: u64,
-    pub snapshot_revision: u64,
     pub generated_boot_ns: u64,
     pub header: HeaderView,
     pub session: SessionState,
@@ -995,75 +951,21 @@ pub struct ViewModel {
     pub settings_trouble: Option<String>,
     /// The runs that finished last, at most eight, the latest at the end.
     pub finished: Vec<FinishedRun>,
-    /// Bytes accounted in the presentation partition while this projection lives.
-    #[serde(skip)]
-    pub permit: Option<BytePermit>,
 }
 
-impl ViewModel {
-    /// The projection's exact JSON length (`usize::MAX` when it has none).
-    #[must_use]
-    pub fn estimated_bytes(&self) -> usize {
-        let mut counter = ByteCounter(0);
-        serde_json::to_writer(&mut counter, self).map_or(usize::MAX, |()| counter.0)
-    }
-
-    /// An upper bound on [`Self::estimated_bytes`] found without writing
-    /// the JSON (see [`crate::json_size`]).
-    #[must_use]
-    pub fn bytes_bound(&self) -> usize {
-        crate::json_size::json_length_bound(self).unwrap_or(usize::MAX)
-    }
-
-    /// The size a projection is accounted at against `max_bytes`: the
-    /// bound when it fits, otherwise the exact length. Either way the
-    /// result fits `max_bytes` exactly when the JSON does.
-    #[must_use]
-    pub fn accounted_bytes(&self, max_bytes: usize) -> usize {
-        let bound = self.bytes_bound();
-        if bound <= max_bytes {
-            bound
-        } else {
-            self.estimated_bytes()
-        }
-    }
-}
-
-/// Counts what `serde_json` writes instead of keeping it.
-struct ByteCounter(usize);
-
-impl std::io::Write for ByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Latest-only projection slot: at most one projection waits to be taken;
-/// publishing replaces it.
+/// Holds the newest model for the screen; an older one nobody took is
+/// dropped.
 #[derive(Debug, Default)]
 pub struct ProjectionSlot {
     pending: Mutex<Option<Arc<ViewModel>>>,
 }
 
 impl ProjectionSlot {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn publish(&self, model: Arc<ViewModel>) {
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(model);
     }
 
-    /// Replaces the pending projection; the older pending one is dropped
-    /// (its bytes are released when the last reference goes away).
-    pub fn publish(&self, projection: Arc<ViewModel>) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        *pending = Some(projection);
-    }
-
-    /// Takes the pending projection, if any.
+    /// The newest model since the last call.
     pub fn take(&self) -> Option<Arc<ViewModel>> {
         self.pending
             .lock()
@@ -1075,59 +977,28 @@ impl ProjectionSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::budget::{ByteLedger, Partition};
-
-    fn view_model(revision: u64, permit: Option<BytePermit>) -> ViewModel {
-        ViewModel {
-            frame_revision: revision,
-            snapshot_revision: revision,
-            generated_boot_ns: 0,
-            header: HeaderView {
-                host_name: "h".into(),
-                kernel: None,
-                uptime_s: None,
-                version: "0".into(),
-                namespace_label: None,
-                overload: OverloadState::Normal,
-                effective_interval_ms: 1000,
-                hosts_healthy: 0,
-                hosts_total: 0,
-                total_power: MetricCell::missing(CanonicalUnit::Watts, CellState::Unavailable),
-            },
-            session: SessionState::default(),
-            modules: ModuleViews::default(),
-            banners: Vec::new(),
-            settings: Settings::default(),
-            held: HeldByCommandLine::default(),
-            settings_trouble: None,
-            finished: Vec::new(),
-            permit,
-        }
-    }
 
     #[test]
-    fn slot_keeps_only_latest_and_releases_bytes() {
-        let ledger = ByteLedger::for_memory_limit_mib(64);
-        let slot = ProjectionSlot::new();
-        for revision in 0..10u64 {
-            let permit = ledger.try_reserve(Partition::Presentation, 1000).unwrap();
-            slot.publish(Arc::new(view_model(revision, Some(permit))));
-        }
-        // Only the newest pending projection is alive.
-        assert_eq!(ledger.used(Partition::Presentation), 1000);
-        let active = slot.take().unwrap();
-        assert_eq!(active.frame_revision, 9);
-        assert!(slot.take().is_none());
-        // A slow renderer still holding the active projection keeps it accounted.
-        assert_eq!(ledger.used(Partition::Presentation), 1000);
-        drop(active);
-        assert_eq!(ledger.used(Partition::Presentation), 0);
-    }
-
-    #[test]
-    fn missing_cells_have_no_value() {
-        let cell = MetricCell::missing(CanonicalUnit::DegC, CellState::Unsupported);
+    fn a_missing_cell_has_a_state_and_no_value() {
+        let cell = MetricCell::missing(Unit::DegC, CellState::Unsupported);
         assert_eq!(cell.value_f64(), None);
-        assert_eq!(cell.state.label(), "unsupported");
+        assert!(!cell.is_reported());
+        assert!(MetricCell::missing(Unit::DegC, CellState::ReadFailed).is_reported());
+    }
+
+    /// The snapshot document of `--snapshot-json` keeps these words.
+    #[test]
+    fn a_document_tells_a_readers_state_in_its_own_words() {
+        let words = [
+            (ReaderState::Off, "off"),
+            (ReaderState::Starting, "starting"),
+            (ReaderState::Healthy, "healthy"),
+            (ReaderState::Failing, "degraded"),
+            (ReaderState::Restarting, "circuit_open"),
+            (ReaderState::Stuck, "quarantined"),
+        ];
+        for (state, word) in words {
+            assert_eq!(serde_json::to_value(state).unwrap(), word);
+        }
     }
 }

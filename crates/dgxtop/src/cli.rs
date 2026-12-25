@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{ArgGroup, Parser};
+use clap::Parser;
 use dgxtop_core::action::Stopping;
 use dgxtop_core::commands::Setting;
 use dgxtop_core::config::{INTERVAL_MS, NETWORK_ROWS, Theme};
@@ -11,7 +11,6 @@ use thiserror::Error;
 /// Terminal GPU monitor for NVIDIA DGX Spark and Linux machines with NVIDIA GPUs.
 #[derive(Debug, Clone, Parser)]
 #[command(name = "dgxtop", about, disable_version_flag = true)]
-#[command(group(ArgGroup::new("import_mode").args(["dry_run", "apply"]).multiple(false)))]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is a switch of the command line"
@@ -53,18 +52,17 @@ pub struct Cli {
     #[arg(long)]
     pub check_config: bool,
 
-    /// Print version, dependency, SQLite, capability and bounded health information as JSON.
+    /// Print as JSON which dgxtop this is, where its files are and what each source offers here.
     #[arg(long)]
     pub diagnostics_json: bool,
 
-    /// Print every current metric and the GPU processes as one JSON document and exit. Reads for two sampling intervals so rates have a value, in a private temporary state: it runs beside a running dgxtop, starts no process action and keeps nothing.
+    /// Print every current metric and the GPU processes as one JSON document and exit. Reads for about a second, so rates have a value. It keeps nothing and runs beside a running dgxtop.
     #[arg(
         long,
         conflicts_with_all = [
             "state_dir",
             "check_config",
             "diagnostics_json",
-            "import_legacy",
             "version",
             "any_user",
         ]
@@ -75,20 +73,8 @@ pub struct Cli {
     #[arg(long, requires = "snapshot_json")]
     pub redact: bool,
 
-    /// Import a legacy (v1) configuration file; requires --dry-run or --apply.
-    #[arg(long, value_name = "PATH", requires = "import_mode")]
-    pub import_legacy: Option<PathBuf>,
-
-    /// With --import-legacy: show the complete mapping without writing.
-    #[arg(long, requires = "import_legacy")]
-    pub dry_run: bool,
-
-    /// With --import-legacy: write the mapped v2 configuration (refuses to overwrite an existing v2 file).
-    #[arg(long, requires = "import_legacy")]
-    pub apply: bool,
-
-    /// Run against a replay fixture (simulated data only, read-only, separate temporary state).
-    #[arg(long, value_name = "FIXTURE")]
+    /// Show a recording instead of this host: simulated data, read-only, and nothing is kept.
+    #[arg(long, value_name = "RECORDING")]
     pub replay: Option<PathBuf>,
 
     /// Print version information (add --verbose for build and runtime details).
@@ -141,23 +127,26 @@ impl Cli {
             }
             overrides.push(Setting::NetworkRows(rows));
         }
-        if self.read_only || self.keeps_private_state() {
+        if self.read_only || self.keeps_nothing() {
             overrides.push(Setting::Stopping(Stopping::Never));
+        }
+        if self.keeps_nothing() {
+            overrides.push(Setting::ArchiveEnabled(false));
         }
         Ok(overrides)
     }
 
-    /// Whether this run keeps its state in a private temporary root and
-    /// may start no process action: a replay's data is simulated, and a
-    /// snapshot runs beside the monitor and keeps nothing (D-140).
+    /// Whether this run leaves nothing behind and may end no process: a
+    /// recording is simulated data, and a snapshot runs beside the monitor
+    /// (D-140).
     #[must_use]
-    pub const fn keeps_private_state(&self) -> bool {
+    pub const fn keeps_nothing(&self) -> bool {
         self.replay.is_some() || self.snapshot_json
     }
 }
 
 /// An interval in whole milliseconds, when it is within its range.
-pub(crate) fn interval_seconds_to_ms(seconds: f64) -> Result<u32, CliError> {
+fn interval_seconds_to_ms(seconds: f64) -> Result<u32, CliError> {
     let milliseconds = (seconds * 1000.0).round();
     let range = f64::from(*INTERVAL_MS.start())..=f64::from(*INTERVAL_MS.end());
     // Nothing compares with a value that is no number.
@@ -230,57 +219,52 @@ mod tests {
         }
     }
 
+    /// Simulated data ends no process and is not kept.
     #[test]
-    fn the_removed_log_level_flag_is_refused() {
-        // D-93: the log file has no level filter, so the flag is gone.
-        for level in ["warn", "debug", "trace"] {
-            assert!(Cli::try_parse_from(["dgxtop", "--log-level", level]).is_err());
-        }
-    }
-
-    #[test]
-    fn replay_forces_read_only() {
-        let replay = parse(&["--replay", "/tmp/fixture.json"]);
+    fn a_recording_is_read_only_and_keeps_nothing() {
+        let replay = parse(&["--replay", "/tmp/recording.json"]);
+        assert!(replay.keeps_nothing() && !parse(&[]).keeps_nothing());
         assert_eq!(
             replay.overrides().unwrap(),
-            [Setting::Stopping(Stopping::Never)]
+            [
+                Setting::Stopping(Stopping::Never),
+                Setting::ArchiveEnabled(false),
+            ]
         );
     }
 
-    /// A snapshot starts no process action and keeps a state of its own
-    /// (D-140); it takes the sampling flags and a replay's fixture, and
-    /// none of the flags of another one-shot mode or of a kept state.
+    /// A snapshot takes the options for what is read and a recording, and
+    /// none of another short answer's or of what is kept (D-140).
     #[test]
-    fn a_snapshot_is_read_only_in_a_private_state() {
+    fn a_snapshot_is_told_what_to_read_and_nothing_else() {
         let snapshot = parse(&["--snapshot-json", "--interval", "0.5", "--no-gpu"]);
-        assert!(snapshot.snapshot_json && snapshot.keeps_private_state());
-        assert_eq!(
-            snapshot.overrides().unwrap(),
-            [
-                Setting::Interval(500),
-                Setting::GpuEnabled(false),
-                Setting::Stopping(Stopping::Never),
-            ]
-        );
-        assert!(parse(&["--snapshot-json", "--replay", "/tmp/fixture.json"]).snapshot_json);
-        assert!(parse(&["--snapshot-json", "--config", "/abs/config.json"]).snapshot_json);
-        assert!(!parse(&[]).keeps_private_state());
-        // A redacted document is a snapshot's (D-145): the flag alone is
-        // refused.
-        assert!(!snapshot.redact);
-        assert!(parse(&["--snapshot-json", "--redact"]).redact);
-        assert!(Cli::try_parse_from(["dgxtop", "--redact"]).is_err());
+        assert!(snapshot.keeps_nothing() && !snapshot.redact);
+        assert_eq!(snapshot.overrides().unwrap()[0], Setting::Interval(500));
+        for with in [
+            vec!["--replay", "/tmp/recording.json"],
+            vec!["--config", "/abs/config.json"],
+            vec!["--redact"],
+        ] {
+            assert!(parse(&[&["--snapshot-json"], &with[..]].concat()).snapshot_json);
+        }
         for other in [
             vec!["--state-dir", "/abs/state"],
             vec!["--check-config"],
             vec!["--diagnostics-json"],
             vec!["--version"],
             vec!["--any-user"],
-            vec!["--import-legacy", "/abs/legacy.json", "--dry-run"],
         ] {
-            let mut arguments = vec!["dgxtop", "--snapshot-json"];
-            arguments.extend(&other);
+            let arguments = [&["dgxtop", "--snapshot-json"], &other[..]].concat();
             assert!(Cli::try_parse_from(arguments).is_err(), "{other:?}");
         }
+        // Only its document can be made fit to share (D-145).
+        assert!(Cli::try_parse_from(["dgxtop", "--redact"]).is_err());
+    }
+
+    /// The readers start this program with the option by its name.
+    #[test]
+    fn the_process_of_an_adapter_is_started_with_an_option_of_ours() {
+        let child = parse(&[dgxtop_runtime::readers::CHILD_OPTION, "nvml"]);
+        assert_eq!(child.adapter_host.as_deref(), Some("nvml"));
     }
 }

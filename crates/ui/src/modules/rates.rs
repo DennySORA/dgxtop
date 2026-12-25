@@ -3,7 +3,7 @@
 //! is highlighted; the columns of its two rates have the colors of their
 //! histories, each scaled to its own peak, which it names.
 
-use dgxtop_core::metric::CanonicalUnit;
+use dgxtop_core::metric::Unit;
 use dgxtop_core::view::MetricCell;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -147,10 +147,7 @@ fn draw_rate(canvas: &mut Canvas<'_>, row: Rect, rate: &Rate<'_>, theme: &ThemeP
     };
     let history = Chart::new(rate.points, rate.color.into());
     if let Some(peak) = history.peak(place.width) {
-        let text = format!(
-            "  peak {}",
-            format_value(peak, CanonicalUnit::BytesPerSecond)
-        );
+        let text = format!("  peak {}", format_value(peak, Unit::BytesPerSecond));
         let width = saturate_u16(display_width(&text));
         if place.width > width.saturating_add(LEAST_HISTORY) {
             place.width -= width;
@@ -181,8 +178,8 @@ mod tests {
     fn a_rate_is_scaled_to_its_own_peak_and_names_it() {
         let theme = ThemePalette::dark();
         let mib = 1024.0 * 1024.0;
-        let read = ok(mib, CanonicalUnit::BytesPerSecond);
-        let write = missing(CanonicalUnit::BytesPerSecond, CellState::Warmup);
+        let read = ok(mib, Unit::BytesPerSecond);
+        let write = missing(Unit::BytesPerSecond, CellState::Warmup);
         let points = [Some(0.0), Some(0.5 * mib), Some(mib)];
         let rate = |mark, color, now, points| Rate {
             mark,

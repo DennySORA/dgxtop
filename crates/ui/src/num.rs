@@ -9,6 +9,12 @@ pub(crate) fn saturate_u16(value: usize) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
 
+/// The place beside `at` in a ring of `count`, the last beside the first.
+pub(crate) const fn beside(at: usize, count: usize, forward: bool) -> usize {
+    let count = if count == 0 { 1 } else { count };
+    (at + if forward { 1 } else { count - 1 }) % count
+}
+
 /// Floors a ratio-scaled value into `0..=max`. Non-finite and negative inputs
 /// map to 0 so a corrupt ratio can never paint a full bar.
 pub(crate) fn scaled_floor(value: f64, max: u16) -> u16 {

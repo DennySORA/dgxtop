@@ -146,67 +146,52 @@ fn read_holder_pid(file: &File) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "dgxtop-lock-unit-{}-{label}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
+    use crate::scratch::Scratch;
 
     #[test]
     fn second_acquire_is_already_running_until_release() {
-        let dir = temp_dir("second");
-        let first = InstanceLock::acquire(&dir).unwrap();
-        let error = InstanceLock::acquire(&dir).unwrap_err();
-        match error {
+        let folder = Scratch::new();
+        let first = InstanceLock::acquire(folder.as_ref()).unwrap();
+        match InstanceLock::acquire(folder.as_ref()).unwrap_err() {
             LockError::AlreadyRunning { holder_pid, .. } => {
                 assert_eq!(holder_pid, Some(std::process::id()));
             }
             other => panic!("unexpected {other:?}"),
         }
         drop(first);
-        let again = InstanceLock::acquire(&dir).unwrap();
-        assert_eq!(again.path(), dir.join(INSTANCE_LOCK_NAME));
-        std::fs::remove_dir_all(dir).unwrap();
+        let again = InstanceLock::acquire(folder.as_ref()).unwrap();
+        assert_eq!(again.path(), folder.path(INSTANCE_LOCK_NAME));
     }
 
     #[test]
     fn lock_file_is_private_and_loose_modes_are_tightened() {
-        let dir = temp_dir("mode");
-        let path = dir.join(INSTANCE_LOCK_NAME);
+        let folder = Scratch::new();
+        let path = folder.path(INSTANCE_LOCK_NAME);
         std::fs::write(&path, b"").unwrap();
         std::fs::set_permissions(&path, Permissions::from_mode(0o666)).unwrap();
-        let lock = InstanceLock::acquire(&dir).unwrap();
+        let _lock = InstanceLock::acquire(folder.as_ref()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().mode() & 0o777;
         assert_eq!(mode, PRIVATE_FILE_MODE);
-        drop(lock);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn symlinked_lock_file_is_refused() {
-        let dir = temp_dir("symlink");
-        let target = dir.join("elsewhere");
+        let folder = Scratch::new();
+        let target = folder.path("elsewhere");
         std::fs::write(&target, b"").unwrap();
-        std::os::unix::fs::symlink(&target, dir.join(INSTANCE_LOCK_NAME)).unwrap();
+        std::os::unix::fs::symlink(&target, folder.path(INSTANCE_LOCK_NAME)).unwrap();
         assert!(matches!(
-            InstanceLock::acquire(&dir),
+            InstanceLock::acquire(folder.as_ref()),
             Err(LockError::UnsafeLockFile { .. })
         ));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn missing_state_dir_is_an_io_error() {
-        let dir = temp_dir("missing");
+        let folder = Scratch::new();
         assert!(matches!(
-            InstanceLock::acquire(&dir.join("absent")),
+            InstanceLock::acquire(&folder.path("absent")),
             Err(LockError::Io { .. })
         ));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,420 +1,243 @@
-//! Memory module projection: system RAM and swap (never GPU framebuffer),
-//! what moves in and out of swap, the memory's stall pressure and the OOM
-//! kills (D-135), plus the RAM held by GPU allocations when a GPU shares
-//! system RAM, and of it the part each tracked GPU process holds (D-64).
+//! The Memory panel: RAM and swap, what moves in and out of swap, the stall
+//! pressure and the OOM kills (D-135); and where GPUs allocate from the RAM,
+//! what they hold of it, process by process (D-64).
+//!
+//! The memory of a GPU's own is never counted here.
 
-use dgxtop_core::metric::{Scalar, ids};
-use dgxtop_core::naming::entity;
+use std::collections::BTreeSet;
+
+use dgxtop_core::entity::MEMORY;
+use dgxtop_core::identity::EntityId;
+use dgxtop_core::metric::{Metric, Scalar, Unit};
 use dgxtop_core::pressure::PressureResource;
 use dgxtop_core::process_model::{ProcessHistoryModel, TrackedProcess};
-use dgxtop_core::quality::SampleKind;
-use dgxtop_core::view::{CellState, MemoryView, MetricCell, ProcessShare, ProcessTrend, Trend};
+use dgxtop_core::view::{MemoryView, MetricCell, ProcessShare, ProcessTrend};
 
-use super::gpu_directory::GpuDirectory;
+use super::cells::{Cells, worked_out};
+use super::gpus::unified_gpus;
 use super::pressure::pressure_view;
-use super::process_shares::process_shares;
-use super::reader::MetricReader;
+use super::processes::display_name;
 
-/// Source label of the summed GPU allocations: only processes the driver
-/// lists are counted, so driver-internal memory is not included.
-const GPU_RESIDENT_SOURCE: &str = "GPU processes visible to the driver";
-
-pub(crate) fn build_memory_view(
-    reader: &MetricReader<'_>,
-    directory: &GpuDirectory<'_>,
+pub(crate) fn memory_view(
+    cells: &Cells<'_>,
     processes: &ProcessHistoryModel,
-    trend_width: usize,
+    width: usize,
 ) -> MemoryView {
-    let tracked = processes.tracked.as_slice();
-    let cell = |metric: &str| reader.cell(metric, entity::MEMORY, entity::SCOPE_SYSTEM);
+    let cell = |metric| cells.cell(metric, MEMORY);
+    let unified = unified_gpus(cells.snapshot);
+    let tracked = &processes.tracked;
+    let trend_of = |process: &TrackedProcess| {
+        let trend = cells.trends.process_memory(&process.key, &unified, width);
+        let holds_some = trend.points.iter().any(Option::is_some);
+        holds_some.then_some(ProcessTrend {
+            slot: process.slot,
+            trend,
+        })
+    };
     MemoryView {
-        total: cell(ids::MEMORY_TOTAL),
-        available: cell(ids::MEMORY_AVAILABLE),
-        used: cell(ids::MEMORY_USED),
-        buffers: cell(ids::MEMORY_BUFFERS),
-        cached: cell(ids::MEMORY_CACHED),
-        swap_total: cell(ids::MEMORY_SWAP_TOTAL),
-        swap_used: cell(ids::MEMORY_SWAP_USED),
-        swap_in: cell(ids::MEMORY_SWAP_IN_BPS),
-        swap_out: cell(ids::MEMORY_SWAP_OUT_BPS),
-        pressure: pressure_view(
-            reader,
-            PressureResource::Memory,
-            entity::MEMORY,
-            entity::SCOPE_SYSTEM,
-        ),
-        oom_kills: cell(ids::MEMORY_OOM_KILLS),
-        gpu_resident: unified_gpu_resident(reader, directory),
-        used_trend: reader.trend_preferring(
-            ids::MEMORY_USED,
-            entity::MEMORY,
-            entity::SCOPE_SYSTEM,
-            trend_width,
-        ),
-        gpu_resident_trend: gpu_resident_trend(reader, directory, trend_width),
-        gpu_processes: unified_process_shares(directory, tracked),
-        gpu_other_bytes: unified_other_bytes(directory, processes),
-        gpu_process_trends: process_trends(reader, directory, tracked, trend_width),
-    }
-}
-
-/// What the GPU processes without a color hold on the unified-memory GPUs
-/// (D-142); `None` without such a GPU and while the process history knows
-/// the process list of none of them.
-fn unified_other_bytes(
-    directory: &GpuDirectory<'_>,
-    processes: &ProcessHistoryModel,
-) -> Option<u64> {
-    let unified = directory.unified_gpus();
-    processes.other_bytes_on(|gpu| unified.contains(gpu))
-}
-
-/// What each tracked process holds on the unified-memory GPUs now; none
-/// without such a GPU (a discrete GPU's memory is not RAM).
-fn unified_process_shares(
-    directory: &GpuDirectory<'_>,
-    processes: &[TrackedProcess],
-) -> Vec<ProcessShare> {
-    let unified = directory.unified_gpus();
-    if unified.is_empty() {
-        return Vec::new();
-    }
-    process_shares(processes, |gpu| unified.contains(gpu))
-}
-
-/// Each tracked process's part of the used chart, recorded beside
-/// `memory.used`; a process without a point there is left out.
-fn process_trends(
-    reader: &MetricReader<'_>,
-    directory: &GpuDirectory<'_>,
-    processes: &[TrackedProcess],
-    width: usize,
-) -> Vec<ProcessTrend> {
-    let unified = directory.unified_gpus();
-    if unified.is_empty() {
-        return Vec::new();
-    }
-    processes
-        .iter()
-        .filter_map(|process| {
-            let trend = reader.process_memory_trend(&process.key, &unified, width);
-            trend
-                .points
-                .iter()
-                .any(Option::is_some)
-                .then_some(ProcessTrend {
-                    slot: process.slot,
-                    trend,
-                })
-        })
-        .collect()
-}
-
-/// What unified-memory GPUs held beside each point of `memory.used`
-/// (recorded with it, so both share their time axis).
-fn gpu_resident_trend(
-    reader: &MetricReader<'_>,
-    directory: &GpuDirectory<'_>,
-    width: usize,
-) -> Trend {
-    reader.gpu_memory_trend(&directory.unified_gpus(), width)
-}
-
-/// RAM held by the allocations of unified-memory GPUs: the sum of their
-/// `gpu.memory.process_allocated` values. `None` when no GPU shares system
-/// RAM (a discrete GPU's memory is its own VRAM). Any GPU without a value
-/// makes the sum unknown, never a partial total shown as complete.
-fn unified_gpu_resident(
-    reader: &MetricReader<'_>,
-    directory: &GpuDirectory<'_>,
-) -> Option<MetricCell> {
-    let cells: Vec<MetricCell> = directory
-        .gpus()
-        .iter()
-        .filter(|gpu| gpu.has_unified_memory())
-        .map(|gpu| {
-            reader.cell_preferring(
-                ids::GPU_MEMORY_PROCESS_ALLOCATED,
-                gpu.entity_id.as_str(),
-                entity::SCOPE_GPU,
-            )
-        })
-        .collect();
-    let first = cells.first()?;
-    if let Some(missing) = cells.iter().find(|cell| cell.value.is_none()) {
-        return Some(missing.clone());
-    }
-    let degraded = cells.iter().any(|cell| cell.state != CellState::Ok);
-    Some(MetricCell {
-        value: summed(&cells),
-        unit: first.unit,
-        state: if degraded {
-            CellState::Degraded
-        } else {
-            CellState::Ok
-        },
-        kind: SampleKind::Derived,
-        quality: cells
+        total: cell(Metric::MemoryTotal),
+        available: cell(Metric::MemoryAvailable),
+        used: cell(Metric::MemoryUsed),
+        buffers: cell(Metric::MemoryBuffers),
+        cached: cell(Metric::MemoryCached),
+        swap_total: cell(Metric::MemorySwapTotal),
+        swap_used: cell(Metric::MemorySwapUsed),
+        swap_in: cell(Metric::MemorySwapInBps),
+        swap_out: cell(Metric::MemorySwapOutBps),
+        pressure: pressure_view(cells, PressureResource::Memory, MEMORY),
+        oom_kills: cell(Metric::MemoryOomKills),
+        gpu_resident: held_by_gpus(cells, &unified),
+        used_trend: cells.trend(Metric::MemoryUsed, MEMORY, width),
+        gpu_resident_trend: cells.trends.gpu_memory(&unified, width),
+        gpu_processes: tracked
             .iter()
-            .map(|cell| cell.quality)
-            .max()
-            .unwrap_or(first.quality),
-        age_ms: cells.iter().filter_map(|cell| cell.age_ms).max(),
-        source_label: Some(GPU_RESIDENT_SOURCE.to_owned()),
-        conflict: None,
-        last_good: None,
-    })
+            .filter_map(|process| share_of(process, &unified))
+            .collect(),
+        gpu_other_bytes: processes.other_bytes_on(|gpu| unified.contains(gpu)),
+        gpu_process_trends: tracked.iter().filter_map(trend_of).collect(),
+    }
 }
 
-/// Exact sum when every value is an exact byte count, else a float sum.
-fn summed(cells: &[MetricCell]) -> Option<Scalar> {
-    let exact = cells.iter().try_fold(0u64, |sum, cell| {
-        cell.value
-            .and_then(Scalar::as_u64)
-            .map(|value| sum.saturating_add(value))
-    });
-    exact.map_or_else(
-        || Scalar::from_f64(cells.iter().filter_map(MetricCell::value_f64).sum()).ok(),
-        |total| Some(Scalar::from_u64(total)),
-    )
+/// What the GPUs hold of the RAM together; `None` where none shares it. A
+/// GPU without a value leaves the sum unknown, never a part of it.
+fn held_by_gpus(cells: &Cells<'_>, unified: &BTreeSet<EntityId>) -> Option<MetricCell> {
+    let metric = Metric::GpuMemoryProcessAllocated;
+    let held = unified.iter().map(|gpu| cells.cell(metric, gpu.as_str()));
+    let held: Vec<MetricCell> = held.collect();
+    let parts: Vec<&MetricCell> = held.iter().collect();
+    let sum = || {
+        let bytes = held.iter().map(|cell| cell.value?.whole());
+        bytes.sum::<Option<u64>>().map(Scalar::Whole)
+    };
+    (!parts.is_empty()).then(|| worked_out(Unit::Bytes, &parts, sum))
+}
+
+/// What a process with a color holds of the RAM now.
+fn share_of(process: &TrackedProcess, unified: &BTreeSet<EntityId>) -> Option<ProcessShare> {
+    let bytes = process.bytes_on(|gpu| unified.contains(gpu));
+    (bytes > 0).then(|| ProcessShare {
+        slot: process.slot,
+        name: display_name(&process.name),
+        bytes,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use dgxtop_core::entity::{Entity, EntityKind, SCOPE_GPU, SCOPE_SYSTEM, attributes};
+    use dgxtop_core::reading::Missing;
+    use dgxtop_core::snapshot::Snapshot;
+    use dgxtop_core::testing::{
+        add, counted, gpu_process, measured, missing, process_table, put, snapshot,
+        test_process_key,
+    };
+    use dgxtop_core::view::CellState;
+    use dgxtop_state::Trends;
 
     use super::*;
-    use crate::presentation::index::SnapshotLookup;
-    use crate::presentation::testkit::{
-        Fixture, NOW, entity_record, gpu_link, process_key, process_row, sample,
-    };
-    use dgxtop_core::identity::EntityId;
-    use dgxtop_core::naming::attributes;
-    use dgxtop_core::observation::EntityKind;
 
-    /// The color the history gave `train`.
-    const TRAIN: u8 = 2;
-    const UNIFIED_A: &str = "gpu:GPU-aaaa";
-    const UNIFIED_B: &str = "gpu:GPU-bbbb";
-    const DISCRETE: &str = "gpu:GPU-cccc";
+    const UNIFIED: &str = "gpu:GPU-a";
+    const TWIN: &str = "gpu:GPU-b";
+    const DISCRETE: &str = "gpu:GPU-c";
 
-    fn add_gpu(fixture: &mut Fixture, id: &str, index: &str, memory_model: Option<&str>) {
-        let mut attributes = vec![(attributes::NVML_INDEX, index)];
-        if let Some(model) = memory_model {
-            attributes.push((attributes::MEMORY_MODEL, model));
+    fn host(gpus: &[(&str, &str)]) -> Snapshot {
+        let mut snapshot = snapshot();
+        for (gpu, model) in gpus {
+            let gpu = Entity::new(*gpu, EntityKind::Gpu, "GPU");
+            add(&mut snapshot, gpu.with(attributes::MEMORY_MODEL, *model));
         }
-        fixture.add_entity(entity_record(id, EntityKind::Gpu, "GPU", &attributes));
+        snapshot
     }
 
-    fn allocated(fixture: &mut Fixture, id: &str, bytes: u64) {
-        fixture.add(
-            "gpu",
-            sample("gpu.memory.process_allocated", id, "gpu").u64(bytes),
-        );
+    fn holds(snapshot: &mut Snapshot, gpu: &str, bytes: u64) {
+        let metric = Metric::GpuMemoryProcessAllocated;
+        put(snapshot, metric, gpu, SCOPE_GPU, counted(bytes, 1));
     }
 
-    fn resident(fixture: &Fixture) -> Option<MetricCell> {
-        let reader = MetricReader::new(&fixture.snapshot, &fixture.catalog, NOW)
-            .with_trends(&fixture.trends);
-        let index = SnapshotLookup::new(&fixture.snapshot);
-        let directory = GpuDirectory::new(&fixture.catalog, index);
-        build_memory_view(&reader, &directory, &fixture.processes, 30).gpu_resident
+    fn view(snapshot: &Snapshot, trends: &Trends, processes: &ProcessHistoryModel) -> MemoryView {
+        let cells = Cells {
+            snapshot,
+            trends,
+            now_ns: 2,
+        };
+        memory_view(&cells, processes, 30)
     }
 
+    /// Only a GPU without memory of its own takes RAM.
     #[test]
-    fn unified_gpus_report_the_ram_their_processes_hold() {
-        let mut fixture = Fixture::new();
-        add_gpu(&mut fixture, UNIFIED_A, "0", Some("unified"));
-        add_gpu(&mut fixture, UNIFIED_B, "1", Some("Unified"));
-        add_gpu(&mut fixture, DISCRETE, "2", Some("dedicated"));
-        allocated(&mut fixture, UNIFIED_A, 6 << 30);
-        allocated(&mut fixture, UNIFIED_B, 4 << 30);
-        allocated(&mut fixture, DISCRETE, 30 << 30);
-        let cell = resident(&fixture).unwrap();
-        // The discrete GPU's VRAM is not system RAM and is left out.
-        assert_eq!(cell.value.unwrap().as_u64(), Some(10 << 30));
-        assert_eq!(cell.state, CellState::Ok);
-        assert_eq!(cell.kind, SampleKind::Derived);
-        assert_eq!(cell.source_label.as_deref(), Some(GPU_RESIDENT_SOURCE));
+    fn unified_gpus_tell_the_ram_their_processes_hold() {
+        let mut snapshot = host(&[
+            (UNIFIED, "unified"),
+            (TWIN, "unified"),
+            (DISCRETE, "dedicated"),
+        ]);
+        let resident = |snapshot: &Snapshot| {
+            view(
+                snapshot,
+                &Trends::default(),
+                &ProcessHistoryModel::default(),
+            )
+            .gpu_resident
+        };
+        for (gpu, gib) in [(UNIFIED, 6), (TWIN, 4), (DISCRETE, 30)] {
+            holds(&mut snapshot, gpu, gib << 30);
+        }
+        let held = resident(&snapshot).unwrap();
+        assert_eq!(held.value, Some(Scalar::Whole(10 << 30)));
+
+        let metric = Metric::GpuMemoryProcessAllocated;
+        let unknown = missing(Missing::NoProcessMemoryVisible, 1);
+        put(&mut snapshot, metric, TWIN, SCOPE_GPU, unknown);
+        let held = resident(&snapshot).unwrap();
+        assert_eq!((held.value, held.state), (None, CellState::Unavailable));
+
+        assert_eq!(resident(&host(&[(DISCRETE, "dedicated")])), None);
     }
 
-    /// The memory chart draws the GPU share under the used RAM: the share's
-    /// points come beside `memory.used`, from the state's trends (D-99),
-    /// summed over the GPUs that share the RAM.
+    /// The bar and the chart part the RAM the GPUs hold by the processes
+    /// with a color (D-64), and tell the rest of the same list (D-142).
     #[test]
-    fn the_used_chart_carries_the_unified_gpu_share() {
-        let mut fixture = Fixture::new();
-        add_gpu(&mut fixture, UNIFIED_A, "0", Some("unified"));
-        allocated(&mut fixture, UNIFIED_A, 6 << 30);
-        fixture.add(
-            "memory",
-            sample("memory.used", "memory", "system").u64(8 << 30),
+    fn the_ram_gpus_hold_is_parted_by_process() {
+        let mut snapshot = host(&[(UNIFIED, "unified"), (DISCRETE, "dedicated")]);
+        put(
+            &mut snapshot,
+            Metric::MemoryUsed,
+            MEMORY,
+            SCOPE_SYSTEM,
+            measured(8.0, 1),
         );
-        let used = fixture
-            .snapshot
-            .domains
-            .values()
-            .flat_map(|domain| domain.samples.keys())
-            .find(|key| key.metric_id.as_str() == "memory.used")
-            .unwrap()
-            .clone();
-        fixture.trends.push(&used, Some(8.0));
-        fixture.trends.push_beside_memory(
-            &used,
-            &BTreeMap::from([
-                (EntityId::new(UNIFIED_A).unwrap(), Some(6.0)),
-                (EntityId::new(DISCRETE).unwrap(), Some(30.0)),
-            ]),
-            &BTreeMap::new(),
-        );
-        let reader = MetricReader::new(&fixture.snapshot, &fixture.catalog, NOW)
-            .with_trends(&fixture.trends);
-        let index = SnapshotLookup::new(&fixture.snapshot);
-        let directory = GpuDirectory::new(&fixture.catalog, index);
-        let view = build_memory_view(&reader, &directory, &fixture.processes, 30);
-        assert_eq!(view.used_trend.points, vec![Some(8.0)]);
-        assert_eq!(view.gpu_resident_trend.points, vec![Some(6.0)]);
-        // Without a unified GPU the chart has no share.
-        let plain = Fixture::new();
-        let reader =
-            MetricReader::new(&plain.snapshot, &plain.catalog, NOW).with_trends(&plain.trends);
-        let index = SnapshotLookup::new(&plain.snapshot);
-        let directory = GpuDirectory::new(&plain.catalog, index);
-        assert_eq!(
-            build_memory_view(&reader, &directory, &plain.processes, 30)
-                .gpu_resident_trend
-                .points
-                .len(),
-            0
-        );
-    }
-
-    /// The bar and the chart split the RAM unified GPUs hold by tracked
-    /// process (D-64): what each holds there now, and its points recorded
-    /// beside `memory.used`. A discrete GPU's processes hold no RAM.
-    #[test]
-    fn the_unified_share_is_split_by_tracked_process() {
-        let mut fixture = Fixture::new();
-        add_gpu(&mut fixture, UNIFIED_A, "0", Some("unified"));
-        add_gpu(&mut fixture, DISCRETE, "2", Some("dedicated"));
-        fixture.add(
-            "memory",
-            sample("memory.used", "memory", "system").u64(8 << 30),
-        );
-        let mut train = process_row(1, "train");
-        train.gpu = vec![gpu_link(UNIFIED_A, None, Some(6 << 30))];
-        let mut render = process_row(2, "render");
-        render.gpu = vec![gpu_link(DISCRETE, None, Some(1 << 30))];
-        fixture.set_processes(vec![train, render]);
-        let gpu = |id: &str| EntityId::new(id).unwrap();
-        fixture.processes.tracked = vec![
-            TrackedProcess {
-                slot: TRAIN,
-                key: process_key(1, 1000),
-                pid: 1,
-                name: "train".to_owned(),
-                current: vec![(gpu(UNIFIED_A), 6 << 30)],
-            },
-            TrackedProcess {
-                slot: TRAIN + 1,
-                key: process_key(2, 1000),
-                pid: 2,
-                name: "render".to_owned(),
-                current: vec![(gpu(DISCRETE), 1 << 30)],
-            },
+        holds(&mut snapshot, UNIFIED, 6);
+        holds(&mut snapshot, DISCRETE, 1);
+        let rows = vec![
+            gpu_process(1, "train", &[(UNIFIED, Some(5))]),
+            gpu_process(2, "render", &[(DISCRETE, Some(1))]),
         ];
-        let used = fixture
-            .snapshot
-            .domains
-            .values()
-            .flat_map(|domain| domain.samples.keys())
-            .find(|key| key.metric_id.as_str() == "memory.used")
-            .unwrap()
-            .clone();
-        let held =
-            |pid, gpu: &str, bytes| ((process_key(pid, 1000), EntityId::new(gpu).unwrap()), bytes);
-        fixture.trends.push_beside_memory(
-            &used,
-            &BTreeMap::new(),
-            &BTreeMap::from([held(1, UNIFIED_A, 6), held(2, DISCRETE, 1)]),
-        );
-        let metrics = MetricReader::new(&fixture.snapshot, &fixture.catalog, NOW)
-            .with_trends(&fixture.trends);
-        let index = SnapshotLookup::new(&fixture.snapshot);
-        let directory = GpuDirectory::new(&fixture.catalog, index);
-        let view = build_memory_view(&metrics, &directory, &fixture.processes, 30);
-        let shares: Vec<(u8, &str, u64)> = view
-            .gpu_processes
-            .iter()
-            .map(|share| (share.slot, share.name.as_str(), share.bytes))
-            .collect();
-        assert_eq!(shares, vec![(TRAIN, "train", 6 << 30)]);
-        // Until the process history knows the unified GPU's list, nothing
-        // is said of the processes without a color.
-        assert_eq!(view.gpu_other_bytes, None);
-        // Then it is what that list holds beyond the tracked, on the
-        // unified GPU only (D-142).
-        fixture.processes.other_gpu_bytes = vec![(gpu(UNIFIED_A), 2 << 30), (gpu(DISCRETE), 9)];
-        let listed = build_memory_view(&metrics, &directory, &fixture.processes, 30);
-        assert_eq!(listed.gpu_other_bytes, Some(2 << 30));
-        fixture.processes.other_gpu_bytes = vec![(gpu(DISCRETE), 9)];
-        let discrete_only = build_memory_view(&metrics, &directory, &fixture.processes, 30);
-        assert_eq!(discrete_only.gpu_other_bytes, None);
-        let parts: Vec<(u8, Vec<Option<f64>>)> = view
-            .gpu_process_trends
-            .iter()
-            .map(|part| (part.slot, part.trend.points.clone()))
-            .collect();
-        assert_eq!(parts, vec![(TRAIN, vec![Some(6.0)])]);
-    }
+        snapshot.processes = process_table(1, rows);
+        let mut trends = Trends::default();
+        trends.record(&snapshot);
 
-    #[test]
-    fn a_unified_gpu_without_a_value_makes_the_sum_unknown() {
-        let mut fixture = Fixture::new();
-        add_gpu(&mut fixture, UNIFIED_A, "0", Some("unified"));
-        add_gpu(&mut fixture, UNIFIED_B, "1", Some("unified"));
-        allocated(&mut fixture, UNIFIED_A, 6 << 30);
-        fixture.add(
-            "gpu",
-            sample("gpu.memory.process_allocated", UNIFIED_B, "gpu")
-                .unavailable()
-                .reason("NVML_PROCESS_LIST_PARTIAL"),
-        );
-        let cell = resident(&fixture).unwrap();
+        let tracked = |slot, pid: i32, name: &str, gpu: &str, bytes| TrackedProcess {
+            slot,
+            key: test_process_key(pid.into()),
+            pid,
+            name: name.to_owned(),
+            current: vec![(gpu.into(), bytes)],
+        };
+        let mut processes = ProcessHistoryModel {
+            tracked: vec![
+                tracked(2, 1, "train", UNIFIED, 5),
+                tracked(3, 2, "render", DISCRETE, 1),
+            ],
+            other_gpu_bytes: vec![(UNIFIED.into(), 1), (DISCRETE.into(), 9)],
+            ..ProcessHistoryModel::default()
+        };
+        let memory = view(&snapshot, &trends, &processes);
+        let train = ProcessShare {
+            slot: 2,
+            name: "train".to_owned(),
+            bytes: 5,
+        };
+        assert_eq!(memory.gpu_processes, [train]);
+        assert_eq!(memory.gpu_other_bytes, Some(1));
+        assert_eq!(memory.used_trend.points, [Some(8.0)]);
+        assert_eq!(memory.gpu_resident_trend.points, [Some(6.0)]);
+        let parts = memory.gpu_process_trends;
+        assert_eq!(parts.len(), 1);
         assert_eq!(
-            cell.value, None,
-            "a partial sum is never shown as the total"
+            (parts[0].slot, &parts[0].trend.points[..]),
+            (2, &[Some(5.0)][..])
         );
-        assert!(!cell.state.has_value());
+
+        processes.other_gpu_bytes = vec![(DISCRETE.into(), 9)];
+        assert_eq!(view(&snapshot, &trends, &processes).gpu_other_bytes, None);
     }
 
+    /// No swap is a figure; a figure that could not be read is none.
     #[test]
-    fn memory_cells_keep_zero_swap_and_missing_cached_apart() {
-        let mut fixture = Fixture::new();
-        fixture.add(
-            "memory",
-            sample("memory.total", "memory", "system").u64(128 << 30),
+    fn a_zero_is_told_apart_from_a_missing_figure() {
+        let mut snapshot = snapshot();
+        put(
+            &mut snapshot,
+            Metric::MemorySwapTotal,
+            MEMORY,
+            SCOPE_SYSTEM,
+            counted(0, 1),
         );
-        fixture.add(
-            "memory",
-            sample("memory.swap_total", "memory", "system").u64(0),
+        let failed = missing(Missing::TimedOut, 1);
+        put(
+            &mut snapshot,
+            Metric::MemoryCached,
+            MEMORY,
+            SCOPE_SYSTEM,
+            failed,
         );
-        fixture.add(
-            "memory",
-            sample("memory.cached", "memory", "system")
-                .unavailable()
-                .reason("TIMEOUT"),
+        let memory = view(
+            &snapshot,
+            &Trends::default(),
+            &ProcessHistoryModel::default(),
         );
-        let reader = MetricReader::new(&fixture.snapshot, &fixture.catalog, NOW)
-            .with_trends(&fixture.trends);
-        let index = SnapshotLookup::new(&fixture.snapshot);
-        let directory = GpuDirectory::new(&fixture.catalog, index);
-        let view = build_memory_view(&reader, &directory, &fixture.processes, 30);
-        assert_eq!(view.total.value.unwrap().as_u64(), Some(128 << 30));
-        assert_eq!(view.swap_total.value_f64(), Some(0.0));
-        assert_eq!(view.cached.state, CellState::ReadFailed);
-        assert_eq!(view.cached.value, None);
-        assert_eq!(view.used.state, CellState::Unavailable);
-        assert_eq!(view.used_trend.points.len(), 0);
+        assert_eq!(memory.swap_total.value_f64(), Some(0.0));
+        assert_eq!(memory.cached.state, CellState::ReadFailed);
+        assert_eq!(memory.used.state, CellState::Unavailable);
     }
 }

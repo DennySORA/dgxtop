@@ -5,18 +5,15 @@
 use std::f32::consts::TAU;
 use std::time::Duration;
 
-use ratatui::layout::Position;
 use ratatui::style::Color;
 
 use super::frame::Frame;
 use crate::color::Rgb;
 use crate::motion::Spring;
-use crate::scene::{Brand, HALF, STAR, Sky};
+use crate::scene::{Brand, STAR, Sky};
 
 /// How long the lights take to answer a new load.
 const TURN: Duration = Duration::from_millis(2400);
-/// The fewest rows worth lighting.
-const LOWEST: u16 = 3;
 /// The share of the bright color at the foot of the lights, idle and under
 /// full load.
 const CALM: f32 = 0.20;
@@ -33,12 +30,6 @@ const STAR_FIELD: u32 = 61;
 /// Steps of a color's channels: a hue that wanders on repaints a cell only
 /// when the step is seen.
 const HUE_STEP: u8 = 6;
-/// How often a meteor falls, and how long one is seen, in seconds.
-const METEOR_EVERY: f32 = 19.0;
-const METEOR_LASTS: f32 = 0.9;
-/// Half cells of its trail, and how bright its head is.
-const TRAIL: u16 = 26;
-const METEOR_LIGHT: f32 = 0.85;
 
 /// The clock of the slow light: it stands still while nobody watches.
 #[derive(Debug)]
@@ -77,6 +68,11 @@ impl Drift {
         }
     }
 
+    /// How long the light has drifted, in seconds.
+    pub(super) const fn seconds(&self) -> f32 {
+        self.seconds
+    }
+
     /// Lights the brand's letters: a bright spot wanders over its gradient.
     pub(super) fn paint_brand(&self, frame: &mut Frame, brand: &Brand) {
         let last = f32::from(brand.area.width.saturating_sub(1)).max(1.0);
@@ -95,9 +91,6 @@ impl Drift {
     /// what stands before them.
     pub(super) fn paint_sky(&mut self, frame: &mut Frame, sky: &Sky, now: Duration) {
         let load = self.load.follow(sky.load.clamp(0.0, 1.0), now);
-        if sky.area.height < LOWEST {
-            return;
-        }
         let strength = CALM + (BUSY - CALM) * load;
         let height = (f32::from(sky.area.height) * 0.92).min(f32::from(sky.reach));
         for x in (sky.area.left()..sky.area.right()).step_by(usize::from(COLUMNS)) {
@@ -142,83 +135,6 @@ impl Drift {
         cell.set_symbol(STAR)
             .set_fg(sky.ground.mix(Rgb::WHITE, 0.08 + 0.26 * glow).into());
     }
-
-    /// Lets a meteor fall through the upper sky now and then; whether one
-    /// is seen.
-    pub(super) fn paint_meteor(&self, frame: &mut Frame, sky: &Sky) -> bool {
-        if sky.area.height < LOWEST {
-            return false;
-        }
-        let turn = (self.seconds / METEOR_EVERY).floor();
-        let since = self.seconds - turn * METEOR_EVERY;
-        if turn < 1.0 || since > METEOR_LASTS {
-            return false;
-        }
-        // Where and which way it falls follows from its number.
-        let chance = |salt: f32| ((turn * 12.989 + salt) * 78.233).sin().abs().fract();
-        let at = since / METEOR_LASTS;
-        let way = if chance(1.0) < 0.5 { -1.0 } else { 1.0 };
-        let width = f32::from(sky.area.width);
-        let start = (
-            f32::from(sky.area.x) + width * (0.5 - way * (0.15 + 0.3 * chance(2.0))),
-            f32::from(sky.area.y) * 2.0 + 2.0 + 10.0 * chance(3.0),
-        );
-        let gone = 62.0 * at;
-        let fades = 1.0 - (2.0 * at - 1.0).abs().powi(3);
-        for step in 0..TRAIL {
-            let back = f32::from(step);
-            let along = gone - back;
-            if along < 0.0 {
-                break;
-            }
-            let share = 1.0 - back / f32::from(TRAIL);
-            let light = METEOR_LIGHT * share * share * fades;
-            let place = (start.0 + way * along * 0.92, start.1 + along * 0.39);
-            brighten(frame, sky, place, light);
-        }
-        true
-    }
-}
-
-/// Lightens the half cell at `place`, unless something stands there.
-fn brighten(frame: &mut Frame, sky: &Sky, place: (f32, f32), light: f32) {
-    let (Some(x), Some(half)) = (whole(place.0), whole(place.1)) else {
-        return;
-    };
-    let position = Position::new(x, half / 2);
-    if !sky.area.contains(position) {
-        return;
-    }
-    let Some(cell) = frame.cell_mut(position) else {
-        return;
-    };
-    let behind = Rgb::of(cell.bg, sky.ground);
-    let above = match cell.symbol() {
-        HALF => Rgb::of(cell.fg, behind),
-        " " | STAR => behind,
-        _ => return,
-    };
-    let lit = |under: Rgb| under.mix(Rgb::WHITE, light);
-    let (above, behind) = if half % 2 == 0 {
-        (lit(above), behind)
-    } else {
-        (above, lit(behind))
-    };
-    cell.set_symbol(HALF)
-        .set_fg(above.into())
-        .set_bg(behind.into());
-}
-
-/// The cell or half cell a place lies in.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a place on the screen, checked to be neither negative nor too large"
-)]
-fn whole(place: f32) -> Option<u16> {
-    (0.0..f32::from(u16::MAX))
-        .contains(&place)
-        .then_some(place as u16)
 }
 
 /// The lights over one column.
@@ -271,7 +187,7 @@ fn chance(x: u16, y: u16) -> u32 {
 }
 
 /// The grain of a cell, 0 to 1.
-fn grain(x: u16, y: u16) -> f32 {
+pub(super) fn grain(x: u16, y: u16) -> f32 {
     let [grain, ..] = chance(x, y).to_le_bytes();
     f32::from(grain) / 256.0
 }
@@ -289,6 +205,7 @@ fn star(x: u16, y: u16) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Meteors;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
 
@@ -301,7 +218,7 @@ mod tests {
             load,
             ground: Rgb(4, 6, 14),
             hues: [Rgb(60, 200, 90), Rgb(20, 190, 220), Rgb(170, 110, 240)],
-            meteors: false,
+            meteors: Meteors::Never,
         }
     }
 

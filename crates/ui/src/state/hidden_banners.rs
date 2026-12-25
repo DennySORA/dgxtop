@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn hidden_causes_stay_hidden_and_a_new_cause_shows() {
         let mut hidden = HiddenBanners::default();
-        let lasting = Banner::new(BannerLevel::Error, "history archive failed");
+        let lasting = Banner::new(BannerLevel::Error, "history is not saved");
         assert!(
             !hidden.hide_all(std::slice::from_ref(&lasting)),
             "nothing to hide"

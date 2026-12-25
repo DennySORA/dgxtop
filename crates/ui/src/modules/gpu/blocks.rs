@@ -3,9 +3,8 @@
 //! (transmit over receive, the thresholds in rising order) and a value now
 //! sits beside its maximum:
 //!
-//! - State: whether the device was removed, the P-state, the throttle
-//!   reasons now, how long each cause held the clocks back since the driver
-//!   loaded.
+//! - State: the P-state, the throttle reasons now, how long each cause held
+//!   the clocks back since the driver loaded.
 //! - Utilization: the memory controller, the encoder and the decoder (the
 //!   graphics engine is the status bar above).
 //! - Clocks: graphics, SM, memory and video, now and at most.
@@ -34,10 +33,9 @@
 //! A value the GPU does not report gets no row; a block without rows is
 //! left out.
 
+use dgxtop_core::entity::attributes;
 use dgxtop_core::gpu_state::{GpuLink, GpuPeer, PeerAccess, parse_peers};
-use dgxtop_core::naming::attributes;
 use dgxtop_core::view::{GpuCard, GpuDetails, MetricCell};
-use ratatui::style::Style;
 use ratatui::text::Span;
 
 use super::facts::{attribute, exact_count, throttle_color, throttle_text};
@@ -191,25 +189,11 @@ impl CardInfo<'_> {
         Span::styled(value.into(), self.theme.muted_style())
     }
 
-    /// Whether the device was removed, the P-state, the throttle reasons,
-    /// the throttle time per cause.
+    /// The P-state, the throttle reasons, the throttle time per cause.
     fn state(&self) -> Rows {
-        let mut rows = vec![self.removed(), self.performance_state(), self.throttle()];
+        let mut rows = vec![self.performance_state(), self.throttle()];
         rows.extend(self.throttle_time().into_iter().map(Some));
         rows
-    }
-
-    /// A removed device keeps its last values, which no longer refresh.
-    fn removed(&self) -> Option<BlockRow> {
-        self.card.removed.then(|| {
-            BlockRow::new(
-                "device",
-                vec![Span::styled(
-                    "removed · values no longer refresh",
-                    Style::new().fg(self.theme.warning),
-                )],
-            )
-        })
     }
 
     /// `P8` (P0 is the fastest state).
@@ -794,7 +778,7 @@ fn sm_target(capability: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::test_fixtures::{exact, gpu_view, missing, ok};
-    use dgxtop_core::metric::CanonicalUnit;
+    use dgxtop_core::metric::Unit;
     use dgxtop_core::view::{CellState, LabeledCell};
     use ratatui::text::Line;
 
@@ -855,19 +839,6 @@ mod tests {
             Some(crate::test_fixtures::temperature_color(71.0))
         );
         assert_eq!(style_of("slowdown"), theme.text_style());
-    }
-
-    #[test]
-    fn a_removed_gpu_says_so_first_in_its_state() {
-        let mut card = gpu_view().cards.remove(0);
-        assert!(block(&texts(&card), "State").starts_with("State: P-state P2"));
-        card.removed = true;
-        assert!(
-            block(&texts(&card), "State")
-                .starts_with("State: device removed · values no longer refresh, P-state P2"),
-            "{:#?}",
-            texts(&card)
-        );
     }
 
     #[test]
@@ -982,13 +953,13 @@ mod tests {
         assert_eq!(peer.style.fg, Some(theme.gpu_color(1)));
         let details = card.details.as_deref_mut().unwrap();
         // A lower enforced limit shows the requested one beside it.
-        details.power_limit_requested = ok(300.0, CanonicalUnit::Watts);
+        details.power_limit_requested = ok(300.0, Unit::Watts);
         details.fans = [45.0, 47.0]
             .into_iter()
             .enumerate()
             .map(|(fan, speed)| LabeledCell {
                 label: format!("fan {fan}"),
-                cell: ok(speed, CanonicalUnit::Percent),
+                cell: ok(speed, Unit::Percent),
             })
             .collect();
         details.attributes.retain(|(key, _)| key != "gpu_peers");
@@ -1034,14 +1005,14 @@ mod tests {
             &mut card.retired_double,
             &mut card.nvlink_active,
         ] {
-            *cell = missing(CanonicalUnit::Count, CellState::Unsupported);
+            *cell = missing(Unit::Count, CellState::Unsupported);
         }
         let details = card.details.as_deref_mut().unwrap();
-        details.encoder_sessions = exact(1, CanonicalUnit::Count);
-        details.encoder_fps = ok(59.6, CanonicalUnit::CountPerSecond);
-        details.encoder_latency = ok(2.5, CanonicalUnit::Milliseconds);
-        details.throttle_time[3].cell = ok(5_000.0, CanonicalUnit::Milliseconds);
-        details.temperature_target = ok(83.0, CanonicalUnit::DegC);
+        details.encoder_sessions = exact(1, Unit::Count);
+        details.encoder_fps = ok(59.6, Unit::CountPerSecond);
+        details.encoder_latency = ok(2.5, Unit::Milliseconds);
+        details.throttle_time[3].cell = ok(5_000.0, Unit::Milliseconds);
+        details.temperature_target = ok(83.0, Unit::DegC);
         details.attributes.retain(|(key, _)| key != "nvcc_version");
         let shown = texts(&card);
         assert!(block(&shown, "Health").is_empty(), "{shown:#?}");

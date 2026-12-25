@@ -1,209 +1,137 @@
-//! Pressure stall information (D-135): the averages of
-//! `/proc/pressure/<resource>` as percent gauges on the entity each
-//! resource belongs to, in the read group that feeds its domain's
-//! collector: the memory's with `memory`, the CPU's with `cpu`, the I/O's
-//! with `disk`. A kernel without PSI, or with it turned off at boot
-//! (`psi=0`), has no file to read: the resource is reported unsupported and
-//! gets no source. A group reads its file once a cycle, and only while one
-//! of its sources needs it.
+//! The share of time tasks stalled waiting for the CPU, for memory or for
+//! I/O (`/proc/pressure`, D-135).
 
-use std::io;
-
-use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{EntityId, Scope};
-use dgxtop_core::metric::native;
-use dgxtop_core::observation::{Capability, Observation, ReadPlan};
+use dgxtop_core::entity::{HOST, MEMORY, SCOPE_HOST, SCOPE_SYSTEM};
+use dgxtop_core::identity::Series;
+use dgxtop_core::metric::Scalar;
 use dgxtop_core::pressure::{PRESSURE_WINDOWS, PressureKind, PressureResource};
-use dgxtop_core::quality::{RawKind, Support};
+use dgxtop_core::reading::{Catalog, Missing, ReadGroup, Readings, Sample, Source};
 
-use super::catalog::{
-    KeyContext, LiveSource, SnapshotBuilder, SourceDraft, SourceSpec, source_draft,
-};
-use super::locator::{ProcfsLocator, RANK_HOST_WIDE};
-use super::mechanics::{TimedRead, io_failure, timed};
-use super::parse::{Pressure, parse_pressure};
-use super::records::{FIELD_ABSENT, ReadWindow, f64_field_record, io_failed_record};
-use crate::common::SystemFiles;
+use crate::files::{KeptFile, Root, missing};
+use crate::rows::Rows;
+use crate::told::{lacks, tell_row};
 
-/// The kernel refreshes the averages every 2 s (`PSI_FREQ`); reading more
-/// often does not produce a new measurement.
-const PRESSURE_UPDATE_MS: u32 = 2_000;
-/// Reason of a kernel built without PSI.
-const PSI_NOT_PRESENT: &str = "PSI_NOT_PRESENT";
-
-pub(crate) fn pressure_path(resource: PressureResource) -> String {
-    format!("/proc/pressure/{}", resource.kernel_name())
-}
-
-/// Where a resource's pressure sources go.
-pub(crate) struct PressurePlace<'a> {
-    pub resource: PressureResource,
-    pub entity: &'a EntityId,
-    pub scope: &'a Scope,
-    pub group: &'static str,
-}
-
-/// The sources of the averages the kernel writes for `place.resource`;
-/// none, with the reason as a capability, where it offers no pressure
-/// file or not every line.
-pub(crate) fn sources(
-    builder: &mut SnapshotBuilder<'_, ProcfsLocator>,
-    keys: &KeyContext,
-    files: &dyn SystemFiles,
-    place: &PressurePlace<'_>,
-) -> Vec<SourceDraft<ProcfsLocator>> {
-    let path = pressure_path(place.resource);
-    let pressure = match files.read_to_string(&path) {
-        Ok(text) => parse_pressure(&text),
-        Err(error) => {
-            for kind in place.resource.kinds() {
-                builder.capability(unsupported(place, *kind, &unreadable_reason(&error)));
-            }
-            return Vec::new();
-        }
-    };
-    let mut sources = Vec::new();
-    for kind in place.resource.kinds() {
-        if pressure.has(*kind) {
-            sources.extend(kind_sources(builder, keys, place, *kind, &path));
-        } else {
-            builder.capability(unsupported(place, *kind, FIELD_ABSENT));
-        }
-    }
-    sources
-}
-
-fn unreadable_reason(error: &io::Error) -> String {
-    if error.kind() == io::ErrorKind::NotFound {
-        PSI_NOT_PRESENT.to_owned()
-    } else {
-        io_failure(error).1
-    }
-}
-
-fn kind_sources(
-    builder: &SnapshotBuilder<'_, ProcfsLocator>,
-    keys: &KeyContext,
-    place: &PressurePlace<'_>,
-    kind: PressureKind,
-    path: &str,
-) -> Vec<SourceDraft<ProcfsLocator>> {
-    let device = format!("pressure.{}", place.resource.kernel_name());
-    PRESSURE_WINDOWS
-        .into_iter()
-        .filter_map(|window| {
-            let metric_id = place.resource.metric_id(kind, window)?;
-            let channel = format!("{}.{}", kind.kernel_name(), window.kernel_name());
-            let origin = format!("procfs:{path}:{channel}");
-            let spec = SourceSpec {
-                device_id: &device,
-                channel: &channel,
-                entity: place.entity,
-                scope: place.scope,
-                metric_id,
-                group: place.group,
-                native_unit: native::PERCENT,
-                raw_kind: RawKind::Gauge,
-                origin: &origin,
-                update_interval_ms: Some(PRESSURE_UPDATE_MS),
-                rank: RANK_HOST_WIDE,
-            };
-            let locator = ProcfsLocator::Pressure {
-                resource: place.resource,
-                kind,
-                window,
-            };
-            source_draft(builder.config(), keys, &spec, locator)
-        })
-        .collect()
-}
-
-/// The capability of a kind's shortest average, which stands for the line.
-fn unsupported(place: &PressurePlace<'_>, kind: PressureKind, reason: &str) -> Capability {
-    let capability_id = place
-        .resource
-        .metric_id(kind, PRESSURE_WINDOWS[0])
-        .map_or_else(
-            || format!("{}.pressure", place.resource.kernel_name()),
-            str::to_owned,
-        );
-    Capability {
-        capability_id,
-        entity_id: Some(place.entity.clone()),
-        support: Support::Unsupported,
-        reason: Some(reason.to_owned()),
-    }
-}
-
-/// One read of a resource's pressure file, shared by the sources of a
-/// cycle; not read at all when no source is one of its averages.
-pub(crate) struct PressureRead {
+#[derive(Debug)]
+pub(super) struct Pressure {
     resource: PressureResource,
-    read: Option<TimedRead<Pressure>>,
+    file: KeptFile,
+    /// The rows the kernel writes, each with the place of its first average.
+    rows: Vec<(PressureKind, u32)>,
 }
 
-impl PressureRead {
-    pub(crate) fn of(
-        resource: PressureResource,
-        sources: &[&LiveSource<ProcfsLocator>],
-        files: &dyn SystemFiles,
-        clock: &dyn TimeProvider,
-    ) -> Self {
-        let needed = sources.iter().any(|source| {
-            matches!(source.locator, ProcfsLocator::Pressure { resource: wanted, .. } if wanted == resource)
-        });
-        let read = needed.then(|| {
-            timed(clock, || {
-                files
-                    .read_to_string(&pressure_path(resource))
-                    .map(|text| parse_pressure(&text))
-            })
-        });
-        Self { resource, read }
+impl Pressure {
+    pub(super) fn new(root: &Root, resource: PressureResource) -> Self {
+        Self {
+            resource,
+            file: root.keep(&format!("/proc/pressure/{}", resource.kernel_name())),
+            rows: Vec::new(),
+        }
     }
 
-    /// The record of `source` when it is one of this resource's averages.
-    pub(crate) fn record(
-        &self,
-        plan: &ReadPlan,
-        source: &LiveSource<ProcfsLocator>,
-    ) -> Option<Observation> {
-        let ProcfsLocator::Pressure {
-            resource,
-            kind,
-            window,
-        } = source.locator
-        else {
-            return None;
+    /// A kernel without it has no such file, or one that only says so.
+    pub(super) fn discover(&mut self, buffer: &mut Vec<u8>, found: &mut Catalog) {
+        self.rows.clear();
+        let name = self.resource.kernel_name();
+        let mut text = match self.file.start(buffer) {
+            Ok(text) => Rows::new(text),
+            Err(error) => return lacks(found, &format!("pressure.{name}"), &error),
         };
-        if resource != self.resource {
-            return None;
-        }
-        let read = self.read.as_ref()?;
-        let window_read = ReadWindow::from(read);
-        match &read.result {
-            Ok(pressure) => f64_field_record(
-                plan,
-                &source.descriptor,
-                pressure.average(kind, window),
-                window_read,
-            ),
-            Err(error) => io_failed_record(plan, &source.descriptor, error, window_read),
+        let (entity, scope, group) = match self.resource {
+            PressureResource::Cpu => (HOST, SCOPE_HOST, ReadGroup::Cpu),
+            PressureResource::Memory => (MEMORY, SCOPE_SYSTEM, ReadGroup::Memory),
+            PressureResource::Io => (HOST, SCOPE_HOST, ReadGroup::Disk),
+        };
+        for kind in self.resource.kinds() {
+            if text.after(kind.kernel_name()).is_none() {
+                continue;
+            }
+            let places = PRESSURE_WINDOWS.map(|window| {
+                let metric = self.resource.metric(*kind, window)?;
+                let (kind, window) = (kind.kernel_name(), window.kernel_name());
+                let id = format!("procfs:pressure.{name}:{kind}.{window}");
+                Some(found.add(Source::new(id, Series::new(metric, entity, scope), group)))
+            });
+            self.rows.extend(places[0].map(|first| (*kind, first)));
         }
     }
+
+    pub(super) fn read(&mut self, buffer: &mut Vec<u8>, readings: &mut Readings) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let mut text = self
+            .file
+            .start(buffer)
+            .map(Rows::new)
+            .map_err(|error| missing(&error));
+        for (kind, first) in &self.rows {
+            let row = match &mut text {
+                Ok(rows) => rows.after(kind.kernel_name()).ok_or(Missing::Removed),
+                Err(why) => Err(*why),
+            };
+            tell_row(readings, *first, row.and_then(averages));
+        }
+    }
+}
+
+/// `avg10=0.00 avg60=0.02 avg300=0.17 total=5213`, in percent.
+fn averages(row: &str) -> Result<[Sample; PRESSURE_WINDOWS.len()], Missing> {
+    let mut words = row.split_ascii_whitespace();
+    let mut averages = [Sample::Count(0); PRESSURE_WINDOWS.len()];
+    for (average, window) in averages.iter_mut().zip(PRESSURE_WINDOWS) {
+        let word = words
+            .next()
+            .and_then(|word| word.strip_prefix(window.kernel_name()));
+        let percent = word.and_then(|word| word.strip_prefix('=')?.parse().ok());
+        let valid = percent.filter(|percent| (0.0..=100.0).contains(percent));
+        *average = Sample::Level(Scalar::Real(valid.ok_or(Missing::Invalid)?));
+    }
+    Ok(averages)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::tests::Tree;
+
+    const SOME: &str = "some avg10=1.50 avg60=0.02 avg300=100.00 total=5213\n";
 
     #[test]
-    fn each_resource_has_its_own_file() {
-        assert_eq!(
-            pressure_path(PressureResource::Memory),
-            "/proc/pressure/memory"
-        );
-        assert_eq!(pressure_path(PressureResource::Io), "/proc/pressure/io");
-        assert_eq!(pressure_path(PressureResource::Cpu), "/proc/pressure/cpu");
+    fn averages_are_percentages() {
+        let level = |percent| Sample::Level(Scalar::Real(percent));
+        let row = SOME.strip_prefix("some").unwrap();
+        assert_eq!(averages(row), Ok([1.5, 0.02, 100.0].map(level)));
+        for broken in ["", "avg10=1 avg60=2", "avg60=1 avg10=1 avg300=1"] {
+            assert_eq!(averages(broken), Err(Missing::Invalid), "{broken}");
+        }
+        let too_much = row.replace("1.50", "100.01");
+        assert_eq!(averages(&too_much), Err(Missing::Invalid));
+    }
+
+    /// An older kernel writes no `full` for the CPU, and one started without
+    /// it has the file and an error in it.
+    #[test]
+    fn only_the_rows_there_are_have_sources() {
+        let tree = Tree::new("pressure");
+        let mut pressure = Pressure::new(&tree.root(), PressureResource::Cpu);
+        let mut buffer = Vec::new();
+        let mut look = |pressure: &mut Pressure| {
+            let mut found = Catalog::default();
+            pressure.discover(&mut buffer, &mut found);
+            let mut readings = Readings::new(ReadGroup::Cpu, 0);
+            pressure.read(&mut buffer, &mut readings);
+            (found, readings.values)
+        };
+        let (found, values) = look(&mut pressure);
+        assert_eq!((found.absent.len(), values.len()), (1, 0));
+        tree.write("/proc/pressure/cpu", SOME);
+        let (found, values) = look(&mut pressure);
+        assert_eq!((found.sources.len(), values.len()), (3, 3));
+        let id = found.sources[0].id.as_str();
+        assert_eq!(id, "procfs:pressure.cpu:some.avg10");
+        tree.write("/proc/pressure/cpu", "full avg10=0 avg60=0 avg300=0\n");
+        let mut readings = Readings::new(ReadGroup::Cpu, 0);
+        pressure.read(&mut Vec::new(), &mut readings);
+        assert_eq!(readings.values[2].sample, Err(Missing::Removed));
     }
 }

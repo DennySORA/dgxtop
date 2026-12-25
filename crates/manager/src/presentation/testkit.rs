@@ -1,442 +1,67 @@
-//! Test fixtures: hand-built snapshots, catalogs and presentation contexts
-//! made only of core types (no I/O, no clocks).
+//! Everything a moment is made of, as a test sets it.
 
 use std::sync::Arc;
 
-use dgxtop_core::canonical::{
-    CandidateDisposition, CandidateExplanation, CanonicalSample, CatalogSnapshot, DomainSnapshot,
-    Explanation, ImmutableSnapshot, LastGood, ProcessGpuLink, ProcessRow, SnapshotEntry,
-};
-use dgxtop_core::commands::ViewKind;
-use dgxtop_core::config::{HeldByCommandLine, Settings};
-use dgxtop_core::identity::{EntityId, MetricKey, OriginIdentity, Pid, PidNamespace, ProcessKey};
-use dgxtop_core::metric::{NativeUnit, Scalar};
-use dgxtop_core::naming::collector_id;
-use dgxtop_core::observation::EntityRecord;
-use dgxtop_core::process_model::ProcessHistoryModel;
-use dgxtop_core::quality::{Freshness, Quality, ReadStatus, SampleKind, SelectionState};
-use dgxtop_core::testing::{adapter_id, boot_id, host_id, metric_key, source_id};
-use dgxtop_core::view::{
-    DiskHistory, HistoryChartKind, HistoryChartView, HistoryPointView, HistoryView, HostState,
-    HostStatus, IntervalView, OverloadState, SessionState,
-};
+use dgxtop_core::process_model::{ProcessHistoryModel, RunDetail};
+use dgxtop_core::snapshot::Snapshot;
+use dgxtop_core::testing;
+use dgxtop_core::users::UserNames;
+use dgxtop_core::view::{DiskHistory, HistoryView, ReaderStatus, SessionState};
+use dgxtop_state::Trends;
 
-use super::cell::canonical_unit_of;
-use super::{HostFacts, PresentationContext, SettingsInputs};
-use crate::projection::MAX_PROJECTION_BYTES;
-use dgxtop_core::trends::TrendBook;
+use super::Moment;
+use crate::settings::{RunSettings, StartSettings};
+use crate::slowdown::GpuSlowdown;
 
-/// Boot-clock "now" of every fixture.
-pub(crate) const NOW: u64 = 100_000_000_000;
-const DEFAULT_SOURCE: &str = "procfs:test:channel";
-
-pub(crate) struct SampleBuilder {
-    entry: SnapshotEntry,
-}
-
-/// An unavailable sample of `metric` on `entity`/`scope`; chain `f64`/`u64`
-/// to select a value.
-pub(crate) fn sample(metric: &str, entity: &str, scope: &str) -> SampleBuilder {
-    SampleBuilder {
-        entry: SnapshotEntry {
-            sample: CanonicalSample {
-                schema_version: 1,
-                snapshot_revision: 1,
-                cycle_id: 1,
-                key: metric_key(entity, metric, scope),
-                source_id: None,
-                source_generation: None,
-                unit: canonical_unit_of(metric),
-                value: None,
-                sample_kind: SampleKind::Measured,
-                selection_state: SelectionState::Unavailable,
-                quality: Quality::Unknown,
-                freshness: Freshness::Fresh,
-                observed_boot_ns: None,
-                committed_boot_ns: NOW,
-                policy_revision: 1,
-                candidate_source_ids: Vec::new(),
-                reason_codes: Vec::new(),
-                eligible_for_history: false,
-                measurement_freshness: Freshness::Unknown,
-                read_finished_boot_ns: NOW - 100_000_000,
-            },
-            last_good: None,
-            stale_after_boot_ns: None,
-        },
-    }
-}
-
-impl SampleBuilder {
-    pub(crate) fn f64(self, value: f64) -> Self {
-        self.selected(Scalar::from_f64(value).unwrap())
-    }
-
-    pub(crate) fn u64(self, value: u64) -> Self {
-        self.selected(Scalar::from_u64(value))
-    }
-
-    fn selected(mut self, value: Scalar) -> Self {
-        let sample = &mut self.entry.sample;
-        sample.value = Some(value);
-        sample.selection_state = SelectionState::Selected;
-        sample.quality = Quality::Verified;
-        if sample.source_id.is_none() {
-            sample.source_id = Some(source_id(DEFAULT_SOURCE));
-        }
-        sample.source_generation = Some(1);
-        sample.eligible_for_history = true;
-        self
-    }
-
-    pub(crate) fn unavailable(self) -> Self {
-        self.state(SelectionState::Unavailable)
-    }
-
-    /// A value a formula computed from other series.
-    pub(crate) fn derived(mut self) -> Self {
-        self.entry.sample.sample_kind = SampleKind::Derived;
-        self
-    }
-
-    pub(crate) fn state(mut self, state: SelectionState) -> Self {
-        let sample = &mut self.entry.sample;
-        sample.selection_state = state;
-        if !state.has_value() {
-            sample.value = None;
-            sample.source_id = None;
-            sample.source_generation = None;
-            sample.quality = Quality::Unknown;
-            sample.eligible_for_history = false;
-        }
-        self
-    }
-
-    pub(crate) fn source(mut self, id: &str) -> Self {
-        self.entry.sample.source_id = Some(source_id(id));
-        self
-    }
-
-    pub(crate) fn reason(mut self, code: &str) -> Self {
-        self.entry.sample.reason_codes.push(code.to_owned());
-        self
-    }
-
-    pub(crate) fn read_at(mut self, boot_ns: u64) -> Self {
-        self.entry.sample.read_finished_boot_ns = boot_ns;
-        self
-    }
-
-    pub(crate) fn stale_after(mut self, boot_ns: u64) -> Self {
-        self.entry.stale_after_boot_ns = Some(boot_ns);
-        self
-    }
-
-    pub(crate) fn last_good(mut self, value: f64, sample_boot_ns: u64) -> Self {
-        self.entry.last_good = Some(LastGood {
-            value: Scalar::from_f64(value).unwrap(),
-            unit: self.entry.sample.unit,
-            sample_boot_ns,
-            source_id: source_id(DEFAULT_SOURCE),
-        });
-        self
-    }
-
-    pub(crate) fn build(self) -> SnapshotEntry {
-        self.entry
-    }
-}
-
-pub(crate) struct CandidateBuilder {
-    candidate: CandidateExplanation,
-}
-
-/// A healthy standby candidate without a value.
-pub(crate) fn candidate(source: &str, adapter: &str) -> CandidateBuilder {
-    CandidateBuilder {
-        candidate: CandidateExplanation {
-            source_id: source_id(source),
-            adapter_id: adapter_id(adapter),
-            origin: OriginIdentity::unknown(),
-            profile_rank: 0,
-            native_value: None,
-            native_unit: NativeUnit::new("degC").unwrap(),
-            value: None,
-            conversion_id: None,
-            read_status: ReadStatus::Ok,
-            quality: Quality::Verified,
-            sample_kind: SampleKind::Measured,
-            freshness: Freshness::Fresh,
-            measurement_freshness: Freshness::Unknown,
-            read_finished_boot_ns: NOW - 100_000_000,
-            observed_boot_ns: None,
-            disposition: CandidateDisposition::Standby,
-            suspect_reasons: Vec::new(),
-        },
-    }
-}
-
-impl CandidateBuilder {
-    pub(crate) fn value(mut self, value: f64) -> Self {
-        let scalar = Scalar::from_f64(value).unwrap();
-        self.candidate.value = Some(scalar);
-        self.candidate.native_value = Some(scalar);
-        self
-    }
-
-    pub(crate) fn native(mut self, value: Scalar, unit: &str) -> Self {
-        self.candidate.native_value = Some(value);
-        self.candidate.native_unit = NativeUnit::new(unit).unwrap();
-        self
-    }
-
-    pub(crate) fn disposition(mut self, disposition: CandidateDisposition) -> Self {
-        self.candidate.disposition = disposition;
-        self
-    }
-
-    pub(crate) fn freshness(mut self, freshness: Freshness) -> Self {
-        self.candidate.freshness = freshness;
-        self
-    }
-
-    pub(crate) fn quality(mut self, quality: Quality) -> Self {
-        self.candidate.quality = quality;
-        self
-    }
-
-    pub(crate) fn build(self) -> CandidateExplanation {
-        self.candidate
-    }
-}
-
-/// Explanation whose selection state follows the candidates' dispositions.
-pub(crate) fn explanation_for(
-    key: &MetricKey,
-    candidates: Vec<CandidateExplanation>,
-) -> Explanation {
-    let selected_source = candidates
-        .iter()
-        .find(|candidate| candidate.disposition == CandidateDisposition::Selected)
-        .map(|candidate| candidate.source_id.clone());
-    let conflicting = candidates
-        .iter()
-        .any(|candidate| candidate.disposition == CandidateDisposition::Conflicting);
-    let selection_state = match (&selected_source, conflicting) {
-        (Some(_), _) => SelectionState::Selected,
-        (None, true) => SelectionState::Conflict,
-        (None, false) => SelectionState::Unavailable,
-    };
-    Explanation {
-        key: key.clone(),
-        policy_revision: 1,
-        selection_state,
-        selected_source,
-        candidates,
-        conflict_spread: None,
-        tolerance: None,
-        reason_codes: Vec::new(),
-    }
-}
-
-pub(crate) use dgxtop_core::testing::entity_record;
-
-pub(crate) fn process_key(pid: i64, start_time_ticks: u64) -> ProcessKey {
-    ProcessKey {
-        host_id: host_id("test-host"),
-        boot_id: boot_id("fake-boot"),
-        pid_namespace: PidNamespace::new("pid:[1]").unwrap(),
-        pid: Pid::new(pid).unwrap(),
-        start_time_ticks,
-    }
-}
-
-pub(crate) fn process_row(pid: i64, name: &str) -> ProcessRow {
-    ProcessRow {
-        key: process_key(pid, 1000),
-        name: name.to_owned(),
-        command: String::new(),
-        uid: Some(1000),
-        state: Some('S'),
-        descendants: None,
-        cpu_percent: None,
-        rss_bytes: None,
-        missing_reason: None,
-        gpu: Vec::new(),
-        sample_kind: SampleKind::Measured,
-        read_finished_boot_ns: NOW - 100_000_000,
-    }
-}
-
-pub(crate) fn gpu_link(gpu: &str, utilization: Option<f64>, memory: Option<u64>) -> ProcessGpuLink {
-    ProcessGpuLink {
-        gpu_entity_id: EntityId::new(gpu).unwrap(),
-        usage: dgxtop_core::canonical::GpuUsageKind::Compute,
-        utilization_percent: utilization,
-        encoder_percent: None,
-        decoder_percent: None,
-        memory_bytes: memory,
-    }
-}
-
-pub(crate) fn host_status(adapter: &str, state: HostState, detail: Option<&str>) -> HostStatus {
-    HostStatus {
-        adapter_id: adapter.to_owned(),
-        state,
-        generation: 1,
-        pid: None,
-        last_success_boot_ns: None,
-        consecutive_failures: 0,
-        backoff_until_boot_ns: None,
-        detail: detail.map(str::to_owned),
-    }
-}
-
-pub(crate) fn empty_history() -> HistoryView {
-    HistoryView {
-        window_label: "5m".to_owned(),
-        requested_span_ns: 300_000_000_000,
-        start_utc_ns: 0,
-        end_utc_ns: 300_000_000_000,
-        utc_offset_s: 0,
-        charts: Vec::new(),
-        disk: DiskHistory::Off,
-    }
-}
-
-/// A CPU history chart with `points`.
-pub(crate) fn history_chart(points: Vec<HistoryPointView>) -> HistoryChartView {
-    HistoryChartView {
-        kind: HistoryChartKind::CpuUtilization,
-        subject: String::new(),
-        series: metric_key("cpu", "cpu.utilization.total", "host"),
-        unit: dgxtop_core::metric::CanonicalUnit::Percent,
-        scale_max: Some(100.0),
-        points,
-        mean: None,
-        peak: None,
-        covered_ns: None,
-        parts: Vec::new(),
-    }
-}
-
-/// Owns everything a [`PresentationContext`] borrows.
-pub(crate) struct Fixture {
-    pub(crate) snapshot: ImmutableSnapshot,
-    pub(crate) catalog: CatalogSnapshot,
+pub(crate) struct Stage {
+    pub(crate) snapshot: Snapshot,
+    pub(crate) trends: Trends,
+    pub(crate) readers: Vec<ReaderStatus>,
+    pub(crate) slowdowns: Vec<GpuSlowdown>,
     pub(crate) session: SessionState,
-    pub(crate) viewport: (u16, u16),
-    pub(crate) settings: Settings,
-    pub(crate) max_bytes: u32,
+    pub(crate) settings: RunSettings,
+    pub(crate) history: Option<Arc<HistoryView>>,
     pub(crate) disk_history: DiskHistory,
-    pub(crate) hosts: Vec<HostStatus>,
-    pub(crate) intervals: Vec<IntervalView>,
-    pub(crate) overload: OverloadState,
-    pub(crate) slowdowns: Vec<crate::slowdown::GpuSlowdown>,
-    pub(crate) history: Arc<HistoryView>,
-    pub(crate) trends: TrendBook,
     pub(crate) processes: ProcessHistoryModel,
-    pub(crate) facts: HostFacts,
-    pub(crate) now_boot_ns: u64,
+    pub(crate) opened_run: Option<RunDetail>,
+    pub(crate) users: UserNames,
 }
 
-impl Fixture {
+impl Stage {
+    /// The Overview of a host nothing is known of yet.
     pub(crate) fn new() -> Self {
-        let catalog = CatalogSnapshot {
-            host_id: Some(host_id("test-host")),
-            boot_id: Some(boot_id("fake-boot")),
-            ..CatalogSnapshot::default()
-        };
         Self {
-            snapshot: ImmutableSnapshot {
-                revision: 7,
-                committed_boot_ns: NOW,
-                ..ImmutableSnapshot::default()
-            },
-            catalog,
-            session: SessionState::default(),
-            viewport: (160, 50),
-            settings: Settings::default(),
-            max_bytes: MAX_PROJECTION_BYTES,
-            disk_history: DiskHistory::On,
-            hosts: Vec::new(),
-            intervals: Vec::new(),
-            overload: OverloadState::Normal,
+            snapshot: testing::snapshot(),
+            trends: Trends::default(),
+            readers: Vec::new(),
             slowdowns: Vec::new(),
-            history: Arc::new(empty_history()),
-            trends: TrendBook::new(120),
+            session: SessionState::default(),
+            settings: RunSettings::new(StartSettings::default(), false, None),
+            history: None,
+            disk_history: DiskHistory::On,
             processes: ProcessHistoryModel::default(),
-            facts: HostFacts {
-                host_name: "dgx-test".to_owned(),
-                version: "0.2.0".to_owned(),
-                ..HostFacts::default()
-            },
-            now_boot_ns: NOW,
-        }
-    }
-
-    pub(crate) fn context(&self) -> PresentationContext<'_> {
-        PresentationContext {
-            frame_revision: 3,
-            now_boot_ns: self.now_boot_ns,
-            snapshot: &self.snapshot,
-            catalog: &self.catalog,
-            session: &self.session,
-            viewport: self.viewport,
-            settings: SettingsInputs {
-                current: &self.settings,
-                held: HeldByCommandLine::default(),
-                trouble: None,
-                reads_gpus: self.settings.gpu_enabled,
-            },
-            max_bytes: self.max_bytes,
-            hosts: &self.hosts,
-            intervals: &self.intervals,
-            overload: self.overload,
-            // As the `HistoryService` gives it: only to the views drawing it.
-            history: matches!(self.session.view, ViewKind::History | ViewKind::GpuDetail)
-                .then(|| Arc::clone(&self.history)),
-            disk_history: &self.disk_history,
-            trends: &self.trends,
-            processes: &self.processes,
             opened_run: None,
-            facts: &self.facts,
-            slowdowns: &self.slowdowns,
+            users: UserNames::default(),
         }
     }
 
-    pub(crate) fn add(&mut self, collector: &str, sample: SampleBuilder) {
-        let entry = sample.build();
-        self.domain(collector)
-            .samples
-            .insert(entry.sample.key.clone(), Arc::new(entry));
-    }
-
-    pub(crate) fn explain(&mut self, collector: &str, explanation: Explanation) {
-        self.domain(collector)
-            .explanations
-            .insert(explanation.key.clone(), Arc::new(explanation));
-    }
-
-    pub(crate) fn add_entity(&mut self, record: EntityRecord) {
-        self.catalog
-            .entities
-            .insert(record.entity_id.clone(), Arc::new(record));
-    }
-
-    pub(crate) fn set_processes(&mut self, rows: Vec<ProcessRow>) {
-        let table = dgxtop_core::canonical::ProcessTable {
-            rows,
-            ..Default::default()
-        };
-        self.snapshot.process_table = Arc::new(table);
-    }
-
-    fn domain(&mut self, collector: &str) -> &mut DomainSnapshot {
-        let id = collector_id(collector).unwrap();
-        // A published snapshot is never edited; this hand-built one is, so
-        // an index a reader already built would no longer match it.
-        self.snapshot.sample_index = dgxtop_core::canonical::SampleIndexCache::default();
-        Arc::make_mut(self.snapshot.domains.entry(id).or_default())
+    pub(crate) fn moment(&self) -> Moment<'_> {
+        Moment {
+            revision: 3,
+            now_ns: 90_000_000_000,
+            snapshot: &self.snapshot,
+            trends: &self.trends,
+            readers: &self.readers,
+            slowdowns: &self.slowdowns,
+            session: &self.session,
+            columns: 160,
+            settings: &self.settings,
+            history: self.history.as_ref(),
+            disk_history: &self.disk_history,
+            processes: &self.processes,
+            opened_run: self.opened_run.as_ref(),
+            users: &self.users,
+            utc_offset_s: 3_600,
+        }
     }
 }

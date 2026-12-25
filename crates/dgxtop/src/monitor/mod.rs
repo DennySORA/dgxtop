@@ -1,445 +1,407 @@
-//! Monitor mode: wires every component and runs the terminal frontend.
+//! The monitor: the screen and everything behind it.
 //!
-//! Startup order: CLI → settings → the state's folder and its lock →
-//! adapters' readers → workers → Manager → frontend (published before slow
-//! sources warm up).
-//! Shutdown is bounded: frontend, readers, Manager, workers.
+//! The readers hand what they read to the Manager, which gives the screen
+//! what it shows. A few threads beside it do what takes time: they keep the
+//! histories in their files, save the settings, look at the followed
+//! processes and end those the user asks to end.
 //!
-//! * [`assemble`]: the shared pieces and the order everything is built in.
-//! * [`workers`]: the state's actor, the probe of the followed processes,
-//!   the histories' keepers and the collectors, tracked for the bounded
-//!   stop.
-//! * [`settings`]: the thread that writes the settings' file.
-//! * [`signals`]: termination signals and the bounded frontend wait.
-//! * [`snapshot`]: the headless frontend of `--snapshot-json`.
-//! * [`stops`]: the threads that end processes.
+//! ```text
+//! readers ──> Manager <──> screen
+//!               │ ▲
+//!               ▼ │
+//!    settings, stops, probe, histories
+//! ```
 
-mod assemble;
 mod settings;
-mod signals;
-mod snapshot;
 mod stops;
-mod workers;
+mod worker;
 
-use std::fmt;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::convert::Infallible;
+use std::io::stdout;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::bounded;
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use dgxtop_adapters::files::Root;
+use dgxtop_adapters::procfs::ProcfsProcessProbe;
+use dgxtop_core::action::{Actor, StopRequest, acting_uid};
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::ports::{CatalogReader, LogLevel, Logger, SessionPort, SnapshotReader};
-use dgxtop_core::quality::Namespace;
-use dgxtop_core::snapshot_report::SnapshotReport;
-use dgxtop_core::view::HostState;
-use dgxtop_manager::presentation::HostFacts;
-use dgxtop_manager::{SessionHandle, ShutdownTrigger};
-use dgxtop_runtime::clock::BootClock;
+use dgxtop_core::isolated::isolated;
+use dgxtop_core::ports::{ControlCompletion, LogLevel, Logger, NullLogger, SessionPort};
+use dgxtop_core::schedule::{Schedule, Wanted};
+use dgxtop_core::snapshot::Host;
+use dgxtop_history::{OverviewHistory, ProcessHistory};
+use dgxtop_manager::{Inbox, Manager, ManagerPorts, ManagerSetup, SessionHandle, ShutdownTrigger};
+use dgxtop_runtime::clock::{BootClock, local_utc_offset_s};
+use dgxtop_runtime::host::{effective_uid, sudo_uid};
 use dgxtop_runtime::logger::FileLogger;
 use dgxtop_runtime::readers::Readers;
+use dgxtop_runtime::signals::on_termination;
 use dgxtop_runtime::terminal::{NonBlockingTerminal, TtyInputGate};
 use dgxtop_store::lock::InstanceLock;
-use dgxtop_store::paths::ensure_private_dir;
+use dgxtop_store::overview_history::OverviewDatabase;
+use dgxtop_store::paths::{StatePaths, ensure_private_dir};
+use dgxtop_store::process_history::ProcessDatabase;
 
 use crate::cli::Cli;
-use crate::fail_stop::FailStop;
-use crate::modes::{EXIT_FAILURE, EXIT_INVALID, fail, print_stdout};
-use crate::startup::{self, StartupError};
+use crate::failure::{Failure, warn};
+use crate::sources::Sources;
+use crate::startup::{Kept, Start};
 
-use self::assemble::{AssembleInputs, Wiring};
-use self::snapshot::{Reporting, WaitError, Waiting};
-use self::stops::UnsentSignals;
-use self::workers::Workers;
+use self::worker::Worker;
 
-/// Bound of all application-controlled waits at shutdown together, after
-/// the frontend exits.
-const SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
-/// Part of the budget kept for flushing the log after everything else.
-const LOG_FLUSH_RESERVE: Duration = Duration::from_millis(250);
-/// Longest wait for signals asked for right before the quit.
-const SIGNAL_SEND_CAP: Duration = Duration::from_millis(500);
-/// Longest wait for one idle worker pool.
-const WORKER_STOP_CAP: Duration = Duration::from_millis(500);
-/// Bytes of log lines waiting for the disk; what comes beyond is dropped and
-/// counted.
-const LOG_QUEUE_BYTES: usize = 1 << 20;
-/// The log's size when it starts anew, and how many earlier ones stay.
-const LOG_FILE_BYTES: u64 = 10 << 20;
-const EARLIER_LOGS: u32 = 3;
+/// The prompt is back after this at the latest, whatever hangs.
+const QUIT_WITHIN: Duration = Duration::from_secs(3);
+/// Of that, what the threads get that only finish what they were asked for.
+const FINISH_WITHIN: Duration = Duration::from_millis(500);
+/// Beside it, what the last lines of the log get.
+const LOG_WITHIN: Duration = Duration::from_millis(250);
+/// The terminal library can spin on a terminal that went away in the middle
+/// of a read. After a signal the screen gets this long to close.
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+/// Processes to end that wait for their signal at most.
+const STOPS: usize = 8;
 
-/// Runs the monitor until the user quits, a signal arrives or the terminal hangs up.
-pub fn run(cli: &Cli) -> ExitCode {
-    let mut application = match Application::start(cli) {
-        Ok(application) => application,
-        Err(error) => return fail(error.exit_code, &error.message),
-    };
-    let frontend = application.run_frontend();
-    application.finish().unwrap_or(frontend)
+/// Runs until the user quits, a signal arrives or the terminal goes away.
+pub fn run(cli: &Cli) -> Result<ExitCode, Failure> {
+    let monitor = Monitor::start(cli)?;
+    let shown = monitor.show();
+    monitor.end()?;
+    shown.map(|()| ExitCode::SUCCESS)
 }
 
-/// Prints one snapshot of what the monitor reads as JSON and exits
-/// (`--snapshot-json`, D-140).
-///
-/// The readers run headless in a private state until their readings are
-/// complete, and standard output carries the document alone, without
-/// what names the host, its hardware and its users where `--redact` asks
-/// so (D-145).
-pub fn snapshot(cli: &Cli) -> ExitCode {
-    let mut application = match Application::start(cli) {
-        Ok(application) => application,
-        Err(error) => return fail(error.exit_code, &error.message),
-    };
-    let report = application.take_snapshot();
-    if let Some(failed) = application.finish() {
-        return failed;
-    }
-    let report = report.map(|report| {
-        if cli.redact {
-            report.redacted()
-        } else {
-            report
-        }
-    });
-    match report.map(|report| serde_json::to_string_pretty(&report)) {
-        Ok(Ok(json)) => print_stdout(&format!("{json}\n")),
-        Ok(Err(error)) => fail(EXIT_FAILURE, &format!("snapshot: {error}")),
-        Err(error) => fail(EXIT_FAILURE, error.message()),
-    }
-}
-
-/// What a headless run reads the live state through (D-140).
-struct LiveReaders {
-    snapshots: Arc<dyn SnapshotReader>,
-    catalog: Arc<dyn CatalogReader>,
-    clock: Arc<dyn TimeProvider>,
-    facts: HostFacts,
-    namespace: Namespace,
-    interval_ms: u32,
-}
-
-/// A startup failure with its exit status.
-#[derive(Debug)]
-struct StartError {
-    exit_code: u8,
-    message: String,
-}
-
-impl StartError {
-    /// What the user asked for cannot be run (bad paths, configuration or
-    /// replay fixture).
-    fn invalid(message: impl Into<String>) -> Self {
-        Self {
-            exit_code: EXIT_INVALID,
-            message: message.into(),
-        }
-    }
-
-    fn failure(message: impl Into<String>) -> Self {
-        Self {
-            exit_code: EXIT_FAILURE,
-            message: message.into(),
-        }
-    }
-}
-
-/// Any other error stops the start as a failure; the cases the user can fix
-/// say so with [`StartError::invalid`].
-impl<E: fmt::Display> From<E> for StartError {
-    fn from(error: E) -> Self {
-        Self::failure(error.to_string())
-    }
-}
-
-struct Application {
+struct Monitor {
     session: SessionHandle,
-    trigger: ShutdownTrigger,
-    frontend_finished: Arc<AtomicBool>,
-    fail_stop: FailStop,
-    /// `None` result: the control thread panicked (fail-stop).
-    manager_thread: Option<std::thread::JoinHandle<Option<()>>>,
-    adapters: Readers,
-    workers: Workers,
-    unsent_signals: UnsentSignals,
-    logger: Arc<FileLogger>,
-    readers: LiveReaders,
-    /// The state root of this run alone (a replay's or a snapshot's),
-    /// removed when it ends.
-    private_root: PrivateRoot,
+    shutdown: ShutdownTrigger,
+    readers: Readers,
+    manager: Worker,
+    /// Why the Manager broke, if it did.
+    broken: Receiver<String>,
+    /// They end after the Manager, when they have done what it asked for.
+    helpers: Vec<Worker>,
+    /// They write until the other end of their channel is dropped, and once
+    /// more then.
+    keepers: Vec<(mpsc::Sender<()>, Worker)>,
+    files: Option<Files>,
+    /// Open as long as the screen is.
+    screen: Sender<Infallible>,
+}
+
+/// The files of this run that no other dgxtop may touch meanwhile.
+struct Files {
+    log: Arc<FileLogger>,
     _lock: InstanceLock,
 }
 
-impl Application {
-    fn start(cli: &Cli) -> Result<Self, StartError> {
-        let invalid = |error: StartupError| StartError::invalid(error.to_string());
-        let private_root = PrivateRoot::of(cli)?;
-        let paths = startup::resolve_paths(cli, private_root.path()).map_err(invalid)?;
-        let (settings, settings_file) =
-            startup::load_settings(cli, &paths.config_file).map_err(invalid)?;
+impl Files {
+    fn open(paths: &StatePaths, clock: &Arc<dyn TimeProvider>) -> Result<Self, Failure> {
         ensure_private_dir(&paths.state_dir)?;
-        let lock = InstanceLock::acquire(&paths.state_dir)?;
-        let clock: Arc<dyn TimeProvider> = Arc::new(BootClock::new()?);
-        let logger = Arc::new(FileLogger::start(
-            &paths.log_file,
-            LOG_QUEUE_BYTES,
-            LOG_FILE_BYTES,
-            EARLIER_LOGS,
-            Arc::clone(&clock),
-        )?);
+        Ok(Self {
+            _lock: InstanceLock::acquire(&paths.state_dir)?,
+            log: Arc::new(FileLogger::start(&paths.log_file, Arc::clone(clock))?),
+        })
+    }
+}
+
+impl Monitor {
+    fn start(cli: &Cli) -> Result<Self, Failure> {
+        let Start { settings, kept } = Start::of(cli)?;
+        let clock: Arc<dyn TimeProvider> = Arc::new(BootClock);
+        let files = kept.as_ref().map(|kept| Files::open(&kept.paths, &clock));
+        let files = files.transpose()?;
+        let logger: Arc<dyn Logger> = match &files {
+            Some(files) => Arc::clone(&files.log) as _,
+            None => Arc::new(NullLogger),
+        };
         if let Some(trouble) = &settings.trouble {
             logger.log(LogLevel::Warn, "settings", trouble);
-            if cli.snapshot_json {
-                warn(trouble);
-            }
         }
-        let wiring = Wiring::new(
-            clock,
-            Arc::clone(&logger) as Arc<dyn Logger>,
-            startup::namespace_of(cli),
-        );
-        wiring.assemble(AssembleInputs {
-            cli,
-            paths: &paths,
+
+        // The readers find their devices while the rest is built.
+        let sources = Sources::of(cli, &clock)?;
+        let (host, users) = (sources.host.clone(), sources.users.clone());
+        let adapters = sources.adapters();
+        let in_force = settings.in_force();
+        let schedule = Arc::new(Schedule::new(Wanted {
+            interval_ms: in_force.interval_ms,
+            gpus: in_force.gpu_enabled,
+            gpu_details: false,
+            processes: Vec::new(),
+        }));
+        let inbox = Inbox::default();
+        let readers = sources.read(&schedule, inbox.deliveries(), &clock, &logger)?;
+
+        let mut beside = Beside::new(Arc::clone(&clock), Arc::clone(&logger));
+        let on_disk = kept.as_ref().filter(|_| in_force.archive_enabled);
+        let on_disk = on_disk.map(|kept| &kept.paths);
+        let utc_offset_s = local_utc_offset_s();
+        let overview = beside.overview(&host, utc_offset_s, on_disk)?;
+        let processes = beside.processes(&host, utc_offset_s, on_disk)?;
+        let probe = (!host.is_replay).then(|| beside.probe(processes.clone()));
+        let probe = probe.transpose()?;
+        let settings_writer = kept.map(|kept| beside.settings(kept, inbox.completions()));
+        let stops = beside.stops(inbox.completions())?;
+
+        let setup = ManagerSetup {
+            actor: actor(&host, cli.any_user),
+            host,
+            adapters,
             settings,
-            settings_file,
-            lock,
-            logger,
-            private_root,
+            users,
+            utc_offset_s,
+        };
+        let ports = ManagerPorts {
+            clock,
+            logger: Arc::clone(&logger),
+            inbox,
+            schedule,
+            overview,
+            processes,
+            probe,
+            settings: settings_writer.transpose()?,
+            stops,
+        };
+        let manager = Manager::new(setup, ports);
+        let (session, shutdown) = (manager.session(), manager.shutdown_trigger());
+        let (screen, closed) = bounded(0);
+        end_on_signals(shutdown.clone(), closed, logger)?;
+        let (tell, broken) = bounded(1);
+        let manager = Worker::start("manager", move || {
+            // It takes the screen with it, which shows nothing new any more.
+            if let Err(why) = isolated(|| manager.run()) {
+                tell.send(why).unwrap_or_default();
+            }
+        })?;
+        Ok(Self {
+            session,
+            shutdown,
+            readers,
+            manager,
+            broken,
+            helpers: beside.helpers,
+            keepers: beside.keepers,
+            files,
+            screen,
         })
     }
 
-    /// Waits until the readings are complete (every rate, every read
-    /// group, every host) and takes the document of that moment (D-140).
-    fn take_snapshot(&self) -> Result<SnapshotReport, WaitError> {
-        snapshot::look_at_the_gpus(&self.session);
-        let readers = &self.readers;
-        let stopped = || self.session.shutdown_requested() || self.fail_stop.reason().is_some();
-        let starting = || {
-            self.adapters
-                .statuses()
-                .iter()
-                .any(|host| host.state == HostState::Starting)
-        };
-        let snapshot = Waiting {
-            snapshots: readers.snapshots.as_ref(),
-            clock: readers.clock.as_ref(),
-            interval_ms: readers.interval_ms,
-            starting: &starting,
-            stopped: &stopped,
-            pause: &mut std::thread::sleep,
-        }
-        .snapshot();
-        // No frontend is left for a termination signal to wait for.
-        self.frontend_finished.store(true, Ordering::Release);
-        let adapters = self.adapters.statuses();
-        let reporting = Reporting {
-            catalog: readers.catalog.as_ref(),
-            clock: readers.clock.as_ref(),
-            facts: &readers.facts,
-            namespace: readers.namespace,
-            interval_ms: readers.interval_ms,
-            adapters: &adapters,
-        };
-        snapshot.map(|snapshot| reporting.report(&snapshot))
-    }
-
-    /// Stops everything within the shutdown budget and tells what was
-    /// left behind; the failure's exit status where the run fail-stopped.
-    fn finish(&mut self) -> Option<ExitCode> {
-        for warning in self.shutdown() {
-            warn(&warning);
-        }
-        self.fail_stop
-            .reason()
-            .map(|reason| fail(EXIT_FAILURE, &format!("fail-stop: {reason}")))
-    }
-
-    fn run_frontend(&self) -> ExitCode {
+    /// The screen, on this thread, until it is closed.
+    fn show(&self) -> Result<(), Failure> {
         dgxtop_ui::install_panic_hook();
-        log_panics(Arc::clone(&self.logger));
-        let terminal = NonBlockingTerminal::from_borrowed(std::io::stdout())
-            .and_then(|transport| Ok((transport, TtyInputGate::controlling_terminal()?)));
-        let (transport, input_gate) = match terminal {
-            Ok(terminal) => terminal,
-            Err(error) => {
-                self.frontend_finished.store(true, Ordering::Release);
-                return fail(EXIT_FAILURE, &format!("terminal unavailable: {error}"));
+        if let Some(files) = &self.files {
+            log_panics(Arc::clone(&files.log));
+        }
+        let terminal = NonBlockingTerminal::from_borrowed(stdout())
+            .and_then(|output| Ok((output, TtyInputGate::controlling_terminal()?)));
+        let (output, input) =
+            terminal.map_err(|error| Failure::from(format!("terminal unavailable: {error}")))?;
+        self.session.wake_with(input.waker());
+        let session = Box::new(self.session.clone());
+        // It gives the terminal back itself and waits for it only so long. One
+        // more write here would wait for ever where nobody reads.
+        dgxtop_ui::run_tui(session, Box::new(output), Box::new(input))?;
+        Ok(())
+    }
+
+    /// Ends everything, in time, and tells what was left behind.
+    fn end(self) -> Result<(), Failure> {
+        drop(self.screen);
+        let until = Instant::now() + QUIT_WITHIN;
+        self.shutdown.trigger("the screen was closed");
+        // Nothing is read any more. A reader that hangs in the kernel stays.
+        drop(self.readers);
+        let mut late = Vec::new();
+        let mut wait = |worker: &Worker, until: Instant| {
+            if !worker.has_ended(until) {
+                late.push(worker.name());
             }
         };
-        self.session.wake_with(input_gate.waker());
-        let outcome = dgxtop_ui::run_tui(
-            Box::new(self.session.clone()),
-            Box::new(transport),
-            Box::new(input_gate),
-        );
-        self.frontend_finished.store(true, Ordering::Release);
-        dgxtop_ui::restore_terminal();
-        match outcome {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(error) => fail(EXIT_FAILURE, &error.to_string()),
+        wait(&self.manager, until);
+        let finished = until.min(Instant::now() + FINISH_WITHIN);
+        for helper in &self.helpers {
+            wait(helper, finished);
+        }
+        // Now that nothing more is recorded, they write the last of it.
+        let (keep_on, keepers): (Vec<_>, Vec<_>) = self.keepers.into_iter().unzip();
+        drop(keep_on);
+        for keeper in &keepers {
+            wait(keeper, until);
+        }
+        for name in late {
+            warn(&format!("{name} was still busy at the end"));
+        }
+        let broken = self.broken.try_recv();
+        if let Some(files) = &self.files {
+            files.log.flush(LOG_WITHIN);
+        }
+        broken.map_or(Ok(()), |why| Err(format!("dgxtop broke: {why}").into()))
+    }
+}
+
+/// The threads beside the Manager.
+struct Beside {
+    clock: Arc<dyn TimeProvider>,
+    logger: Arc<dyn Logger>,
+    helpers: Vec<Worker>,
+    keepers: Vec<(mpsc::Sender<()>, Worker)>,
+}
+
+impl Beside {
+    const fn new(clock: Arc<dyn TimeProvider>, logger: Arc<dyn Logger>) -> Self {
+        Self {
+            clock,
+            logger,
+            helpers: Vec::new(),
+            keepers: Vec::new(),
         }
     }
 
-    /// Bounded shutdown; returns warnings about anything left behind.
-    fn shutdown(&mut self) -> Vec<String> {
-        let mut warnings = Vec::new();
-        let total = ShutdownDeadline::start(SHUTDOWN_BUDGET);
-        let control = ShutdownDeadline::start(SHUTDOWN_BUDGET.saturating_sub(LOG_FLUSH_RESERVE));
-        self.trigger.trigger("frontend exited");
-        self.adapters.stop();
-        if let Some(thread) = self.manager_thread.take() {
-            match join_within(thread, control.remaining(SHUTDOWN_BUDGET)) {
-                Some(Some(())) => {}
-                Some(None) => warnings.push("manager stopped by a fail-stop".to_owned()),
-                None => {
-                    warnings.push("manager did not stop within the 3 s shutdown budget".to_owned());
-                }
+    fn overview(
+        &mut self,
+        host: &Host,
+        utc_offset_s: i32,
+        on_disk: Option<&StatePaths>,
+    ) -> Result<OverviewHistory, Failure> {
+        let clock = Arc::clone(&self.clock);
+        let history = OverviewHistory::new(clock, utc_offset_s, on_disk.is_some());
+        if let Some(paths) = on_disk {
+            let logger = Arc::clone(&self.logger);
+            let file = paths.history_tiers_database.clone();
+            let file = OverviewDatabase::new(file, host.id.clone(), Arc::clone(&logger));
+            let kept = history.clone();
+            self.keeper("history", move |stop| {
+                kept.keep(Box::new(file), logger, stop);
+            })?;
+        }
+        Ok(history)
+    }
+
+    fn processes(
+        &mut self,
+        host: &Host,
+        utc_offset_s: i32,
+        on_disk: Option<&StatePaths>,
+    ) -> Result<ProcessHistory, Failure> {
+        let (clock, boot) = (Arc::clone(&self.clock), host.boot.clone());
+        let history = ProcessHistory::new(clock, boot, utc_offset_s, on_disk.is_some());
+        if let Some(paths) = on_disk {
+            let logger = Arc::clone(&self.logger);
+            let file = paths.process_history_database.clone();
+            let file = ProcessDatabase::new(file, Arc::clone(&logger));
+            let kept = history.clone();
+            self.keeper("process-history", move |stop| {
+                kept.keep(Box::new(file), logger, stop);
+            })?;
+        }
+        Ok(history)
+    }
+
+    /// Looks at the followed processes whenever it is asked to (D-76).
+    fn probe(&mut self, history: ProcessHistory) -> Result<Sender<()>, Failure> {
+        let mut probe = ProcfsProcessProbe::new(Root::host(), Arc::clone(&self.clock));
+        // Each look is at whoever is followed then: one that waits is enough.
+        let (ask, asked) = bounded(1);
+        self.helper("process-probe", move || {
+            for () in asked {
+                history.take_probe(&probe.probe(&history.probe_targets()));
             }
-        }
-        self.unsent_signals.wait(control.remaining(SIGNAL_SEND_CAP));
-        warnings.extend(
-            self.workers
-                .stop_each(|| control.remaining(WORKER_STOP_CAP)),
-        );
-        let _ = self.logger.flush(total.remaining(LOG_FLUSH_RESERVE));
-        let _ = self.logger.stop(total.remaining(LOG_FLUSH_RESERVE));
-        self.private_root.remove();
-        warnings
+        })?;
+        Ok(ask)
+    }
+
+    fn settings(
+        &mut self,
+        kept: Kept,
+        results: Sender<ControlCompletion>,
+    ) -> Result<Sender<dgxtop_core::config::Settings>, Failure> {
+        let (save, changes) = unbounded();
+        let logger = Arc::clone(&self.logger);
+        self.helper("settings", move || {
+            settings::save_changes(kept.settings, &changes, &results, &*logger);
+        })?;
+        Ok(save)
+    }
+
+    fn stops(
+        &mut self,
+        reports: Sender<ControlCompletion>,
+    ) -> Result<Sender<StopRequest>, Failure> {
+        let (stop, requests) = bounded(STOPS);
+        self.helper("stops", move || {
+            stops::end_processes(&requests, &reports, stops::EXIT_WATCH);
+        })?;
+        Ok(stop)
+    }
+
+    fn helper(
+        &mut self,
+        name: &'static str,
+        work: impl FnOnce() + Send + 'static,
+    ) -> Result<(), Failure> {
+        self.helpers.push(Worker::start(name, work)?);
+        Ok(())
+    }
+
+    fn keeper(
+        &mut self,
+        name: &'static str,
+        keep: impl FnOnce(&mpsc::Receiver<()>) + Send + 'static,
+    ) -> Result<(), Failure> {
+        let (keep_on, stop) = mpsc::channel();
+        let keeper = Worker::start(name, move || keep(&stop))?;
+        self.keepers.push((keep_on, keeper));
+        Ok(())
     }
 }
 
-/// Tells the user on standard error; the terminal may be gone by then.
-fn warn(message: &str) {
-    let message = dgxtop_core::text::sanitize_message(message);
-    writeln!(std::io::stderr(), "dgxtop: {message}").unwrap_or_default();
+/// Whose processes this dgxtop may end.
+fn actor(host: &Host, any_user: bool) -> Actor {
+    Actor {
+        host_id: host.id.clone(),
+        boot_id: host.boot.clone(),
+        pid_namespace: host.pid_namespace.clone(),
+        pid: std::process::id().cast_signed(),
+        uid: acting_uid(effective_uid(), sudo_uid()),
+        any_user,
+    }
 }
 
-/// Every panic reaches the log, also one that only ended a job and that
-/// nobody sees.
-fn log_panics(logger: Arc<FileLogger>) {
+/// Has a signal end dgxtop as `q` does.
+fn end_on_signals(
+    shutdown: ShutdownTrigger,
+    closed: Receiver<Infallible>,
+    logger: Arc<dyn Logger>,
+) -> Result<(), Failure> {
+    on_termination(move |signal| {
+        shutdown.trigger(signal);
+        let closing = closed.recv_timeout(CLOSE_WITHIN);
+        if closing.is_err_and(|error| error.is_timeout()) {
+            logger.log(LogLevel::Error, "monitor", "the screen does not close");
+            thread::sleep(LOG_WITHIN);
+            leave_the_screen();
+        }
+    })?;
+    Ok(())
+}
+
+/// Puts the terminal back and ends dgxtop without its screen.
+#[expect(
+    clippy::exit,
+    reason = "the main thread hangs in the terminal, so it cannot return"
+)]
+fn leave_the_screen() {
+    dgxtop_ui::restore_terminal();
+    std::process::exit(1);
+}
+
+/// Every panic reaches the log, also one that only ended its own work and
+/// that nobody sees.
+fn log_panics(log: Arc<FileLogger>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
-        logger.log(LogLevel::Error, "panic", &panic.to_string());
+        log.log(LogLevel::Error, "panic", &panic.to_string());
         previous(panic);
     }));
-}
-
-/// One deadline shared by consecutive shutdown waits, so their sum stays
-/// within the budget instead of each wait getting the whole budget.
-struct ShutdownDeadline {
-    until: Instant,
-}
-
-impl ShutdownDeadline {
-    fn start(budget: Duration) -> Self {
-        Self {
-            until: Instant::now() + budget,
-        }
-    }
-
-    /// Time left before the deadline, at most `cap` (zero once it passed).
-    fn remaining(&self, cap: Duration) -> Duration {
-        self.until
-            .saturating_duration_since(Instant::now())
-            .min(cap)
-    }
-}
-
-/// Joins a thread or gives up after `timeout` (the thread is left detached).
-fn join_within<T: Send + 'static>(
-    thread: std::thread::JoinHandle<T>,
-    timeout: Duration,
-) -> Option<T> {
-    let (sender, receiver) = bounded(1);
-    let joiner = std::thread::Builder::new()
-        .name("dgxtop-join".to_owned())
-        .spawn(move || {
-            sender.send(thread.join()).unwrap_or_default();
-        })
-        .ok()?;
-    let outcome = receiver.recv_timeout(timeout).ok()?.ok();
-    drop(joiner);
-    outcome
-}
-
-/// The private temporary state root of a replay or a snapshot (never the
-/// live state, so neither meets the monitor's lock or its files); `None`
-/// for the monitor, which keeps its state. It is removed when the run
-/// ends, and when a start fails after it was made.
-#[derive(Debug)]
-struct PrivateRoot(Option<PathBuf>);
-
-impl PrivateRoot {
-    fn of(cli: &Cli) -> Result<Self, StartError> {
-        cli.keeps_private_state()
-            .then(|| private_state_root(cli))
-            .transpose()
-            .map(Self)
-    }
-
-    fn path(&self) -> Option<&Path> {
-        self.0.as_deref()
-    }
-
-    fn remove(&mut self) {
-        if let Some(root) = self.0.take() {
-            std::fs::remove_dir_all(root).unwrap_or_default();
-        }
-    }
-}
-
-impl Drop for PrivateRoot {
-    fn drop(&mut self) {
-        self.remove();
-    }
-}
-
-fn private_state_root(cli: &Cli) -> Result<PathBuf, StartError> {
-    let label = if cli.replay.is_some() {
-        "replay"
-    } else {
-        "snapshot"
-    };
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or_default(|elapsed| elapsed.as_nanos());
-    let root = std::env::temp_dir().join(format!("dgxtop-{label}-{}-{unique}", std::process::id()));
-    let failed =
-        |error: std::io::Error| StartError::failure(format!("{label} state directory: {error}"));
-    std::fs::create_dir(&root).map_err(failed)?;
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
-    Ok(root)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shutdown_waits_share_one_deadline() {
-        let deadline = ShutdownDeadline::start(Duration::from_millis(200));
-        assert!(deadline.remaining(Duration::from_secs(3)) <= Duration::from_millis(200));
-        assert_eq!(
-            deadline.remaining(Duration::from_millis(10)),
-            Duration::from_millis(10)
-        );
-        std::thread::sleep(Duration::from_millis(220));
-        assert_eq!(deadline.remaining(Duration::from_secs(3)), Duration::ZERO);
-        let spent = ShutdownDeadline::start(Duration::ZERO);
-        assert_eq!(spent.remaining(Duration::from_secs(1)), Duration::ZERO);
-    }
-
-    /// An error without a cause the user can fix is a failure, its message
-    /// kept; a user's mistake is invalid.
-    #[test]
-    fn a_start_error_is_a_failure_unless_said_invalid() {
-        let failure = StartError::from(std::io::Error::other("lock held by acme"));
-        assert_eq!(failure.exit_code, EXIT_FAILURE);
-        assert_eq!(failure.message, "lock held by acme");
-        let invalid = StartError::invalid("--replay requires a fixture");
-        assert_eq!(invalid.exit_code, EXIT_INVALID);
-    }
 }

@@ -1,712 +1,454 @@
-//! `cpu` read group: `/proc/stat` time counters for the aggregate line and
-//! every logical CPU (identified by its `cpuN` label, never by line order),
-//! `/proc/loadavg`, the CPU's pressure averages (D-135) and cpufreq.
-//! `cpuinfo_max_freq` is static metadata read at discovery and cached per
-//! CPU generation, then served with each read's time; `scaling_max_freq`,
-//! the limit the policy sets, is read at every discovery, since it can
-//! change while the CPU runs, and served the same way (D-136). A missing or
-//! denied cpufreq is re-probed at most once per re-probe interval. The current frequency is `cpuinfo_avg_freq` where the kernel
-//! offers it, else `scaling_cur_freq` (D-67).
+//! The CPUs: what their time goes into (`/proc/stat`) and how fast they run
+//! (cpufreq).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::num::ParseIntError;
+use std::ops::Range;
 
-use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{EntityId, Scope};
-use dgxtop_core::metric::{Scalar, ids, native};
-use dgxtop_core::naming::{entity, groups};
-use dgxtop_core::observation::{Capability, EntityKind, Observation, ReadPlan, SourceDescriptor};
-use dgxtop_core::pressure::PressureResource;
-use dgxtop_core::quality::{Quality, RawKind, ReadStatus, Support};
-
-use super::catalog::{
-    EntityParts, KeyContext, LiveSource, SnapshotBuilder, SourceDraft, SourceSpec, source_draft,
+use dgxtop_core::entity::{
+    CPU, Entity, EntityKind, HOST, SCOPE_HOST, attributes, cpu_core, scope_core,
 };
-use super::host::host_entity_id;
-use super::locator::{
-    CurrentFrequency, FAMILY_CPU, LoadField, ProcfsLocator, RANK_CORE, RANK_CORE_FREQUENCY,
-    RANK_HOST_WIDE,
-};
-use super::mechanics::{ReadSnapshot, ReprobeGate, TimedRead, invariant, io_failure, timed};
-use super::parse::{CpuLabel, CpuTimes, STAT_COLUMNS, StatColumn, parse_cpu_times, parse_loadavg};
-use super::pressure::PressureRead;
-use super::records::{
-    ReadWindow, deferred_record, f64_field_record, failed_record, io_failed_record, ok_record,
-    u64_field_record, u64_text_record,
-};
-use crate::common::{SystemFiles, parse_u64};
+use dgxtop_core::identity::Series;
+use dgxtop_core::metric::{Metric, Scalar};
+use dgxtop_core::num::ToF64Lossy;
+use dgxtop_core::reading::{Answer, Catalog, Missing, ReadGroup, Readings, Remark, Sample, Source};
 
-pub(crate) const STAT_PATH: &str = "/proc/stat";
-const LOADAVG_PATH: &str = "/proc/loadavg";
-/// `scaling_cur_freq` semantics depend on the cpufreq driver; it is not
-/// guaranteed to be an instantaneous hardware clock.
-const CURRENT_FREQUENCY_NOTE: &str = "SCALING_CUR_FREQ_DRIVER_DEFINED";
-/// `cpuinfo_avg_freq` averages the CPU's clock over its last moments from
-/// its hardware counters.
-const AVERAGE_FREQUENCY_NOTE: &str = "CPUINFO_AVG_FREQ_COUNTERS";
-const CPU_NOT_ONLINE: &str = "CPU_NOT_ONLINE";
-/// What the hardware can run at: static for a CPU's lifetime.
-const MAXIMUM_FILE: &str = "cpuinfo_max_freq";
-/// What the cpufreq policy lets the CPU run at now (D-136).
-const LIMIT_FILE: &str = "scaling_max_freq";
+use crate::files::{KeptFile, Root, missing};
+use crate::rows::{Rows, numbers};
+use crate::told::{fail, lacks, next_place, tell_row};
 
-fn cpufreq_path(cpu: u32, file: &str) -> String {
-    format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/{file}")
+const CPUS: &str = "/sys/devices/system/cpu";
+/// How the row of all CPUs together begins.
+const TOGETHER: &str = "cpu ";
+const SHARES: [Metric; 5] = [
+    Metric::CpuUtilizationTotal,
+    Metric::CpuUtilizationUser,
+    Metric::CpuUtilizationSystem,
+    Metric::CpuUtilizationIowait,
+    Metric::CpuUtilizationSteal,
+];
+const KHZ_IN_A_MHZ: f64 = 1_000.0;
+
+#[derive(Debug)]
+pub(super) struct Cpus {
+    times: KeptFile,
+    /// By their numbers; one that is switched off has no row.
+    cores: BTreeMap<u32, Core>,
+    places: Range<u32>,
 }
 
-/// cpufreq support of one CPU incarnation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CpufreqState {
-    Supported {
-        generation: u32,
-        maximum_khz: u64,
-        current: CurrentFrequency,
-    },
-    Unsupported {
-        generation: u32,
-        status: ReadStatus,
-        reason: String,
-    },
+/// A logical CPU.
+#[derive(Debug)]
+struct Core {
+    /// How its row begins.
+    head: String,
+    /// What the sensors call its package and the physical core it is on.
+    /// Both stay while it is switched on.
+    package: Option<u32>,
+    physical: Option<u32>,
+    clock: Option<Clock>,
+    /// The place of the first of its [`SHARES`].
+    shares: u32,
 }
 
-impl CpufreqState {
-    const fn generation(&self) -> u32 {
-        match self {
-            Self::Supported { generation, .. } | Self::Unsupported { generation, .. } => {
-                *generation
-            }
-        }
-    }
+/// How fast a logical CPU runs and may run, by its cpufreq driver.
+#[derive(Debug)]
+struct Clock {
+    now: KeptFile,
+    /// Whether `now` is the mean by the CPU's own counters (D-136).
+    is_counted: bool,
+    maximum: Scalar,
+    limit: KeptFile,
+    /// What `limit` said at the last look.
+    allowed: Option<Scalar>,
+    /// Its driver went, so there may be another.
+    is_gone: bool,
+    /// The place of what it runs at. The maximum is the next, the limit the
+    /// one after that.
+    first: u32,
 }
 
-/// Per-CPU cpufreq metadata cache and the probe gate for unsupported or
-/// denied cpufreq.
-#[derive(Debug, Clone)]
-pub(crate) struct CpufreqCache {
-    entries: BTreeMap<u32, CpufreqState>,
-    gate: ReprobeGate,
-}
-
-impl CpufreqCache {
-    pub(crate) const fn new(unsupported_probe_ms: u64) -> Self {
+impl Cpus {
+    pub(super) fn new(root: &Root) -> Self {
         Self {
-            entries: BTreeMap::new(),
-            gate: ReprobeGate::new(unsupported_probe_ms),
+            times: root.keep("/proc/stat"),
+            cores: BTreeMap::new(),
+            places: 0..0,
         }
     }
 
-    /// Cached state for `generation`, re-probing only when the generation
-    /// changed or a sticky failure's re-probe is due.
-    fn state(&mut self, prober: &CpufreqProber<'_>, cpu: u32, generation: u32) -> CpufreqState {
-        let key = format!("cpufreq:cpu{cpu}");
-        let now = prober.clock.now_boot_ns();
-        if let Some(cached) = self.cached(&key, cpu, generation, now) {
-            return cached;
-        }
-        let state = prober.probe(cpu, generation);
-        match &state {
-            CpufreqState::Supported { .. } => self.gate.record_success(&key),
-            CpufreqState::Unsupported { status, reason, .. } => {
-                self.gate.record_failure(&key, now, *status, reason);
+    pub(super) fn discover(&mut self, root: &Root, buffer: &mut Vec<u8>, found: &mut Catalog) {
+        match self.times.start(buffer).map(switched_on) {
+            Ok(numbers) => {
+                self.cores.retain(|number, _| numbers.contains(number));
+                for number in numbers {
+                    let new = || Core::new(root, number);
+                    self.cores.entry(number).or_insert_with(new);
+                }
             }
+            Err(error) if self.cores.is_empty() => return lacks(found, "cpu", &error),
+            // They are the ones of the last look.
+            Err(_) => {}
         }
-        self.entries.insert(cpu, state.clone());
-        state
+        let first = next_place(found);
+        let entity = Entity::new(CPU, EntityKind::Host, "All CPUs").within(HOST);
+        found.entities.push(entity);
+        add_shares(found, "cpu", &Series::new(SHARES[0], CPU, SCOPE_HOST));
+        for (number, core) in &mut self.cores {
+            core.discover(root, *number, buffer, found);
+        }
+        self.places = first..next_place(found);
     }
 
-    /// The cached state while it is valid: supported for this generation,
-    /// or unsupported with its re-probe not yet due.
-    fn cached(&mut self, key: &str, cpu: u32, generation: u32, now: u64) -> Option<CpufreqState> {
-        let state = self.entries.get(&cpu)?;
-        if state.generation() != generation {
-            // A re-created CPU (driver restart, hotplug) is probed at once.
-            self.gate.forget(key);
-            return None;
+    pub(super) fn read(&mut self, buffer: &mut Vec<u8>, readings: &mut Readings) {
+        if self.places.is_empty() {
+            return;
         }
-        match state {
-            CpufreqState::Supported { .. } => Some(state.clone()),
-            CpufreqState::Unsupported { .. } => self.gate.deferred(key, now).map(|_| state.clone()),
-        }
-    }
-
-    fn retain(&mut self, online: &BTreeSet<u32>) {
-        self.entries.retain(|cpu, _| online.contains(cpu));
-        self.gate.retain(|key| {
-            key.strip_prefix("cpufreq:cpu")
-                .and_then(|cpu| cpu.parse::<u32>().ok())
-                .is_some_and(|cpu| online.contains(&cpu))
-        });
-    }
-}
-
-struct CpufreqProber<'a> {
-    files: &'a dyn SystemFiles,
-    clock: &'a dyn TimeProvider,
-}
-
-impl CpufreqProber<'_> {
-    /// The averaged frequency where the kernel offers it (D-67).
-    fn current_frequency(&self, cpu: u32) -> CurrentFrequency {
-        let average = cpufreq_path(cpu, CurrentFrequency::Average.file());
-        if self.files.exists(&average) {
-            CurrentFrequency::Average
-        } else {
-            CurrentFrequency::Scaling
-        }
-    }
-
-    /// The policy's upper limit (D-136), read at every discovery: unlike
-    /// the hardware maximum it changes while the CPU runs (`cpupower`, a
-    /// power profile, a thermal daemon). The reason when the driver offers
-    /// none or it cannot be read.
-    fn limit_khz(&self, cpu: u32) -> Result<u64, String> {
-        match self.files.read_to_string(&cpufreq_path(cpu, LIMIT_FILE)) {
-            Ok(text) => parse_u64(&text).ok_or_else(|| "CPUFREQ_LIMIT_UNPARSABLE".to_owned()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Err("CPUFREQ_LIMIT_NOT_PRESENT".to_owned())
-            }
-            Err(error) => Err(io_failure(&error).1),
-        }
-    }
-
-    fn probe(&self, cpu: u32, generation: u32) -> CpufreqState {
-        let path = cpufreq_path(cpu, MAXIMUM_FILE);
-        let read = timed(self.clock, || self.files.read_to_string(&path));
-        let unsupported = |status: ReadStatus, reason: String| CpufreqState::Unsupported {
-            generation,
-            status,
-            reason,
+        let text = match self.times.start(buffer) {
+            Ok(text) => text,
+            Err(error) => return fail(readings, &self.places, &error),
         };
-        match &read.result {
-            Ok(text) => parse_u64(text).map_or_else(
-                || unsupported(ReadStatus::Unsupported, "CPUFREQ_MAX_UNPARSABLE".to_owned()),
-                |maximum_khz| CpufreqState::Supported {
-                    generation,
-                    maximum_khz,
-                    current: self.current_frequency(cpu),
-                },
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                unsupported(ReadStatus::Unsupported, "CPUFREQ_NOT_PRESENT".to_owned())
-            }
-            Err(error) => {
-                let (status, reason) = io_failure(error);
-                unsupported(status, reason)
-            }
+        let mut rows = Rows::new(text);
+        tell_row(readings, self.places.start, shares(rows.after(TOGETHER)));
+        for core in self.cores.values() {
+            tell_row(readings, core.shares, shares(rows.after(&core.head)));
+        }
+        let clocks = self
+            .cores
+            .values_mut()
+            .filter_map(|core| core.clock.as_mut());
+        for clock in clocks {
+            clock.read(buffer, readings);
         }
     }
 }
 
-/// Inputs of CPU discovery besides the snapshot builder.
-pub(crate) struct CpuDiscovery<'a> {
-    pub keys: &'a KeyContext,
-    pub files: &'a dyn SystemFiles,
-    pub clock: &'a dyn TimeProvider,
+/// The logical CPUs that have a row of their own.
+fn switched_on(text: &str) -> BTreeSet<u32> {
+    let number = |row: &str| row.strip_prefix("cpu")?.split(' ').next()?.parse().ok();
+    text.lines().filter_map(number).collect()
 }
 
-/// Adds the aggregate CPU and every online logical CPU; on an unreadable
-/// `/proc/stat` the previous CPU entities are carried over.
-pub(crate) fn discover(
-    builder: &mut SnapshotBuilder<'_, ProcfsLocator>,
-    discovery: &CpuDiscovery<'_>,
-    cache: &mut CpufreqCache,
-) -> Result<(), io::Error> {
-    let text = match discovery.files.read_to_string(STAT_PATH) {
-        Ok(text) => text,
-        Err(error) => {
-            builder.carry_over_family(FAMILY_CPU);
-            builder.error(format!("PROC_STAT_UNREADABLE:{}", io_failure(&error).1));
-            return Err(error);
-        }
-    };
-    let prober = CpufreqProber {
-        files: discovery.files,
-        clock: discovery.clock,
-    };
-    let mut online = BTreeSet::new();
-    let mut supported_cores = 0usize;
-    for line in parse_cpu_times(&text) {
-        match line.label {
-            CpuLabel::Aggregate => add_aggregate(builder, discovery.keys),
-            CpuLabel::Core(cpu) => {
-                online.insert(cpu);
-                let supported = add_core(builder, discovery.keys, &prober, cache, cpu);
-                supported_cores += usize::from(supported);
-            }
-        }
-    }
-    cache.retain(&online);
-    builder.capability(frequency_summary(supported_cores, online.len()));
-    Ok(())
+/// Adds the shares of the CPU `name` and returns the place of the first.
+fn add_shares(found: &mut Catalog, name: &str, series: &Series) -> u32 {
+    let places = SHARES.map(|metric| {
+        let id = format!("procfs:{name}:user");
+        found.add(Source::new(id, series.of(metric), ReadGroup::Cpu).derived())
+    });
+    places[0]
 }
 
-fn aggregate_entity_id() -> EntityId {
-    invariant(EntityId::new(entity::CPU_AGGREGATE), entity::CPU_AGGREGATE)
-}
-
-fn add_aggregate(builder: &mut SnapshotBuilder<'_, ProcfsLocator>, keys: &KeyContext) {
-    let entity_id = aggregate_entity_id();
-    let Some(generation) = builder.generation_of(&entity_id, entity::CPU_AGGREGATE) else {
-        return;
+/// The [`SHARES`] of a CPU's time. A guest's time is in its host's `user`
+/// already.
+fn shares(row: Option<&str>) -> Result<[Sample; SHARES.len()], Missing> {
+    let times = numbers::<8>(row.ok_or(Missing::Removed)?)?;
+    let [
+        user,
+        nice,
+        system,
+        _idle,
+        iowait,
+        interrupts,
+        softirqs,
+        steal,
+    ] = times;
+    let sum = |parts: &[u64]| {
+        let add = |sum: u64, part: &u64| sum.saturating_add(*part);
+        parts.iter().fold(0, add)
     };
-    let scope = invariant(Scope::new(entity::SCOPE_HOST), entity::SCOPE_HOST);
-    let sources = stat_sources(builder, keys, &entity_id, &scope, CpuLabel::Aggregate);
-    let parts = EntityParts {
-        entity_id,
-        kind: EntityKind::Host,
-        parent_id: Some(host_entity_id()),
-        display_name: "All CPUs".to_owned(),
-        attributes: Vec::new(),
-    };
-    builder.add(FAMILY_CPU, parts, generation, sources);
-}
-
-/// Adds `cpu.core.N`; returns whether cpufreq is supported for it.
-fn add_core(
-    builder: &mut SnapshotBuilder<'_, ProcfsLocator>,
-    keys: &KeyContext,
-    prober: &CpufreqProber<'_>,
-    cache: &mut CpufreqCache,
-    cpu: u32,
-) -> bool {
-    let (Ok(entity_id), Ok(scope)) = (entity::cpu_core(cpu), entity::scope_core(cpu)) else {
-        builder.error("CPU_IDENTITY_INVALID");
-        return false;
-    };
-    let Some(generation) = builder.generation_of(&entity_id, &format!("cpu{cpu}")) else {
-        return false;
-    };
-    let mut sources = stat_sources(builder, keys, &entity_id, &scope, CpuLabel::Core(cpu));
-    let state = cache.state(prober, cpu, generation);
-    let supported = match &state {
-        CpufreqState::Supported {
-            maximum_khz,
-            current,
-            ..
-        } => {
-            let limit = prober.limit_khz(cpu);
-            if let Err(reason) = &limit {
-                builder.capability(core_capability(
-                    ids::CPU_FREQUENCY_LIMIT,
-                    &entity_id,
-                    Support::Unsupported,
-                    reason,
-                ));
-            }
-            let frequencies = CoreFrequencies {
-                current: *current,
-                maximum_khz: *maximum_khz,
-                limit_khz: limit.ok(),
-            };
-            sources.extend(frequency_sources(
-                builder,
-                keys,
-                &entity_id,
-                &scope,
-                (cpu, frequencies),
-            ));
-            true
-        }
-        CpufreqState::Unsupported { reason, .. } => {
-            for metric in [
-                ids::CPU_FREQUENCY_CURRENT,
-                ids::CPU_FREQUENCY_MAXIMUM,
-                ids::CPU_FREQUENCY_LIMIT,
-            ] {
-                builder.capability(core_capability(
-                    metric,
-                    &entity_id,
-                    Support::Unsupported,
-                    reason,
-                ));
-            }
-            false
-        }
-    };
-    add_core_entity(builder, entity_id, cpu, generation, sources);
-    supported
-}
-
-fn add_core_entity(
-    builder: &mut SnapshotBuilder<'_, ProcfsLocator>,
-    entity_id: EntityId,
-    cpu: u32,
-    generation: u32,
-    sources: Vec<SourceDraft<ProcfsLocator>>,
-) {
-    let parts = EntityParts {
-        entity_id,
-        kind: EntityKind::CpuCore,
-        parent_id: Some(aggregate_entity_id()),
-        display_name: format!("CPU {cpu}"),
-        attributes: Vec::new(),
-    };
-    builder.add(FAMILY_CPU, parts, generation, sources);
-}
-
-fn stat_sources(
-    builder: &SnapshotBuilder<'_, ProcfsLocator>,
-    keys: &KeyContext,
-    entity_id: &EntityId,
-    scope: &Scope,
-    cpu: CpuLabel,
-) -> Vec<SourceDraft<ProcfsLocator>> {
-    let (device, rank) = match cpu {
-        CpuLabel::Aggregate => ("cpu".to_owned(), RANK_HOST_WIDE),
-        CpuLabel::Core(index) => (format!("cpu{index}"), RANK_CORE),
-    };
-    STAT_COLUMNS
-        .into_iter()
-        .filter_map(|column| {
-            let origin = format!("procfs:{STAT_PATH}:{device}.{}", column.channel());
-            let spec = SourceSpec {
-                device_id: &device,
-                channel: column.channel(),
-                entity: entity_id,
-                scope,
-                metric_id: column.metric_id(),
-                group: groups::CPU,
-                native_unit: native::TICKS,
-                raw_kind: RawKind::Counter,
-                origin: &origin,
-                update_interval_ms: None,
-                rank,
-            };
-            source_draft(
-                builder.config(),
-                keys,
-                &spec,
-                ProcfsLocator::Stat { cpu, column },
-            )
-        })
-        .collect()
-}
-
-/// What discovery found of one CPU's cpufreq.
-#[derive(Debug, Clone, Copy)]
-struct CoreFrequencies {
-    current: CurrentFrequency,
-    /// `cpuinfo_max_freq`: what the hardware can run at.
-    maximum_khz: u64,
-    /// `scaling_max_freq`: what the policy lets it run at now (D-136);
-    /// `None` where it cannot be read.
-    limit_khz: Option<u64>,
-}
-
-fn frequency_sources(
-    builder: &SnapshotBuilder<'_, ProcfsLocator>,
-    keys: &KeyContext,
-    entity_id: &EntityId,
-    scope: &Scope,
-    (cpu, frequencies): (u32, CoreFrequencies),
-) -> Vec<SourceDraft<ProcfsLocator>> {
-    let device = format!("cpu{cpu}");
-    let current = frequencies.current;
-    let mut channels = vec![
-        (
-            current.file(),
-            ids::CPU_FREQUENCY_CURRENT,
-            RawKind::Gauge,
-            ProcfsLocator::FrequencyCurrent { cpu, current },
-        ),
-        (
-            MAXIMUM_FILE,
-            ids::CPU_FREQUENCY_MAXIMUM,
-            RawKind::Static,
-            ProcfsLocator::FrequencyMaximum {
-                khz: frequencies.maximum_khz,
-            },
-        ),
+    let whole = sum(&times);
+    let parts = [
+        sum(&[user, nice, system, interrupts, softirqs, steal]),
+        sum(&[user, nice]),
+        sum(&[system, interrupts, softirqs]),
+        iowait,
+        steal,
     ];
-    if let Some(khz) = frequencies.limit_khz {
-        channels.push((
-            LIMIT_FILE,
-            ids::CPU_FREQUENCY_LIMIT,
-            RawKind::Static,
-            ProcfsLocator::FrequencyLimit { khz },
-        ));
-    }
-    channels
-        .into_iter()
-        .filter_map(|(channel, metric_id, raw_kind, locator)| {
-            let path = cpufreq_path(cpu, channel);
-            let origin = format!("procfs:{path}");
-            let spec = SourceSpec {
-                device_id: &device,
-                channel,
-                entity: entity_id,
-                scope,
-                metric_id,
-                group: groups::CPU,
-                native_unit: native::KHZ,
-                raw_kind,
-                origin: &origin,
-                update_interval_ms: None,
-                rank: RANK_CORE_FREQUENCY,
-            };
-            source_draft(builder.config(), keys, &spec, locator)
-        })
-        .collect()
+    Ok(parts.map(|part| Sample::Share { part, whole }))
 }
 
-fn core_capability(
-    metric: &str,
-    entity_id: &EntityId,
-    support: Support,
-    reason: &str,
-) -> Capability {
-    Capability {
-        capability_id: metric.to_owned(),
-        entity_id: Some(entity_id.clone()),
-        support,
-        reason: Some(reason.to_owned()),
-    }
-}
-
-fn frequency_summary(supported: usize, online: usize) -> Capability {
-    let (support, reason) = if supported > 0 {
-        (
-            Support::Supported,
-            format!("CPUFREQ_CORES:{supported}/{online}"),
-        )
-    } else {
-        (Support::Unsupported, "CPUFREQ_NOT_PRESENT".to_owned())
-    };
-    Capability {
-        capability_id: ids::CPU_FREQUENCY_CURRENT.to_owned(),
-        entity_id: None,
-        support,
-        reason: Some(reason),
-    }
-}
-
-/// Everything the `cpu` group read needs.
-pub(crate) struct CpuRead<'a> {
-    pub plan: &'a ReadPlan,
-    pub files: &'a dyn SystemFiles,
-    pub clock: &'a dyn TimeProvider,
-}
-
-/// Reads only the files the sources need.
-pub(crate) fn read(
-    context: &CpuRead<'_>,
-    sources: &[&LiveSource<ProcfsLocator>],
-    gate: &mut ReprobeGate,
-) -> ReadSnapshot {
-    let started_boot_ns = context.clock.now_boot_ns();
-    let shared = SharedCpuFiles::read(context, sources);
-    let records = sources
-        .iter()
-        .filter_map(|source| shared.record(context, source, gate))
-        .collect();
-    ReadSnapshot {
-        records,
-        started_boot_ns,
-        finished_boot_ns: context.clock.now_boot_ns(),
-        final_error: None,
-    }
-}
-
-/// `/proc/stat`, `/proc/loadavg` and the CPU's pressure file, each read at
-/// most once per cycle and shared by every source that needs them.
-struct SharedCpuFiles {
-    stat: Option<TimedRead<String>>,
-    stat_lines: BTreeMap<CpuLabel, CpuTimes>,
-    load: Option<TimedRead<String>>,
-    pressure: PressureRead,
-}
-
-impl SharedCpuFiles {
-    fn read(context: &CpuRead<'_>, sources: &[&LiveSource<ProcfsLocator>]) -> Self {
-        let needs = |predicate: fn(&ProcfsLocator) -> bool| {
-            sources.iter().any(|source| predicate(&source.locator))
+impl Core {
+    fn new(root: &Root, number: u32) -> Self {
+        let fact = |name: &str| {
+            let fact = root.word(&format!("{CPUS}/cpu{number}/topology/{name}"))?;
+            fact.parse().ok()
         };
-        let stat = needs(|locator| matches!(locator, ProcfsLocator::Stat { .. }))
-            .then(|| timed(context.clock, || context.files.read_to_string(STAT_PATH)));
-        let load = needs(|locator| matches!(locator, ProcfsLocator::Load(_)))
-            .then(|| timed(context.clock, || context.files.read_to_string(LOADAVG_PATH)));
-        let stat_lines = stat
-            .as_ref()
-            .and_then(|read| read.result.as_ref().ok())
-            .map_or_default(|text| {
-                parse_cpu_times(text)
-                    .into_iter()
-                    .map(|line| (line.label, line))
-                    .collect()
-            });
         Self {
-            stat,
-            stat_lines,
-            load,
-            pressure: PressureRead::of(
-                PressureResource::Cpu,
-                sources,
-                context.files,
-                context.clock,
-            ),
+            head: format!("cpu{number} "),
+            package: fact("physical_package_id"),
+            physical: fact("core_id"),
+            clock: None,
+            shares: 0,
         }
     }
 
-    fn record(
-        &self,
-        context: &CpuRead<'_>,
-        source: &LiveSource<ProcfsLocator>,
-        gate: &mut ReprobeGate,
-    ) -> Option<Observation> {
-        let descriptor = &source.descriptor;
-        match &source.locator {
-            ProcfsLocator::Stat { cpu, column } => {
-                self.stat_record(context.plan, descriptor, *cpu, *column)
-            }
-            ProcfsLocator::Load(field) => {
-                load_record(context.plan, descriptor, self.load.as_ref(), *field)
-            }
-            ProcfsLocator::FrequencyCurrent { cpu, current } => {
-                current_frequency_record(context, descriptor, (*cpu, *current), gate)
-            }
-            ProcfsLocator::FrequencyMaximum { khz } | ProcfsLocator::FrequencyLimit { khz } => {
-                static_record(context, descriptor, *khz)
-            }
-            ProcfsLocator::Pressure { .. } => self.pressure.record(context.plan, source),
-            ProcfsLocator::Memory(_) | ProcfsLocator::VmStat(_) | ProcfsLocator::Disk { .. } => {
-                None
-            }
-        }
-    }
-
-    fn stat_record(
-        &self,
-        plan: &ReadPlan,
-        descriptor: &SourceDescriptor,
-        cpu: CpuLabel,
-        column: StatColumn,
-    ) -> Option<Observation> {
-        let read = self.stat.as_ref()?;
-        let window = ReadWindow::from(read);
-        if let Err(error) = &read.result {
-            return io_failed_record(plan, descriptor, error, window);
-        }
-        self.stat_lines.get(&cpu).map_or_else(
-            || {
-                failed_record(
-                    plan,
-                    descriptor,
-                    ReadStatus::Removed,
-                    CPU_NOT_ONLINE,
-                    window,
-                )
-            },
-            |times| u64_field_record(plan, descriptor, times.column(column), window),
+    fn discover(&mut self, root: &Root, number: u32, buffer: &mut Vec<u8>, found: &mut Catalog) {
+        let mut entity = Entity::new(
+            cpu_core(number),
+            EntityKind::CpuCore,
+            format!("CPU {number}"),
         )
+        .within(CPU);
+        let facts = [
+            (attributes::PHYSICAL_PACKAGE, self.package),
+            (attributes::CORE_ID, self.physical),
+        ];
+        for (attribute, fact) in facts {
+            if let Some(fact) = fact {
+                entity = entity.with(attribute, fact.to_string());
+            }
+        }
+        let series = Series::new(SHARES[0], entity.id.clone(), scope_core(number));
+        found.entities.push(entity);
+        self.shares = add_shares(found, &format!("cpu{number}"), &series);
+        if self.clock.as_ref().is_none_or(|clock| clock.is_gone) {
+            self.clock = Clock::of(root, number);
+        }
+        if let Some(clock) = &mut self.clock {
+            clock.discover(number, &series, buffer, found);
+        }
     }
 }
 
-fn load_record(
-    plan: &ReadPlan,
-    descriptor: &SourceDescriptor,
-    load: Option<&TimedRead<String>>,
-    field: LoadField,
-) -> Option<Observation> {
-    let read = load?;
-    let window = ReadWindow::from(read);
-    let text = match &read.result {
-        Ok(text) => text,
-        Err(error) => return io_failed_record(plan, descriptor, error, window),
-    };
-    let average = parse_loadavg(text);
-    match field {
-        LoadField::One => f64_field_record(plan, descriptor, average.one, window),
-        LoadField::Five => f64_field_record(plan, descriptor, average.five, window),
-        LoadField::Fifteen => f64_field_record(plan, descriptor, average.fifteen, window),
-        LoadField::Running => u64_field_record(plan, descriptor, average.running, window),
-        LoadField::Total => u64_field_record(plan, descriptor, average.total, window),
+impl Clock {
+    fn of(root: &Root, number: u32) -> Option<Self> {
+        let path = |name: &str| format!("{CPUS}/cpu{number}/cpufreq/{name}");
+        let maximum = root.word(&path("cpuinfo_max_freq"))?.parse().ok()?;
+        // Only an arm64 kernel has it, and there `scaling_cur_freq` is what
+        // was asked for.
+        let counted = path("cpuinfo_avg_freq");
+        let is_counted = root.exists(&counted);
+        let now = if is_counted {
+            counted
+        } else {
+            path("scaling_cur_freq")
+        };
+        Some(Self {
+            now: root.keep(&now),
+            is_counted,
+            maximum: megahertz(maximum),
+            limit: root.keep(&path("scaling_max_freq")),
+            allowed: None,
+            is_gone: false,
+            first: 0,
+        })
+    }
+
+    fn discover(
+        &mut self,
+        number: u32,
+        series: &Series,
+        buffer: &mut Vec<u8>,
+        found: &mut Catalog,
+    ) {
+        let source = |channel: &str, metric| {
+            let id = format!("procfs:cpu{number}:{channel}");
+            Source::new(id, series.of(metric), ReadGroup::Cpu)
+        };
+        let (channel, remark) = if self.is_counted {
+            ("cpuinfo_avg_freq", Remark::CountedFrequency)
+        } else {
+            ("scaling_cur_freq", Remark::DriverDefinedFrequency)
+        };
+        let now = source(channel, Metric::CpuFrequencyCurrent);
+        self.first = found.add(now.usable().remarked(remark));
+        found.add(source("cpuinfo_max_freq", Metric::CpuFrequencyMaximum));
+        // The owner or the firmware can change it while dgxtop runs.
+        self.allowed = self.limit.number(buffer).ok().map(megahertz);
+        if self.allowed.is_some() {
+            found.add(source("scaling_max_freq", Metric::CpuFrequencyLimit));
+        }
+    }
+
+    fn read(&mut self, buffer: &mut Vec<u8>, readings: &mut Readings) {
+        let now = running_at(self.now.start(buffer));
+        self.is_gone = now == Some(Err(Missing::Removed));
+        if let Some(now) = now {
+            readings.level(self.first, now);
+        }
+        readings.level(self.first + 1, Ok(self.maximum));
+        if let Some(allowed) = self.allowed {
+            readings.level(self.first + 2, Ok(allowed));
+        }
     }
 }
 
-/// The current frequency of `cpu` from `current`. A CPU idle beyond its
-/// counters' last sample has no averaged frequency (`EAGAIN`): no record
-/// that cycle, so its series goes stale rather than failing the batch.
-fn current_frequency_record(
-    context: &CpuRead<'_>,
-    descriptor: &SourceDescriptor,
-    (cpu, current): (u32, CurrentFrequency),
-    gate: &mut ReprobeGate,
-) -> Option<Observation> {
-    let key = descriptor.source_id.as_str();
-    let now = context.clock.now_boot_ns();
-    if let Some(failure) = gate.deferred(key, now) {
-        return deferred_record(context.plan, descriptor, &failure, now);
-    }
-    let path = cpufreq_path(cpu, current.file());
-    let read = timed(context.clock, || context.files.read_to_string(&path));
-    let window = ReadWindow::from(&read);
-    match &read.result {
+/// What a CPU runs at; `None` for an idle one, which counted nothing there is
+/// a mean of.
+fn running_at(read: io::Result<&str>) -> Option<Answer> {
+    match read {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+        Err(error) => Some(Err(missing(&error))),
         Ok(text) => {
-            gate.record_success(key);
-            let note = match current {
-                CurrentFrequency::Average => AVERAGE_FREQUENCY_NOTE,
-                CurrentFrequency::Scaling => CURRENT_FREQUENCY_NOTE,
-            };
-            let notes = vec![note.to_owned()];
-            u64_text_record(
-                context.plan,
-                descriptor,
-                text,
-                Quality::Usable,
-                window,
-                notes,
-            )
-        }
-        Err(error)
-            if current == CurrentFrequency::Average
-                && error.kind() == io::ErrorKind::WouldBlock =>
-        {
-            gate.record_success(key);
-            None
-        }
-        Err(error) => {
-            let (status, reason) = io_failure(error);
-            gate.record_failure(key, read.finished_boot_ns, status, &reason);
-            failed_record(context.plan, descriptor, status, &reason, window)
+            let kilohertz = text.trim().parse();
+            let kilohertz = kilohertz.map_err(|_error: ParseIntError| Missing::Invalid);
+            Some(kilohertz.map(megahertz))
         }
     }
 }
 
-/// The cached maximum, served with this read's time as NVML serves its
-/// metadata cache: the collector holds a static value fresh for three
-/// discovery periods, while the file is read again only for a new CPU
-/// generation. The discovery read time made it stale after
-/// half a minute.
-fn static_record(
-    context: &CpuRead<'_>,
-    descriptor: &SourceDescriptor,
-    value: u64,
-) -> Option<Observation> {
-    let served_boot_ns = context.clock.now_boot_ns();
-    let window = ReadWindow {
-        started_boot_ns: served_boot_ns,
-        finished_boot_ns: served_boot_ns,
-    };
-    ok_record(
-        context.plan,
-        descriptor,
-        Scalar::from_u64(value),
-        Quality::Verified,
-        window,
-        Vec::new(),
-    )
+fn megahertz(kilohertz: u64) -> Scalar {
+    Scalar::Real(kilohertz.to_f64_lossy() / KHZ_IN_A_MHZ)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::tests::Tree;
 
     #[test]
-    fn compile_time_identities_are_valid() {
-        assert_eq!(aggregate_entity_id().as_str(), "cpu");
-        assert_eq!(
-            cpufreq_path(3, "scaling_cur_freq"),
-            "/sys/devices/system/cpu/cpu3/cpufreq/scaling_cur_freq"
-        );
+    fn a_row_tells_where_the_time_went() {
+        let row = shares(Some(" 100 20 30 1000 50 6 7 8 90 10")).unwrap();
+        let whole = 100 + 20 + 30 + 1_000 + 50 + 6 + 7 + 8;
+        let parts = [100 + 20 + 30 + 6 + 7 + 8, 120, 30 + 6 + 7, 50, 8];
+        assert_eq!(row, parts.map(|part| Sample::Share { part, whole }));
+        assert_eq!(shares(None), Err(Missing::Removed));
+        assert_eq!(shares(Some("1 2 3 4 5 6 7")), Err(Missing::Unsupported));
+        assert_eq!(shares(Some("1 2 3 4 x 6 7 8")), Err(Missing::Invalid));
+    }
+
+    #[test]
+    fn an_idle_cpu_has_no_mean_frequency() {
+        let idle = io::Error::from(io::ErrorKind::WouldBlock);
+        assert_eq!(running_at(Err(idle)), None);
+        let gone = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(running_at(Err(gone)), Some(Err(Missing::Removed)));
+        let running = running_at(Ok("3400000\n"));
+        assert_eq!(running, Some(Ok(Scalar::Real(3_400.0))));
+        assert_eq!(running_at(Ok("fast\n")), Some(Err(Missing::Invalid)));
+    }
+
+    struct Rig {
+        tree: Tree,
+        cpus: Cpus,
+    }
+
+    impl Rig {
+        /// Three CPUs, of which the second is switched off.
+        fn new(name: &str) -> Self {
+            let tree = Tree::new(&format!("cpu-{name}"));
+            let rig = Self {
+                cpus: Cpus::new(&tree.root()),
+                tree,
+            };
+            rig.times("cpu0 1 1 1 1 1 1 1 1\ncpu2 2 2 2 2 2 2 2 2\n");
+            rig
+        }
+
+        fn times(&self, rows: &str) {
+            let text = format!("cpu  3 3 3 3 3 3 3 3\n{rows}intr 5\n");
+            self.tree.write("/proc/stat", &text);
+        }
+
+        fn tell(&self, file: &str, text: &str) {
+            self.tree.write(&format!("{CPUS}/{file}"), text);
+        }
+
+        fn discover(&mut self) -> Catalog {
+            let mut found = Catalog::default();
+            let root = self.tree.root();
+            self.cpus.discover(&root, &mut Vec::new(), &mut found);
+            found
+        }
+
+        /// What the sources of `found` tell now, by their ids.
+        fn told(&mut self, found: &Catalog, id: &str) -> Vec<Result<Sample, Missing>> {
+            let mut readings = Readings::new(ReadGroup::Cpu, 0);
+            self.cpus.read(&mut Vec::new(), &mut readings);
+            let is_asked = |place: u32| found.sources[place as usize].id.as_str() == id;
+            let asked = readings.values.iter().filter(|it| is_asked(it.source));
+            asked.map(|reading| reading.sample).collect()
+        }
+    }
+
+    #[test]
+    fn a_cpu_knows_its_place() {
+        let mut rig = Rig::new("place");
+        rig.tell("cpu2/topology/physical_package_id", "1\n");
+        rig.tell("cpu2/topology/core_id", "8\n");
+        let found = rig.discover();
+        let names: Vec<&str> = found.entities.iter().map(|it| it.id.as_str()).collect();
+        assert_eq!(names, ["cpu", "cpu.core.0", "cpu.core.2"]);
+        let place = |entity: &Entity| {
+            [attributes::PHYSICAL_PACKAGE, attributes::CORE_ID]
+                .map(|key| entity.attribute(key).map(str::to_owned))
+        };
+        assert_eq!(place(&found.entities[1]), [None, None]);
+        let told = ["1", "8"].map(|it| Some(it.to_owned()));
+        assert_eq!(place(&found.entities[2]), told);
+    }
+
+    #[test]
+    fn a_cpu_switched_off_takes_nothing_with_it() {
+        let mut rig = Rig::new("off");
+        let found = rig.discover();
+        assert_eq!(found.sources.len(), 3 * SHARES.len());
+        let share = |part, whole| Ok(Sample::Share { part, whole });
+        assert_eq!(rig.told(&found, "procfs:cpu2:user")[1], share(4, 16));
+        rig.times("cpu0 1 1 1 1 1 1 1 1\n");
+        assert_eq!(rig.told(&found, "procfs:cpu0:user")[1], share(2, 8));
+        let gone = rig.told(&found, "procfs:cpu2:user");
+        assert_eq!(gone, [Err(Missing::Removed); SHARES.len()]);
+        assert_eq!(rig.discover().sources.len(), 2 * SHARES.len());
+        rig.tree.spoil("/proc/stat");
+        assert_eq!(rig.discover().sources.len(), 2 * SHARES.len());
+        let unread = rig.told(&found, "procfs:cpu:user");
+        assert_eq!(unread, [Err(Missing::Invalid); SHARES.len()]);
+    }
+
+    #[test]
+    fn a_frequency_is_the_counted_one_where_there_is_one() {
+        let mut rig = Rig::new("clock");
+        for (file, kilohertz) in [
+            ("cpu0/cpufreq/cpuinfo_max_freq", "5000000\n"),
+            ("cpu0/cpufreq/scaling_cur_freq", "3000000\n"),
+            ("cpu0/cpufreq/scaling_max_freq", "4500000\n"),
+            ("cpu2/cpufreq/cpuinfo_max_freq", "4000000\n"),
+            ("cpu2/cpufreq/scaling_cur_freq", "4000000\n"),
+            ("cpu2/cpufreq/cpuinfo_avg_freq", "1500000\n"),
+        ] {
+            rig.tell(file, kilohertz);
+        }
+        let found = rig.discover();
+        let level = |megahertz| [Ok(Sample::Level(Scalar::Real(megahertz)))];
+        for (id, megahertz) in [
+            ("procfs:cpu0:scaling_cur_freq", 3_000.0),
+            ("procfs:cpu0:cpuinfo_max_freq", 5_000.0),
+            ("procfs:cpu0:scaling_max_freq", 4_500.0),
+            ("procfs:cpu2:cpuinfo_avg_freq", 1_500.0),
+            ("procfs:cpu2:cpuinfo_max_freq", 4_000.0),
+        ] {
+            assert_eq!(rig.told(&found, id), level(megahertz), "{id}");
+        }
+        let remark = |id: &str| {
+            let source = found.sources.iter().find(|it| it.id.as_str() == id);
+            source.unwrap().remark
+        };
+        let counted = remark("procfs:cpu2:cpuinfo_avg_freq");
+        assert_eq!(counted, Some(Remark::CountedFrequency));
+        let driver = remark("procfs:cpu0:scaling_cur_freq");
+        assert_eq!(driver, Some(Remark::DriverDefinedFrequency));
+
+        rig.tell("cpu0/cpufreq/scaling_max_freq", "2000000\n");
+        assert_eq!(rig.discover(), found, "a limit is no news");
+        let limit = rig.told(&found, "procfs:cpu0:scaling_max_freq");
+        assert_eq!(limit, level(2_000.0));
+    }
+
+    #[test]
+    fn a_new_driver_is_found_once_the_old_one_went() {
+        let mut rig = Rig::new("driver");
+        rig.tell("cpu0/cpufreq/cpuinfo_max_freq", "5000000\n");
+        rig.tell("cpu0/cpufreq/scaling_cur_freq", "3000000\n");
+        rig.tell("cpu0/cpufreq/cpuinfo_avg_freq", "1500000\n");
+        let found = rig.discover();
+        let counted = format!("{CPUS}/cpu0/cpufreq/cpuinfo_avg_freq");
+        rig.tree.remove(&counted);
+        let gone = rig.told(&found, "procfs:cpu0:cpuinfo_avg_freq");
+        assert_eq!(gone, [Err(Missing::Removed)]);
+        let found = rig.discover();
+        let now = rig.told(&found, "procfs:cpu0:scaling_cur_freq");
+        assert_eq!(now, [Ok(Sample::Level(Scalar::Real(3_000.0)))]);
     }
 }

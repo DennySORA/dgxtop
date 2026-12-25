@@ -40,21 +40,15 @@ pub(crate) type Told = (BannerLevel, String);
 pub(crate) struct RunSettings {
     /// What the next start finds.
     saved: Settings,
-    /// What the user sees set, and what counts unless the run was built
-    /// without it.
+    /// What the user sees set, and what counts but for the history on disk.
     current: Settings,
     held: HeldByCommandLine,
     trouble: Option<String>,
     /// Takes what the file shall say; `None` in a run that saves nothing.
     writer: Option<Sender<Settings>>,
-    /// The threads that keep the histories on disk exist from the start or
-    /// not at all, and so does the reader that loads the GPUs' driver.
-    built_with: Built,
-}
-
-struct Built {
-    history_on_disk: bool,
-    gpus: bool,
+    /// The threads that keep the histories on disk are there from the start
+    /// or not at all.
+    has_history_on_disk: bool,
 }
 
 impl RunSettings {
@@ -78,10 +72,7 @@ impl RunSettings {
             held,
             trouble: start.trouble,
             writer,
-            built_with: Built {
-                history_on_disk: current.archive_enabled,
-                gpus: current.gpu_enabled,
-            },
+            has_history_on_disk: current.archive_enabled,
             current,
         }
     }
@@ -96,11 +87,6 @@ impl RunSettings {
 
     pub(crate) fn trouble(&self) -> Option<&str> {
         self.trouble.as_deref()
-    }
-
-    /// Whether the GPUs are read now.
-    pub(crate) const fn reads_gpus(&self) -> bool {
-        self.current.gpu_enabled && self.built_with.gpus
     }
 
     /// Changes `setting` for this run and the next ones; what the user has
@@ -137,19 +123,16 @@ impl RunSettings {
         }
     }
 
-    /// What to say of a setting this run was built without, or with.
+    /// What to say of a setting that this run cannot follow any more.
     fn at_the_next_start(&self, setting: &Setting) -> Option<Told> {
-        let (what, wanted, built) = match setting {
-            Setting::ArchiveEnabled(on) => {
-                ("history on disk", *on, self.built_with.history_on_disk)
-            }
-            Setting::GpuEnabled(true) if !self.built_with.gpus => ("GPU monitoring", true, false),
-            _ => return None,
+        let Setting::ArchiveEnabled(wanted) = *setting else {
+            return None;
         };
-        let text = if wanted == built || self.writer.is_none() {
-            format!("{what} stays {}", on_or_off(built))
+        let has = self.has_history_on_disk;
+        let text = if wanted == has || self.writer.is_none() {
+            format!("history on disk stays {}", on_or_off(has))
         } else {
-            format!("{what}: {} from the next start", on_or_off(wanted))
+            format!("history on disk: {} from the next start", on_or_off(wanted))
         };
         Some((BannerLevel::Info, text))
     }
@@ -224,32 +207,12 @@ mod tests {
     }
 
     #[test]
-    fn what_a_run_is_built_with_changes_at_the_next_start() {
-        let (mut run, written) = run_with(&[Setting::GpuEnabled(false)]);
-        let told = |told: Option<Told>| told.unwrap().1;
-        assert_eq!(
-            told(run.change(&Setting::ArchiveEnabled(false))),
-            "history on disk: off from the next start"
-        );
+    fn the_history_on_disk_changes_at_the_next_start() {
+        let (mut run, written) = run_with(&[]);
+        let mut change = |on| run.change(&Setting::ArchiveEnabled(on)).unwrap().1;
+        assert_eq!(change(false), "history on disk: off from the next start");
         assert!(!written.try_recv().unwrap().archive_enabled);
-        assert_eq!(
-            told(run.change(&Setting::ArchiveEnabled(true))),
-            "history on disk stays on"
-        );
-        // Without the reader of the GPUs their readings cannot begin.
-        assert!(!run.reads_gpus());
-        assert_eq!(
-            told(run.change(&Setting::GpuEnabled(true))),
-            "GPU monitoring: on from the next start"
-        );
-        assert!(run.current().gpu_enabled && !run.reads_gpus());
-
-        // With it they stop and go on at any time.
-        let (mut run, _written) = run_with(&[]);
-        for enabled in [false, true] {
-            assert_eq!(run.change(&Setting::GpuEnabled(enabled)), None);
-            assert_eq!(run.reads_gpus(), enabled);
-        }
+        assert_eq!(change(true), "history on disk stays on");
     }
 
     #[test]

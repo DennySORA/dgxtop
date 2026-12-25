@@ -1,587 +1,301 @@
-//! Filesystem adapter (`filesystem`, read group `capacity`, paged): mountinfo
-//! + statvfs.
+//! How full the mounted filesystems are.
 //!
-//! Every mount of a disk-backed filesystem is its own entity
-//! `fs:<mntns>:<mount_id>` (scope `filesystem`); several mounts of one device
-//! are distinct entities whose capacities describe the same filesystem, so
-//! consumers must never sum them. Network filesystems are reported as
-//! unsupported (`NETWORK_FS_SKIPPED`) and never probed; before each statvfs
-//! the read path re-checks mountinfo so a mount that changed, got shadowed or
-//! sits below a network mount is not touched.
+//! A server that does not answer holds whoever asks for its filesystem. So
+//! none on a network is ever asked, nor any behind one, and the mounts are
+//! looked at anew before each question.
 
-mod capacity;
 mod mountinfo;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::{fmt, io};
 
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{EntityId, HostId, Scope};
-use dgxtop_core::metric::{ids, native};
-use dgxtop_core::naming::{adapters, attributes, entity, groups};
-use dgxtop_core::observation::{
-    Attribute, Capability, CatalogDelta, DiscoverRequest, EntityKind, Observation,
-    ObservationBatch, ReadPlan,
+use dgxtop_core::entity::{
+    Entity, EntityKind, SCOPE_FILESYSTEM, attributes, block_device, filesystem,
 };
-use dgxtop_core::ports::TelemetryPort;
-use dgxtop_core::quality::{Availability, RawKind, ReadStatus, Support};
-
-use self::mountinfo::{MountClass, MountEntry, MountTable, classify, parse_mountinfo};
-use crate::common::{RecordFactory, SystemFiles};
-use crate::procfs::availability_of;
-use crate::procfs::catalog::{
-    CatalogBook, CatalogConfig, EntityParts, KeyContext, LiveSource, SnapshotBuilder, SourceDraft,
-    SourceSpec, source_draft,
+use dgxtop_core::identity::{Pid, Series};
+use dgxtop_core::metric::{Metric, Scalar};
+use dgxtop_core::num::ToF64Lossy;
+use dgxtop_core::reading::{
+    Absence, Adapter, Answer, Catalog, Missing, ReadGroup, Readings, Source,
 };
-use crate::procfs::mechanics::{
-    GroupPagers, PlanTarget, ReadSnapshot, ReprobeGate, invariant, io_failure, namespace_link,
-    plan_target, rejected_discovery, rejected_plan, timed,
-};
-use crate::procfs::records::{ReadWindow, deferred_record, failed_record, u64_outcome_record};
-use crate::registry::{AdapterOptions, compile_time_adapter_id};
 
-pub use self::capacity::{CapacityFigures, CapacityProbe, StatvfsProbe};
+use self::mountinfo::{Backing, Mount, obstacle, parse_mounts};
+use crate::files::{Root, missing};
+use crate::told::{Told, lacks};
 
-/// Reason code of a network filesystem that is deliberately not probed.
-pub const NETWORK_FS_SKIPPED: &str = "NETWORK_FS_SKIPPED";
-/// Entity attribute holding the mount root (differs for bind mounts).
-pub const MOUNT_ROOT_ATTRIBUTE: &str = "mount_root";
-const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
-const MOUNT_NAMESPACE_PATH: &str = "/proc/self/ns/mnt";
-const FAMILY_MOUNT: &str = "mount";
-
-/// One statvfs-derived figure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CapacityFigure {
-    Total,
-    Free,
-    Available,
-}
-
-const CAPACITY_FIGURES: [CapacityFigure; 3] = [
-    CapacityFigure::Total,
-    CapacityFigure::Free,
-    CapacityFigure::Available,
+const MOUNTS: &str = "/proc/self/mountinfo";
+/// The part of its filesystem a mount shows; `/` for all of it.
+const MOUNT_ROOT: &str = "mount_root";
+const PERCENT: f64 = 100.0;
+const SOURCES: [(&str, Metric); 5] = [
+    ("total", Metric::FsTotal),
+    ("free", Metric::FsFree),
+    ("available", Metric::FsAvailable),
+    ("free", Metric::FsUsed),
+    ("free", Metric::FsUsePercent),
 ];
 
-impl CapacityFigure {
-    const fn channel(self) -> &'static str {
-        match self {
-            Self::Total => "total",
-            Self::Free => "free",
-            Self::Available => "available",
-        }
-    }
-
-    const fn metric_id(self) -> &'static str {
-        match self {
-            Self::Total => ids::FS_TOTAL,
-            Self::Free => ids::FS_FREE,
-            Self::Available => ids::FS_AVAILABLE,
-        }
-    }
-
-    /// Bytes of this figure; `None` on u64 overflow.
-    const fn bytes(self, figures: &CapacityFigures) -> Option<u64> {
-        let fragments = match self {
-            Self::Total => figures.blocks,
-            Self::Free => figures.blocks_free,
-            Self::Available => figures.blocks_available,
-        };
-        fragments.checked_mul(figures.fragment_size)
-    }
-}
-
-/// How the read path obtains one capacity figure.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MountLocator {
-    mount_id: u64,
-    mount_point: String,
-    fingerprint: String,
-    figure: CapacityFigure,
-}
-
-/// Read-only mounted-filesystem capacity adapter.
-pub struct FilesystemAdapter {
+/// Asks the filesystems of this mount namespace.
+pub struct Filesystem {
+    root: Root,
     clock: Arc<dyn TimeProvider>,
-    host_id: HostId,
-    files: Arc<dyn SystemFiles>,
-    probe: Box<dyn CapacityProbe>,
-    options: AdapterOptions,
-    book: CatalogBook<MountLocator>,
-    mount_namespace: Option<String>,
-    read_gate: ReprobeGate,
-    pagers: GroupPagers,
+    /// `mnt:[4026531841]`: in another one the number of a mount is another's.
+    namespace: String,
+    /// The ones on a disk have [`SOURCES`], in this order; the ones on a
+    /// network have none.
+    mounts: Vec<Mount>,
+    told: Told,
+    buffer: Vec<u8>,
 }
 
-impl std::fmt::Debug for FilesystemAdapter {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("FilesystemAdapter")
-            .finish_non_exhaustive()
+impl fmt::Debug for Filesystem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("Filesystem");
+        debug.field("mounts", &self.mounts).finish_non_exhaustive()
     }
 }
 
-impl FilesystemAdapter {
-    /// Probes capacities with statvfs under `/`.
-    pub fn new(
-        clock: Arc<dyn TimeProvider>,
-        host_id: HostId,
-        files: Arc<dyn SystemFiles>,
-        options: AdapterOptions,
-    ) -> Self {
-        Self::with_capacity_probe(
-            clock,
-            host_id,
-            files,
-            options,
-            Box::new(StatvfsProbe::host()),
-        )
-    }
-
-    /// Like [`FilesystemAdapter::new`] with an explicit capacity probe.
-    pub fn with_capacity_probe(
-        clock: Arc<dyn TimeProvider>,
-        host_id: HostId,
-        files: Arc<dyn SystemFiles>,
-        options: AdapterOptions,
-        probe: Box<dyn CapacityProbe>,
-    ) -> Self {
-        let config = CatalogConfig {
-            adapter_id: compile_time_adapter_id(adapters::FILESYSTEM),
-            source_limit: usize::try_from(options.source_limit()).unwrap_or(usize::MAX),
-            page_size: options.effective_page_size(),
-        };
+impl Filesystem {
+    #[must_use]
+    pub fn new(root: Root, clock: Arc<dyn TimeProvider>) -> Self {
+        let namespace = root.link("/proc/self/ns/mnt").unwrap_or_default();
         Self {
+            namespace: namespace.display().to_string(),
+            mounts: Vec::new(),
+            told: Told::default(),
+            buffer: Vec::new(),
+            root,
             clock,
-            host_id,
-            files,
-            probe,
-            book: CatalogBook::new(config),
-            mount_namespace: None,
-            read_gate: ReprobeGate::new(options.unsupported_probe_ms),
-            pagers: GroupPagers::default(),
-            options,
         }
     }
 
-    fn discover_snapshot(&mut self, request: &DiscoverRequest) -> CatalogDelta {
-        let keys = KeyContext {
-            host_id: self.host_id.clone(),
-            boot_id: self.clock.boot_id(),
-        };
-        if self.mount_namespace.is_none() {
-            self.mount_namespace = namespace_link(&*self.files, MOUNT_NAMESPACE_PATH);
-        }
-        let Self {
-            book,
-            files,
-            mount_namespace,
-            ..
-        } = self;
-        let mut builder = book.begin_snapshot();
-        let availability = if let Some(namespace) = mount_namespace.as_deref() {
-            enumerate(&mut builder, &keys, &**files, namespace)
-        } else {
-            builder.carry_over_family(FAMILY_MOUNT);
-            builder.error("MOUNT_NAMESPACE_UNKNOWN");
-            Availability::Unavailable
-        };
-        builder.finish(request, availability)
+    fn mounts_now(&mut self) -> io::Result<Vec<Mount>> {
+        let table = self.root.bytes(MOUNTS, &mut self.buffer)?;
+        // Any bytes can name a folder; one odd name hides no other mount.
+        Ok(parse_mounts(&String::from_utf8_lossy(table)))
     }
 
-    fn read_capacity(
-        &mut self,
-        plan: &ReadPlan,
-        target: &PlanTarget,
-        now_boot_ns: u64,
-    ) -> ObservationBatch {
-        if !self.book.is_discovered() {
-            return RecordFactory::failed_batch(plan, now_boot_ns, "CATALOG_NOT_DISCOVERED");
+    fn describe(&self, mount: &Mount, found: &mut Catalog) {
+        let id = filesystem(&self.namespace, mount.id);
+        let (major, minor) = mount.device;
+        let mut entity = Entity::new(id, EntityKind::Filesystem, mount.point.as_str())
+            .with(attributes::MOUNT_POINT, mount.point.as_str())
+            .with(attributes::DEVICE, mount.source.as_str())
+            .with(attributes::FS_TYPE, mount.kind.as_str())
+            .with(attributes::MAJOR_MINOR, format!("{major}:{minor}"))
+            .with(MOUNT_ROOT, mount.root.as_str());
+        // A number without a major one stands for no device.
+        entity.parent = (major != 0).then(|| block_device(major, minor));
+        let series = Series::new(SOURCES[0].1, entity.id.clone(), SCOPE_FILESYSTEM);
+        found.entities.push(entity);
+        if mount.backing() == Backing::Network {
+            found.absent.push(Absence {
+                what: format!("capacity of {}", mount.point),
+                why: "a filesystem on a network is not asked".to_owned(),
+            });
+            return;
         }
-        let page_size = self.options.effective_page_size();
-        let Self {
-            pagers,
-            book,
-            files,
-            clock,
-            probe,
-            read_gate,
-            ..
-        } = self;
-        pagers.serve(plan, target, page_size, now_boot_ns, || {
-            let sources = book.sources_of(groups::CAPACITY);
-            let context = CapacityRead {
-                plan,
-                files: &**files,
-                clock: &**clock,
-                probe: &**probe,
-            };
-            read_sources(&context, &sources, read_gate)
-        })
+        for (channel, metric) in SOURCES {
+            let id = format!("filesystem:mount.{}:{channel}", mount.id);
+            let source = Source::new(id, series.of(metric), ReadGroup::Capacity);
+            let is_derived = matches!(metric, Metric::FsUsed | Metric::FsUsePercent);
+            found.add(if is_derived { source.derived() } else { source });
+        }
+    }
+
+    /// The [`SOURCES`] of a mount, where the mounts are as in `now`.
+    fn ask(&self, mount: &Mount, now: &[Mount]) -> Result<[Answer; SOURCES.len()], Missing> {
+        if let Some(why) = obstacle(mount, now) {
+            return Err(why);
+        }
+        let place = self.root.place(&mount.point);
+        let told = rustix::fs::statvfs(&place).map_err(|error| missing(&error.into()))?;
+        Ok(answers(
+            [told.f_blocks, told.f_bfree, told.f_bavail],
+            told.f_frsize,
+        ))
     }
 }
 
-/// Adds every disk-backed mount and every (skipped) network mount; an
-/// unreadable mountinfo carries the previous mounts over.
-fn enumerate(
-    builder: &mut SnapshotBuilder<'_, MountLocator>,
-    keys: &KeyContext,
-    files: &dyn SystemFiles,
-    namespace: &str,
-) -> Availability {
-    let text = match files.read_to_string(MOUNTINFO_PATH) {
-        Ok(text) => text,
-        Err(error) => {
-            builder.carry_over_family(FAMILY_MOUNT);
-            builder.error(format!("MOUNTINFO_UNREADABLE:{}", io_failure(&error).1));
-            return availability_of(Some(&error));
-        }
-    };
-    let mut skipped_network = 0usize;
-    for entry in parse_mountinfo(&text) {
-        match classify(&entry) {
-            MountClass::Capacity => add_mount(builder, keys, namespace, &entry),
-            MountClass::NetworkSkipped => {
-                skipped_network += 1;
-                add_network_mount(builder, namespace, &entry);
+impl Adapter for Filesystem {
+    fn discover(&mut self) -> Option<Catalog> {
+        let mut found = Catalog::default();
+        match self.mounts_now() {
+            Ok(mut mounts) => {
+                mounts.retain(|mount| mount.backing() != Backing::Memory);
+                self.mounts = mounts;
             }
-            MountClass::Ignored => {}
+            Err(error) if self.mounts.is_empty() => lacks(&mut found, "filesystems", &error),
+            // They are the ones of the last look.
+            Err(_) => {}
         }
+        for mount in &self.mounts {
+            self.describe(mount, &mut found);
+        }
+        self.told.news(found)
     }
-    builder.capability(Capability {
-        capability_id: "filesystem.capacity".to_owned(),
-        entity_id: None,
-        support: Support::Supported,
-        reason: (skipped_network > 0).then(|| format!("{NETWORK_FS_SKIPPED}:{skipped_network}")),
-    });
-    Availability::Available
-}
 
-fn mount_parts(namespace: &str, entry: &MountEntry) -> Option<EntityParts> {
-    let entity_id = entity::filesystem(namespace, entry.mount_id).ok()?;
-    let parent_id = if entry.major == 0 {
-        None
-    } else {
-        entity::block_device(entry.major, entry.minor).ok()
-    };
-    let attribute = |key: &str, value: &str| Attribute {
-        key: key.to_owned(),
-        value: value.to_owned(),
-    };
-    Some(EntityParts {
-        entity_id,
-        kind: EntityKind::Filesystem,
-        parent_id,
-        display_name: entry.mount_point.clone(),
-        attributes: vec![
-            attribute(attributes::MOUNT_POINT, &entry.mount_point),
-            attribute(attributes::DEVICE, &entry.source),
-            attribute(attributes::FS_TYPE, &entry.fs_type),
-            attribute(attributes::MAJOR_MINOR, &entry.major_minor()),
-            attribute(MOUNT_ROOT_ATTRIBUTE, &entry.root),
-        ],
-    })
-}
-
-fn add_mount(
-    builder: &mut SnapshotBuilder<'_, MountLocator>,
-    keys: &KeyContext,
-    namespace: &str,
-    entry: &MountEntry,
-) {
-    let Some(parts) = mount_parts(namespace, entry) else {
-        builder.error("MOUNT_IDENTITY_INVALID");
-        return;
-    };
-    let fingerprint = entry.fingerprint();
-    let Some(generation) = builder.generation_of(&parts.entity_id, &fingerprint) else {
-        return;
-    };
-    let sources = mount_sources(builder, keys, &parts.entity_id, entry, &fingerprint);
-    builder.add(FAMILY_MOUNT, parts, generation, sources);
-}
-
-/// Network mounts are listed (without sources) so the unsupported
-/// capability can point at them; statvfs is never called on them.
-fn add_network_mount(
-    builder: &mut SnapshotBuilder<'_, MountLocator>,
-    namespace: &str,
-    entry: &MountEntry,
-) {
-    let Some(parts) = mount_parts(namespace, entry) else {
-        builder.error("MOUNT_IDENTITY_INVALID");
-        return;
-    };
-    let Some(generation) = builder.generation_of(&parts.entity_id, &entry.fingerprint()) else {
-        return;
-    };
-    builder.capability(Capability {
-        capability_id: "filesystem.capacity".to_owned(),
-        entity_id: Some(parts.entity_id.clone()),
-        support: Support::Unsupported,
-        reason: Some(NETWORK_FS_SKIPPED.to_owned()),
-    });
-    builder.add(FAMILY_MOUNT, parts, generation, Vec::new());
-}
-
-fn mount_sources(
-    builder: &SnapshotBuilder<'_, MountLocator>,
-    keys: &KeyContext,
-    entity_id: &EntityId,
-    entry: &MountEntry,
-    fingerprint: &str,
-) -> Vec<SourceDraft<MountLocator>> {
-    let scope = invariant(
-        Scope::new(entity::SCOPE_FILESYSTEM),
-        entity::SCOPE_FILESYSTEM,
-    );
-    let device = format!("mount.{}", entry.mount_id);
-    CAPACITY_FIGURES
-        .into_iter()
-        .filter_map(|figure| {
-            let origin = format!("statvfs:{}:{}", entity_id.as_str(), figure.channel());
-            let spec = SourceSpec {
-                device_id: &device,
-                channel: figure.channel(),
-                entity: entity_id,
-                scope: &scope,
-                metric_id: figure.metric_id(),
-                group: groups::CAPACITY,
-                native_unit: native::BYTES,
-                raw_kind: RawKind::Gauge,
-                origin: &origin,
-                update_interval_ms: None,
-                rank: 0,
-            };
-            let locator = MountLocator {
-                mount_id: entry.mount_id,
-                mount_point: entry.mount_point.clone(),
-                fingerprint: fingerprint.to_owned(),
-                figure,
-            };
-            source_draft(builder.config(), keys, &spec, locator)
-        })
-        .collect()
-}
-
-/// Everything one capacity read needs.
-struct CapacityRead<'a> {
-    plan: &'a ReadPlan,
-    files: &'a dyn SystemFiles,
-    clock: &'a dyn TimeProvider,
-    probe: &'a dyn CapacityProbe,
-}
-
-fn read_sources(
-    context: &CapacityRead<'_>,
-    sources: &[&LiveSource<MountLocator>],
-    gate: &mut ReprobeGate,
-) -> ReadSnapshot {
-    let started_boot_ns = context.clock.now_boot_ns();
-    let mounts_now = VerifiedMounts::read(context);
-    let mut records = Vec::with_capacity(sources.len());
-    for figures in &group_by_mount(sources) {
-        records.extend(read_mount(context, &mounts_now, figures, gate));
-    }
-    ReadSnapshot {
-        records,
-        started_boot_ns,
-        finished_boot_ns: context.clock.now_boot_ns(),
-        final_error: None,
-    }
-}
-
-/// The mount table re-read before any statvfs; without it nothing is probed.
-struct VerifiedMounts {
-    table: Result<MountTable, (ReadStatus, String)>,
-    window: ReadWindow,
-}
-
-impl VerifiedMounts {
-    fn read(context: &CapacityRead<'_>) -> Self {
-        let mountinfo = timed(context.clock, || {
-            context.files.read_to_string(MOUNTINFO_PATH)
+    fn read(&mut self, group: ReadGroup, _processes: &[Pid]) -> Readings {
+        let mut readings = Readings::new(group, self.clock.now_boot_ns());
+        if group != ReadGroup::Capacity {
+            return readings;
+        }
+        let now = self.mounts_now().map_err(|error| missing(&error));
+        let on_disk = |mount: &&Mount| mount.backing() == Backing::Disk;
+        let mounts = self.mounts.iter().filter(on_disk);
+        let answers = mounts.flat_map(|mount| {
+            let now = now.as_ref().map_err(|why| *why);
+            let answers = now.and_then(|now| self.ask(mount, now));
+            answers.unwrap_or_else(|why| [Err(why); SOURCES.len()])
         });
-        let table = match &mountinfo.result {
-            Ok(text) => Ok(MountTable::new(parse_mountinfo(text))),
-            Err(error) => Err(io_failure(error)),
-        };
-        Self {
-            table,
-            window: ReadWindow::from(&mountinfo),
+        for (source, answer) in (0..).zip(answers) {
+            readings.level(source, answer);
         }
-    }
-
-    /// Why the catalogued mount must not be probed now, if anything.
-    fn blocker(&self, locator: &MountLocator) -> Option<(ReadStatus, String)> {
-        match &self.table {
-            Err(failure) => Some(failure.clone()),
-            Ok(table) => {
-                mount_check(table, locator).map(|(status, reason)| (status, reason.to_owned()))
-            }
-        }
+        readings
     }
 }
 
-/// The figures of each mount, in the order the mounts come up.
-fn group_by_mount<'a>(
-    sources: &[&'a LiveSource<MountLocator>],
-) -> Vec<Vec<&'a LiveSource<MountLocator>>> {
-    let mut index: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut mounts: Vec<Vec<&'a LiveSource<MountLocator>>> = Vec::new();
-    for source in sources {
-        let position = *index.entry(source.locator.mount_id).or_insert_with(|| {
-            mounts.push(Vec::new());
-            mounts.len() - 1
-        });
-        mounts[position].push(*source);
-    }
-    mounts
-}
-
-/// Why a catalogued mount must not be probed now.
-fn mount_check(table: &MountTable, locator: &MountLocator) -> Option<(ReadStatus, &'static str)> {
-    let Some(entry) = table.get(locator.mount_id) else {
-        return Some((ReadStatus::Removed, "MOUNT_REMOVED"));
-    };
-    if entry.fingerprint() != locator.fingerprint {
-        return Some((ReadStatus::Removed, "MOUNT_CHANGED"));
-    }
-    if table.is_shadowed(entry) {
-        return Some((ReadStatus::Error, "MOUNT_SHADOWED"));
-    }
-    if table.has_network_in_path(entry) {
-        return Some((ReadStatus::Unsupported, "NETWORK_FS_IN_PATH"));
-    }
-    None
-}
-
-fn read_mount(
-    context: &CapacityRead<'_>,
-    mounts_now: &VerifiedMounts,
-    sources: &[&LiveSource<MountLocator>],
-    gate: &mut ReprobeGate,
-) -> Vec<Observation> {
-    let Some(first) = sources.first() else {
-        return Vec::new();
-    };
-    let Some((status, reason)) = mounts_now.blocker(&first.locator) else {
-        return probe_mount(context, sources, gate);
-    };
-    sources
-        .iter()
-        .filter_map(|source| {
-            failed_record(
-                context.plan,
-                &source.descriptor,
-                status,
-                &reason,
-                mounts_now.window,
-            )
-        })
-        .collect()
-}
-
-fn probe_mount(
-    context: &CapacityRead<'_>,
-    sources: &[&LiveSource<MountLocator>],
-    gate: &mut ReprobeGate,
-) -> Vec<Observation> {
-    let Some(first) = sources.first() else {
-        return Vec::new();
-    };
-    let key = format!("mount:{}", first.locator.mount_id);
-    let now = context.clock.now_boot_ns();
-    if let Some(failure) = gate.deferred(&key, now) {
-        return sources
-            .iter()
-            .filter_map(|source| deferred_record(context.plan, &source.descriptor, &failure, now))
-            .collect();
-    }
-    let read = timed(context.clock, || {
-        context.probe.capacity(&first.locator.mount_point)
+/// The [`SOURCES`] of a filesystem that has, has free and leaves to its
+/// users so many blocks.
+fn answers(blocks: [u64; 3], block_bytes: u64) -> [Answer; SOURCES.len()] {
+    let bytes = |blocks: u64| blocks.checked_mul(block_bytes).ok_or(Missing::Invalid);
+    let [total, free, available] = blocks.map(bytes);
+    let used = total.and_then(|total| {
+        let used = total.checked_sub(free?);
+        used.ok_or(Missing::FreeExceedsTotal)
     });
-    let window = ReadWindow::from(&read);
-    match &read.result {
-        Ok(figures) => {
-            gate.record_success(&key);
-            sources
-                .iter()
-                .filter_map(|source| figure_record(context.plan, source, figures, window))
-                .collect()
+    // What only root may fill counts as neither, as `df` has it.
+    let percent = used.and_then(|used| {
+        let usable = used.saturating_add(available?);
+        if usable == 0 {
+            return Err(Missing::ZeroCapacity);
         }
-        Err(error) => {
-            let (status, reason) = io_failure(error);
-            gate.record_failure(&key, read.finished_boot_ns, status, &reason);
-            sources
-                .iter()
-                .filter_map(|source| {
-                    failed_record(context.plan, &source.descriptor, status, &reason, window)
-                })
-                .collect()
-        }
-    }
-}
-
-fn figure_record(
-    plan: &ReadPlan,
-    source: &LiveSource<MountLocator>,
-    figures: &CapacityFigures,
-    window: ReadWindow,
-) -> Option<Observation> {
-    let bytes = source
-        .locator
-        .figure
-        .bytes(figures)
-        .ok_or((ReadStatus::Error, "CAPACITY_OVERFLOW"));
-    u64_outcome_record(plan, &source.descriptor, bytes, window)
-}
-
-impl TelemetryPort for FilesystemAdapter {
-    fn discover(&mut self, request: &DiscoverRequest) -> CatalogDelta {
-        let now_boot_ns = self.clock.now_boot_ns();
-        if let Some(code) = rejected_discovery(request, now_boot_ns) {
-            return self.book.unavailable_page(code);
-        }
-        if request.page > 0 {
-            return self.book.serve_page(request);
-        }
-        self.discover_snapshot(request)
-    }
-
-    fn read(&mut self, plan: &ReadPlan) -> ObservationBatch {
-        let now_boot_ns = self.clock.now_boot_ns();
-        if let Some(rejected) = rejected_plan(plan, now_boot_ns) {
-            return rejected;
-        }
-        let target = plan_target(plan);
-        if target.group != groups::CAPACITY {
-            return RecordFactory::failed_batch(plan, now_boot_ns, "UNKNOWN_READ_GROUP");
-        }
-        self.read_capacity(plan, &target, now_boot_ns)
-    }
+        let percent = used.to_f64_lossy() / usable.to_f64_lossy() * PERCENT;
+        Ok(Scalar::Real(percent))
+    });
+    let [total, free, available, used] =
+        [total, free, available, used].map(|bytes| bytes.map(Scalar::Whole));
+    [total, free, available, used, percent]
 }
 
 #[cfg(test)]
 mod tests {
+    use dgxtop_core::testing::FakeClock;
+
     use super::*;
+    use crate::files::tests::Tree;
+
+    const TABLE: &str = "\
+69 1 254:2 / / rw,relatime shared:1 - ext4 /dev/mapper/vg-root rw,errors=remount-ro
+36 69 0:6 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw,size=4096k
+80 69 259:5 / /mnt/my\\040disk rw,relatime shared:30 master:1 - ext4 /dev/nvme0n1p5 rw
+81 69 0:50 / /data rw,relatime - nfs4 server:/export rw,vers=4.2
+83 69 0:31 /@home /home rw - btrfs /dev/nvme1n1p2 rw
+";
+
+    struct Rig {
+        tree: Tree,
+        filesystem: Filesystem,
+    }
+
+    impl Rig {
+        fn new(name: &str) -> Self {
+            let tree = Tree::new(&format!("filesystem-{name}"));
+            tree.say("/proc/self/ns/mnt", "mnt:[4026531841]");
+            tree.write(MOUNTS, TABLE);
+            for folder in ["mnt/my disk", "home", "data/local"] {
+                tree.write(&format!("/{folder}/file"), "");
+            }
+            let filesystem = Filesystem::new(tree.root(), FakeClock::new(9));
+            Self { tree, filesystem }
+        }
+
+        fn read(&mut self) -> Vec<Answer> {
+            let readings = self.filesystem.read(ReadGroup::Capacity, &[]);
+            let answer = |sample| match sample {
+                Ok(dgxtop_core::reading::Sample::Level(level)) => Ok(level),
+                Ok(other) => panic!("{other:?} is no level"),
+                Err(why) => Err(why),
+            };
+            let readings = readings.values.iter();
+            readings.map(|reading| answer(reading.sample)).collect()
+        }
+    }
 
     #[test]
-    fn figures_multiply_with_overflow_detection() {
-        let figures = CapacityFigures {
-            blocks: 100,
-            blocks_free: 40,
-            blocks_available: 30,
-            fragment_size: 4096,
+    fn a_mount_is_told_by_what_is_mounted_where() {
+        let mut rig = Rig::new("told");
+        let found = rig.filesystem.discover().unwrap();
+        assert_eq!(rig.filesystem.discover(), None, "no news");
+        let ids: Vec<&str> = found.entities.iter().map(|it| it.id.as_str()).collect();
+        let id = |mount| format!("fs:mnt:[4026531841]:{mount}");
+        assert_eq!(ids, [id(69), id(80), id(81), id(83)]);
+        let disk = &found.entities[1];
+        assert_eq!(disk.name, "/mnt/my disk");
+        assert_eq!(disk.parent, Some("blockdev:259:5".into()));
+        for (key, value) in [
+            (attributes::MOUNT_POINT, "/mnt/my disk"),
+            (attributes::DEVICE, "/dev/nvme0n1p5"),
+            (attributes::FS_TYPE, "ext4"),
+            (attributes::MAJOR_MINOR, "259:5"),
+            (MOUNT_ROOT, "/"),
+        ] {
+            assert_eq!(disk.attribute(key), Some(value));
+        }
+        assert_eq!(found.entities[3].parent, None, "btrfs names no device");
+        assert_eq!(found.entities[3].attribute(MOUNT_ROOT), Some("/@home"));
+        assert_eq!(found.absent[0].what, "capacity of /data");
+        assert_eq!(found.sources.len(), 3 * SOURCES.len());
+        assert_eq!(found.sources[5].id.as_str(), "filesystem:mount.80:total");
+        let answers = rig.read();
+        assert_eq!(answers.len(), found.sources.len());
+        assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+    }
+
+    /// A mount that is another now, one covered by another and one behind a
+    /// server are not asked: here each would answer.
+    #[test]
+    fn what_a_path_leads_to_now_is_looked_at_first() {
+        let mut rig = Rig::new("path");
+        let local = "91 81 8:17 / /data/local rw - xfs /dev/sdb1 rw\n";
+        rig.tree.write(MOUNTS, &format!("{TABLE}{local}"));
+        rig.filesystem.discover();
+        let covered = "92 69 0:60 / / rw - tmpfs tmpfs rw\n";
+        let changed = TABLE.replace("259:5", "8:1");
+        let table = format!("{changed}{local}{covered}");
+        rig.tree.write(MOUNTS, &table.replace("83 69", "99 69"));
+        let whys = [
+            Missing::Failed,
+            Missing::Removed,
+            Missing::Removed,
+            Missing::Unsupported,
+        ];
+        let answers = rig.read();
+        for (answers, why) in answers.chunks(SOURCES.len()).zip(whys) {
+            assert_eq!(answers, [Err(why); SOURCES.len()]);
+        }
+        rig.tree.remove(MOUNTS);
+        assert_eq!(rig.read(), [Err(Missing::Removed); 20]);
+        assert_eq!(rig.filesystem.discover(), None, "they are still there");
+    }
+
+    #[test]
+    fn space_is_counted_as_df_counts_it() {
+        let gib = |blocks: u64| Ok(Scalar::Whole(blocks << 30));
+        let told = answers([1_000, 400, 300], 1 << 30);
+        assert_eq!(told[..4], [gib(1_000), gib(400), gib(300), gib(600)]);
+        let Ok(Scalar::Real(percent)) = told[4] else {
+            panic!("{told:?}");
         };
-        assert_eq!(CapacityFigure::Total.bytes(&figures), Some(409_600));
-        assert_eq!(CapacityFigure::Free.bytes(&figures), Some(163_840));
-        assert_eq!(CapacityFigure::Available.bytes(&figures), Some(122_880));
-        let huge = CapacityFigures {
-            blocks: u64::MAX,
-            ..figures
-        };
-        assert_eq!(CapacityFigure::Total.bytes(&huge), None);
+        assert!((percent - 200.0 / 3.0).abs() < 1e-9, "{percent}");
+        let nothing = answers([0, 0, 0], 4_096);
+        assert_eq!(nothing[4], Err(Missing::ZeroCapacity));
+        let odd = answers([1, 2, 0], 4_096);
+        assert_eq!(odd[3..], [Err(Missing::FreeExceedsTotal); 2]);
+        let huge = answers([u64::MAX, 1, 1], 4_096);
+        assert_eq!(huge[0], Err(Missing::Invalid));
+        assert_eq!(huge[1], Ok(Scalar::Whole(4_096)));
+        assert_eq!(huge[3..], [Err(Missing::Invalid); 2]);
     }
 }

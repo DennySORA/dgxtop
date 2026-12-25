@@ -1,6 +1,6 @@
 //! What each GPU process held, from the tables to the parts of a chart.
 
-use dgxtop_core::testing::{entity_id, gpu_process, process_table, test_process_key};
+use dgxtop_core::testing::{gpu_process, process_table, test_process_key};
 
 use super::tracking::preferred_color;
 use super::*;
@@ -53,10 +53,10 @@ impl Rig {
 
     /// The table of `second`, whose GPUs' lists hold `listed` in all.
     fn list_all(&mut self, second: u64, rows: Vec<ProcessRow>, listed: Vec<(EntityId, u64)>) {
-        let mut table = process_table(second, second * SECOND, rows);
+        let mut table = process_table(second * SECOND, rows);
         table.gpu_listed_bytes = listed;
-        self.record
-            .record(&table, self.period_s * 1_000, now(second));
+        let stale = second + 3 * self.period_s;
+        self.record.record(&table, stale * SECOND, now(second));
     }
 
     /// How many seconds `pid` was recorded on `gpu` by `second`, and what
@@ -66,7 +66,7 @@ impl Rig {
             .record
             .held
             .get(&key(pid))
-            .and_then(|held| held.on.get(&entity_id(gpu)))
+            .and_then(|held| held.on.get(&gpu.into()))
         else {
             return (0, 0.0);
         };
@@ -78,7 +78,7 @@ impl Rig {
     /// The parts of a chart of `gpus` in the minutes from `from` until `to`,
     /// drawn at the end of the last one: color, means in GiB.
     fn parts(&self, gpus: &[&str], (from, to): (u64, u64)) -> Vec<(u8, Vec<Option<f64>>)> {
-        let gpus: BTreeSet<EntityId> = gpus.iter().map(|gpu| entity_id(gpu)).collect();
+        let gpus: BTreeSet<EntityId> = gpus.iter().map(|gpu| (*gpu).into()).collect();
         let window = (utc(from * 60), utc(to * 60));
         self.record
             .parts(&gpus, Tier::OneMinute, window, now(to * 60))
@@ -113,7 +113,7 @@ fn in_color_order(mut parts: Vec<(u8, Vec<Option<f64>>)>) -> Vec<(u8, Vec<Option
 fn other_processes_hold_what_the_lists_hold_beyond_the_tracked() {
     let mut rig = Rig::new(1);
     assert!(rig.record.other().is_empty(), "no table yet");
-    let (gpu_a, gpu_b) = (entity_id(GPU_A), entity_id(GPU_B));
+    let (gpu_a, gpu_b) = (EntityId::from(GPU_A), EntityId::from(GPU_B));
     let held = |a: u64| vec![row(9, "python", &[(GPU_A, a * GIB), (GPU_B, GIB)])];
     let mut others = Vec::new();
     // It grows by 5 GiB and its list with it; then GPU A's list holds 2 GiB
@@ -284,10 +284,10 @@ fn parts_are_the_exact_means_of_the_bars() {
     for index in 0..=tables {
         let at = start + 2 * index;
         let rows = vec![row(1, "train", &[(GPU_A, bytes(index))])];
-        let table = process_table(index + 1, at * SECOND, rows);
-        record.record(&table, 2_000, now(at));
+        let table = process_table(at * SECOND, rows);
+        record.record(&table, (at + 6) * SECOND, now(at));
     }
-    let gpus = BTreeSet::from([entity_id(GPU_A)]);
+    let gpus = BTreeSet::from([GPU_A.into()]);
     for (tier, columns) in [
         (Tier::OneMinute, 200),
         (Tier::FiveMinutes, 40),

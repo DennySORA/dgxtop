@@ -1,20 +1,13 @@
-//! Rendering of one [`MetricCell`] with its evidence: value + unit, source,
-//! quality word, sample-kind tag, conflict values and last-good annotation.
+//! One [`MetricCell`] in words: its value and unit, or why there is none.
 //!
-//! The rules:
-//! `68°C · package 0 · hwmon · usable`, `≠ source conflict · hwmon 68°C /
-//! thermal 42°C`, `stale · last 72°C 12s ago`; a cell without a value shows
-//! its state label and never `0` or blank.
+//! `68°C`, `68°C · fallback`, `stale · last 72°C 12s ago`: a cell without a
+//! value shows its state and never `0` or a blank.
 
-use dgxtop_core::quality::{Quality, SampleKind};
-use dgxtop_core::view::{CellState, ConflictView, LastGoodView, MetricCell};
+use dgxtop_core::view::{CellState, MetricCell};
 
 use super::age::format_age;
-use super::text::{clean, display_width};
+use super::text::display_width;
 use super::units::format_scalar;
-
-/// Symbol that accompanies every source-conflict text (never color alone).
-pub const CONFLICT_SYMBOL: &str = "≠";
 
 /// Visual tone of a formatted cell; the text always carries the same meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,21 +15,7 @@ pub enum CellTone {
     Normal,
     Fallback,
     Missing,
-    Conflict,
     Stale,
-}
-
-/// How much is told after the value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CellDetail {
-    /// Its kind and what stands in for it, for a panel read at a glance.
-    /// Only verified and usable sources give values, so nothing suspect is
-    /// left untold.
-    Glance,
-    /// How far it can be trusted, too.
-    Compact,
-    /// Where it is read, too.
-    Sourced,
 }
 
 /// Formatted cell: primary text plus ordered annotations.
@@ -51,19 +30,21 @@ pub struct CellText {
 impl CellText {
     /// `primary · annotation · annotation`.
     fn joined(&self) -> String {
-        let mut text = self.primary.clone();
-        for annotation in &self.annotations {
-            text.push_str(" · ");
-            text.push_str(annotation);
-        }
-        text
+        let parts = std::iter::once(&self.primary).chain(&self.annotations);
+        parts.map(String::as_str).collect::<Vec<_>>().join(" · ")
     }
 }
 
 /// Primary text only (value or state label), for narrow table cells.
 #[must_use]
 pub fn value_text(cell: &MetricCell) -> String {
-    primary(cell).0
+    match (cell.state.has_value(), cell.value) {
+        (true, Some(value)) => format_scalar(value, cell.unit),
+        // A "healthy" state without a value is the model's mistake; it must
+        // still never be drawn as zero.
+        (true, None) => CellState::Unavailable.label().to_owned(),
+        (false, _) => cell.state.label().to_owned(),
+    }
 }
 
 /// [`value_text`], the state shortened to `width` columns.
@@ -76,62 +57,16 @@ pub fn fitting_text(cell: &MetricCell, width: usize) -> String {
     }
 }
 
-/// The value of a cell and what is to be told with it.
+/// The value of a cell and what is to be told with it: that a second choice
+/// stands in for it, or the last value there was.
 #[must_use]
-pub fn describe_cell(cell: &MetricCell, detail: CellDetail) -> CellText {
-    let (primary_text, tone) = primary(cell);
-    let mut annotations = Vec::new();
-    let has_value = cell.state.has_value() && cell.value.is_some();
-    if cell.state == CellState::Degraded {
-        annotations.push(CellState::Degraded.label().to_owned());
-    }
-    if has_value && let Some(tag) = kind_tag(cell.kind) {
-        annotations.push(tag.to_owned());
-    }
-    if detail == CellDetail::Sourced
-        && let Some(label) = cell
-            .source_label
-            .as_deref()
-            .filter(|label| !label.is_empty())
-    {
-        annotations.push(clean(label));
-    }
-    if detail != CellDetail::Glance
-        && has_value
-        && let Some(word) = quality_word(cell.quality)
-    {
-        annotations.push(word.to_owned());
-    }
-    if let Some(last) = last_good_annotation(cell) {
-        annotations.push(last);
-    }
+pub fn describe_cell(cell: &MetricCell) -> CellText {
+    let fallback = (cell.state == CellState::Degraded).then(|| cell.state.label().to_owned());
+    let annotations = [fallback, last_good_annotation(cell)];
     CellText {
-        primary: primary_text,
-        annotations,
-        tone,
-    }
-}
-
-/// Tag for non-measured sample kinds (`derived` is a normal computed value).
-#[must_use]
-pub const fn kind_tag(kind: SampleKind) -> Option<&'static str> {
-    match kind {
-        SampleKind::Measured | SampleKind::Derived => None,
-        SampleKind::Estimated => Some("estimated"),
-        SampleKind::Simulated => Some("simulated"),
-        SampleKind::Replay => Some("replay"),
-    }
-}
-
-/// Quality grade word shown whenever the grade is not `verified`.
-#[must_use]
-pub const fn quality_word(quality: Quality) -> Option<&'static str> {
-    match quality {
-        Quality::Verified => None,
-        Quality::Usable => Some("usable"),
-        Quality::Suspect => Some("suspect"),
-        Quality::Invalid => Some("invalid"),
-        Quality::Unknown => Some("unknown quality"),
+        primary: value_text(cell),
+        annotations: annotations.into_iter().flatten().collect(),
+        tone: cell_tone(cell),
     }
 }
 
@@ -143,15 +78,12 @@ pub fn state_label_for_width(state: CellState, width: usize) -> &'static str {
         return full;
     }
     match state {
-        CellState::Ok => "ok",
-        CellState::Degraded => "fallback",
         CellState::Unsupported => "unsupp.",
         CellState::ReadFailed => "read fail",
         CellState::PermissionDenied => "no perm",
-        CellState::Conflict => "≠ conflict",
-        CellState::Stale => "stale",
         CellState::Warmup => "warmup",
         CellState::Unavailable => "unavail.",
+        CellState::Ok | CellState::Degraded | CellState::Stale => full,
     }
 }
 
@@ -161,85 +93,37 @@ pub const fn cell_tone(cell: &MetricCell) -> CellTone {
     match (cell.state, cell.value.is_some()) {
         (CellState::Ok, true) => CellTone::Normal,
         (CellState::Degraded, true) => CellTone::Fallback,
-        (CellState::Conflict, _) => CellTone::Conflict,
         (CellState::Stale, _) => CellTone::Stale,
         _ => CellTone::Missing,
     }
 }
 
-fn primary(cell: &MetricCell) -> (String, CellTone) {
-    let tone = cell_tone(cell);
-    let text = match (cell.state, cell.value) {
-        (CellState::Ok | CellState::Degraded, Some(value)) => format_scalar(value, cell.unit),
-        // A "healthy" state without a value is a projection defect; it must
-        // still never be drawn as zero.
-        (CellState::Ok | CellState::Degraded, None) => CellState::Unavailable.label().to_owned(),
-        (CellState::Conflict, _) => conflict_text(cell),
-        (other, _) => other.label().to_owned(),
-    };
-    (text, tone)
-}
-
-fn conflict_text(cell: &MetricCell) -> String {
-    let mut text = format!("{CONFLICT_SYMBOL} {}", CellState::Conflict.label());
-    if let Some(ConflictView { entries }) = &cell.conflict {
-        let values: Vec<String> = entries
-            .iter()
-            .map(|(label, value)| format!("{} {}", clean(label), format_scalar(*value, cell.unit)))
-            .collect();
-        if !values.is_empty() {
-            text.push_str(" · ");
-            text.push_str(&values.join(" / "));
-        }
-    }
-    text
-}
-
 /// `last 72°C 12s ago` next to (never instead of) a missing current value.
 fn last_good_annotation(cell: &MetricCell) -> Option<String> {
-    if cell.state.has_value() {
-        return None;
-    }
-    let (value, age_ms) = match (&cell.last_good, cell.state) {
-        (Some(LastGoodView { value, age_ms }), _) => (*value, *age_ms),
-        (None, CellState::Stale) => (cell.value?, cell.age_ms?),
-        (None, _) => return None,
-    };
+    let last = cell.last_good.filter(|_| !cell.state.has_value())?;
     Some(format!(
         "last {} {}",
-        format_scalar(value, cell.unit),
-        format_age(age_ms)
+        format_scalar(last.value, cell.unit),
+        format_age(last.age_ms)
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dgxtop_core::metric::{CanonicalUnit, Scalar};
+    use dgxtop_core::metric::{Scalar, Unit};
+    use dgxtop_core::view::LastGoodView;
 
-    fn scalar(value: f64) -> Scalar {
-        Scalar::from_f64(value).unwrap()
-    }
-
-    fn temperature(value: f64) -> MetricCell {
+    fn cell(value: f64, state: CellState) -> MetricCell {
         MetricCell {
-            value: Some(scalar(value)),
-            unit: CanonicalUnit::DegC,
-            state: CellState::Ok,
-            kind: SampleKind::Measured,
-            quality: Quality::Usable,
-            age_ms: Some(400),
-            source_label: Some("package 0 · hwmon".into()),
-            conflict: None,
-            last_good: None,
+            value: Scalar::real(value),
+            ..MetricCell::missing(Unit::DegC, state)
         }
     }
 
     #[test]
-    fn verified_quality_has_no_word_and_zero_is_shown() {
-        let mut cell = temperature(0.0);
-        cell.quality = Quality::Verified;
-        assert_eq!(describe_cell(&cell, CellDetail::Compact).joined(), "0°C");
+    fn a_value_is_told_alone_also_when_it_is_zero() {
+        assert_eq!(describe_cell(&cell(0.0, CellState::Ok)).joined(), "0°C");
     }
 
     #[test]
@@ -251,103 +135,47 @@ mod tests {
             (CellState::Warmup, "warming up"),
             (CellState::Unavailable, "unavailable"),
         ] {
-            let cell = MetricCell::missing(CanonicalUnit::Watts, state);
-            let text = describe_cell(&cell, CellDetail::Sourced);
-            assert_eq!(text.primary, label);
+            let cell = MetricCell::missing(Unit::Watts, state);
+            let text = describe_cell(&cell);
+            assert_eq!(text.joined(), label);
             assert_eq!(text.tone, CellTone::Missing);
-            assert!(!text.joined().contains('0'));
             assert_eq!(value_text(&cell), label);
         }
     }
 
     #[test]
     fn ok_state_without_value_is_unavailable_not_zero() {
-        let mut cell = temperature(1.0);
-        cell.value = None;
+        let cell = MetricCell::missing(Unit::DegC, CellState::Ok);
         assert_eq!(value_text(&cell), "unavailable");
     }
 
     #[test]
-    fn conflict_shows_both_values_and_symbol() {
-        let mut cell = MetricCell::missing(CanonicalUnit::DegC, CellState::Conflict);
-        cell.conflict = Some(ConflictView {
-            entries: vec![
-                ("hwmon".into(), scalar(68.0)),
-                ("thermal".into(), scalar(42.0)),
-            ],
-        });
-        let text = describe_cell(&cell, CellDetail::Compact);
-        assert_eq!(
-            text.primary,
-            "≠ source conflict · hwmon 68°C / thermal 42°C"
-        );
-        assert_eq!(text.tone, CellTone::Conflict);
-    }
-
-    #[test]
-    fn stale_shows_the_last_value_with_its_age() {
-        let mut cell = MetricCell::missing(CanonicalUnit::DegC, CellState::Stale);
-        cell.last_good = Some(LastGoodView {
-            value: scalar(72.0),
+    fn the_last_value_is_told_with_its_age_while_there_is_no_present_one() {
+        let last_good = Some(LastGoodView {
+            value: Scalar::Whole(72),
             age_ms: 10_000,
         });
-        assert_eq!(
-            describe_cell(&cell, CellDetail::Compact).joined(),
-            "stale · last 72°C 10s ago"
-        );
-        let mut legacy = MetricCell::missing(CanonicalUnit::DegC, CellState::Stale);
-        legacy.value = Some(scalar(71.0));
-        legacy.age_ms = Some(5_000);
-        assert_eq!(value_text(&legacy), "stale");
-        assert_eq!(
-            describe_cell(&legacy, CellDetail::Compact).joined(),
-            "stale · last 71°C 5s ago"
-        );
+        for (state, told) in [
+            (CellState::Stale, "stale · last 72°C 10s ago"),
+            (CellState::ReadFailed, "read failed · last 72°C 10s ago"),
+        ] {
+            let cell = MetricCell {
+                last_good,
+                ..MetricCell::missing(Unit::DegC, state)
+            };
+            assert_eq!(describe_cell(&cell).joined(), told);
+        }
+        let now = MetricCell {
+            last_good,
+            ..cell(70.0, CellState::Ok)
+        };
+        assert_eq!(describe_cell(&now).joined(), "70°C");
     }
 
     #[test]
-    fn last_good_is_annotation_for_read_failures() {
-        let mut cell = MetricCell::missing(CanonicalUnit::Watts, CellState::ReadFailed);
-        cell.last_good = Some(LastGoodView {
-            value: scalar(45.0),
-            age_ms: 3_000,
-        });
-        assert_eq!(
-            describe_cell(&cell, CellDetail::Compact).joined(),
-            "read failed · last 45.0 W 3s ago"
-        );
-    }
-
-    #[test]
-    fn sample_kind_tags_and_fallback() {
-        let mut cell = temperature(50.0);
-        cell.kind = SampleKind::Estimated;
-        cell.state = CellState::Degraded;
-        cell.quality = Quality::Verified;
-        let text = describe_cell(&cell, CellDetail::Compact);
-        assert_eq!(text.joined(), "50°C · fallback · estimated");
+    fn a_second_choice_says_so() {
+        let text = describe_cell(&cell(50.0, CellState::Degraded));
+        assert_eq!(text.joined(), "50°C · fallback");
         assert_eq!(text.tone, CellTone::Fallback);
-        cell.kind = SampleKind::Simulated;
-        assert!(
-            describe_cell(&cell, CellDetail::Compact)
-                .joined()
-                .contains("simulated")
-        );
-        cell.kind = SampleKind::Replay;
-        assert!(
-            describe_cell(&cell, CellDetail::Compact)
-                .joined()
-                .contains("replay")
-        );
-    }
-
-    #[test]
-    fn untrusted_labels_are_cleaned() {
-        let mut cell = temperature(68.0);
-        cell.source_label = Some("evil\u{1b}]0;title\u{7}label".into());
-        assert_eq!(
-            describe_cell(&cell, CellDetail::Sourced).joined(),
-            "68°C · evillabel · usable"
-        );
     }
 }

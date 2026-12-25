@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use dgxtop_core::commands::{Command, CommandResult, ViewKind};
-use dgxtop_core::metric::CanonicalUnit;
-use dgxtop_core::ports::{DispatchError, SessionPort, TerminalTransport, Wake};
+use dgxtop_core::metric::Unit;
+use dgxtop_core::ports::{Refused, SessionPort, TerminalTransport, Wake};
 use dgxtop_core::view::{CellState, ViewModel};
 
 use super::*;
@@ -167,18 +167,16 @@ struct FakeSession {
 impl SessionPort for FakeSession {
     fn wake_with(&self, _wake: Arc<dyn Wake>) {}
 
-    fn submit(&self, command: Command) -> Result<(), DispatchError> {
+    fn submit(&self, command: Command) -> Result<(), Refused> {
         self.state.lock().unwrap().submitted.push(command);
         Ok(())
     }
 
-    fn take_projection(&self) -> Option<Arc<ViewModel>> {
+    fn take_model(&self) -> Option<Arc<ViewModel>> {
         let mut state = self.state.lock().unwrap();
-        let projection = state.slot.take();
-        if projection.is_some() {
-            state.takes += 1;
-        }
-        projection
+        let model = state.slot.take();
+        state.takes += usize::from(model.is_some());
+        model
     }
 
     fn drain_results(&self, max: usize) -> Vec<CommandResult> {
@@ -318,7 +316,7 @@ fn the_first_view_opens_on_its_readings() {
     let unread = || {
         let mut model = test_fixtures::view_model(ViewKind::Overview, 1);
         let cpu = Arc::make_mut(model.modules.cpu.as_mut().unwrap());
-        cpu.total = test_fixtures::missing(CanonicalUnit::Percent, CellState::Warmup);
+        cpu.total = test_fixtures::missing(Unit::Percent, CellState::Warmup);
         model
     };
     let opened = |rig: &Rig| rig.tui.drawn.is_some_and(|drawn| drawn.revision.is_some());

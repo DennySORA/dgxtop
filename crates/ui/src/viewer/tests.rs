@@ -5,17 +5,16 @@ use std::time::Duration;
 
 use dgxtop_core::action::{Signal, Stopping};
 use dgxtop_core::commands::{Setting, ViewKind};
-use dgxtop_core::metric::CanonicalUnit;
-use dgxtop_core::quality::SampleKind;
-use dgxtop_core::view::{Banner, BannerLevel, CellState, ModuleViews, OverloadState, ViewModel};
+use dgxtop_core::metric::Unit;
+use dgxtop_core::reading::AdapterId;
+use dgxtop_core::view::{Banner, BannerLevel, CellState, ModuleViews, ReaderState, ViewModel};
 use ratatui::layout::Rect;
 
 use super::*;
 use crate::scene::Hit;
 use crate::stage::{Screen, at_rest};
 use crate::state::Question;
-use crate::test_fixtures::{self, process_key};
-use crate::views::HistoryPage;
+use crate::test_fixtures::{self, on, process_key};
 
 /// The owner's pane, and the window it can grow to.
 const PANE: (u16, u16) = (136, 40);
@@ -34,16 +33,6 @@ fn screen(model: &ViewModel, ui: &UiState, size: (u16, u16)) -> Screen {
 
 fn overview() -> ViewModel {
     test_fixtures::view_model(ViewKind::Overview, 7)
-}
-
-/// The readings and the state of `tab`.
-fn on(tab: Tab) -> (ViewModel, UiState) {
-    let mut ui = UiState {
-        view: tab.view(),
-        ..UiState::default()
-    };
-    ui.history.turn_to(tab.history_page(HistoryPage::Machine));
-    (test_fixtures::view_model(tab.view(), 7), ui)
 }
 
 /// Another state of a view.
@@ -66,14 +55,16 @@ fn every_view_is_drawn_at_every_size() {
         (Tab::Overview, |_| {}),
         (Tab::Overview, |ui| ui.zoomed = true),
         (Tab::Overview, |ui| ui.cpu_open = true),
-        (Tab::Overview, |ui| ui.live = Live::On),
+        (Tab::Overview, |ui| {
+            (ui.asked.live, ui.shown.live) = (true, true);
+        }),
         (Tab::Overview, |ui| ui.mode = Mode::Filter),
         (Tab::Gpu, |_| {}),
         (Tab::OverviewHistory, |_| {}),
         (Tab::GpuHistory, |_| {}),
         (Tab::ProcessHistory, |_| {}),
         (Tab::ProcessHistory, |ui| {
-            ui.history.turn_to(HistoryPage::Run);
+            ui.history.opened_from = Some(ui.shown);
         }),
         (Tab::Settings, |_| {}),
     ];
@@ -130,7 +121,7 @@ fn the_overview_tells_the_whole_machine() {
         "CPU ▸ Grace ARM Neoverse-V2",
         "45.3%",
         // Parts that say different things are set apart (D-66).
-        "68°C │ ⚡ 45.2 W · estimated │ 3.0/3.9 GHz",
+        "68°C │ ⚡ 45.2 W │ 3.0/3.9 GHz",
         "Memory · shared with GPU",
         "RAM   12.3 GiB / 64.0 GiB │ ■ OS 2.3 GiB",
         "avail 51.7 GiB 80.8% │ cache 20.1 GiB │ buf 1.2 GiB",
@@ -194,7 +185,7 @@ fn the_chart_pages_fit_the_owners_terminals() {
             assert!(here.iter().all(shows), "{size:?}\n{text}");
             assert!(!elsewhere.iter().any(shows), "{size:?}\n{text}");
             assert!(!text.contains("below") && !text.contains("above"), "{text}");
-            let picks = |(_, hit): &&(Rect, Hit)| matches!(hit, Hit::HistoryGpu(_));
+            let picks = |(_, hit): &&(Rect, Hit)| matches!(hit, Hit::Gpu(_));
             assert_eq!(screen.scene.hits.iter().filter(picks).count(), gpus);
         }
     }
@@ -229,17 +220,13 @@ fn a_question_is_whole_at_every_size() {
     }
 }
 
-/// Values made up by a test host say so, and so does a recording.
+/// A recording is never taken for this host.
 #[test]
-fn values_that_are_not_measured_say_so() {
+fn a_recording_says_so() {
     let mut model = overview();
-    let mut cpu = test_fixtures::cpu_view();
-    cpu.total.kind = SampleKind::Simulated;
-    model.modules.cpu = Some(Arc::new(cpu));
-    model.header.namespace_label = Some("replay".into());
-    let screen = screen(&model, &UiState::default(), (160, 50));
-    assert!(screen.contains("simulated"), "{}", screen.text());
-    assert!(screen.row(0).contains("[REPLAY · simulated data]"));
+    model.header.is_replay = true;
+    let screen = screen(&model, &UiState::default(), PANE);
+    assert!(screen.row(0).contains("[REPLAY · recorded data]"));
 }
 
 /// A value that went missing leaves its last one with its age.
@@ -247,7 +234,7 @@ fn values_that_are_not_measured_say_so() {
 fn a_stale_value_shows_the_last_one_and_its_age() {
     let mut model = overview();
     let mut cpu = test_fixtures::cpu_view();
-    cpu.package_temperatures[0].cell = test_fixtures::stale(CanonicalUnit::DegC, 72.0, 12_000);
+    cpu.package_temperatures[0].cell = test_fixtures::stale(Unit::DegC, 72.0, 12_000);
     model.modules.cpu = Some(Arc::new(cpu));
     let ui = UiState {
         cpu_open: true,
@@ -264,7 +251,7 @@ fn the_header_shows_the_total_power_only_while_it_is_read() {
     let mut model = overview();
     let header = |model: &ViewModel| screen(model, &UiState::default(), (200, 50)).row(0);
     assert!(!header(&model).contains("total"));
-    model.header.total_power = test_fixtures::ok(152.0, CanonicalUnit::Watts);
+    model.header.total_power = test_fixtures::ok(152.0, Unit::Watts);
     let text = header(&model);
     assert!(text.contains("spark-01  ⚡ 152 W total  2x GPU"), "{text}");
     for state in [
@@ -277,27 +264,48 @@ fn the_header_shows_the_total_power_only_while_it_is_read() {
     }
 }
 
-/// What is not as usual stands in the header, and an overload in a row of
-/// its own with what it means.
+/// What is not as usual stands in the header: a reader that does not answer
+/// by what it reads, and readings that are old.
 #[test]
 fn the_header_says_what_is_not_as_usual() {
     let mut model = overview();
-    model.header.effective_interval_ms = 2000;
-    model.header.overload = OverloadState::Throttled;
     model.held.any_user = true;
-    let first = screen(&model, &UiState::default(), WIDE);
-    let header = first.row(0);
-    for text in [
-        "ANY-USER",
-        "overload throttled",
-        "hosts 6/7 healthy",
-        "drv:580.65",
-        "up 1h 00m",
-    ] {
-        assert!(header.contains(text), "{text}: {header}");
+    let header = |model: &ViewModel, age_ms| {
+        let ui = UiState::default();
+        let input = Input {
+            model: Some(model),
+            ui: &ui,
+            age_ms,
+        };
+        let area = Rect::new(0, 0, WIDE.0, WIDE.1);
+        at_rest(area, |canvas| {
+            draw(canvas, &input);
+        })
+        .row(0)
+    };
+    let usual = header(&model, 5_000);
+    for text in ["ANY-USER", "spark-01", "drv:580.65", "up 1h 00m"] {
+        assert!(usual.contains(text), "{text}: {usual}");
     }
-    assert!(first.contains("overload throttled: effective interval 2 s"));
-    assert!(first.row(40).contains(" +/-  interval 1 s "));
+    assert!(!usual.contains("reader") && !usual.contains("updated"));
+    assert!(header(&model, 6_000).contains("updated 6s ago"));
+    model.settings.interval_ms = 5_000;
+    assert!(
+        !header(&model, 6_000).contains("updated"),
+        "as often as set"
+    );
+    model.header.unwell = vec![(AdapterId::Nvml, ReaderState::Stuck)];
+    let one = header(&model, 0);
+    assert!(one.contains("GPU reader hangs in the kernel  "), "{one}");
+    model.header.unwell = vec![
+        (AdapterId::Hwmon, ReaderState::Failing),
+        (AdapterId::Nvml, ReaderState::Stuck),
+    ];
+    let two = header(&model, 0);
+    assert!(
+        two.contains("sensor reader not answering · 1 more reader  "),
+        "{two}"
+    );
     // No action is there to reach anyone.
     let mut ui = UiState::default();
     ui.settings
@@ -350,7 +358,7 @@ fn the_pressure_strips_fold_apart_from_their_panel() {
     let of = |kind| move |chart: &&dgxtop_core::view::HistoryChartView| chart.kind == kind;
     let used = view.charts.iter().find(of(HistoryChartKind::MemoryUsed));
     let mut pressure = used.unwrap().clone();
-    pressure.unit = CanonicalUnit::Percent;
+    pressure.unit = Unit::Percent;
     pressure.scale_max = None;
     for kind in [
         HistoryChartKind::MemoryPressureSome,
@@ -385,7 +393,7 @@ fn a_view_is_read_once_its_shares_are() {
     assert!(is_read(&model));
     let mut wait = |state| {
         let cpu = Arc::make_mut(model.modules.cpu.as_mut().unwrap());
-        cpu.total = test_fixtures::missing(CanonicalUnit::Percent, state);
+        cpu.total = test_fixtures::missing(Unit::Percent, state);
         is_read(&model)
     };
     assert!(!wait(CellState::Warmup));

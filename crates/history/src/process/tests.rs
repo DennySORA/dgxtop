@@ -1,24 +1,20 @@
-//! From committed process tables and probes to the runs, to the file and
-//! back.
+//! From the process tables and the probes to the runs, to the file and back.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use dgxtop_core::canonical::{ProcessDescendants, ProcessRow, ProcessTable};
-use dgxtop_core::metric::ids;
-use dgxtop_core::naming::{attributes, collectors, entity};
+use dgxtop_core::entity::{self, Entity, EntityKind, attributes};
+use dgxtop_core::metric::Metric;
 use dgxtop_core::num::ToF64Lossy;
-use dgxtop_core::observation::EntityKind;
 use dgxtop_core::process_history::{
     EndCause, GpuFigure, MAX_LISTED_RUNS, MAX_LIVE_RUNS, RunBucket, RunDetails, RunEnd, RunInfo,
-    RunMetric, StoredRun,
+    RunMetric,
 };
 use dgxtop_core::process_model::RunRow;
-use dgxtop_core::process_probe::{ExitStatus, ProbeLiveness};
+use dgxtop_core::process_probe::{ExitStatus, IoCounters, ProbeLiveness, ProbeReading};
+use dgxtop_core::process_table::{ProcessDescendants, ProcessRow, ProcessTable};
 use dgxtop_core::testing::{
-    FakeClock, MemoryLogger, boot_id, catalog_of, entity_record, gpu_process, metric_key,
-    process_table, snapshot_entry, snapshot_of, test_process_key,
+    self, FakeClock, MemoryLogger, gpu_process, measured, process_table, put, test_process_key,
 };
 use dgxtop_core::tiers::{BarSize, Bars};
 
@@ -37,18 +33,22 @@ fn utc(second: u64) -> i64 {
     BOOT_UTC + i64::try_from(second * SECOND).unwrap()
 }
 
-/// 100 clock ticks a second, and two GPUs in NVML's order.
-fn catalog() -> CatalogSnapshot {
-    let gpu = |id: &str, index: &str| {
-        let attributes = [(attributes::NVML_INDEX, index)];
-        entity_record(id, EntityKind::Gpu, "NVIDIA GB10", &attributes)
-    };
-    let ticks = [(attributes::CLK_TCK, "100")];
-    catalog_of(vec![
-        entity_record(entity::HOST, EntityKind::Host, "host", &ticks),
-        gpu(GPU_A, "0"),
-        gpu(GPU_B, "1"),
-    ])
+/// The host at `read_ns`: 100 clock ticks a second, and two GPUs in NVML's
+/// order, the first at 90 %, the second at 30 %.
+fn snapshot(read_ns: u64, table: ProcessTable) -> Snapshot {
+    let mut snapshot = testing::snapshot();
+    let host = Entity::new(entity::HOST, EntityKind::Host, "host");
+    let host = host.with(attributes::CLK_TCK, "100");
+    snapshot.entities.insert(host.id.clone(), host);
+    for (gpu, index, percent) in [(GPU_A, "0", 90.0), (GPU_B, "1", 30.0)] {
+        let part = Entity::new(gpu, EntityKind::Gpu, "NVIDIA GB10");
+        let part = part.with(attributes::NVML_INDEX, index);
+        snapshot.entities.insert(part.id.clone(), part);
+        let (metric, busy) = (Metric::GpuUtilizationCompute, measured(percent, read_ns));
+        put(&mut snapshot, metric, gpu, entity::SCOPE_GPU, busy);
+    }
+    snapshot.processes = table;
+    snapshot
 }
 
 /// A history whose clock the tests move, in seconds since the boot.
@@ -64,20 +64,18 @@ impl Rig {
 
     fn started_at(second: u64, kept_on_disk: bool) -> Self {
         let clock = FakeClock::new(0);
-        clock.set_boot_id("boot-test");
         clock.step_utc_ns(BOOT_UTC - i64::try_from(clock.now_utc_ns()).unwrap());
         clock.advance_ns(second * SECOND);
+        let boot = testing::host().boot;
         Self {
-            history: ProcessHistory::new(clock.clone(), 0, kept_on_disk),
+            history: ProcessHistory::new(clock.clone(), boot, 0, kept_on_disk),
             clock,
         }
     }
 
     /// Starts on top of what a file held.
     fn open(&self, stored: Vec<StoredRun>) {
-        self.history
-            .book()
-            .open(stored, Now::of(self.clock.as_ref()));
+        self.history.open(stored, Now::of(self.clock.as_ref()));
     }
 
     fn wait_until(&self, second: u64) {
@@ -85,40 +83,32 @@ impl Rig {
         self.clock.advance_ns(ahead);
     }
 
-    /// Commits `table`, read at `second`, with GPU 0 at 90 % and GPU 1 at
-    /// 30 %.
-    fn commit(&self, second: u64, table: ProcessTable) -> bool {
+    /// Shows the history `table` at `second`.
+    fn show(&self, second: u64, table: ProcessTable) -> bool {
         self.wait_until(second);
-        let read = second * SECOND;
-        let utilization = |gpu: &str, percent: f64| {
-            let key = metric_key(gpu, ids::GPU_UTILIZATION_COMPUTE, entity::SCOPE_GPU);
-            (collectors::GPU, snapshot_entry(&key, Some(percent), read))
-        };
-        let gpus = vec![utilization(GPU_A, 90.0), utilization(GPU_B, 30.0)];
-        let mut snapshot = snapshot_of(second, gpus);
-        snapshot.committed_boot_ns = read;
-        snapshot.process_table = Arc::new(table);
-        self.history.record(&snapshot, &catalog(), 1_000)
+        self.history.record(&snapshot(second * SECOND, table))
     }
 
-    /// Commits the table that lists `rows` at `second`.
+    /// The table that lists `rows` at `second`.
     fn list(&self, second: u64, rows: Vec<ProcessRow>) -> bool {
-        self.commit(second, process_table(second, second * SECOND, rows))
+        self.show(second, process_table(second * SECOND, rows))
     }
 
     /// The same, of a host with more processes than a table holds.
     fn list_cut(&self, second: u64, rows: Vec<ProcessRow>) {
-        let mut table = process_table(second, second * SECOND, rows);
+        let mut table = process_table(second * SECOND, rows);
         table.truncated = true;
-        self.commit(second, table);
+        self.show(second, table);
     }
 
-    /// Hands over what a probe read at `second`; the values of a process
-    /// stay as they were.
+    /// Hands over what a probe read at `second`.
     fn probe(&self, second: u64, oom_kills: Option<u64>, readings: Vec<ProbeReading>) {
         self.wait_until(second);
-        let report = report(second, oom_kills, readings);
-        self.history.take_probe(&report, |last, _, _| *last);
+        self.history.take_probe(&ProbeReport {
+            readings,
+            oom_kills,
+            read_boot_ns: second * SECOND,
+        });
     }
 
     /// A signal dgxtop sent now.
@@ -175,14 +165,6 @@ fn reading(pid: i64, liveness: ProbeLiveness) -> ProbeReading {
     }
 }
 
-fn report(second: u64, oom_kills: Option<u64>, readings: Vec<ProbeReading>) -> ProbeReport {
-    ProbeReport {
-        readings,
-        oom_kills,
-        read_boot_ns: second * SECOND,
-    }
-}
-
 /// A run the file holds, last seen `last_seen` seconds after the boot.
 fn stored(pid: i64, last_seen: u64, end: Option<EndCause>) -> StoredRun {
     let mut minute = RunBucket::new(Tier::OneMinute.align(utc(last_seen), 0));
@@ -232,7 +214,7 @@ fn gpu_processes_become_runs_with_their_start_time() {
 fn each_gpu_of_a_run_keeps_its_own_figures() {
     let rig = Rig::new();
     let mut first = gpu_process(9, "train", &[(GPU_B, Some(2 * GIB))]);
-    first.gpu[0].utilization_percent = Some(25.0);
+    first.gpus[0].utilization_percent = Some(25.0);
     rig.list(1, vec![first]);
     // Then on GPU 0 too, whose driver samples no process.
     let mut both = gpu_process(
@@ -240,7 +222,7 @@ fn each_gpu_of_a_run_keeps_its_own_figures() {
         "train",
         &[(GPU_A, Some(4 * GIB)), (GPU_B, Some(2 * GIB))],
     );
-    both.gpu[1].utilization_percent = Some(25.0);
+    both.gpus[1].utilization_percent = Some(25.0);
     rig.list(2, vec![both]);
     let run = rig.run(9);
     assert_eq!(run.info.gpus, vec!["GPU 1".to_owned(), "GPU 0".to_owned()]);
@@ -301,21 +283,15 @@ fn samples_add_up_to_the_figures_and_the_bars() {
 
 /// The probe's texts replace the table's short command line once, and its
 /// details are read with them. What it read becomes the next samples'
-/// values: each reading is derived from the state the one before it left
-/// (D-79), and one of a process that ended is not.
+/// values, the rates against the reading before it (D-79).
 #[test]
 fn a_probe_gives_the_texts_once_and_the_next_samples_their_values() {
     let rig = Rig::new();
-    let told = RefCell::new(Vec::new());
-    let probe = |second: u64, reading: &ProbeReading| {
-        rig.wait_until(second);
-        let report = report(second, None, vec![reading.clone()]);
-        rig.history.take_probe(&report, |last, reading, read_ns| {
-            told.borrow_mut().push((last.values.threads, read_ns));
-            let mut next = *last;
-            next.values.threads = reading.threads.map(ToF64Lossy::to_f64_lossy);
-            next
-        });
+    let read = |mebibytes: u64| {
+        Some(IoCounters {
+            read_bytes: mebibytes << 20,
+            write_bytes: 0,
+        })
     };
     rig.list(1, vec![train(9)]);
     assert!(rig.history.probe_targets()[0].with_text);
@@ -330,24 +306,28 @@ fn a_probe_gives_the_texts_once_and_the_next_samples_their_values() {
     first.cwd = Some("/home/u/code/acme-llm".to_owned());
     first.details = Some(details.clone());
     first.threads = Some(24);
-    probe(1, &first);
+    first.io = read(10);
+    rig.probe(1, None, vec![first]);
     assert!(!rig.history.probe_targets()[0].with_text, "read once");
     rig.list(2, vec![train(9)]);
     let second = ProbeReading {
         command: Some("other".to_owned()),
         threads: Some(30),
+        io: read(14),
         ..reading(9, ProbeLiveness::Running)
     };
-    probe(2, &second);
-    probe(3, &reading(9, ProbeLiveness::Gone));
+    rig.probe(3, None, vec![second]);
+    rig.list(4, vec![train(9)]);
+    rig.probe(5, None, vec![reading(9, ProbeLiveness::Gone)]);
     let run = rig.run(9);
     assert!(run.info.command.ends_with("--data /srv/acme"));
     assert_eq!(run.info.cwd, "/home/u/code/acme-llm");
     assert_eq!(run.info.details, details);
     let threads = run.whole.value(RunMetric::Threads);
-    assert_eq!((threads.count, threads.mean()), (1, Some(24.0)));
-    let derived = vec![(None, SECOND), (Some(24.0), 2 * SECOND)];
-    assert_eq!(told.into_inner(), derived);
+    assert_eq!((threads.count, threads.mean()), (2, Some(27.0)));
+    let disk = run.whole.value(RunMetric::DiskRead);
+    let two_mebibytes = f64::from(2 << 20);
+    assert_eq!((disk.count, disk.mean()), (1, Some(two_mebibytes)));
 }
 
 /// A run ends as its probe says: dgxtop's own signal first, a zombie's
@@ -434,7 +414,7 @@ fn a_signal_long_before_the_end_is_not_its_cause() {
 fn restored_runs_go_on_or_ended_meanwhile() {
     let rig = Rig::started_at(100, true);
     let mut old_boot = stored(3, 50, None);
-    old_boot.info.key.boot_id = boot_id("boot-before");
+    old_boot.info.key.boot_id = "boot-before".into();
     let old_key = old_boot.info.key.clone();
     rig.open(vec![stored(1, 50, None), stored(2, 60, None), old_boot]);
     for second in 101..130 {
@@ -489,21 +469,47 @@ fn running_runs_come_first() {
     assert_eq!(rig.listed(), vec![4, 1, 3, 2]);
 }
 
-/// The same table in a later commit is taken once, and a list nobody
+/// The same table in a later snapshot is taken once, and a list nobody
 /// changed is not made again.
 #[test]
 fn a_table_is_taken_once() {
     let rig = Rig::new();
+    assert!(!rig.show(0, ProcessTable::default()), "no table yet");
     assert!(rig.list(1, vec![train(9)]));
     let model = rig.history.latest();
     assert!(!rig.list(1, vec![train(9)]));
-    assert!(!rig.commit(2, ProcessTable::default()), "no table yet");
     rig.probe(2, None, vec![reading(8, ProbeLiveness::Gone)]);
     rig.history.delete(&[key(9)]);
     assert!(Arc::ptr_eq(&model, &rig.history.latest()));
     assert!(rig.list(2, vec![train(9)]));
     assert_eq!(rig.run(9).whole.value(RunMetric::Cpu).count, 2);
     assert_eq!(rig.history.latest().tracked.len(), 1, "it holds a color");
+}
+
+/// The GPUs' process lists may arrive after the processes they are joined
+/// with: what each process holds follows them at once, and its run still
+/// takes one sample of the reading.
+#[test]
+fn lists_that_arrive_later_change_what_a_process_holds_now() {
+    let rig = Rig::new();
+    let holding = |gib: u64| {
+        let row = gpu_process(9, "train", &[(GPU_A, Some(gib * GIB))]);
+        let mut table = process_table(SECOND, vec![row]);
+        table.gpu_listed_bytes = vec![(GPU_A.into(), (gib + 1) * GIB)];
+        table
+    };
+    assert!(rig.show(1, holding(4)));
+    assert!(!rig.show(1, holding(6)), "the same processes");
+    let model = rig.history.latest();
+    assert!(!rig.show(1, holding(6)));
+    assert!(Arc::ptr_eq(&model, &rig.history.latest()));
+    assert_eq!(model.tracked[0].current, [(GPU_A.into(), 6 * GIB)]);
+    assert_eq!(model.other_gpu_bytes, [(GPU_A.into(), GIB)]);
+    let memory = *rig.run(9).whole.value(RunMetric::GpuMemory);
+    assert_eq!(
+        (memory.count, memory.mean()),
+        (1, Some((4 * GIB).to_f64_lossy()))
+    );
 }
 
 /// A run of five minutes that ends while dgxtop watches is worth a word;
@@ -691,7 +697,7 @@ fn runs_survive_a_restart() {
 #[test]
 fn the_file_follows_the_ends_and_the_deletions() {
     let mut old_boot = stored(3, 50, None);
-    old_boot.info.key.boot_id = boot_id("boot-before");
+    old_boot.info.key.boot_id = "boot-before".into();
     let old_key = old_boot.info.key.clone();
     let ended = stored(2, 50, Some(EndCause::Exit(0)));
     let file = File::with([stored(1, 50, None), ended, old_boot]);
@@ -728,8 +734,8 @@ fn the_runs_last_seen_longest_ago_give_way() {
     assert_eq!((holds[0], holds[holds.len() - 1]), (4, 4_000));
 }
 
-/// Runs are followed once the file was read, starting with the table
-/// committed last; the colors do not wait for it.
+/// Runs are followed once the file was read, starting with the table shown
+/// last; the colors do not wait for it.
 #[test]
 fn runs_start_on_top_of_what_the_file_holds() {
     let rig = Rig::started_at(100, true);

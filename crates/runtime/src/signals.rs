@@ -1,44 +1,51 @@
-//! Termination flag.
-//!
-//! SIGTERM, SIGINT and SIGHUP only store `true` into an atomic; all real
-//! shutdown work happens on normal threads that poll the flag. The handler
-//! is signal-hook's flag handler, which crossterm links already: it stores
-//! into the atomic and does nothing else, the only way a signal handler
-//! stays async-signal-safe, and dgxtop needs no unsafe code of its own.
+//! What asks dgxtop to end from outside.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::io;
 
-use dgxtop_core::errors::InfraError;
 use nix::sys::signal::Signal;
+use signal_hook::iterator::Signals;
 
-/// Signals that request a graceful shutdown.
-pub const TERMINATION_SIGNALS: [Signal; 3] = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP];
+/// `kill`, `Ctrl+C` from another terminal and a terminal that goes away.
+const ENDING: [Signal; 3] = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP];
 
-/// Installation is serialized and idempotent.
-static INSTALLED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
-
-/// Installs the handlers once and returns the shared flag; later calls return
-/// the same flag.
+/// From now on these signals do not end dgxtop by themselves. The first one
+/// calls `end` with its name, on a thread that sleeps until then; later ones
+/// do nothing.
 ///
 /// # Errors
 ///
-/// Returns an `InfraError` when the system refuses to install a handler.
-pub fn install_termination_flag() -> Result<Arc<AtomicBool>, InfraError> {
-    let mut installed = INSTALLED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(flag) = installed.as_ref() {
-        return Ok(Arc::clone(flag));
-    }
-    let flag = Arc::new(AtomicBool::new(false));
-    for signal in TERMINATION_SIGNALS {
-        // The registry keeps its own reference for the rest of the process
-        // lifetime, so the handler never sees a dangling flag; it replaces
-        // the default disposition of the signal, which is the intent.
-        signal_hook::flag::register(signal as i32, Arc::clone(&flag)).map_err(|error| {
-            InfraError::Unavailable(format!("sigaction({signal}) failed: {error}"))
+/// Returns the operating system's error when it refuses the handlers or the
+/// thread.
+pub fn on_termination(end: impl FnOnce(&'static str) + Send + 'static) -> io::Result<()> {
+    let mut signals = Signals::new(ENDING.map(|signal| signal as i32))?;
+    std::thread::Builder::new()
+        .name("signals".to_owned())
+        .spawn(move || {
+            if let Some(number) = signals.forever().next() {
+                end(Signal::try_from(number).map_or("a signal", Signal::as_str));
+            }
         })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+
+    use nix::sys::signal::raise;
+
+    use super::*;
+
+    #[test]
+    fn the_first_signal_is_told_and_none_ends_the_program() {
+        let (sender, told) = channel();
+        on_termination(move |name| sender.send(name).unwrap()).unwrap();
+        let wait = |ms| told.recv_timeout(Duration::from_millis(ms));
+        assert_eq!(wait(20), Err(RecvTimeoutError::Timeout));
+        raise(Signal::SIGHUP).unwrap();
+        assert_eq!(wait(5_000), Ok("SIGHUP"));
+        raise(Signal::SIGTERM).unwrap();
+        assert_eq!(wait(5_000), Err(RecvTimeoutError::Disconnected));
     }
-    *installed = Some(Arc::clone(&flag));
-    drop(installed);
-    Ok(flag)
 }
