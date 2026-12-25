@@ -33,6 +33,20 @@ pub(crate) fn scaled_floor(value: f64, max: u16) -> u16 {
     floored
 }
 
+/// `value` as the marks of a scene take it; what is lost is far below what
+/// a cell shows. A value that is not finite counts as 0.
+pub(crate) const fn mark(value: f64) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "places on a screen have a few digits before the point and need none past the third"
+    )]
+    let narrowed = value as f32;
+    narrowed
+}
+
 /// Rounds a ratio-scaled value into `0..=max` (nearest, ties away from zero).
 pub(crate) fn scaled_round(value: f64, max: u16) -> u16 {
     if !value.is_finite() || value <= 0.0 {

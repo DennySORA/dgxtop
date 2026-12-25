@@ -9,7 +9,6 @@
 
 use std::ops::Range;
 
-use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
@@ -18,6 +17,7 @@ use crate::format::{display_width, pad_right, truncate_to_width};
 use crate::modules::common::draw_line;
 use crate::num::saturate_u16;
 use crate::registry::DisplayContext;
+use crate::scene::Canvas;
 
 /// Narrowest column: a key and most values whole.
 const MIN_COLUMN_WIDTH: u16 = 44;
@@ -154,7 +154,7 @@ fn filled(blocks: &[Block], count: u16, height: u16) -> Vec<Range<usize>> {
 
 /// Draws the columns of `arrangement` from the top of `area`.
 pub(super) fn render_columns(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     blocks: &[Block],
     arrangement: &Arrangement,
@@ -180,7 +180,7 @@ pub(super) fn render_columns(
                 if y >= area.bottom() {
                     return;
                 }
-                draw_line(frame.buffer_mut(), Rect::new(x, y, width, 1), &line);
+                draw_line(canvas.buffer_mut(), Rect::new(x, y, width, 1), &line);
                 y += 1;
             }
             y = y.saturating_add(arrangement.gap_rows);
@@ -263,7 +263,7 @@ fn rule_span(text: String, heading: bool, context: &DisplayContext) -> Span<'sta
     let style = if heading {
         context.theme.label_style()
     } else {
-        context.theme.border_style(false)
+        context.theme.border_style()
     };
     Span::styled(text, style)
 }

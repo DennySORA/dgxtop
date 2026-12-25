@@ -23,14 +23,36 @@ use dgxtop_core::view::{
     SessionState, SettingField, SettingsView, Trend, UnifiedMemoryView, ViewModel,
 };
 
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+
+use crate::color::Rgb;
+use crate::stage::at_rest;
+use crate::theme::{LevelScale, ThemePalette};
+
 pub(crate) const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// The color the dark theme writes a temperature in.
+pub(crate) fn temperature_color(celsius: f64) -> Color {
+    ThemePalette::dark().level_color(LevelScale::TEMPERATURE.level(celsius))
+}
+
+/// Whether `cell` is drawn in `color`, fading toward `ground` or not.
+pub(crate) fn is_shade(cell: Color, color: Color, ground: Rgb) -> bool {
+    let (cell, color) = (Rgb::from(cell), Rgb::from(color));
+    (0..=80_u8).any(|percent| {
+        let shade = color.mix(ground, f32::from(percent) / 100.0);
+        [(shade.0, cell.0), (shade.1, cell.1), (shade.2, cell.2)]
+            .iter()
+            .all(|(of, drawn)| of.abs_diff(*drawn) <= 2)
+    })
+}
 
 /// Context of a wide overview cell, for module unit tests.
 pub(crate) fn display_context() -> crate::registry::DisplayContext {
     crate::registry::DisplayContext {
-        theme: crate::theme::ThemePalette::default(),
-        viewport: ratatui::layout::Rect::new(0, 0, 160, 50),
-        tick_for_animation: 0,
+        theme: ThemePalette::dark(),
+        viewport: Rect::new(0, 0, 160, 50),
         compact: false,
         slot: crate::registry::Slot::Overview,
         projection_age_ms: 0,
@@ -52,17 +74,12 @@ pub(crate) fn render_text(
     (width, height): (u16, u16),
 ) -> String {
     let context = crate::registry::DisplayContext {
-        viewport: ratatui::layout::Rect::new(0, 0, width, height),
+        viewport: Rect::new(0, 0, width, height),
         ..display_context()
     };
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-    terminal
-        .draw(|frame| {
-            module.render(&context, model, frame.area(), frame);
-        })
-        .unwrap();
-    let buffer = terminal.backend().buffer();
+    let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
+        module.render(&context, model, canvas.area(), canvas);
+    });
     (0..height)
         .map(|y| {
             (0..width)

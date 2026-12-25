@@ -4,11 +4,11 @@
 
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::view::{GpuCard, MetricCell, ViewModel};
-use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
 use crate::format::{cell_tone, clean, value_text};
+use crate::scene::Canvas;
 use crate::theme::ThemePalette;
 
 const MAX_GPU_LINES: usize = 4;
@@ -295,12 +295,12 @@ pub fn summary_one_line(model: &ViewModel, palette: &ThemePalette) -> Line<'stat
 }
 
 /// Draws the summary into `area` (one compact line when only one row fits).
-pub fn render(frame: &mut Frame<'_>, area: Rect, model: &ViewModel, palette: &ThemePalette) {
+pub fn render(canvas: &mut Canvas<'_>, area: Rect, model: &ViewModel, palette: &ThemePalette) {
     if area.is_empty() {
         return;
     }
     if area.height == 1 {
-        frame.buffer_mut().set_line(
+        canvas.buffer_mut().set_line(
             area.x,
             area.y,
             &summary_one_line(model, palette),
@@ -314,7 +314,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, model: &ViewModel, palette: &Th
         let Ok(offset) = u16::try_from(offset) else {
             break;
         };
-        frame
+        canvas
             .buffer_mut()
             .set_line(area.x, area.y + offset, line, area.width);
     }
@@ -338,9 +338,9 @@ mod tests {
     #[test]
     fn temperatures_take_their_level_colors_and_gpus_their_own() {
         let model = test_fixtures::view_model(ViewKind::Overview, 1);
-        let palette = ThemePalette::default();
-        let lines = summary_lines(&model, &palette, 120);
-        let one_line = summary_one_line(&model, &palette);
+        let palette = ThemePalette::dark();
+        let lines = summary_lines(&model, palette, 120);
+        let one_line = summary_one_line(&model, palette);
         for number in [0, 1] {
             let label = format!("GPU {number} ");
             for spans in [
@@ -358,7 +358,10 @@ mod tests {
                 .flat_map(|line| line.spans.iter())
                 .find(|span| span.content == text)
                 .unwrap_or_else(|| panic!("{text} missing"));
-            assert_eq!(span.style.fg, Some(palette.temperature_color(celsius)));
+            assert_eq!(
+                span.style.fg,
+                Some(test_fixtures::temperature_color(celsius))
+            );
         }
     }
 
@@ -366,13 +369,13 @@ mod tests {
     fn missing_topics_say_no_data() {
         let mut model = test_fixtures::view_model(ViewKind::Overview, 1);
         model.modules = dgxtop_core::view::ModuleViews::default();
-        let lines: Vec<String> = summary_lines(&model, &ThemePalette::default(), 120)
+        let lines: Vec<String> = summary_lines(&model, ThemePalette::dark(), 120)
             .iter()
             .map(text)
             .collect();
         assert!(lines.iter().all(|line| line.ends_with("no data")));
         assert_eq!(
-            text(&summary_one_line(&model, &ThemePalette::default())),
+            text(&summary_one_line(&model, ThemePalette::dark())),
             "summary: no data in this projection"
         );
     }

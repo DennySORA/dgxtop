@@ -12,7 +12,6 @@
 
 use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::view::{CoreView, CpuView, FrequencyGroup, LabeledCell, MetricCell, ViewModel};
-use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -33,6 +32,7 @@ use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
     controls,
 };
+use crate::scene::Canvas;
 use crate::widgets::Gauge;
 
 /// Narrowest per-core cell: id (4) + bar (5) + value (6) + gutter (1).
@@ -127,12 +127,12 @@ impl DisplayModule for CpuModule {
         context: &DisplayContext,
         model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput {
         let mut output = Output::default();
         let Some(cpu) = model.modules.cpu.as_deref() else {
-            let inner = panel(frame, area, "CPU", context);
-            message(frame, inner, &no_data("cpu"), context.theme.muted_style());
+            let inner = panel(canvas, area, "CPU", context);
+            message(canvas, inner, &no_data("cpu"), context.theme.muted_style());
             output.label("cpu: no data");
             return output.finish();
         };
@@ -151,7 +151,7 @@ impl DisplayModule for CpuModule {
             (true, false) => fitting_keys(area.width, &title, EXPAND_KEYS),
             (true, true) => fitting_keys(area.width, &title, COLLAPSE_KEYS),
         };
-        let inner = panel_with_keys(frame, area, &title, keys, context);
+        let inner = panel_with_keys(canvas, area, &title, keys, context);
         if collapsible {
             // Collapsed, the whole panel expands; expanded, the title row
             // collapses so clicks on the cores stay free.
@@ -167,7 +167,7 @@ impl DisplayModule for CpuModule {
         let after_chart = saturate_u16(lines.len().saturating_sub(1));
         let mut text = lines.into_iter();
         if let (Some(line), Some(row)) = (text.next(), rows.next_row()) {
-            draw_line(frame.buffer_mut(), row, &line);
+            draw_line(canvas.buffer_mut(), row, &line);
         }
         // Collapsed, the chart takes the rows the panel has beyond its own,
         // so it fills a row the memory panel beside it made taller (D-70).
@@ -179,14 +179,14 @@ impl DisplayModule for CpuModule {
                 .max(BAR_AND_CHART_ROWS)
         };
         if let Some(area) = rows.take(chart_rows) {
-            render_utilization(frame, area, cpu, context);
+            render_utilization(canvas, area, cpu, context);
         }
         for line in text {
             let Some(row) = rows.next_row() else { break };
-            draw_line(frame.buffer_mut(), row, &line);
+            draw_line(canvas.buffer_mut(), row, &line);
         }
         if expanded {
-            render_sensors_and_cores(frame, &mut rows, cpu, inner.width, context);
+            render_sensors_and_cores(canvas, &mut rows, cpu, inner.width, context);
         }
         add_labels(&mut output, cpu, context);
         output.finish()
@@ -196,7 +196,7 @@ impl DisplayModule for CpuModule {
 /// Every sensor with its source (one per line while the cores still get
 /// room), then the per-core grid; the trend keeps the rows left over.
 fn render_sensors_and_cores(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     rows: &mut RowCursor,
     cpu: &CpuView,
     width: u16,
@@ -212,17 +212,17 @@ fn render_sensors_and_cores(
                 CellDetail::COMPACT
             };
             draw_line(
-                frame.buffer_mut(),
+                canvas.buffer_mut(),
                 row,
                 &Line::from(sensor_spans(label, cell, detail, context)),
             );
         }
     } else if let Some(row) = rows.next_row() {
-        draw_line(frame.buffer_mut(), row, &sensors_line(&sensors, context));
+        draw_line(canvas.buffer_mut(), row, &sensors_line(&sensors, context));
     }
     let core_rows = core_rows_needed(cpu.cores.len(), width, rows.remaining());
     if let Some(grid) = rows.take(core_rows) {
-        render_cores(frame, grid, &cpu.cores, context);
+        render_cores(canvas, grid, &cpu.cores, context);
     }
 }
 
@@ -252,13 +252,18 @@ fn text_lines(cpu: &CpuView, width: u16, context: &DisplayContext) -> Vec<Line<'
 }
 
 /// `util ▆▆▆▆▆▆▆▆▆ 45.3%` with the utilization history under it (D-43).
-fn render_utilization(frame: &mut Frame<'_>, area: Rect, cpu: &CpuView, context: &DisplayContext) {
+fn render_utilization(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    cpu: &CpuView,
+    context: &DisplayContext,
+) {
     let mut rows = RowCursor::new(area);
     let Some(row) = rows.next_row() else { return };
     let ratio = percent_ratio(&cpu.total);
     let value = value_text(&cpu.total);
     let gauge = render_bar_row(
-        frame,
+        canvas,
         row,
         &BarRow {
             label: "util",
@@ -270,10 +275,10 @@ fn render_utilization(frame: &mut Frame<'_>, area: Rect, cpu: &CpuView, context:
         },
         context,
     );
-    frame.render_widget(Gauge::new(ratio, "", &context.theme), gauge);
+    Gauge::new(ratio, "", context.theme).draw(canvas, gauge);
     if let Some(chart) = rows.rest() {
         render_chart(
-            frame,
+            canvas,
             under_bar(chart),
             &cpu.utilization_trend.points,
             Some(100.0),
@@ -542,7 +547,7 @@ fn core_rows_needed(count: usize, width: u16, remaining: u16) -> u16 {
     saturate_u16(count.div_ceil(columns)).min(remaining)
 }
 
-fn render_cores(frame: &mut Frame<'_>, area: Rect, cores: &[CoreView], context: &DisplayContext) {
+fn render_cores(canvas: &mut Canvas<'_>, area: Rect, cores: &[CoreView], context: &DisplayContext) {
     if cores.is_empty() || area.is_empty() {
         return;
     }
@@ -565,14 +570,14 @@ fn render_cores(frame: &mut Frame<'_>, area: Rect, cores: &[CoreView], context: 
             cell_width.saturating_sub(1),
             1,
         );
-        render_core(frame, cell, core, context);
+        render_core(canvas, cell, core, context);
     }
     if overflow {
         let index = shown;
         let column = saturate_u16(index / usize::from(rows_used)).min(columns - 1);
         let row = saturate_u16(index % usize::from(rows_used));
         let text = format!("+{} cores", cores.len() - shown);
-        frame.buffer_mut().set_stringn(
+        canvas.buffer_mut().set_stringn(
             area.x + column * cell_width,
             area.y + row,
             text,
@@ -582,13 +587,13 @@ fn render_cores(frame: &mut Frame<'_>, area: Rect, cores: &[CoreView], context: 
     }
 }
 
-fn render_core(frame: &mut Frame<'_>, cell: Rect, core: &CoreView, context: &DisplayContext) {
+fn render_core(canvas: &mut Canvas<'_>, cell: Rect, core: &CoreView, context: &DisplayContext) {
     if cell.width < 6 {
         return;
     }
     let id = truncate_to_width(&clean(&core.core_id), 3);
     let id_text = format!("{id:>3} ");
-    frame
+    canvas
         .buffer_mut()
         .set_string(cell.x, cell.y, &id_text, context.theme.muted_style());
     let mut label = value_text(&core.utilization);
@@ -605,7 +610,7 @@ fn render_core(frame: &mut Frame<'_>, cell: Rect, core: &CoreView, context: &Dis
         let temperature = value_text(&core.temperature);
         let room = saturate_u16(display_width(&temperature)).saturating_add(1);
         gauge.width = gauge.width.saturating_sub(room);
-        frame.buffer_mut().set_stringn(
+        canvas.buffer_mut().set_stringn(
             gauge.right().saturating_add(1),
             cell.y,
             &temperature,
@@ -613,10 +618,7 @@ fn render_core(frame: &mut Frame<'_>, cell: Rect, core: &CoreView, context: &Dis
             context.theme.temperature_style(&core.temperature),
         );
     }
-    frame.render_widget(
-        Gauge::new(percent_ratio(&core.utilization), &label, &context.theme),
-        gauge,
-    );
+    Gauge::new(percent_ratio(&core.utilization), &label, context.theme).draw(canvas, gauge);
 }
 
 fn add_labels(output: &mut Output, cpu: &CpuView, context: &DisplayContext) {
@@ -661,6 +663,7 @@ fn add_labels(output: &mut Output, cpu: &CpuView, context: &DisplayContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::at_rest;
     use crate::test_fixtures;
     use dgxtop_core::metric::{CanonicalUnit, Scalar};
     use dgxtop_core::view::CellState;
@@ -765,7 +768,7 @@ mod tests {
         assert!(text.starts_with("68°C │ ⚡45.2 W"), "{text}");
         assert_eq!(
             line.spans[0].style.fg,
-            Some(context.theme.temperature_color(68.0))
+            Some(test_fixtures::temperature_color(68.0))
         );
         for state in [
             CellState::Unavailable,
@@ -832,14 +835,9 @@ mod tests {
             let height = module
                 .preferred_rows(&model, width, Slot::Overview)
                 .unwrap();
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| {
-                    module.render(&context, &model, frame.area(), frame);
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
+            let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
+                module.render(&context, &model, canvas.area(), canvas);
+            });
             (0..width).map(|x| buffer[(x, 0)].symbol()).collect()
         };
         let wide = title_row(80);
@@ -847,14 +845,14 @@ mod tests {
             wide.contains(" CPU ▸ 10× Cortex-A725 + 10× Cortex-X925 "),
             "{wide}"
         );
-        assert!(wide.contains("(c/click cores)"), "{wide}");
+        assert!(wide.contains(" c/click cores ╮"), "{wide}");
         // The overview's CPU panel on a 136-column terminal (D-40).
         let narrow = title_row(57);
         assert!(
             narrow.contains(" CPU ▸ 10× Cortex-A725 + 10× Cortex-X925 "),
             "{narrow}"
         );
-        assert!(narrow.contains("(c cores)"), "{narrow}");
+        assert!(narrow.contains(" c cores ╮"), "{narrow}");
     }
 
     /// Collapsed, the utilization chart takes the rows a taller panel has
@@ -866,14 +864,9 @@ mod tests {
         let module = CpuModule::new().unwrap();
         let own = module.preferred_rows(&model, 80, Slot::Overview).unwrap();
         for height in [own, own + 4] {
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
-            terminal
-                .draw(|frame| {
-                    module.render(&context, &model, frame.area(), frame);
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
+            let (buffer, ()) = at_rest(Rect::new(0, 0, 80, height), |canvas| {
+                module.render(&context, &model, canvas.area(), canvas);
+            });
             let breakdown = (0..height)
                 .find(|y| {
                     (0..80)
@@ -968,16 +961,12 @@ mod tests {
             colors(&cpu),
             vec![
                 Some(theme.level_color(0.125)),
-                Some(theme.gauge_mid),
-                Some(theme.gauge_high),
+                Some(theme.warning),
+                Some(theme.danger),
             ]
         );
         cpu.load[0] = load(40.0);
-        assert_eq!(
-            colors(&cpu)[0],
-            Some(theme.gauge_high),
-            "more tasks than CPUs"
-        );
+        assert_eq!(colors(&cpu)[0], Some(theme.danger), "more tasks than CPUs");
         cpu.load[1] = MetricCell::missing(CanonicalUnit::Count, CellState::ReadFailed);
         assert_eq!(
             colors(&cpu)[1],

@@ -4,7 +4,6 @@
 //! give up the timing columns before the detail.
 
 use dgxtop_core::view::{HostState, HostStatus};
-use ratatui::Frame;
 use ratatui::layout::Rect;
 
 use super::common::{
@@ -13,6 +12,7 @@ use super::common::{
 use crate::format::{clean, format_age, format_countdown_ms};
 use crate::num::saturate_u16;
 use crate::registry::DisplayContext;
+use crate::scene::Canvas;
 
 const HOST_COLUMNS: [ColumnSpec; 6] = [
     ColumnSpec::left("ADAPTER", 9, 100),
@@ -36,7 +36,7 @@ pub(super) fn host_status_rows(hosts: &[HostStatus]) -> u16 {
 
 /// Draws the block into `area`, on the projection's clock `now_boot_ns`.
 pub(super) fn render_host_status(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     (hosts, now_boot_ns): (&[HostStatus], u64),
     context: &DisplayContext,
@@ -48,7 +48,7 @@ pub(super) fn render_host_status(
     let palette = &context.theme;
     let mut rows = RowCursor::new(area);
     if let Some(title) = rows.next_row() {
-        frame.buffer_mut().set_stringn(
+        canvas.buffer_mut().set_stringn(
             title.x,
             title.y,
             TITLE,
@@ -59,7 +59,7 @@ pub(super) fn render_host_status(
     let columns = fit_columns(&HOST_COLUMNS, area.width);
     if let Some(header) = rows.next_row() {
         draw_table_header(
-            frame.buffer_mut(),
+            canvas.buffer_mut(),
             header,
             &HOST_COLUMNS,
             &columns,
@@ -69,7 +69,7 @@ pub(super) fn render_host_status(
     if hosts.is_empty()
         && let Some(row) = rows.next_row()
     {
-        frame.buffer_mut().set_stringn(
+        canvas.buffer_mut().set_stringn(
             row.x,
             row.y,
             "no adapter hosts reported",
@@ -98,7 +98,7 @@ pub(super) fn render_host_status(
                 palette.muted_style(),
             ),
         ];
-        draw_table_row(frame.buffer_mut(), row, &columns, &cells, None);
+        draw_table_row(canvas.buffer_mut(), row, &columns, &cells, None);
         output.label(format!(
             "data source {}: {} · last ok {last_success} · backoff {backoff}",
             clean(&host.adapter_id),

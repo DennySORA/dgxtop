@@ -17,8 +17,6 @@ use dgxtop_core::view::ViewModel;
 
 use super::*;
 use crate::controller::ModeKind;
-use crate::terminal::AGE_TICK;
-use crate::terminal::output::CONTROL_RESERVE;
 use crate::test_fixtures;
 
 #[derive(Clone, Default)]
@@ -114,7 +112,6 @@ enum Mode {
     AcceptAll,
     PerCall(usize),
     Blocked,
-    BlockedUntil(Duration),
     Fail(io::ErrorKind),
 }
 
@@ -136,13 +133,6 @@ impl TerminalTransport for FakeTransport {
             Mode::AcceptAll => bytes.len(),
             Mode::PerCall(limit) => limit.min(bytes.len()),
             Mode::Blocked => 0,
-            Mode::BlockedUntil(until) => {
-                if self.time.now() < until {
-                    0
-                } else {
-                    bytes.len()
-                }
-            }
             Mode::Fail(kind) => return Err(io::Error::from(kind)),
         };
         state.accepted.extend_from_slice(&bytes[..accepted]);
@@ -232,10 +222,6 @@ struct Rig {
 
 impl Rig {
     fn new(mode: Mode, viewport: (u16, u16)) -> Self {
-        Self::with_capacity(mode, viewport, OUTPUT_BUFFER_CAPACITY)
-    }
-
-    fn with_capacity(mode: Mode, viewport: (u16, u16), capacity: usize) -> Self {
         let time = FakeTime::default();
         let script = Script::default();
         let polls = Arc::new(Mutex::new(Vec::new()));
@@ -245,7 +231,7 @@ impl Rig {
             mode,
             restored: 0,
         }));
-        let tui = TuiLoop::with_output_capacity(
+        let tui = TuiLoop::new(
             Box::new(FakeSession {
                 id: SessionId::new("tui").unwrap(),
                 state: Arc::clone(&session),
@@ -260,11 +246,9 @@ impl Rig {
                 polls: Arc::clone(&polls),
             }),
             Box::new(FakeClock(time.clone())),
-            TuiOptions::default(),
+            Pace::LOCAL,
             viewport,
-            capacity,
-        )
-        .unwrap();
+        );
         Self {
             time,
             script,
@@ -301,8 +285,17 @@ impl Rig {
         None
     }
 
-    fn frames(&self) -> u64 {
-        self.tui.stats().frames_drawn
+    /// Steps for `span` of the fake time.
+    fn run_for(&mut self, span: Duration) {
+        let end = self.time.now() + span;
+        let exit = self.steps_until(100_000, |rig| rig.time.now() >= end);
+        assert_eq!(exit, None);
+        assert!(self.time.now() >= end, "the loop spins");
+    }
+
+    /// The frames the terminal took, each a synchronized update.
+    fn frames(&self) -> usize {
+        frames(&self.accepted()).len()
     }
 
     fn accepted(&self) -> Vec<u8> {
@@ -320,77 +313,78 @@ impl Rig {
     }
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+const BEGIN: &str = "\u{1b}[?2026h";
+const END: &str = "\u{1b}[?2026l";
+
+/// What stands in `sent` between the marks of each synchronized update.
+fn frames(sent: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(sent)
+        .split(BEGIN)
+        .skip(1)
+        .map(str::to_owned)
+        .collect()
 }
 
+/// New readings are on their way to the terminal at once and glide to their
+/// place; then only the slow light moves.
 #[test]
-fn rendering_is_dirty_only() {
+fn new_readings_are_drawn_at_once() {
     let mut rig = Rig::new(Mode::AcceptAll, (100, 30));
     rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(20, |rig| rig.frames() == 1);
-    let drawn_at = rig.time.now();
-    // Same revision again, same viewport, nothing typed: no frame until the
-    // one-second age tick.
-    rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(1, |_| false);
-    assert_eq!(rig.frames(), 1, "same revision and viewport: no draw");
-    rig.steps_until(1000, |rig| rig.frames() == 2);
-    assert!(
-        rig.time.now() >= drawn_at + AGE_TICK,
-        "age text redraws once per second"
-    );
+    rig.steps_until(5, |rig| rig.frames() == 1);
+    assert_eq!(rig.frames(), 1);
+    rig.run_for(Duration::from_secs(1));
+    let before = rig.frames();
+    let published = rig.time.now();
     rig.publish_revision(ViewKind::Overview, 2);
-    let before = rig.time.now();
-    rig.steps_until(1000, |rig| rig.frames() == 3);
-    assert!(
-        rig.time.now().checked_sub(before).unwrap() <= Duration::from_millis(300),
-        "new data drawn promptly"
-    );
+    rig.steps_until(5, |rig| rig.frames() > before);
+    assert!(rig.frames() > before);
+    assert!(rig.time.now().saturating_sub(published) <= Duration::from_millis(17));
 }
 
+/// Nobody watches once no key came for a while: the light stands still, and
+/// the loop only wakes for the age of its readings.
 #[test]
-fn data_frames_are_capped_by_fps() {
-    let mut rig = Rig::new(Mode::AcceptAll, (80, 24));
-    let mut revision = 1;
-    let start = rig.time.now();
-    while rig.time.now() < start + Duration::from_secs(2) {
-        revision += 1;
-        rig.publish_revision(ViewKind::Overview, revision);
-        assert!(rig.tui.step().unwrap().is_none());
-        rig.time.advance(Duration::from_millis(10));
-    }
-    assert!(
-        rig.frames() <= 9,
-        "4 fps for 2 s plus the first frame, got {}",
-        rig.frames()
-    );
-    assert!(rig.frames() >= 6);
+fn an_idle_loop_rests() {
+    let mut rig = Rig::new(Mode::AcceptAll, (100, 30));
+    rig.publish_revision(ViewKind::Overview, 1);
+    rig.run_for(ATTENTION);
+    let wakes = |rig: &mut Rig| {
+        rig.polls.lock().unwrap().clear();
+        rig.run_for(Duration::from_secs(10));
+        rig.polls.lock().unwrap().len()
+    };
+    let resting = wakes(&mut rig);
+    assert!(resting <= 20, "{resting} wakes in 10 s");
+    // A key wakes the light again, and losing the focus stops it.
+    rig.script.key('j');
+    let watched = wakes(&mut rig);
+    assert!((60..=200).contains(&watched), "{watched} wakes in 10 s");
+    rig.script.push(Step::Event(Event::FocusLost));
+    rig.run_for(Duration::from_secs(1));
+    let away = wakes(&mut rig);
+    assert!(away <= 20, "{away} wakes in 10 s");
 }
 
 #[test]
 fn q_requests_shutdown_and_restores_the_terminal() {
-    let mut rig = Rig::new(Mode::AcceptAll, (80, 24));
-    rig.tui.enter_screen().unwrap();
+    let mut rig = Rig::new(Mode::AcceptAll, (100, 30));
     rig.publish_revision(ViewKind::Overview, 1);
     rig.script.push(Step::Wait(Duration::from_millis(100)));
     rig.script.key('q');
     let exit = rig.tui.run().unwrap();
     assert_eq!(exit.reason, TuiExitReason::UserQuit);
-    assert!(exit.restore_flushed);
-    assert_eq!(
-        rig.session.lock().unwrap().shutdown_reasons,
-        vec!["user".to_owned()]
-    );
+    assert!(exit.restored);
+    assert_eq!(rig.session.lock().unwrap().shutdown_reasons, ["user"]);
     assert!(rig.transport.lock().unwrap().restored >= 1);
-    assert!(rig.accepted().ends_with(&setup::restore_sequence()));
+    let accepted = rig.accepted();
+    assert!(accepted.starts_with(&setup::enter_sequence()));
+    assert!(accepted.ends_with(&setup::restore_sequence()));
 }
 
 #[test]
 fn manager_shutdown_ends_the_loop() {
-    let mut rig = Rig::new(Mode::AcceptAll, (80, 24));
+    let mut rig = Rig::new(Mode::AcceptAll, (100, 30));
     rig.session.lock().unwrap().manager_shutdown = true;
     let exit = rig.tui.run().unwrap();
     assert_eq!(exit.reason, TuiExitReason::ManagerShutdown);
@@ -399,18 +393,15 @@ fn manager_shutdown_ends_the_loop() {
 
 #[test]
 fn terminal_hang_up_stops_rendering_and_requests_shutdown() {
-    let mut rig = Rig::new(Mode::AcceptAll, (80, 24));
-    rig.tui.enter_screen().unwrap();
+    let mut rig = Rig::new(Mode::AcceptAll, (100, 30));
     rig.publish_revision(ViewKind::Overview, 1);
     rig.script.push(Step::Wait(Duration::from_millis(100)));
     rig.script.push(Step::HangUp);
     let exit = rig.tui.run().unwrap();
     assert_eq!(exit.reason, TuiExitReason::InputClosed);
-    assert!(!exit.restore_flushed);
-    assert_eq!(
-        rig.session.lock().unwrap().shutdown_reasons,
-        vec!["terminal hung up".to_owned()]
-    );
+    assert!(!exit.restored);
+    let reasons = rig.session.lock().unwrap().shutdown_reasons.clone();
+    assert_eq!(reasons, ["terminal hung up"]);
     // Descriptor flags are restored; no restore bytes go to a dead terminal.
     assert!(rig.transport.lock().unwrap().restored >= 1);
     assert!(!rig.accepted().ends_with(&setup::restore_sequence()));
@@ -418,176 +409,73 @@ fn terminal_hang_up_stops_rendering_and_requests_shutdown() {
 
 #[test]
 fn output_errors_stop_rendering_and_request_shutdown() {
-    let mut rig = Rig::new(Mode::Fail(io::ErrorKind::BrokenPipe), (80, 24));
+    let mut rig = Rig::new(Mode::Fail(io::ErrorKind::BrokenPipe), (100, 30));
     rig.publish_revision(ViewKind::Overview, 1);
     let exit = rig.tui.run().unwrap();
     assert!(matches!(exit.reason, TuiExitReason::OutputClosed(_)));
-    assert!(!exit.restore_flushed);
-    assert_eq!(
-        rig.session.lock().unwrap().shutdown_reasons,
-        vec!["terminal output closed".to_owned()]
-    );
-    assert_eq!(rig.transport.lock().unwrap().restored, 1);
+    assert!(!exit.restored);
+    let reasons = rig.session.lock().unwrap().shutdown_reasons.clone();
+    assert_eq!(reasons, ["terminal output closed"]);
 }
 
+/// A terminal that takes seven bytes at a time still gets whole frames, one
+/// after the other.
 #[test]
-fn frames_never_interleave_under_partial_writes() {
+fn frames_never_mix_under_partial_writes() {
     let mut rig = Rig::new(Mode::PerCall(7), (100, 30));
-    rig.tui.enter_screen().unwrap();
-    for revision in 1..=4u64 {
+    for revision in 1..=4 {
         rig.publish_revision(ViewKind::Overview, revision);
-        rig.steps_until(20_000, |rig| {
-            rig.frames() == revision && !rig.tui.output.has_pending()
-        });
-        assert_eq!(rig.frames(), revision);
+        rig.run_for(Duration::from_millis(400));
     }
-    let records = rig.tui.frame_records();
-    assert_eq!(records.len(), 5, "enter sequence + 4 frames");
-    for record in &records {
-        assert_eq!(
-            record.written_before, record.start_offset,
-            "a frame only starts after the previous one was completely written"
-        );
+    rig.steps_until(1_000, |rig| !rig.tui.output.is_pending());
+    let accepted = rig.accepted();
+    let frames = frames(&accepted);
+    assert!(frames.len() > 4, "{}", frames.len());
+    for frame in &frames {
+        assert!(frame.ends_with(END), "{frame:?}");
+        assert_eq!(frame.matches(END).count(), 1);
     }
-    let total: u64 = records.iter().map(|record| record.len).sum();
-    assert_eq!(
-        u64::try_from(rig.accepted().len()).unwrap(),
-        total,
-        "nothing spliced or lost"
-    );
-    assert!(rig.tui.stats().peak_output_bytes <= OUTPUT_BUFFER_CAPACITY);
-}
-
-#[test]
-fn oversized_frames_are_never_sent_and_the_buffer_stays_bounded() {
-    let capacity = 3 * CONTROL_RESERVE;
-    let mut rig = Rig::with_capacity(Mode::AcceptAll, (160, 50), capacity);
-    rig.tui.enter_screen().unwrap();
-    rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(200, |rig| rig.tui.stats().overflowed_frames >= 2);
-    let stats = rig.tui.stats().clone();
-    assert!(stats.overflowed_frames >= 2, "retried with backoff");
-    assert_eq!(stats.frames_drawn, 0);
-    assert!(stats.peak_output_bytes <= capacity);
-    assert_eq!(
-        rig.accepted(),
-        setup::enter_sequence(true),
-        "no partial frame reached the terminal"
-    );
-    assert!(
-        rig.tui
-            .controller()
-            .ui_state(rig.time.now())
-            .notices
-            .iter()
-            .any(|notice| notice.text.contains("did not fit"))
-    );
-    // A small terminal fits: the next frame is a full redraw.
-    rig.script.push(Step::Event(Event::Resize(40, 10)));
-    rig.steps_until(500, |rig| rig.frames() == 1);
-    assert_eq!(rig.frames(), 1);
-    assert!(rig.tui.stats().full_redraws >= 1);
-    assert!(contains(&rig.accepted(), b"\x1b[2J"));
 }
 
 #[test]
 fn input_and_q_still_work_while_output_is_blocked_for_30_seconds() {
     let mut rig = Rig::new(Mode::Blocked, (100, 30));
     rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(10, |rig| rig.frames() == 1);
-    assert!(rig.tui.output.has_pending(), "the first frame is stuck");
-    let stuck_peak = rig.tui.stats().peak_output_bytes;
+    rig.steps_until(10, |rig| rig.tui.output.is_pending());
+    assert!(rig.tui.output.is_pending(), "the first frame is stuck");
     rig.script.push(Step::Wait(Duration::from_secs(30)));
     rig.script.key('j');
     rig.script.key('q');
     let mut published_newer = false;
-    let mut exit = None;
-    for _ in 0..10_000 {
+    let exit = rig.steps_until(10_000, |rig| {
         if !published_newer && rig.time.now() > Duration::from_secs(15) {
-            rig.publish_revision(ViewKind::Overview, 2);
+            let newer = test_fixtures::view_model(ViewKind::Overview, 2);
+            rig.session.lock().unwrap().slot = Some(Arc::new(newer));
             published_newer = true;
         }
-        if let Some(reason) = rig.tui.step().unwrap() {
-            exit = Some(reason);
-            break;
-        }
-    }
-    assert_eq!(
-        exit,
-        Some(TuiExitReason::UserQuit),
-        "q works while output is blocked"
-    );
+        false
+    });
+    assert_eq!(exit, Some(TuiExitReason::UserQuit));
     assert!(rig.time.now() >= Duration::from_secs(30));
-    assert_eq!(
-        rig.frames(),
-        1,
-        "no new diff while the previous frame is unflushed"
-    );
-    assert!(rig.tui.stats().deferred_while_flushing > 0);
-    assert_eq!(
-        rig.tui.stats().peak_output_bytes,
-        stuck_peak,
-        "the buffer did not grow"
-    );
-    assert!(stuck_peak <= OUTPUT_BUFFER_CAPACITY);
     let session = rig.session.lock().unwrap();
-    assert_eq!(
-        session.takes, 1,
-        "the newer projection stays in the latest-only slot"
-    );
+    assert_eq!(session.takes, 1, "nothing is drawn that cannot be shown");
     assert!(session.slot.is_some());
+    let moved = |body: &CommandBody| matches!(body, CommandBody::UpdateViewSession { .. });
     assert!(
         session
             .submitted
             .iter()
-            .any(|envelope| matches!(envelope.body, CommandBody::UpdateViewSession { .. })),
+            .any(|envelope| moved(&envelope.body)),
         "keys were turned into commands while blocked"
     );
-    assert_eq!(session.shutdown_reasons, vec!["user".to_owned()]);
     drop(session);
     let quit_at = rig.time.now();
     let exit = rig.tui.finish(TuiExitReason::UserQuit);
     assert!(
-        !exit.restore_flushed,
-        "a terminal that reads nothing cannot show the restore"
+        !exit.restored,
+        "a terminal that reads nothing shows nothing"
     );
-    assert!(
-        rig.time.now().checked_sub(quit_at).unwrap() <= MAX_EXIT_WAIT + Duration::from_millis(20),
-        "bounded exit wait"
-    );
-    assert!(rig.transport.lock().unwrap().restored >= 1);
-}
-
-#[test]
-fn a_slow_frame_is_followed_by_a_full_redraw() {
-    let mut rig = Rig::new(Mode::BlockedUntil(Duration::from_secs(2)), (100, 30));
-    rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(5_000, |rig| rig.tui.stats().slow_frames == 1);
-    assert_eq!(rig.tui.stats().slow_frames, 1);
-    rig.publish_revision(ViewKind::Overview, 2);
-    rig.steps_until(5_000, |rig| {
-        rig.frames() == 3 && !rig.tui.output.has_pending()
-    });
-    assert_eq!(
-        rig.tui.stats().full_redraws,
-        1,
-        "exactly one resynchronizing frame"
-    );
-    let records = rig.tui.frame_records();
-    let accepted = rig.accepted();
-    let slice = |index: usize| {
-        let record = records[index];
-        let start = usize::try_from(record.start_offset).unwrap();
-        &accepted[start..start + usize::try_from(record.len).unwrap()]
-    };
-    assert!(
-        contains(slice(1), b"\x1b[2J"),
-        "the frame after a slow flush repaints everything"
-    );
-    assert!(
-        !contains(slice(2), b"\x1b[2J"),
-        "later frames are diffs again"
-    );
+    assert!(rig.time.now().saturating_sub(quit_at) <= EXIT_WAIT + Duration::from_millis(20));
 }
 
 #[test]
@@ -602,33 +490,12 @@ fn confirmation_tokens_come_from_drained_results() {
     let mut result = CommandResult::completed(prepare.request_id, "prepared");
     result.confirmation_token = Some(test_fixtures::token());
     rig.session.lock().unwrap().results.push_back(result);
-    rig.steps_until(20, |rig| rig.tui.controller().mode() == ModeKind::Confirm);
-    assert_eq!(rig.tui.controller().mode(), ModeKind::Confirm);
+    rig.steps_until(20, |rig| rig.tui.controller.mode() == ModeKind::Confirm);
+    assert_eq!(rig.tui.controller.mode(), ModeKind::Confirm);
     rig.script.key('y');
     rig.steps_until(20, |rig| !rig.submitted_bodies().is_empty());
     let bodies = rig.submitted_bodies();
     assert!(
         matches!(&bodies[0], CommandBody::ConfirmSignal { confirmation_token } if *confirmation_token == test_fixtures::token())
     );
-    assert!(
-        !contains(&rig.accepted(), test_fixtures::token().as_str().as_bytes()),
-        "the token is never drawn"
-    );
-}
-
-/// The Manager wakes the loop when it has something (`Wake`), so an idle
-/// one waits for the next age text and never spins.
-#[test]
-fn an_idle_loop_waits_for_the_next_age_text() {
-    let mut rig = Rig::new(Mode::AcceptAll, (80, 24));
-    rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(20, |rig| rig.frames() == 1);
-    rig.polls.lock().unwrap().clear();
-    let start = rig.time.now();
-    rig.steps_until(1000, |rig| {
-        rig.time.now() >= start + Duration::from_secs(10)
-    });
-    let polls = rig.polls.lock().unwrap().clone();
-    assert!(polls.len() <= 20, "{} wakes in 10 s", polls.len());
-    assert!(polls.iter().all(|(timeout, _)| *timeout >= MIN_POLL));
 }

@@ -1,541 +1,389 @@
-//! The terminal main-thread loop.
+//! The loop of the terminal's main thread.
 //!
-//! Each step: wait for input until the next draw is due (never a 0 ms busy
-//! loop; the Manager ends the wait when it has something),
-//! route events through the Controller (non-blocking submits), drain
-//! command results, honour shutdown, write at most 8 KiB / 2 ms of the
-//! pending frame, and — only once the previous frame is completely written —
-//! take the latest projection and draw a dirty frame into the bounded
-//! buffer. Input keeps being handled while the terminal does not read.
+//! It sleeps until a key, the Manager's wake or the next due frame. A key
+//! goes to the controller, which never waits for anything; what changed is
+//! drawn once on the stage, and the stage composes the frames until
+//! everything stands still again. While the terminal does not read, no frame
+//! is made and keys keep working.
 
-use std::io::Write;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::Event;
 use dgxtop_core::ports::{SessionPort, TerminalTransport};
-use dgxtop_core::view::{BannerLevel, OverloadState, ViewModel};
-use ratatui::Terminal;
-use ratatui::layout::Size;
+use dgxtop_core::view::ViewModel;
+use ratatui::layout::Rect;
 
-use super::backend::AnsiBackend;
 use super::clock::LoopClock;
 use super::error::TuiError;
 use super::input::InputSource;
-use super::output::{FlushProgress, FrameWriter, OUTPUT_BUFFER_CAPACITY, OutputPipeline};
-use super::scheduler::{Decision, INPUT_REDRAW_INTERVAL, RenderKey, RenderScheduler};
+use super::output::Output;
+use super::pace::Pace;
+use super::screen::Screen;
 use super::setup;
-use super::stats::{FrameStats, FrameStatsSummary};
 use crate::controller::{Controller, ControllerContext};
+use crate::motion::next_due;
+use crate::stage::{Need, Stage};
 use crate::viewer::{HitMap, RenderInput, Viewer};
+use crate::widgets::key_name;
 
-/// Shortest first poll of a step (never a 0 ms busy loop).
-pub const MIN_POLL: Duration = Duration::from_millis(1);
-/// Poll timeout while a frame is being written and the terminal accepts.
-const FLUSH_POLL: Duration = Duration::from_millis(1);
-/// Poll timeout while the terminal would block (retry cadence).
-const BLOCKED_POLL: Duration = Duration::from_millis(10);
-/// Bound of the terminal-restore wait at exit.
-pub const MAX_EXIT_WAIT: Duration = Duration::from_millis(250);
-/// A frame whose writing took longer is followed by a full redraw.
-pub const SLOW_FRAME: Duration = Duration::from_secs(1);
-const MAX_EVENTS_PER_STEP: usize = 64;
-const MAX_RESULTS_PER_STEP: usize = 64;
-const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(2);
-
-/// Runner options.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TuiOptions {
-    /// Data-driven frame cap (1..=20, default 4).
-    pub fps: u32,
-    /// Capture the mouse for click selection.
-    pub mouse: bool,
-    /// Terminal-restore wait at exit (capped at 250 ms).
-    pub exit_wait: Duration,
-}
-
-impl Default for TuiOptions {
-    fn default() -> Self {
-        Self {
-            fps: 4,
-            mouse: true,
-            exit_wait: MAX_EXIT_WAIT,
-        }
-    }
-}
+/// The longest sleep: the Manager's wake ends it earlier.
+const LONGEST_SLEEP: Duration = Duration::from_secs(60);
+/// Between two looks at a terminal that takes no more bytes.
+const BLOCKED_SLEEP: Duration = Duration::from_millis(5);
+/// How long the terminal is waited for at the end.
+const EXIT_WAIT: Duration = Duration::from_millis(250);
+/// Events and results handled before the screen is looked at again.
+const EVENTS_PER_STEP: usize = 64;
+const RESULTS_PER_STEP: usize = 64;
+/// Readings older than two intervals, and at least this, say how old they
+/// are.
+const FRESH: Duration = Duration::from_secs(2);
+/// How long after the last key or click somebody is taken to watch.
+const ATTENTION: Duration = Duration::from_secs(150);
 
 /// Why the loop ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiExitReason {
-    /// `q` / `Ctrl-C` (shutdown was requested out of band).
+    /// `q` or `Ctrl-C`.
     UserQuit,
-    /// The Manager asked every frontend to stop.
+    /// The Manager stopped.
     ManagerShutdown,
-    /// Terminal output failed (EIO/EPIPE); rendering stopped.
+    /// The terminal takes no more output.
     OutputClosed(String),
-    /// The terminal hung up; rendering stopped.
+    /// The terminal hung up.
     InputClosed,
-    /// Terminal input failed.
+    /// Reading the terminal failed.
     InputFailed(String),
 }
 
-/// Result of a finished loop.
+/// How a run of the interface ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiExit {
     pub reason: TuiExitReason,
-    pub stats: FrameStatsSummary,
-    /// Whether the terminal-restore bytes were completely written in time.
-    pub restore_flushed: bool,
+    /// Whether the terminal took everything that restores it.
+    pub restored: bool,
 }
 
-/// Builds the controller context from disjoint fields so the borrow checker
-/// accepts a simultaneous `&mut self.controller`.
-macro_rules! controller_context {
-    ($runner:ident, $model:expr, $now:expr) => {
+/// Everything a drawing depends on: as long as it stays the same, so does
+/// the drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Drawing {
+    revision: Option<u64>,
+    viewport: (u16, u16),
+    ui_version: u64,
+    /// The second, while something on the screen counts them.
+    second: Option<u64>,
+}
+
+/// Builds the controller's context from single fields, so the controller
+/// itself can be borrowed beside it.
+macro_rules! context {
+    ($tui:ident, $now:expr) => {
         ControllerContext {
-            model: $model,
-            hit_map: &$runner.hit_map,
-            frame_revision: $runner.rendered_revision,
+            model: $tui.model.as_deref(),
+            hit_map: &$tui.hit_map,
+            frame_revision: $tui.hit_map.frame_revision(),
             now: $now,
-            projection_received_at: $runner.active_received_at,
+            projection_received_at: $tui.model.is_some().then_some($tui.received_at),
         }
     };
 }
 
-/// The testable terminal loop.
-pub struct TuiLoop {
+pub(super) struct TuiLoop {
     session: Box<dyn SessionPort>,
     input: Box<dyn InputSource>,
     clock: Box<dyn LoopClock>,
-    output: OutputPipeline,
-    terminal: Terminal<AnsiBackend<FrameWriter>>,
+    output: Output,
+    screen: Screen,
+    stage: Stage,
     viewer: Viewer,
     controller: Controller,
-    scheduler: RenderScheduler,
-    stats: FrameStats,
-    options: TuiOptions,
-    active: Option<Arc<ViewModel>>,
-    active_received_at: Option<Duration>,
+    pace: Pace,
+    model: Option<Arc<ViewModel>>,
+    received_at: Duration,
     hit_map: HitMap,
-    rendered_revision: u64,
     viewport: (u16, u16),
-    pending_resize: Option<(u16, u16)>,
-    started_at: Duration,
-    next_poll: Duration,
-    consecutive_failures: u32,
-    finished: bool,
-}
-
-impl std::fmt::Debug for TuiLoop {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("TuiLoop")
-            .field("viewport", &self.viewport)
-            .field("rendered_revision", &self.rendered_revision)
-            .field("output", &self.output)
-            .finish_non_exhaustive()
-    }
+    /// Whether the terminal has the focus, and when it last heard from the
+    /// owner.
+    focused: bool,
+    touched_at: Duration,
+    /// What the stage shows.
+    drawn: Option<Drawing>,
+    /// When the last frame left, and when the next is due.
+    shown_at: Duration,
+    due: Option<Duration>,
+    sleep: Duration,
 }
 
 impl TuiLoop {
-    /// # Errors
-    ///
-    /// Returns a `TuiError` when the terminal's input or output fails or the
-    /// terminal cannot be set up.
-    pub fn new(
+    pub(super) fn new(
         session: Box<dyn SessionPort>,
         transport: Box<dyn TerminalTransport>,
         input: Box<dyn InputSource>,
         clock: Box<dyn LoopClock>,
-        options: TuiOptions,
+        pace: Pace,
         viewport: (u16, u16),
-    ) -> Result<Self, TuiError> {
-        Self::with_output_capacity(
-            session,
-            transport,
-            input,
-            clock,
-            options,
-            viewport,
-            OUTPUT_BUFFER_CAPACITY,
-        )
-    }
-
-    /// Like [`Self::new`] with a custom (smaller) output cap, for tests and
-    /// constrained harnesses. The cap never exceeds 1 MiB.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `TuiError` when the terminal's input or output fails or the
-    /// terminal cannot be set up.
-    pub fn with_output_capacity(
-        session: Box<dyn SessionPort>,
-        transport: Box<dyn TerminalTransport>,
-        input: Box<dyn InputSource>,
-        clock: Box<dyn LoopClock>,
-        options: TuiOptions,
-        viewport: (u16, u16),
-        capacity: usize,
-    ) -> Result<Self, TuiError> {
-        let output = OutputPipeline::new(transport, capacity.min(OUTPUT_BUFFER_CAPACITY));
-        let backend = AnsiBackend::new(output.writer(), Size::new(viewport.0, viewport.1));
-        let terminal = Terminal::new(backend).map_err(TuiError::Output)?;
+    ) -> Self {
         session.set_viewport(viewport.0, viewport.1);
-        let started_at = clock.now();
-        Ok(Self {
+        Self {
             session,
             input,
             clock,
-            output,
-            terminal,
+            output: Output::new(transport),
+            screen: Screen::new(),
+            stage: Stage::new(true),
             viewer: Viewer::builtin(),
             controller: Controller::new(),
-            scheduler: RenderScheduler::new(options.fps),
-            stats: FrameStats::default(),
-            options,
-            active: None,
-            active_received_at: None,
+            pace,
+            model: None,
+            received_at: Duration::ZERO,
             hit_map: HitMap::default(),
-            rendered_revision: 0,
             viewport,
-            pending_resize: None,
-            started_at,
-            next_poll: MIN_POLL,
-            consecutive_failures: 0,
-            finished: false,
-        })
+            focused: true,
+            touched_at: Duration::ZERO,
+            drawn: None,
+            shown_at: Duration::ZERO,
+            due: None,
+            sleep: Duration::ZERO,
+        }
     }
 
-    #[must_use]
-    pub const fn stats(&self) -> &FrameStats {
-        &self.stats
-    }
-
-    #[must_use]
-    pub const fn controller(&self) -> &Controller {
-        &self.controller
-    }
-
-    /// Recent frames written (frames never interleave).
-    #[cfg(test)]
-    #[must_use]
-    pub fn frame_records(&self) -> Vec<super::FrameRecord> {
-        self.output.frames().copied().collect()
-    }
-
-    /// Queues alternate screen, hidden cursor, clear and mouse capture as
-    /// the first output; it is written before the first frame is drawn.
+    /// Runs until the owner quits, the Manager stops or the terminal is
+    /// gone, and gives the terminal back.
     ///
     /// # Errors
     ///
-    /// Returns a `TuiError` when the terminal's input or output fails or the
-    /// terminal cannot be set up.
-    pub fn enter_screen(&mut self) -> Result<(), TuiError> {
-        let mut writer = self.output.writer();
-        writer
-            .write_all(&setup::enter_sequence(self.options.mouse))
-            .map_err(TuiError::Output)?;
-        self.output
-            .begin_frame(self.clock.now())
-            .unwrap_or_default();
-        Ok(())
-    }
-
-    /// Runs until quit, Manager shutdown or a terminal failure; always
-    /// attempts the bounded terminal restore before returning.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `TuiError` when the terminal's input or output fails or the
-    /// terminal cannot be set up.
-    pub fn run(&mut self) -> Result<TuiExit, TuiError> {
+    /// Returns a `TuiError` when reading the terminal fails.
+    pub(super) fn run(&mut self) -> Result<TuiExit, TuiError> {
+        self.output.bytes_mut().extend(setup::enter_sequence());
         loop {
             match self.step() {
                 Ok(None) => {}
                 Ok(Some(reason)) => return Ok(self.finish(reason)),
                 Err(error) => {
                     self.session.request_shutdown("terminal input failed");
-                    let _ = self.finish(TuiExitReason::InputFailed(error.to_string()));
+                    self.finish(TuiExitReason::InputFailed(error.to_string()));
                     return Err(error);
                 }
             }
         }
     }
 
-    /// One loop iteration; `Some(reason)` means the loop must end.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `TuiError` when the terminal's input or output fails or the
-    /// terminal cannot be set up.
-    pub fn step(&mut self) -> Result<Option<TuiExitReason>, TuiError> {
-        match self.poll_input() {
+    /// One turn of the loop; `Some` ends it.
+    fn step(&mut self) -> Result<Option<TuiExitReason>, TuiError> {
+        match self.handle_input() {
             Ok(()) => {}
-            Err(TuiError::InputClosed) => return Ok(Some(self.input_closed())),
+            Err(TuiError::InputClosed) => {
+                self.session.request_shutdown("terminal hung up");
+                return Ok(Some(TuiExitReason::InputClosed));
+            }
             Err(error) => return Err(error),
         }
         let now = self.clock.now();
-        let context = controller_context!(self, self.active.as_deref(), now);
-        self.controller.finish_input_batch(&context, &*self.session);
+        self.controller
+            .finish_input_batch(&context!(self, now), &*self.session);
         if self.controller.quit_requested() {
             self.session.request_shutdown("user");
             return Ok(Some(TuiExitReason::UserQuit));
         }
-        let results = self.session.drain_results(MAX_RESULTS_PER_STEP);
-        for result in &results {
-            let context = controller_context!(self, self.active.as_deref(), now);
-            self.controller.on_result(result, &context, &*self.session);
+        for result in self.session.drain_results(RESULTS_PER_STEP) {
+            self.controller
+                .on_result(&result, &context!(self, now), &*self.session);
         }
         if self.session.shutdown_requested() {
             return Ok(Some(TuiExitReason::ManagerShutdown));
         }
         self.controller.tick(now);
-        if let Err(error) = self.flush_output() {
-            return Ok(Some(self.output_closed(&error)));
+        if let Err(error) = self.show(now) {
+            self.session.request_shutdown("terminal output closed");
+            return Ok(Some(TuiExitReason::OutputClosed(error.to_string())));
         }
-        if self.output.has_pending() {
-            if self.draw_due(now) {
-                self.stats.deferred_while_flushing += 1;
-            }
-        } else {
-            self.accept_projection(now);
-            self.render_if_due(now);
-            if let Err(error) = self.flush_output() {
-                return Ok(Some(self.output_closed(&error)));
-            }
-        }
-        self.stats.peak_output_bytes = self.output.peak_bytes();
-        self.stats.bytes_written = self.output.bytes_written();
-        self.next_poll = self.poll_timeout(self.clock.now());
+        self.sleep = self.sleep_from(self.clock.now());
         Ok(None)
     }
 
-    fn poll_input(&mut self) -> Result<(), TuiError> {
-        let mut event = self.input.poll_event(self.next_poll)?;
-        let mut handled = 0usize;
-        while let Some(current) = event.take() {
-            self.route_event(&current);
-            handled += 1;
-            if handled >= MAX_EVENTS_PER_STEP || self.controller.quit_requested() {
+    fn handle_input(&mut self) -> Result<(), TuiError> {
+        let mut event = self.input.poll_event(self.sleep)?;
+        for _ in 0..EVENTS_PER_STEP {
+            let Some(current) = event.take() else { break };
+            self.handle(&current);
+            if self.controller.quit_requested() {
                 break;
             }
-            // Drain what is already queued without waiting.
+            // What is already there is taken without waiting.
             event = self.input.poll_event(Duration::ZERO)?;
         }
         Ok(())
     }
 
-    fn route_event(&mut self, event: &Event) {
-        if let Event::Resize(columns, rows) = event {
-            self.session.set_viewport(*columns, *rows);
-            self.pending_resize = Some((*columns, *rows));
-            return;
-        }
+    fn handle(&mut self, event: &Event) {
         let now = self.clock.now();
-        let context = controller_context!(self, self.active.as_deref(), now);
-        self.controller
-            .handle_event(event, &context, &*self.session);
-    }
-
-    fn output_closed(&self, error: &std::io::Error) -> TuiExitReason {
-        self.session.request_shutdown("terminal output closed");
-        TuiExitReason::OutputClosed(error.to_string())
-    }
-
-    fn input_closed(&self) -> TuiExitReason {
-        self.session.request_shutdown("terminal hung up");
-        TuiExitReason::InputClosed
-    }
-
-    /// Keeps only the latest projection; called only when the previous frame
-    /// is fully written (until then the latest one waits in the session slot).
-    fn accept_projection(&mut self, now: Duration) {
-        let Some(projection) = self.session.take_projection() else {
-            return;
-        };
-        self.active = Some(projection);
-        self.active_received_at = Some(now);
-        if let Some(model) = self.active.as_deref() {
-            let context = controller_context!(self, Some(model), now);
-            self.controller.on_projection(model, &context);
-        }
-    }
-
-    fn render_key(&self) -> RenderKey {
-        RenderKey {
-            frame_revision: self.active.as_ref().map(|model| model.frame_revision),
-            viewport: self.pending_resize.unwrap_or(self.viewport),
-            ui_version: self.controller.version(),
-        }
-    }
-
-    fn pressured(&self) -> bool {
-        self.active.as_ref().is_some_and(|model| {
-            matches!(
-                model.header.overload,
-                OverloadState::Pressured | OverloadState::Throttled
-            )
-        })
-    }
-
-    fn draw_due(&self, now: Duration) -> bool {
-        self.scheduler
-            .decide(self.render_key(), now, self.pressured())
-            == Decision::Draw
-    }
-
-    fn render_if_due(&mut self, now: Duration) {
-        let key = self.render_key();
-        if self.scheduler.decide(key, now, self.pressured()) == Decision::Draw {
-            self.draw(key, now);
-        }
-    }
-
-    fn draw(&mut self, key: RenderKey, now: Duration) {
-        if let Some((columns, rows)) = self.pending_resize.take() {
-            self.viewport = (columns, rows);
-            self.terminal
-                .backend_mut()
-                .set_size(Size::new(columns, rows));
-        }
-        let full_redraw = self.scheduler.full_redraw_pending();
-        // A copied command line goes out with this frame (D-76); a frame
-        // that fails takes it with it, as a terminal would lose it anyway.
-        if let Some(text) = self.controller.take_clipboard() {
-            Write::write_all(&mut self.output.writer(), &crate::clipboard::osc52(&text))
-                .unwrap_or_default();
-        }
-        let started = self.clock.now();
-        let cleared = !full_redraw || self.terminal.clear().is_ok();
-        let ui = self.controller.ui_state(now);
-        let projection_age_ms = self.active_received_at.map_or(0, |received| {
-            u64::try_from(now.saturating_sub(received).as_millis()).unwrap_or(u64::MAX)
-        });
-        let tick = now.saturating_sub(self.started_at).as_secs();
-        let viewer = &self.viewer;
-        let model = self.active.as_deref();
-        let mut report = None;
-        let drawn = cleared
-            && self
-                .terminal
-                .draw(|frame| {
-                    report = Some(viewer.render(
-                        frame,
-                        &RenderInput {
-                            model,
-                            ui: &ui,
-                            projection_age_ms,
-                            tick,
-                        },
-                    ));
-                })
-                .is_ok();
-        let compute = self.clock.now().saturating_sub(started);
-        let overflowed = self.output.overflowed();
-        let sealed = drawn && self.output.begin_frame(now).is_ok();
-        match (sealed, report) {
-            (true, Some(report)) => {
-                self.stats.compute.push(compute);
-                self.stats.frames_drawn += 1;
-                if full_redraw {
-                    self.stats.full_redraws += 1;
+        self.touched_at = now;
+        match event {
+            Event::Resize(columns, rows) => {
+                self.session.set_viewport(*columns, *rows);
+                self.viewport = (*columns, *rows);
+            }
+            Event::FocusGained => {
+                self.focused = true;
+                // Another program may have written here in the meantime.
+                self.screen.forget();
+            }
+            Event::FocusLost => self.focused = false,
+            _ => {
+                if let Event::Key(key) = event
+                    && let Some(name) = key_name(key)
+                {
+                    self.stage.press(name, now);
                 }
-                self.rendered_revision = report.hit_map.frame_revision();
-                self.hit_map = report.hit_map;
-                self.consecutive_failures = 0;
-                self.scheduler.drawn(key, now);
+                self.controller
+                    .handle_event(event, &context!(self, now), &*self.session);
             }
-            _ => self.frame_failed(key, now, overflowed),
         }
     }
 
-    /// A frame that failed to encode (e.g. over 1 MiB) was discarded unsent:
-    /// the next frame is a full redraw, retried with backoff.
-    fn frame_failed(&mut self, key: RenderKey, now: Duration, overflowed: bool) {
-        self.output.discard_unsent();
-        if overflowed {
-            self.stats.overflowed_frames += 1;
-        } else {
-            self.stats.draw_errors += 1;
+    /// Brings the terminal up to `now`: what is left of the last frame
+    /// first, then the next one if it is due.
+    fn show(&mut self, now: Duration) -> io::Result<()> {
+        if !self.output.flush()? {
+            return Ok(());
         }
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.scheduler.drawn(key, now);
-        self.scheduler.request_full_redraw();
-        let exponent = self.consecutive_failures.min(6);
-        let backoff = INPUT_REDRAW_INTERVAL
-            .saturating_mul(1 << exponent)
-            .min(MAX_FAILURE_BACKOFF);
-        self.scheduler.defer_until(now.saturating_add(backoff));
-        if self.consecutive_failures == 1 {
-            self.controller.notify(
-                BannerLevel::Warning,
-                "a frame did not fit the terminal output buffer; retrying with a full redraw",
-                now,
-            );
-        }
-    }
-
-    fn flush_output(&mut self) -> std::io::Result<()> {
-        if let FlushProgress::Completed { elapsed } = self.output.flush_step(&*self.clock)? {
-            self.stats.flush.push(elapsed);
-            if elapsed > SLOW_FRAME {
-                // The terminal may have been resized or disturbed while it
-                // was not reading: resynchronize with a complete frame.
-                self.stats.slow_frames += 1;
-                self.scheduler.request_full_redraw();
+        if let Some(model) = self.session.take_projection() {
+            self.model = Some(model);
+            self.received_at = now;
+            self.stage.beat(now);
+            if let Some(model) = self.model.as_deref() {
+                self.controller.on_projection(model, &context!(self, now));
             }
         }
+        if self.next_frame(now).is_none_or(|due| due > now) {
+            return Ok(());
+        }
+        let drawing = self.drawing(now);
+        if self.drawn != Some(drawing) {
+            self.draw(now);
+            self.drawn = Some(drawing);
+        }
+        // A copied command line goes out with the frame.
+        if let Some(text) = self.controller.take_clipboard() {
+            self.output
+                .bytes_mut()
+                .extend(crate::clipboard::osc52(&text));
+        }
+        let since = now.saturating_sub(self.touched_at);
+        self.stage.set_watched(self.focused && since < ATTENTION);
+        let (frame, need) = self.stage.frame(now);
+        self.screen.update(frame, self.output.bytes_mut());
+        self.due = self.next_after(need, now);
+        self.shown_at = now;
+        self.output.flush()?;
         Ok(())
     }
 
-    fn poll_timeout(&self, now: Duration) -> Duration {
-        if self.output.has_pending() {
-            return if self.output.is_blocked() {
-                BLOCKED_POLL
-            } else {
-                FLUSH_POLL
-            };
+    fn draw(&mut self, now: Duration) {
+        let ui = self.controller.ui_state(now);
+        let input = RenderInput {
+            model: self.model.as_deref(),
+            ui: &ui,
+            projection_age_ms: u64::try_from(self.age(now).as_millis()).unwrap_or(u64::MAX),
+        };
+        let area = Rect::new(0, 0, self.viewport.0, self.viewport.1);
+        let viewer = &self.viewer;
+        self.hit_map = self
+            .stage
+            .draw(area, now, |canvas| viewer.render(canvas, &input));
+    }
+
+    /// When the frame after this one is due.
+    fn next_after(&self, need: Need, now: Duration) -> Option<Duration> {
+        self.pace
+            .gap(need)
+            .map(|gap| next_due(self.due.unwrap_or(now), now, gap))
+    }
+
+    /// When the next frame is due: at once for something new, but never
+    /// faster than the screen moves.
+    fn next_frame(&self, now: Duration) -> Option<Duration> {
+        if self.drawn == Some(self.drawing(now)) {
+            return self.due;
         }
-        let pressured = self.pressured();
-        match self.scheduler.decide(self.render_key(), now, pressured) {
-            Decision::Draw => MIN_POLL,
-            Decision::WaitUntil(due) => due.saturating_sub(now).max(MIN_POLL),
+        let soonest = if self.drawn.is_some() {
+            self.pace
+                .gap(Need::Answer)
+                .map_or(now, |gap| self.shown_at + gap)
+        } else {
+            now
+        };
+        Some(self.due.map_or(soonest, |due| due.min(soonest)))
+    }
+
+    fn drawing(&self, now: Duration) -> Drawing {
+        Drawing {
+            revision: self.model.as_ref().map(|model| model.frame_revision),
+            viewport: self.viewport,
+            ui_version: self.controller.version(),
+            second: (self.controller.is_timed() || self.age(now) >= self.fresh_for())
+                .then_some(now.as_secs()),
         }
     }
 
-    /// Bounded terminal restore (≤ 250 ms), then the transport's flags.
-    fn finish(&mut self, reason: TuiExitReason) -> TuiExit {
-        let restore_flushed = match reason {
-            // Nobody can see restore bytes on a closed or hung-up terminal.
-            TuiExitReason::OutputClosed(_) | TuiExitReason::InputClosed => false,
-            _ => {
-                let wait = self.options.exit_wait.min(MAX_EXIT_WAIT);
-                let deadline = self.clock.now().saturating_add(wait);
-                self.output.append_control(&setup::restore_sequence())
-                    && self
-                        .output
-                        .drain_until(deadline, &*self.clock)
-                        .unwrap_or(false)
-            }
-        };
-        self.output.restore_transport().unwrap_or_default();
-        self.finished = true;
-        self.stats.peak_output_bytes = self.output.peak_bytes();
-        self.stats.bytes_written = self.output.bytes_written();
-        TuiExit {
-            reason,
-            stats: self.stats.summary(),
-            restore_flushed,
+    /// How old the readings on the screen are.
+    const fn age(&self, now: Duration) -> Duration {
+        if self.model.is_some() {
+            now.saturating_sub(self.received_at)
+        } else {
+            Duration::ZERO
         }
+    }
+
+    /// How old readings get before their age counts on the screen.
+    fn fresh_for(&self) -> Duration {
+        self.model.as_ref().map_or(LONGEST_SLEEP, |model| {
+            FRESH.max(Duration::from_millis(
+                u64::from(model.header.effective_interval_ms) * 2,
+            ))
+        })
+    }
+
+    /// How long nothing will be to do.
+    fn sleep_from(&self, now: Duration) -> Duration {
+        if self.output.is_pending() {
+            return BLOCKED_SLEEP;
+        }
+        let next_second = Duration::from_secs(now.as_secs() + 1);
+        let tick = if self.controller.is_timed() || self.age(now) >= self.fresh_for() {
+            next_second
+        } else if self.model.is_some() {
+            self.received_at + self.fresh_for()
+        } else {
+            now + LONGEST_SLEEP
+        };
+        let wake_at = self.next_frame(now).map_or(tick, |due| due.min(tick));
+        wake_at.saturating_sub(now).min(LONGEST_SLEEP)
+    }
+
+    /// Gives the terminal back, within a bounded time.
+    fn finish(&mut self, reason: TuiExitReason) -> TuiExit {
+        // Nobody sees what is sent to a terminal that is gone.
+        let gone = matches!(
+            reason,
+            TuiExitReason::OutputClosed(_) | TuiExitReason::InputClosed
+        );
+        let restored = !gone && {
+            self.output.bytes_mut().extend(setup::restore_sequence());
+            let deadline = self.clock.now() + EXIT_WAIT;
+            self.output.drain(deadline, &*self.clock).unwrap_or(false)
+        };
+        self.output.restore();
+        TuiExit { reason, restored }
     }
 }
 
 impl Drop for TuiLoop {
     fn drop(&mut self) {
-        if !self.finished {
-            // Restoring descriptor flags is idempotent by contract.
-            self.output.restore_transport().unwrap_or_default();
-        }
+        self.output.restore();
     }
 }
 

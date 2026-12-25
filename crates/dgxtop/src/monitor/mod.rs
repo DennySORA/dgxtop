@@ -159,7 +159,6 @@ struct Application {
     supervisor: SupervisorHandle,
     workers: Workers,
     logger: Arc<FileLogger>,
-    fps: u32,
     readers: LiveReaders,
     /// The state root of this run alone (a replay's or a snapshot's),
     /// removed when it ends.
@@ -289,15 +288,10 @@ impl Application {
             }
         };
         self.session.wake_with(input_gate.waker());
-        let options = dgxtop_ui::TuiOptions {
-            fps: self.fps,
-            ..dgxtop_ui::TuiOptions::default()
-        };
         let outcome = dgxtop_ui::run_tui(
             Box::new(self.session.clone()),
             Box::new(transport),
             Box::new(input_gate),
-            options,
         );
         self.frontend_finished.store(true, Ordering::Release);
         dgxtop_ui::restore_terminal();

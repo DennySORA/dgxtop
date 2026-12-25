@@ -146,7 +146,7 @@ pub(crate) fn trend_parts<'a>(
         .map(|part| {
             (
                 part.trend.points.as_slice(),
-                Style::new().fg(context.theme.process_color(part.slot)),
+                context.theme.process_color(part.slot).into(),
             )
         })
         .collect()

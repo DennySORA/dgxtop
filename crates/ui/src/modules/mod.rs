@@ -5,7 +5,7 @@ mod common;
 mod cpu;
 mod disk;
 pub(crate) mod folds;
-mod gpu;
+pub(crate) mod gpu;
 mod history;
 mod host_status;
 mod memory;

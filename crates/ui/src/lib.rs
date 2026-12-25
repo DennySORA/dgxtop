@@ -1,51 +1,42 @@
-//! # dgxtop-ui
+//! The interface of dgxtop: what the terminal shows and what its keys do.
 //!
-//! Viewer and Controller of dgxtop v2.
+//! * `terminal` owns the terminal. Its loop sleeps until input, a wake of
+//!   the Manager or the next frame of a movement, and sends only the cells
+//!   that changed.
+//! * `controller` turns keys and clicks into commands. A process or a GPU
+//!   is chosen by its identity, never by its row.
+//! * `viewer` and `modules` draw one projection, a
+//!   [`ViewModel`](dgxtop_core::view::ViewModel). They measure nothing and
+//!   correct nothing: a value that is missing is shown as missing, never as
+//!   0.
+//! * `scene` is what a drawing leaves behind: the cells that stand still and
+//!   the parts that move.
+//! * `stage` composes every frame of a movement from it, `widgets` are what
+//!   the views are built of and `theme` holds their colors.
 //!
-//! * **Viewer** ([`viewer`], [`registry`], [`modules`], [`format`],
-//!   [`widgets`], [`theme`]): formats one immutable
-//!   [`ViewModel`](dgxtop_core::view::ViewModel) into a Ratatui frame plus a
-//!   [`HitMap`](viewer::HitMap). It never samples hardware, never queries a
-//!   store and never recomputes authoritative values; a missing value is
-//!   always rendered as its state text, never as `0` or blank.
-//! * **Controller** ([`controller`]): turns key/mouse input into typed
-//!   [`CommandBody`](dgxtop_core::commands::CommandBody) intents. Selection is
-//!   expressed by `ProcessKey`/entity identity, never by row index, and the
-//!   one-time confirmation token lives only in controller memory.
-//! * **Terminal runner** ([`terminal`]): the terminal main-thread loop with
-//!   injectable input, dirty-only rendering capped by fps, and a bounded
-//!   (1 MiB) output buffer flushed non-blockingly through the injected
-//!   [`TerminalTransport`](dgxtop_core::ports::TerminalTransport).
-//!
-//! The crate depends only on `dgxtop-core`, Ratatui, crossterm, thiserror and
-//! unicode-width; it never touches libc, drivers or storage.
+//! Drivers, files and the store are out of reach from here.
 
 #![forbid(unsafe_code)]
 
 mod clipboard;
+mod color;
 pub mod controller;
-pub mod format;
-pub mod modules;
+mod format;
+mod modules;
+mod motion;
 mod num;
-pub mod registry;
-pub mod terminal;
-pub mod theme;
-pub mod viewer;
-pub mod views;
-pub mod widgets;
+mod registry;
+mod scene;
+mod stage;
+mod terminal;
+mod theme;
+mod viewer;
+mod views;
+mod widgets;
 
 #[cfg(test)]
 mod test_fixtures;
 
-pub use controller::{CommandSink, Controller, ControllerContext, UiState};
-pub use registry::{
-    DISPLAY_MODULE_API_VERSION, DisplayContext, DisplayModule, DisplayModuleManifest, HitTarget,
-    ManifestError, ModuleRegistry, RegistryError, RenderOutput, Slot,
-};
 pub use terminal::{
-    FrameStats, FrameStatsSummary, InputSource, LoopClock, OUTPUT_BUFFER_CAPACITY, SystemClock,
-    TuiError, TuiExit, TuiExitReason, TuiLoop, TuiOptions, install_panic_hook, restore_terminal,
-    run_tui,
+    TuiError, TuiExit, TuiExitReason, install_panic_hook, restore_terminal, run_tui,
 };
-pub use theme::ThemePalette;
-pub use viewer::{FrameReport, HitMap, RenderInput, SizeTier, Viewer};

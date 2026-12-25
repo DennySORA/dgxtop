@@ -264,7 +264,6 @@ impl Wiring {
             supervisor,
             workers,
             logger,
-            fps: effective.viewer.fps,
             readers,
             private_root,
             _lock: lock,

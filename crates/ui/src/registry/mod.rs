@@ -14,12 +14,12 @@ use std::sync::Arc;
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::identity::{EntityId, ModuleId, ProcessKey};
 use dgxtop_core::view::ViewModel;
-use ratatui::Frame;
 use ratatui::layout::Rect;
 use thiserror::Error;
 
 pub use manifest::{DISPLAY_MODULE_API_VERSION, DisplayModuleManifest, ManifestError, Slot};
 
+use crate::scene::Canvas;
 use crate::theme::ThemePalette;
 
 /// Upper bound of registered modules (config allows 64 enabled ids).
@@ -30,11 +30,9 @@ const MAX_WARNINGS: usize = 16;
 /// Presentation-only context of one render call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayContext {
-    pub theme: ThemePalette,
+    pub theme: &'static ThemePalette,
     /// Whole terminal area of this frame.
     pub viewport: Rect,
-    /// Seconds-granularity counter for spinners; never a data clock.
-    pub tick_for_animation: u64,
     /// Narrow/short layout: render the summary form.
     pub compact: bool,
     /// Slot this call renders into.
@@ -125,7 +123,7 @@ pub trait DisplayModule: Send {
         context: &DisplayContext,
         model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput;
 
     /// Height this module would like at `width` columns in `slot`; `None`
@@ -307,16 +305,6 @@ impl ModuleRegistry {
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.modules.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.modules.is_empty()
-    }
-
-    #[must_use]
     pub fn module_ids(&self) -> Vec<ModuleId> {
         self.modules
             .iter()
@@ -376,7 +364,7 @@ mod tests {
             _context: &DisplayContext,
             _model: &ViewModel,
             _area: Rect,
-            _frame: &mut Frame<'_>,
+            _frame: &mut Canvas<'_>,
         ) -> RenderOutput {
             RenderOutput::default()
         }
@@ -417,7 +405,7 @@ mod tests {
         let mut registry = ModuleRegistry::builtin();
         let error = registry.register(stub("cpu", 1)).unwrap_err();
         assert_eq!(error, RegistryError::DuplicateId("cpu".into()));
-        assert_eq!(registry.len(), BUILTIN_MODULES.len());
+        assert_eq!(registry.module_ids().len(), BUILTIN_MODULES.len());
         assert!(registry.warnings()[0].contains("already registered"));
     }
 
@@ -437,7 +425,7 @@ mod tests {
     fn a_further_module_can_be_registered() {
         let mut registry = ModuleRegistry::builtin();
         registry.register(stub("fixture", 1)).unwrap();
-        assert_eq!(registry.len(), BUILTIN_MODULES.len() + 1);
+        assert_eq!(registry.module_ids().len(), BUILTIN_MODULES.len() + 1);
         assert!(registry.get("fixture").is_some());
     }
 

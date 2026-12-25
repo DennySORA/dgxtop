@@ -11,7 +11,6 @@
 //! in use in the color of the bar's level.
 
 use dgxtop_core::view::{GpuCard, MetricCell, Trend};
-use ratatui::Frame;
 use ratatui::layout::Rect;
 
 use super::facts::{has_value, reported};
@@ -20,6 +19,7 @@ use crate::modules::common::{
     BAR_LABEL_WIDTH, BarRow, RowCursor, render_bar_row, render_chart, under_bar,
 };
 use crate::registry::DisplayContext;
+use crate::scene::Canvas;
 use crate::theme::LevelScale;
 use crate::widgets::Gauge;
 
@@ -195,7 +195,7 @@ fn with_total(current: &MetricCell, total: Option<&MetricCell>) -> String {
 /// the column line their gauges up), and its chart under the gauge in the
 /// rows below.
 pub(super) fn render_bar(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     reading: &GpuReading<'_>,
     (kind_width, column): (u16, u16),
@@ -206,7 +206,7 @@ pub(super) fn render_bar(
     let (ratio, level) = (reading.ratio(), reading.level());
     let padded = usize::from(kind_width).max(display_width(&reading.value));
     let gauge = render_bar_row(
-        frame,
+        canvas,
         row,
         &BarRow {
             label: reading.label,
@@ -220,10 +220,12 @@ pub(super) fn render_bar(
     );
     // Every GPU bar, its memory too, is green and turns as it fills (D-73);
     // the temperature only past 50 °C (D-126).
-    frame.render_widget(Gauge::new(ratio, "", &context.theme).level(level), gauge);
+    Gauge::new(ratio, "", context.theme)
+        .level(level)
+        .draw(canvas, gauge);
     if let Some(chart) = rows.rest() {
         render_chart(
-            frame,
+            canvas,
             under_bar(chart),
             &reading.trend.points,
             reading.max,
@@ -235,9 +237,11 @@ pub(super) fn render_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_fixtures::{gpu_view, missing};
+    use crate::stage::at_rest;
+    use crate::test_fixtures::{gpu_view, is_shade, missing};
     use dgxtop_core::metric::CanonicalUnit;
     use dgxtop_core::view::CellState;
+    use ratatui::style::Color;
 
     fn labels_and_values(readings: &[GpuReading<'_>]) -> Vec<(&'static str, String)> {
         readings
@@ -299,25 +303,22 @@ mod tests {
                 .iter()
                 .find(|reading| reading.label == "temp")
                 .unwrap();
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
-            terminal
-                .draw(|frame| {
-                    render_bar(
-                        frame,
-                        Rect::new(0, 0, width, 1),
-                        temperature,
-                        (6, 6),
-                        &context,
-                    );
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
+            let (buffer, ()) = at_rest(Rect::new(0, 0, width, 1), |canvas| {
+                render_bar(
+                    canvas,
+                    Rect::new(0, 0, width, 1),
+                    temperature,
+                    (6, 6),
+                    &context,
+                );
+            });
             (buffer[(5, 0)].fg, buffer[(width - 1, 0)].fg)
         };
-        for (celsius, color) in [(45.0, theme.gauge_low), (75.0, theme.gauge_mid)] {
+        for (celsius, color) in [(45.0, theme.success), (75.0, theme.warning)] {
             card.temperature = crate::test_fixtures::ok(celsius, CanonicalUnit::DegC);
-            assert_eq!(colors(&card), (color, color), "{celsius} °C");
+            let (bar, value) = colors(&card);
+            assert!(is_shade(bar, color, theme.track), "{celsius} °C");
+            assert_eq!(value, color, "{celsius} °C");
         }
     }
 
@@ -332,34 +333,31 @@ mod tests {
         let color_at = |card: &GpuCard| {
             let [_, memory] = overview_readings(card);
             let width = 5 + 64 + 1 + 19;
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
-            terminal
-                .draw(|frame| {
-                    render_bar(
-                        frame,
-                        Rect::new(0, 0, width, 1),
-                        &memory,
-                        (19, 19),
-                        &context,
-                    );
-                })
-                .unwrap();
-            terminal.backend().buffer()[(5, 0)].fg
+            let (buffer, ()) = at_rest(Rect::new(0, 0, width, 1), |canvas| {
+                render_bar(
+                    canvas,
+                    Rect::new(0, 0, width, 1),
+                    &memory,
+                    (19, 19),
+                    &context,
+                );
+            });
+            buffer[(5, 0)].fg
         };
+        let is = |cell: Color, color: Color| is_shade(cell, color, theme.track);
         let quiet = color_at(&card);
-        assert_eq!(quiet, theme.level_color(10.0 / 64.0));
+        assert!(is(quiet, theme.level_color(10.0 / 64.0)));
         card.process_allocated =
             crate::test_fixtures::ok(32.0 * crate::test_fixtures::GIB, CanonicalUnit::Bytes);
-        assert_eq!(color_at(&card), theme.gauge_mid, "half full is amber");
+        assert!(is(color_at(&card), theme.warning), "half full is amber");
         card.process_allocated =
             crate::test_fixtures::ok(64.0 * crate::test_fixtures::GIB, CanonicalUnit::Bytes);
-        assert_eq!(color_at(&card), theme.gauge_high, "only a full bar is red");
+        assert!(is(color_at(&card), theme.danger), "only a full bar is red");
         card.process_allocated =
             crate::test_fixtures::ok(60.0 * crate::test_fixtures::GIB, CanonicalUnit::Bytes);
         let busy = color_at(&card);
-        assert_eq!(busy, theme.level_color(60.0 / 64.0));
-        assert!(![quiet, theme.gauge_mid, theme.gauge_high].contains(&busy));
+        assert!(is(busy, theme.level_color(60.0 / 64.0)));
+        assert!(!is(busy, theme.warning) && !is(busy, theme.danger));
     }
 
     #[test]

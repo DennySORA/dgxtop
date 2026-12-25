@@ -6,12 +6,12 @@
 //! its latest, maybe days ago, so both read the clock rather than "ago".
 //! A label that would touch its right neighbour is left out.
 
-use ratatui::Frame;
 use ratatui::layout::Rect;
 
 use crate::format::{display_width, format_local_clock, format_local_date};
 use crate::num::saturate_u16;
 use crate::registry::DisplayContext;
+use crate::scene::Canvas;
 
 /// Most ticks a window gets besides its latest.
 const MAX_TICKS: u64 = 6;
@@ -69,7 +69,7 @@ pub(super) fn clock_ticks((start, end): (i64, i64), offset_s: i32, width: u16) -
 /// Draws `ticks` (the rightmost first) under a plot `width` columns wide
 /// starting at `plot_x` of `row`.
 pub(super) fn render_axis(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     row: Rect,
     (plot_x, width): (u16, u16),
     ticks: Vec<Tick>,
@@ -88,7 +88,7 @@ pub(super) fn render_axis(
         if x + label_width > free_until || x < row.x {
             continue;
         }
-        frame.buffer_mut().set_string(x, row.y, &tick.label, style);
+        canvas.buffer_mut().set_string(x, row.y, &tick.label, style);
         free_until = x.saturating_sub(1);
     }
 }

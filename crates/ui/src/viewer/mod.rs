@@ -5,26 +5,27 @@
 //! and the redacted controller state, never performs I/O, never blocks and
 //! never queries anything.
 
-mod banners;
-mod chrome;
+mod footer;
+mod header;
 mod hidden_banners;
 mod hitmap;
 mod isolation;
 pub mod layout;
+mod messages;
+mod notes;
 mod summary;
 mod ui_state;
 
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::identity::ModuleId;
 use dgxtop_core::view::ViewModel;
-use ratatui::Frame;
+use ratatui::layout::Rect;
 use ratatui::widgets::Clear;
 
-pub use banners::{BannerBlock, wrap_words};
 pub use hidden_banners::HiddenBanners;
-pub use hitmap::{HitMap, MAX_HIT_TARGETS};
+pub use hitmap::HitMap;
 pub use isolation::in_isolated_render;
-pub use layout::{MIN_COLUMNS, MIN_ROWS, SizeTier, size_tier};
+pub use layout::{SizeTier, size_tier};
 pub use ui_state::{ModeView, Notice, UiState};
 
 use crate::modules::PROCESSES_MODULE_ID;
@@ -32,7 +33,10 @@ use crate::num::saturate_u16;
 use crate::registry::{
     DisplayContext, DisplayModuleManifest, ModuleRegistry, OverviewCell, Slot, detail_module_id,
 };
+use crate::scene::Canvas;
+use crate::stage::Place;
 use crate::theme::ThemePalette;
+use header::Header;
 use layout::{Candidate, LayoutRequest, Placement};
 
 /// Upper bound of accessibility labels per frame.
@@ -46,14 +50,13 @@ pub struct RenderInput<'a> {
     pub ui: &'a UiState,
     /// Time since the projection was received (advances age text).
     pub projection_age_ms: u64,
-    /// Seconds-granularity animation counter.
-    pub tick: u64,
 }
 
 /// What a frame produced besides cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameReport {
     pub tier: SizeTier,
+    place: Option<Place>,
     pub hit_map: HitMap,
     pub accessibility_labels: Vec<String>,
     pub rendered_modules: Vec<String>,
@@ -66,6 +69,7 @@ impl FrameReport {
     const fn new(tier: SizeTier, frame_revision: u64) -> Self {
         Self {
             tier,
+            place: None,
             hit_map: HitMap::new(frame_revision),
             accessibility_labels: Vec::new(),
             rendered_modules: Vec::new(),
@@ -99,60 +103,61 @@ impl Viewer {
         Self::new(ModuleRegistry::builtin())
     }
 
-    #[must_use]
-    pub const fn registry(&self) -> &ModuleRegistry {
-        &self.registry
-    }
-
     #[cfg(test)]
     pub const fn registry_mut(&mut self) -> &mut ModuleRegistry {
         &mut self.registry
     }
 
-    /// Renders one complete frame and returns its `HitMap` and labels.
-    pub fn render(&self, frame: &mut Frame<'_>, input: &RenderInput<'_>) -> FrameReport {
-        let area = frame.area();
-        // Start every frame from a clean buffer so nothing stale survives a
-        // failed or partial previous draw.
-        frame.render_widget(Clear, area);
-        let palette = input
+    /// Draws the view of `input`; where the screen is and what can be
+    /// clicked on it.
+    pub(crate) fn render(
+        &self,
+        canvas: &mut Canvas<'_>,
+        input: &RenderInput<'_>,
+    ) -> (Option<Place>, HitMap) {
+        let report = self.report(canvas, input);
+        (report.place, report.hit_map)
+    }
+
+    /// Draws the view of `input` and tells everything about the frame.
+    fn report(&self, canvas: &mut Canvas<'_>, input: &RenderInput<'_>) -> FrameReport {
+        let area = canvas.area();
+        let theme = input
             .model
-            .map_or_else(ThemePalette::default, ThemePalette::for_model);
+            .map_or_else(ThemePalette::dark, ThemePalette::for_model);
+        canvas
+            .buffer_mut()
+            .set_style(area, theme.text_style().bg(theme.ground.into()));
         let tier = size_tier(area.width, area.height);
         let mut report =
             FrameReport::new(tier, input.model.map_or(0, |model| model.frame_revision));
         if tier == SizeTier::TooSmall {
-            chrome::render_too_small(frame, area, input.ui, &palette);
-            return report;
+            notes::draw_too_small(canvas, area, input.ui, theme);
+        } else if let Some(model) = input.model {
+            self.render_model(canvas, model, input, theme, &mut report);
+        } else {
+            notes::draw_waiting(canvas, area, theme);
+            let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            footer::draw(canvas, row, input.ui, ViewKind::Overview, None, theme);
         }
-        let Some(model) = input.model else {
-            chrome::render_waiting(frame, area, input.ui, &palette);
-            return report;
-        };
-        self.render_model(frame, model, input, &palette, &mut report);
         report
     }
 
     fn render_model(
         &self,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
         model: &ViewModel,
         input: &RenderInput<'_>,
-        palette: &ThemePalette,
+        theme: &'static ThemePalette,
         report: &mut FrameReport,
     ) {
-        let area = frame.area();
+        let area = canvas.area();
         let view = model.session.view;
-        let banners = banners::collect(
-            model,
-            input.ui,
-            self.registry.warnings(),
-            input.projection_age_ms,
-            area.width,
-        );
-        let heights: Vec<u16> = banners
+        let warnings =
+            messages::warnings(model, &input.ui.hidden_banners, self.registry.warnings());
+        let heights: Vec<u16> = warnings
             .iter()
-            .map(|block| block.height(area.width))
+            .map(|warning| warning.height(area.width))
             .collect();
         let overview = self.overview_candidates(model, input.ui);
         let detail = self.detail_candidate(view);
@@ -172,7 +177,7 @@ impl Viewer {
             banner_heights: &heights,
             overview: &overview,
             detail,
-            summary_lines: saturate_u16(summary::summary_lines(model, palette, area.width).len()),
+            summary_lines: saturate_u16(summary::summary_lines(model, theme, area.width).len()),
             preferred_rows: &preferred,
         });
         let history_page = ModuleId::new(crate::modules::HISTORY_MODULE_ID)
@@ -180,36 +185,45 @@ impl Viewer {
             .and_then(|history| input.ui.tabs.get(&history).copied())
             .unwrap_or(0);
         let tab = crate::views::Tab::of(view, history_page);
-        chrome::render_header(
-            frame,
-            plan.header,
-            &chrome::HeaderInput {
-                model,
-                tab,
-                show_tabs: plan.tier != SizeTier::Minimal,
-                projection_age_ms: input.projection_age_ms,
-                chrome_id: self.chrome_id.as_ref(),
-            },
-            palette,
-            &mut report.hit_map,
-        );
-        if let Some(selector) = plan.tabs {
-            chrome::render_selector(frame, selector, tab, palette);
-        }
-        for (rect, block) in plan.banners.iter().zip(&banners) {
-            banners::render_block(frame, *rect, block, palette);
+        let header = Header {
+            model,
+            tab,
+            projection_age_ms: input.projection_age_ms,
+            chrome_id: self.chrome_id.as_ref(),
+        };
+        header.draw(canvas, plan.header, theme, &mut report.hit_map);
+        for (rect, warning) in plan.banners.iter().zip(&warnings) {
+            warning.draw(canvas, *rect, theme);
         }
         if let Some(summary_area) = plan.summary {
-            summary::render(frame, summary_area, model, palette);
+            summary::render(canvas, summary_area, model, theme);
         }
         for placement in &plan.placements {
-            self.render_placement(frame, placement, model, input, palette, report);
+            self.render_placement(canvas, placement, model, input, theme, report);
         }
         if let Some(note) = plan.body_note {
-            chrome::render_body_note(frame, note, &self.body_note_text(view), palette);
+            notes::draw_note(
+                canvas,
+                note,
+                &self.body_note_text(view),
+                theme.muted_style(),
+            );
         }
-        let interval = chrome::interval_text(model);
-        chrome::render_footer(frame, plan.footer, input.ui, view, Some(&interval), palette);
+        let interval = header::interval_text(model);
+        footer::draw(canvas, plan.footer, input.ui, view, Some(&interval), theme);
+        let body = Rect::new(
+            area.x,
+            plan.header.bottom(),
+            area.width,
+            plan.footer.y - plan.header.bottom(),
+        );
+        messages::draw_notices(canvas, body, &input.ui.notices, theme);
+        messages::draw_question(canvas, body, input.ui, model, theme);
+        report.place = tab.map(|tab| Place {
+            tab: tab.number(),
+            body,
+            ground: theme.ground,
+        });
         report.hidden_modules = plan
             .hidden
             .iter()
@@ -221,11 +235,11 @@ impl Viewer {
 
     fn render_placement(
         &self,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
         placement: &Placement,
         model: &ViewModel,
         input: &RenderInput<'_>,
-        palette: &ThemePalette,
+        theme: &'static ThemePalette,
         report: &mut FrameReport,
     ) {
         let Some(module) = self.registry.module_at(placement.index) else {
@@ -233,9 +247,8 @@ impl Viewer {
         };
         let module_id = module.manifest().module_id.to_string();
         let context = DisplayContext {
-            theme: *palette,
-            viewport: frame.area(),
-            tick_for_animation: input.tick,
+            theme,
+            viewport: canvas.area(),
             compact: placement.compact,
             slot: placement.slot,
             projection_age_ms: input.projection_age_ms,
@@ -263,7 +276,7 @@ impl Viewer {
             folded: std::sync::Arc::clone(&input.ui.folded),
         };
         let outcome =
-            isolation::render_isolated(|| module.render(&context, model, placement.area, frame));
+            isolation::render_isolated(|| module.render(&context, model, placement.area, canvas));
         match outcome {
             Ok(output) => {
                 for target in output.hit_targets {
@@ -276,9 +289,9 @@ impl Viewer {
                 report.rendered_modules.push(module_id);
             }
             Err(message) => {
-                frame.render_widget(Clear, placement.area);
+                canvas.render_widget(Clear, placement.area);
                 let title = &module.manifest().title;
-                chrome::render_module_error(frame, placement.area, title, &message, palette);
+                notes::draw_module_error(canvas, placement.area, title, &message, theme);
                 report.module_errors.push(format!("{module_id}: {message}"));
             }
         }

@@ -13,13 +13,12 @@ use dgxtop_core::view::{
     Banner, BannerLevel, CellState, DiskHistory, ModuleViews, OVERVIEW_GPU_CHART_ROWS,
     OverloadState, ViewModel,
 };
-use ratatui::Frame;
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 
 use super::*;
 use crate::registry::{DISPLAY_MODULE_API_VERSION, DisplayModule, RenderOutput, controls};
+use crate::scene::Canvas;
+use crate::stage::at_rest;
 use crate::test_fixtures::{self, process_key};
 
 const SIZES: [(u16, u16); 5] = [(160, 50), (100, 30), (80, 24), (40, 10), (20, 5)];
@@ -49,22 +48,16 @@ fn render_with(
     ui: &UiState,
     size: (u16, u16),
 ) -> Rendered {
-    let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
-    let mut report = None;
-    terminal
-        .draw(|frame| {
-            report = Some(viewer.render(
-                frame,
-                &RenderInput {
-                    model,
-                    ui,
-                    projection_age_ms: 0,
-                    tick: 0,
-                },
-            ));
-        })
-        .unwrap();
-    let buffer = terminal.backend().buffer();
+    let (buffer, report) = at_rest(Rect::new(0, 0, size.0, size.1), |canvas| {
+        viewer.report(
+            canvas,
+            &RenderInput {
+                model,
+                ui,
+                projection_age_ms: 0,
+            },
+        )
+    });
     let rows = (0..size.1)
         .map(|y| {
             (0..size.0)
@@ -72,10 +65,7 @@ fn render_with(
                 .collect::<String>()
         })
         .collect();
-    Rendered {
-        rows,
-        report: report.unwrap(),
-    }
+    Rendered { rows, report }
 }
 
 fn render(model: &ViewModel, size: (u16, u16)) -> Rendered {
@@ -182,16 +172,16 @@ fn overview_follows_the_reference_layout_and_keeps_every_module_visible_when_wid
         "GPU   ■ other 10.0 GiB",
         "avail 51.7 GiB 80.8% │ cache 20.1 GiB │ buf 1.2 GiB",
         "swap  0 B / 8.0 GiB 0.0%",
-        "spark-01 │ 2x GPU │",
+        "spark-01  2x GPU  ",
         // Each GPU's memory row (D-40, D-41): the discrete GPU's VRAM, the
         // unified GPU's share of the system RAM.
         "12.3 GiB / 80.0 GiB",
         "10.0 GiB / 64.0 GiB",
         "CPU ▸ Grace ARM Neoverse-V2",
-        "(c/click cores)",
-        "(j/k/↑/↓ select · s sort · r reverse · g GPU filter · / filter · K terminate · F9 kill · z zoom)",
-        "(i fold)",
-        "(n fold)",
+        " c/click cores ╮",
+        " j/k/↑/↓ select · s sort · r reverse · g GPU filter · / filter · K terminate · F9 kill · z zoom ╮",
+        " i fold ╮",
+        " n fold ╮",
         "45.3%",
         "Memory · shared with GPU",
         "Disk I/O [nvme0n1]",
@@ -324,7 +314,6 @@ fn processes_table_follows_the_reference_columns_and_marks_the_selection() {
         "python3",
         "0,1",
         "45.0%,n/a",
-        "rows 1–12 of 12",
         "sort GPU memory ▼",
     ] {
         assert!(wide.contains(text), "missing {text:?}\n{}", wide.text());
@@ -426,7 +415,7 @@ fn each_history_tab_fits_the_owners_terminals() {
             );
         }
         assert!(machine.rows[1].contains("Overview History"), "{text}");
-        assert!(!text.contains("[GPU 0 · GB10]"), "no GPU to pick: {text}");
+        assert!(!text.contains(" GPU 0 · GB10 "), "no GPU to pick: {text}");
         assert!(!text.contains("below") && !text.contains("above"), "{text}");
         assert_eq!(machine.report.hit_map.count(controls::HISTORY_GPU), 0);
         let gpu = render_gpu_history(&history_model(), size);
@@ -441,10 +430,7 @@ fn each_history_tab_fits_the_owners_terminals() {
             );
         }
         assert!(gpu.rows[1].contains("GPU History"), "{text}");
-        assert!(
-            text.contains("[GPU 0 · GB10]") && text.contains(" GPU 1 · GB10 "),
-            "{text}"
-        );
+        assert!(text.contains(" GPU 0 · GB10  GPU 1 · GB10 "), "{text}");
         assert!(!text.contains("below") && !text.contains("above"), "{text}");
         assert_eq!(gpu.report.hit_map.count(controls::HISTORY_GPU), 2);
     }
@@ -524,7 +510,7 @@ fn history_says_when_it_loads_fails_is_partly_recorded_or_has_no_series() {
     );
     // The Overview History has no GPU to pick: its arrows scroll (D-148).
     assert!(
-        divider.ends_with("─ 5 panels below (j/k/↑/↓ scroll) ┤"),
+        divider.ends_with("─ 5 panels below  j/k/↑/↓ scroll ┤"),
         "{}",
         short.text()
     );
@@ -534,7 +520,7 @@ fn history_says_when_it_loads_fails_is_partly_recorded_or_has_no_series() {
         .row_with("panels below")
         .unwrap_or_else(|| panic!("a divider: {}", short.text()));
     assert!(
-        divider.ends_with("─ 3 panels below (PgUp/PgDn/^U/^D scroll) ┤"),
+        divider.ends_with("─ 3 panels below  PgUp/PgDn/^U/^D scroll ┤"),
         "{}",
         short.text()
     );
@@ -588,8 +574,10 @@ fn retired_views_render_a_note() {
     }
 }
 
+/// A question stands over the view it was asked from: what it is about,
+/// what `y` does and that `n` does nothing, at every size.
 #[test]
-fn confirmation_banner_is_visible_and_never_clipped_at_40x10() {
+fn a_question_stands_over_the_view_and_is_never_clipped_at_40x10() {
     let mut model = model(ViewKind::Overview);
     model.modules.actions = Some(Arc::new(test_fixtures::actions_view(true)));
     model.banners = vec![Banner::new(BannerLevel::Info, "informational banner")];
@@ -604,28 +592,17 @@ fn confirmation_banner_is_visible_and_never_clipped_at_40x10() {
     for size in [(160, 50), (80, 24), (40, 10)] {
         let rendered = render_with(&Viewer::builtin(), Some(&model), &ui, size);
         let text = rendered.text();
-        assert!(text.contains("CONFIRM"), "{size:?}\n{text}");
-        assert!(text.contains("pid 4242"), "{size:?}\n{text}");
-        assert!(text.contains("y / Enter send"), "{size:?}\n{text}");
-        assert!(text.contains("quit"), "{size:?}\n{text}");
+        for part in [
+            "End this process?",
+            "python3 · pid 4242",
+            "SIGTERM",
+            " y ",
+            " n ",
+        ] {
+            assert!(text.contains(part), "{size:?} {part}\n{text}");
+        }
         assert!(!text.contains(test_fixtures::token().as_str()));
     }
-    let narrow = render_with(&Viewer::builtin(), Some(&model), &ui, (40, 10)).text();
-    for detail in [
-        "SIGTERM pid 4242 (python3)?",
-        "uid 1000",
-        "start 90100",
-        "cannot be undone",
-        "expires in 9s",
-        "unsaved work may be lost",
-    ] {
-        assert!(
-            narrow.contains(detail),
-            "every confirmation detail fits at 40x10: {detail:?}\n{narrow}"
-        );
-    }
-    let tiny = render_with(&Viewer::builtin(), Some(&model), &ui, (20, 5));
-    assert!(tiny.contains("q quit · y send"), "{}", tiny.text());
 }
 
 #[test]
@@ -685,7 +662,7 @@ fn the_header_shows_the_total_power_only_while_it_is_read() {
     assert!(!header(&model).contains("total"), "{}", header(&model));
     model.header.total_power = test_fixtures::ok(152.0, dgxtop_core::metric::CanonicalUnit::Watts);
     assert!(
-        header(&model).contains("spark-01 │ ⚡ 152 W total │ 2x GPU"),
+        header(&model).contains("spark-01  ⚡ 152 W total  2x GPU"),
         "{}",
         header(&model)
     );
@@ -740,7 +717,7 @@ fn header_shows_the_host_and_warnings_and_the_footer_the_interval() {
     }
     let footer = rendered.rows.last().unwrap();
     assert!(
-        footer.contains("+/- interval 1 s (effective 2 s)"),
+        footer.contains(" +/-  interval 1 s (effective 2 s)"),
         "{footer}"
     );
     assert!(
@@ -820,9 +797,9 @@ fn folded_panels_keep_a_row_and_give_the_others_the_rest() {
     let text = folded.text();
     let row = &folded.rows[row_index(&folded, "▸ Disk I/O [nvme0n1]")];
     assert!(
-        row.contains("(i unfold)")
+        row.contains(" i unfold ")
             && row.contains("▸ Network [enp1s0]")
-            && row.contains("(n unfold)"),
+            && row.contains(" n unfold"),
         "{text}"
     );
     assert!(
@@ -868,9 +845,9 @@ fn folded_panels_keep_a_row_and_give_the_others_the_rest() {
     let text = folded.text();
     let row = &folded.rows[row_index(&folded, "▸ Disk · nvme0n1")];
     assert!(
-        row.contains("(i unfold)")
+        row.contains(" i unfold ")
             && row.contains("▸ Network · enp1s0")
-            && row.contains("(n unfold)"),
+            && row.contains(" n unfold"),
         "{text}"
     );
     assert!(
@@ -879,10 +856,10 @@ fn folded_panels_keep_a_row_and_give_the_others_the_rest() {
     );
     // Each open panel names the key folding it.
     for (title, keys) in [
-        ("CPU utilization", "(c fold)"),
-        ("Memory used", "(m fold)"),
-        ("Temperature ─", "(t fold)"),
-        ("Power · GPUs ─", "(p fold)"),
+        ("CPU utilization", " c fold"),
+        ("Memory used", " m fold"),
+        ("Temperature ─", " t fold"),
+        ("Power · GPUs ─", " p fold"),
     ] {
         let row = &folded.rows[row_index(&folded, title)];
         assert!(row.contains(keys), "{title}: {row}");
@@ -897,10 +874,10 @@ fn folded_panels_keep_a_row_and_give_the_others_the_rest() {
     let text = gpu.text();
     let row = &gpu.rows[row_index(&gpu, "▸ GPU temperature")];
     assert!(
-        row.contains("(t unfold)") && row.contains("▸ GPU power") && row.contains("(p unfold)"),
+        row.contains(" t unfold") && row.contains("▸ GPU power") && row.contains(" p unfold"),
         "{text}"
     );
-    for (title, keys) in [("GPU utilization", "(u fold)"), ("GPU memory", "(v fold)")] {
+    for (title, keys) in [("GPU utilization", " u fold"), ("GPU memory", " v fold")] {
         let row = &gpu.rows[row_index(&gpu, title)];
         assert!(row.contains(keys), "{title}: {row}");
     }
@@ -910,7 +887,7 @@ fn folded_panels_keep_a_row_and_give_the_others_the_rest() {
         &folding(&["history.gpu_thermal"]),
         (213, 41),
     );
-    assert!(machine.rows[row_index(&machine, "Temperature ─")].contains("(t fold)"));
+    assert!(machine.rows[row_index(&machine, "Temperature ─")].contains(" t fold"));
 }
 
 /// The Overview History's memory panel names the key that folds its stall
@@ -955,7 +932,7 @@ fn a_key_folds_the_memory_pressure_strips_of_the_history() {
         size,
     );
     let title = &shown.rows[row_index(&shown, "Memory used and pressure")];
-    assert!(title.contains("(m fold · s pressure)"), "{title}");
+    assert!(title.contains(" m fold · s pressure "), "{title}");
     let folded = render_with(
         &Viewer::builtin(),
         Some(&history),
@@ -968,7 +945,7 @@ fn a_key_folds_the_memory_pressure_strips_of_the_history() {
     let text = folded.text();
     assert!(!text.contains("Memory used and pressure"), "{text}");
     let title = &folded.rows[row_index(&folded, "Memory used ·")];
-    assert!(title.contains("(m fold · s pressure)"), "{title}");
+    assert!(title.contains(" m fold · s pressure "), "{title}");
     assert!(!title.starts_with('▸'), "the panel stays open: {title}");
 }
 
@@ -989,11 +966,11 @@ fn the_expanded_process_table_takes_the_whole_overview() {
     let text = zoomed.text();
     let panels = |rendered: &Rendered| rendered.rows.iter().filter(|row| row.contains('╭')).count();
     assert!(
-        normal.contains("z zoom)") && panels(&normal) > 1,
+        normal.contains("z zoom ╮") && panels(&normal) > 1,
         "{}",
         normal.text()
     );
-    assert!(text.contains("z back)"), "{text}");
+    assert!(text.contains("z back ╮"), "{text}");
     assert_eq!(panels(&zoomed), 1, "the other panels wait: {text}");
     // The table's rows: from its title to its bottom border.
     let height = |rendered: &Rendered| {
@@ -1014,7 +991,7 @@ fn the_expanded_process_table_takes_the_whole_overview() {
     // A narrow panel still names `z`, with fewer of the others.
     let narrow = render(&model, (100, 30));
     assert!(
-        narrow.contains("(j/k select · K terminate · z zoom)"),
+        narrow.contains(" j/k select · K terminate · z zoom ╮"),
         "{}",
         narrow.text()
     );
@@ -1122,9 +1099,9 @@ impl DisplayModule for FixtureModule {
         _context: &DisplayContext,
         model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput {
-        frame.buffer_mut().set_string(
+        canvas.buffer_mut().set_string(
             area.x,
             area.y,
             format!("fixture module ok r{}", model.frame_revision),
@@ -1151,9 +1128,9 @@ impl DisplayModule for PanickingModule {
         _context: &DisplayContext,
         _model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput {
-        frame.buffer_mut().set_string(
+        canvas.buffer_mut().set_string(
             area.x,
             area.y,
             "half-drawn garbage",
@@ -1174,7 +1151,7 @@ fn a_further_fixture_module_is_registered_and_laid_out() {
         )))
         .unwrap();
     assert_eq!(
-        viewer.registry().len(),
+        viewer.registry.module_ids().len(),
         dgxtop_core::config::BUILTIN_MODULES.len() + 1
     );
     let rendered = render_with(

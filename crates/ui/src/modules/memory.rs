@@ -12,7 +12,6 @@
 //! have something to say: the memory's stall pressure and the OOM kills.
 
 use dgxtop_core::view::{MemoryView, MetricCell, ViewModel};
-use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -33,8 +32,9 @@ use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
     controls,
 };
+use crate::scene::Canvas;
 use crate::theme::MemoryRow;
-use crate::widgets::{Gauge, Segment, StackedBar};
+use crate::widgets::{Gauge, Segment, draw_shares};
 use std::fmt::Write as _;
 
 /// Rows of the used chart under the bar (D-43).
@@ -107,13 +107,13 @@ impl DisplayModule for MemoryModule {
         context: &DisplayContext,
         model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput {
         let mut output = Output::default();
         let Some(memory) = model.modules.memory.as_deref() else {
-            let inner = panel(frame, area, "Memory", context);
+            let inner = panel(canvas, area, "Memory", context);
             message(
-                frame,
+                canvas,
                 inner,
                 &no_data("memory"),
                 context.theme.muted_style(),
@@ -127,10 +127,10 @@ impl DisplayModule for MemoryModule {
         } else {
             ""
         };
-        let inner = panel_with_keys(frame, area, &title(memory), keys, context);
+        let inner = panel_with_keys(canvas, area, &title(memory), keys, context);
         let mut rows = RowCursor::new(inner);
         if let Some(row) = rows.next_row() {
-            draw_line(frame.buffer_mut(), row, &ram_line(memory, context));
+            draw_line(canvas.buffer_mut(), row, &ram_line(memory, context));
         }
         // The bar and its chart keep their rows and the GPU legend one;
         // the footer wraps its rows where that leaves it the room.
@@ -147,7 +147,7 @@ impl DisplayModule for MemoryModule {
         if let Some(area) = rows.take(saturate_u16(legend.lines.len())) {
             for (row, line) in (area.y..area.bottom()).zip(&legend.lines) {
                 draw_line(
-                    frame.buffer_mut(),
+                    canvas.buffer_mut(),
                     Rect::new(area.x, row, area.width, 1),
                     line,
                 );
@@ -163,11 +163,11 @@ impl DisplayModule for MemoryModule {
             .saturating_sub(saturate_u16(footer.len()))
             .max(1 + CHART_ROWS);
         if let Some(area) = rows.take(chart_rows) {
-            render_used(frame, area, memory, context);
+            render_used(canvas, area, memory, context);
         }
         for line in footer {
             let Some(row) = rows.next_row() else { break };
-            draw_line(frame.buffer_mut(), row, &line);
+            draw_line(canvas.buffer_mut(), row, &line);
         }
         output.label(cell_label("memory used", &memory.used, context));
         output.label(cell_label("memory total", &memory.total, context));
@@ -474,7 +474,7 @@ fn share_beyond_tracked(memory: &MemoryView) -> Option<u64> {
 /// same way, a column of GPU processes lower than a row drawn a row high,
 /// split between them and the system (D-134); a plain `n/a` gauge until
 /// total and used are known.
-fn render_used(frame: &mut Frame<'_>, area: Rect, memory: &MemoryView, context: &DisplayContext) {
+fn render_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, context: &DisplayContext) {
     let theme = &context.theme;
     let mut rows = RowCursor::new(area);
     let Some(row) = rows.next_row() else { return };
@@ -486,16 +486,13 @@ fn render_used(frame: &mut Frame<'_>, area: Rect, memory: &MemoryView, context: 
         );
         let mut parts = trend_parts(&memory.gpu_process_trends, context);
         if shared {
-            parts.push((
-                other.as_slice(),
-                Style::new().fg(theme.other_processes_color()),
-            ));
+            parts.push((other.as_slice(), theme.other_processes_color().into()));
         }
         render_chart_with_parts(
-            frame,
+            canvas,
             after_label(chart, LABEL_WIDTH),
             &memory.used_trend.points,
-            (parts, shared.then(|| theme.os_memory_color())),
+            (parts, shared.then(|| theme.os_memory_color().into())),
             memory.total.value_f64(),
             context,
         );
@@ -506,7 +503,7 @@ fn render_used(frame: &mut Frame<'_>, area: Rect, memory: &MemoryView, context: 
         |shares| format_percent(shares.used_fraction() * 100.0),
     );
     let gauge = render_bar_row(
-        frame,
+        canvas,
         row,
         &BarRow {
             label: "used",
@@ -519,14 +516,11 @@ fn render_used(frame: &mut Frame<'_>, area: Rect, memory: &MemoryView, context: 
         context,
     );
     let Some(shares) = shares else {
-        frame.render_widget(
-            Gauge::new(fraction_ratio(&memory.used, &memory.total), "", theme),
-            gauge,
-        );
+        Gauge::new(fraction_ratio(&memory.used, &memory.total), "", theme).draw(canvas, gauge);
         return;
     };
     let segments = shares.segments(memory, context);
-    frame.render_widget(StackedBar::new(&segments, theme.gauge_track), gauge);
+    draw_shares(canvas, gauge, &segments, theme);
 }
 
 /// The lines under the used chart (D-143): what is left to use, then
@@ -709,9 +703,11 @@ fn swap_rates(memory: &MemoryView) -> impl Iterator<Item = (&'static str, &Metri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::at_rest;
     use dgxtop_core::metric::CanonicalUnit;
     use dgxtop_core::num::ToF64Lossy;
     use dgxtop_core::view::{CellState, ProcessShare, ProcessTrend, Trend};
+    use ratatui::style::Color;
 
     /// Label column of the panel's rows, before the gauge of `used`.
     const BAR_LABEL: u16 = LABEL_WIDTH;
@@ -755,12 +751,10 @@ mod tests {
     fn draw_used(view: &MemoryView, size: (u16, u16)) -> ratatui::buffer::Buffer {
         let context = crate::test_fixtures::display_context();
         let area = Rect::new(0, 0, size.0, size.1);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(size.0, size.1)).unwrap();
-        terminal
-            .draw(|frame| render_used(frame, area, view, &context))
-            .unwrap();
-        terminal.backend().buffer().clone()
+        let (buffer, ()) = at_rest(Rect::new(0, 0, size.0, size.1), |canvas| {
+            render_used(canvas, area, view, &context);
+        });
+        buffer
     }
 
     fn share(slot: u8, gib: f64) -> ProcessShare {
@@ -830,7 +824,7 @@ mod tests {
         expected.extend([theme.process_color(1); 8]);
         expected.extend([theme.other_processes_color(); 8]);
         expected.extend([theme.os_memory_color(); 16]);
-        expected.extend([theme.gauge_track; 16]);
+        expected.extend([Color::from(theme.track); 16]);
         assert_eq!(bar, expected);
         // The newest column of the chart (four rows, 30 eighths): job0 to
         // 7.5 → 8 eighths, job1 to 11.25 → 11, the others to 15, the rest
@@ -886,7 +880,7 @@ mod tests {
         let mut expected = vec![theme.process_color(3); 5];
         expected.push(theme.process_color(5));
         expected.extend([theme.os_memory_color(); 4]);
-        expected.extend([theme.gauge_track; 54]);
+        expected.extend([Color::from(theme.track); 54]);
         assert_eq!(bar, expected);
         // Three chart rows (22 eighths) against the total: the column to
         // 3.5 → 4, so one row high; the jobs hold 12.3 of the 19.5 GiB in
@@ -995,13 +989,13 @@ mod tests {
                 })
                 .collect()
         };
-        let bar = |view: &MemoryView| -> Vec<ratatui::style::Color> {
+        let bar = |view: &MemoryView| -> Vec<Color> {
             let buffer = draw_used(view, (BAR_LABEL + 64 + 1 + 6, 5));
             (BAR_LABEL..BAR_LABEL + 64)
                 .map(|x| buffer[(x, 0)].fg)
                 .collect()
         };
-        let colors = |parts: &[(ratatui::style::Color, usize)]| -> Vec<ratatui::style::Color> {
+        let colors = |parts: &[(Color, usize)]| -> Vec<Color> {
             parts
                 .iter()
                 .flat_map(|(color, columns)| std::iter::repeat_n(*color, *columns))
@@ -1019,7 +1013,7 @@ mod tests {
                 (theme.process_color(0), 16),
                 (theme.process_color(1), 8),
                 (theme.os_memory_color(), 24),
-                (theme.gauge_track, 16),
+                (theme.track.into(), 16),
             ])
         );
         // What the lists count for processes without a color is shown.
@@ -1044,7 +1038,7 @@ mod tests {
                 (theme.process_color(1), 8),
                 (theme.other_processes_color(), 4),
                 (theme.os_memory_color(), 20),
-                (theme.gauge_track, 16),
+                (theme.track.into(), 16),
             ])
         );
         // A share behind its processes leaves the others no room.
@@ -1055,7 +1049,7 @@ mod tests {
                 (theme.process_color(0), 16),
                 (theme.process_color(1), 8),
                 (theme.os_memory_color(), 24),
-                (theme.gauge_track, 16),
+                (theme.track.into(), 16),
             ])
         );
         // Until the lists are known the rest of the share stands for them.
@@ -1175,7 +1169,7 @@ mod tests {
         );
         let left = 51.7 / 64.0;
         assert_eq!(styled(0, " 80.8%").fg, Some(theme.level_color(1.0 - left)));
-        assert_eq!(styled(1, " 0.0%").fg, Some(theme.gauge_low));
+        assert_eq!(styled(1, " 0.0%").fg, Some(theme.success));
         view.available = bytes(1.6 * GIB);
         let tight = footer_lines(&view, 120, &context);
         assert_eq!(tight[0].spans[2].content, " 2.5%");
@@ -1192,8 +1186,8 @@ mod tests {
                 .find(|span| span.content == text)
                 .and_then(|span| span.style.fg)
         };
-        assert_eq!(color("0.9%"), Some(theme.gauge_low));
-        assert_ne!(color("2.4%"), Some(theme.gauge_low));
+        assert_eq!(color("0.9%"), Some(theme.success));
+        assert_ne!(color("2.4%"), Some(theme.success));
         // The module asks for a row more than without the pressure.
         let module = MemoryModule::new().unwrap();
         let mut model =

@@ -860,7 +860,7 @@ mod tests {
         };
         assert_eq!(
             style_of("temperature").fg,
-            Some(context.theme.temperature_color(71.0))
+            Some(crate::test_fixtures::temperature_color(71.0))
         );
         assert_eq!(style_of("slowdown"), context.theme.text_style());
     }
@@ -929,8 +929,8 @@ mod tests {
                 .find(|span| span.content == text)
                 .and_then(|span| span.style.fg)
         };
-        assert_eq!(color("0.4%"), Some(context.theme.gauge_low));
-        assert_ne!(color("12.0%"), Some(context.theme.gauge_low));
+        assert_eq!(color("0.4%"), Some(context.theme.success));
+        assert_ne!(color("12.0%"), Some(context.theme.success));
         let discrete = gpu_view().cards.remove(0);
         let memory = block(&tests::texts(&discrete), "Memory").to_owned();
         assert!(!memory.contains("pressure") && !memory.contains("available"));
@@ -1022,7 +1022,7 @@ mod tests {
             .filter(|span| span.content.ends_with('%'))
             .map(|span| span.style.fg)
             .collect();
-        assert_eq!(speeds, vec![Some(context.theme.gauge_low); 2]);
+        assert_eq!(speeds, vec![Some(context.theme.success); 2]);
         // What the driver could not name says so; a cut entry is left out.
         assert!(
             block(&shown, "Topology").ends_with(

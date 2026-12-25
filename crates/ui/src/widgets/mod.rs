@@ -1,14 +1,21 @@
-//! Small custom widgets: labeled gauge (with `n/a` when missing), gap-aware
-//! block sparkline (level colors, stacked parts) for every chart, and a
-//! segmented bar for shares of one whole.
+//! What the views are built from: bars and charts drawn from numbers,
+//! panels and the keys named on them.
 //!
-//! Bars stand three quarters of a row high (D-52).
+//! Bars and charts only say on the [`Canvas`](crate::scene::Canvas) where
+//! they stand and what they show; the stage paints them on their way there.
+//! A bar's cells are three quarters of a row high and a chart leaves the top
+//! quarter of its rows empty (D-52), so neither ever touches its neighbor.
 
 mod bar;
-mod gauge;
-mod sparkline;
-mod stacked_bar;
+mod chart;
+mod choices;
+mod keys;
+mod panel;
+mod rule;
 
-pub use gauge::Gauge;
-pub use sparkline::{GapSparkline, Part};
-pub use stacked_bar::{Segment, StackedBar};
+pub(crate) use bar::{Gauge, Segment, draw_shares};
+pub(crate) use chart::{Chart, Part};
+pub(crate) use choices::{Choice, draw_choices, light_row};
+pub(crate) use keys::{Caps, key_name};
+pub(crate) use panel::{EDGE, draw_panel, keys_fit, paint_card};
+pub(crate) use rule::{Tail, draw_divider, draw_rule};

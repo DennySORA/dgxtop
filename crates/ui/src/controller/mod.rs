@@ -235,6 +235,12 @@ impl Controller {
         self.version
     }
 
+    /// Whether something on the screen ends or counts down by itself.
+    #[must_use]
+    pub fn is_timed(&self) -> bool {
+        !self.notices.is_empty() || !self.confirmation.is_idle()
+    }
+
     const fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
     }

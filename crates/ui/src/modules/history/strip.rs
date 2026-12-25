@@ -13,7 +13,6 @@
 
 use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::view::{HISTORY_GUTTER_COLUMNS, HISTORY_LEGEND_COLUMNS, HistoryPointView};
-use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -22,8 +21,9 @@ use super::panels::{Paint, SeriesState, Strip};
 use crate::format::{CellTone, NOT_AVAILABLE, fixed, format_energy, format_value, pad_left};
 use crate::modules::common::draw_line;
 use crate::registry::DisplayContext;
+use crate::scene::Canvas;
 use crate::theme::LevelScale;
-use crate::widgets::GapSparkline;
+use crate::widgets::Chart;
 use dgxtop_core::num::ToF64Lossy;
 
 /// Marks a column where nothing was recorded.
@@ -45,7 +45,7 @@ pub(super) const fn plot_width(width: u16) -> u16 {
 
 /// Draws `strip` into `area`; `alone` when it is its panel's only strip.
 pub(super) fn render_strip(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     (strip, alone): (&Strip<'_>, bool),
     window: Window,
@@ -60,8 +60,8 @@ pub(super) fn render_strip(
         plot_width(area.width),
         area.height,
     );
-    render_gutter(frame, area, strip, alone, context);
-    render_plot(frame, plot, strip, window, context);
+    render_gutter(canvas, area, strip, alone, context);
+    render_plot(canvas, plot, strip, window, context);
     let legend_x = plot.right() + 1;
     let legend = Rect::new(
         legend_x.min(area.right()),
@@ -73,7 +73,7 @@ pub(super) fn render_strip(
         let y = legend.y + u16::try_from(row).unwrap_or(u16::MAX);
         if y < legend.bottom() {
             draw_line(
-                frame.buffer_mut(),
+                canvas.buffer_mut(),
                 Rect::new(legend.x, y, legend.width, 1),
                 line,
             );
@@ -83,7 +83,7 @@ pub(super) fn render_strip(
 
 /// The gutter: labels right-aligned before the plot's axis line.
 fn render_gutter(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     strip: &Strip<'_>,
     alone: bool,
@@ -106,10 +106,10 @@ fn render_gutter(
         let tick = if text.is_empty() { "│" } else { "┤" };
         let line = Line::from(vec![
             Span::styled(pad_left(&text, text_width), style),
-            Span::styled(tick, theme.border_style(false)),
+            Span::styled(tick, theme.border_style()),
         ]);
         draw_line(
-            frame.buffer_mut(),
+            canvas.buffer_mut(),
             Rect::new(
                 area.x,
                 area.y + row,
@@ -132,7 +132,7 @@ fn strip_label_style(strip: &Strip<'_>, context: &DisplayContext) -> Style {
 
 /// The columns of the window, then the dotted base where none was recorded.
 fn render_plot(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     plot: Rect,
     strip: &Strip<'_>,
     window: Window,
@@ -165,28 +165,24 @@ fn render_plot(
         .parts
         .iter()
         .zip(&part_columns)
-        .map(|(part, columns)| {
-            (
-                columns.as_slice(),
-                Style::new().fg(theme.process_color(part.slot)),
-            )
-        })
-        .collect();
-    let mut sparkline = GapSparkline::new(&means, Style::new().fg(color))
-        .max(strip.scale)
-        .parts(parts);
-    if matches!(strip.paint, Paint::Levels | Paint::Pressure) {
-        sparkline = sparkline.level_colors(theme);
+        .map(|(part, columns)| (columns.as_slice(), theme.process_color(part.slot).into()))
+        .collect::<Vec<_>>();
+    let divided = !parts.is_empty();
+    let chart = match strip.paint {
+        Paint::Levels | Paint::Pressure => Chart::of_levels(&means, own_levels(strip), theme),
+        _ => Chart::new(&means, color.into()),
+    };
+    let chart = chart.max(strip.scale).parts(parts);
+    if divided {
+        chart.draw(canvas, plot);
+    } else {
+        chart.fading(theme.surface).draw(canvas, plot);
     }
-    if let Some(levels) = own_levels(strip) {
-        sparkline = sparkline.level_scale(levels);
-    }
-    frame.render_widget(sparkline, plot);
     let base = plot.bottom() - 1;
     for (column, mean) in means.iter().enumerate() {
         if mean.is_none() {
             let x = plot.x + u16::try_from(column).unwrap_or(u16::MAX);
-            frame
+            canvas
                 .buffer_mut()
                 .set_string(x, base, NO_DATA, theme.muted_style());
         }
@@ -432,10 +428,10 @@ pub(super) fn strip_text(strip: &Strip<'_>) -> String {
 mod tests {
     use super::*;
     use crate::modules::history::panels::{Page, panels};
-    use crate::test_fixtures::{GIB, HISTORY_END, display_context, history_view};
+    use crate::stage::at_rest;
+    use crate::test_fixtures::{GIB, HISTORY_END, display_context, history_view, is_shade};
     use dgxtop_core::view::{HistoryChartKind, HistoryPart};
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
 
     const SECOND: u64 = 1_000_000_000;
 
@@ -457,19 +453,15 @@ mod tests {
     }
 
     fn draw(strip: &Strip<'_>, alone: bool, (width, rows): (u16, u16)) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width, rows)).unwrap();
-        terminal
-            .draw(|frame| {
-                render_strip(
-                    frame,
-                    frame.area(),
-                    (strip, alone),
-                    hour(),
-                    &display_context(),
-                );
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, width, rows), |canvas| {
+            render_strip(
+                canvas,
+                canvas.area(),
+                (strip, alone),
+                hour(),
+                &display_context(),
+            );
+        });
         (0..rows)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
@@ -561,11 +553,9 @@ mod tests {
             .and_then(|panel| panel.strips.first())
             .unwrap();
         let rows = draw(strip, true, (84, 3));
-        let mut terminal = Terminal::new(TestBackend::new(84, 3)).unwrap();
-        terminal
-            .draw(|frame| render_strip(frame, frame.area(), (strip, true), hour(), &context))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, 84, 3), |canvas| {
+            render_strip(canvas, canvas.area(), (strip, true), hour(), &context);
+        });
         let x = HISTORY_GUTTER_COLUMNS + 5;
         assert_eq!(
             buffer[(x, 2)].fg,
@@ -589,24 +579,23 @@ mod tests {
             .find(|panel| panel.title == "GPU temperature")
             .and_then(|panel| panel.strips.first())
             .unwrap();
-        let mut terminal = Terminal::new(TestBackend::new(84, 3)).unwrap();
-        terminal
-            .draw(|frame| render_strip(frame, frame.area(), (strip, true), hour(), &context))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, 84, 3), |canvas| {
+            render_strip(canvas, canvas.area(), (strip, true), hour(), &context);
+        });
         let text_at = |x: u16, y: u16, width: u16| -> String {
             (x..x + width).map(|x| buffer[(x, y)].symbol()).collect()
         };
         let legend = (0..80).find(|&x| text_at(x, 0, 4) == "now ").unwrap() + 4;
         assert_eq!(text_at(legend, 0, 4), "75°C");
-        assert_eq!(buffer[(legend, 0)].fg, theme.gauge_mid);
+        assert_eq!(buffer[(legend, 0)].fg, theme.warning);
         let glyphs = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
         let columns: Vec<_> = (HISTORY_GUTTER_COLUMNS..legend)
             .filter(|&x| glyphs.contains(&buffer[(x, 2)].symbol()))
             .map(|x| buffer[(x, 2)].fg)
             .collect();
-        assert_eq!(columns.first(), Some(&theme.gauge_low));
-        assert_eq!(columns.last(), Some(&theme.gauge_mid));
+        let is = |cell: Option<&Color>, color| is_shade(*cell.unwrap(), color, theme.surface);
+        assert!(is(columns.first(), theme.success));
+        assert!(is(columns.last(), theme.warning));
     }
 
     /// A stall pressure's strip (D-135) is as high as its own peak, which
@@ -642,11 +631,9 @@ mod tests {
             .find(|strip| strip.label == "some")
             .unwrap();
         assert_eq!(strip.scale, Some(2.4));
-        let mut terminal = Terminal::new(TestBackend::new(84, 3)).unwrap();
-        terminal
-            .draw(|frame| render_strip(frame, frame.area(), (strip, false), hour(), &context))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, 84, 3), |canvas| {
+            render_strip(canvas, canvas.area(), (strip, false), hour(), &context);
+        });
         let text_at = |x: u16, y: u16, width: u16| -> String {
             (x..x + width).map(|x| buffer[(x, y)].symbol()).collect()
         };
@@ -654,15 +641,16 @@ mod tests {
         let legend = (0..80).find(|&x| text_at(x, 0, 4) == "now ").unwrap() + 4;
         assert_eq!(text_at(legend, 0, 4), "2.4%");
         let now_color = buffer[(legend, 0)].fg;
-        assert_ne!(now_color, theme.gauge_low);
-        assert_ne!(now_color, theme.gauge_high, "full height, far from red");
+        assert_ne!(now_color, theme.success);
+        assert_ne!(now_color, theme.danger, "full height, far from red");
         let glyphs = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
         let columns: Vec<_> = (HISTORY_GUTTER_COLUMNS..legend)
             .filter(|&x| glyphs.contains(&buffer[(x, 2)].symbol()))
             .map(|x| buffer[(x, 2)].fg)
             .collect();
-        assert_eq!(columns.first(), Some(&theme.gauge_low));
-        assert_eq!(columns.last(), Some(&now_color));
+        let is = |cell: Option<&Color>, color| is_shade(*cell.unwrap(), color, theme.surface);
+        assert!(is(columns.first(), theme.success));
+        assert!(is(columns.last(), now_color));
         // A bounded strip's scale keeps its whole percent.
         assert_eq!(axis_value(100.0, CanonicalUnit::Percent), "100%");
         assert_eq!(axis_value(1.0, CanonicalUnit::Percent), "1%");

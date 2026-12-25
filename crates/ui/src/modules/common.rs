@@ -6,14 +6,14 @@ use std::ops::Range;
 use dgxtop_core::identity::{EntityId, ModuleId, ProcessKey};
 use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::view::{CellState, MetricCell, PressureView, ViewModel};
-use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use super::ModuleBuildError;
+use crate::color::Rgb;
 use crate::format::{
     CellDetail, cell_tone, describe_cell, display_width, format_value, pad_left, pad_right,
     state_label_for_width, truncate_to_width, value_text,
@@ -23,8 +23,9 @@ use crate::registry::{
     DISPLAY_MODULE_API_VERSION, DisplayContext, DisplayModuleManifest, HitTarget, RenderOutput,
     Slot,
 };
+use crate::scene::Canvas;
 use crate::theme::ThemePalette;
-use crate::widgets::{GapSparkline, Gauge, Part};
+use crate::widgets::{Chart, Gauge, Part, Tail, draw_panel, keys_fit};
 
 /// Upper bound of accessibility labels per module render.
 pub(crate) const MAX_LABELS: usize = 64;
@@ -154,84 +155,27 @@ impl RowCursor {
     }
 }
 
-/// Rounded panel with a styled title; returns the inner area.
+/// A panel titled `title`; what is inside its border.
 pub(crate) fn panel(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     title: &str,
     context: &DisplayContext,
 ) -> Rect {
-    panel_with_keys(frame, area, title, "", context)
+    panel_with_keys(canvas, area, title, "", context)
 }
 
-/// ` (k action · …) `: each key bright in the accent color, its action in
-/// text color, the brackets and dots muted (D-70). `keys` is `key action`
-/// items joined by ` · `.
-pub(crate) fn key_spans(keys: &str, context: &DisplayContext) -> Vec<Span<'static>> {
-    let theme = &context.theme;
-    let key_style = Style::new()
-        .fg(theme.accent)
-        .add_modifier(ratatui::style::Modifier::BOLD);
-    let mut spans = vec![Span::styled(" (", theme.muted_style())];
-    for (index, item) in keys.split(KEY_SEPARATOR).enumerate() {
-        if index > 0 {
-            spans.push(Span::styled(KEY_SEPARATOR, theme.muted_style()));
-        }
-        let (key, action) = item.split_once(' ').unwrap_or((item, ""));
-        spans.push(Span::styled(key.to_owned(), key_style));
-        if !action.is_empty() {
-            spans.push(Span::styled(format!(" {action}"), theme.text_style()));
-        }
-    }
-    spans.push(Span::styled(") ", theme.muted_style()));
-    spans
-}
-
-/// Between the items of a panel's keys.
-const KEY_SEPARATOR: &str = " · ";
-
-/// [`panel`] with the keys that act on it, `(k action · …)`, at the right
-/// of its title row (D-70), so a key is shown where it acts; left out when
-/// they would crowd the title, which says what the panel shows.
+/// [`panel`] with the keys that act on it at the right of its title row
+/// (D-70), so a key is shown where it acts.
 pub(crate) fn panel_with_keys(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     title: &str,
     keys: &str,
     context: &DisplayContext,
 ) -> Rect {
     let style = context.theme.section_title_style(title);
-    styled_panel_with_keys(frame, area, (title, style), keys, context)
-}
-
-/// [`panel_with_keys`] with its title in `style`: a GPU's in its color
-/// (D-123).
-pub(crate) fn styled_panel_with_keys(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    (title, style): (&str, Style),
-    keys: &str,
-    context: &DisplayContext,
-) -> Rect {
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(context.theme.border_style(false))
-        .title(Line::from(Span::styled(format!(" {title} "), style)));
-    if !keys.is_empty() && keys_fit(area.width, title, keys) {
-        block = block.title(Line::from(key_spans(keys, context)).right_aligned());
-    }
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    inner
-}
-
-/// Whether `keys` fit at the right of the title of a panel `width` wide
-/// titled `title`.
-fn keys_fit(width: u16, title: &str, keys: &str) -> bool {
-    let title_width = display_width(title) + 2;
-    let keys_width = display_width(keys) + 4;
-    usize::from(width) >= title_width + keys_width + 4
+    draw_panel(canvas, area, (title, style), keys, context.theme)
 }
 
 /// The first of `choices` (the fullest first) that fits at the right of
@@ -245,11 +189,11 @@ pub(crate) fn fitting_keys<'a>(width: u16, title: &str, choices: &[&'a str]) -> 
 }
 
 /// Wrapped message (used for "no data" and error explanations).
-pub(crate) fn message(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
+pub(crate) fn message(canvas: &mut Canvas<'_>, area: Rect, text: &str, style: Style) {
     if area.is_empty() {
         return;
     }
-    frame.render_widget(
+    canvas.render_widget(
         Paragraph::new(Line::from(Span::styled(text.to_owned(), style))).wrap(Wrap { trim: true }),
         area,
     );
@@ -509,7 +453,7 @@ pub(crate) fn fraction_ratio(part: &MetricCell, whole: &MetricCell) -> Option<f6
 
 /// `label  [gauge] value` on one row; the label column has a fixed width.
 pub(crate) fn gauge_row(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     row: Rect,
     label: &str,
     label_width: u16,
@@ -521,7 +465,7 @@ pub(crate) fn gauge_row(
         return;
     }
     let label_width = label_width.min(row.width);
-    frame.buffer_mut().set_string(
+    canvas.buffer_mut().set_string(
         row.x,
         row.y,
         pad_right(label, usize::from(label_width)),
@@ -533,7 +477,7 @@ pub(crate) fn gauge_row(
         row.width.saturating_sub(label_width),
         1,
     );
-    frame.render_widget(Gauge::new(ratio, value, &context.theme), gauge_area);
+    Gauge::new(ratio, value, context.theme).draw(canvas, gauge_area);
 }
 
 /// Narrowest rate history worth drawing beside its `peak` text.
@@ -611,7 +555,7 @@ pub(crate) struct BarRow<'a> {
 /// Draws a bar row's label and value and returns the gauge area, where the
 /// caller draws the bar of the current value.
 pub(crate) fn render_bar_row(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     row: Rect,
     bar: &BarRow<'_>,
     context: &DisplayContext,
@@ -619,7 +563,7 @@ pub(crate) fn render_bar_row(
     // A value wider than the shared column (a state label) is never cut.
     let value_width = bar.value_width.max(saturate_u16(display_width(bar.value)));
     let areas = bar_row_areas(row, bar.label_width, value_width);
-    frame.buffer_mut().set_stringn(
+    canvas.buffer_mut().set_stringn(
         areas.label.x,
         areas.label.y,
         bar.label,
@@ -630,7 +574,7 @@ pub(crate) fn render_bar_row(
         || context.theme.muted_style(),
         |ratio| Style::new().fg(context.theme.level_color(ratio)),
     );
-    frame.buffer_mut().set_stringn(
+    canvas.buffer_mut().set_stringn(
         areas.value.x,
         areas.value.y,
         bar.value,
@@ -657,26 +601,26 @@ pub(crate) fn after_label(area: Rect, label_width: u16) -> Rect {
 /// its share of `max`, so a busy stretch reads red at a glance; a muted
 /// "no trend data" on the bottom row when the history has no finite point.
 pub(crate) fn render_chart(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     points: &[Option<f64>],
     max: Option<f64>,
     context: &DisplayContext,
 ) {
-    render_chart_with_parts(frame, area, points, (Vec::new(), None), max, context);
+    render_chart_with_parts(canvas, area, points, (Vec::new(), None), max, context);
 }
 
 /// [`render_chart`] with parts of each point (what each GPU process holds
 /// of the used RAM, D-64) stacked from the foot of its column, each in its
-/// style; a column of parts lower than a row is drawn a row high, split
+/// color; a column of parts lower than a row is drawn a row high, split
 /// between them and the rest of it, so both show (D-134).
 /// `whole` colors what the parts leave of each column; `None` colors it by
 /// level.
 pub(crate) fn render_chart_with_parts(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     points: &[Option<f64>],
-    (parts, whole): (Vec<Part<'_>>, Option<Color>),
+    (parts, whole): (Vec<Part<'_>>, Option<Rgb>),
     max: Option<f64>,
     context: &DisplayContext,
 ) {
@@ -684,7 +628,7 @@ pub(crate) fn render_chart_with_parts(
         return;
     }
     if !points.iter().flatten().any(|value| value.is_finite()) {
-        frame.buffer_mut().set_stringn(
+        canvas.buffer_mut().set_stringn(
             area.x,
             area.bottom() - 1,
             NO_HISTORY,
@@ -693,49 +637,25 @@ pub(crate) fn render_chart_with_parts(
         );
         return;
     }
-    let sparkline = whole
+    // Parts tell their own colors apart, so only a chart without them fades.
+    let divided = !parts.is_empty();
+    let chart = whole
         .map_or_else(
-            || GapSparkline::new(points, Style::new()).level_colors(&context.theme),
-            |color| GapSparkline::new(points, Style::new().fg(color)),
+            || Chart::of_levels(points, None, context.theme),
+            |color| Chart::new(points, color),
         )
         .max(max)
         .parts(parts)
         .raise_low_columns();
-    frame.render_widget(sparkline, area);
-}
-
-/// A chart's caption row: `left` from the start and, muted at the right
-/// edge, `right` when it fits a gap after `left`.
-pub(crate) fn draw_caption(
-    buffer: &mut Buffer,
-    row: Rect,
-    left: &Line<'_>,
-    right: Option<&str>,
-    context: &DisplayContext,
-) {
-    draw_line(buffer, row, left);
-    let Some(right) = right else { return };
-    let width = display_width(right);
-    if left.width() + display_width(&gap(context).content) + width > usize::from(row.width) {
-        return;
+    if divided {
+        chart.draw(canvas, area);
+    } else {
+        chart.fading(context.theme.surface).draw(canvas, area);
     }
-    buffer.set_string(
-        row.right() - saturate_u16(width),
-        row.y,
-        right,
-        context.theme.muted_style(),
-    );
 }
-
-/// What a divider says at its right end (D-116): a note and the keys acting
-/// on the part under it.
-pub(crate) type DividerForm = (String, &'static str);
 
 /// The keys turning a module's pages (D-110, D-116), the fullest first.
 pub(crate) const PAGE_KEYS: [&str; 2] = ["j/k/↑/↓ page", "j/k page"];
-
-/// Columns of rule a divider keeps left of its note.
-const DIVIDER_LEAD: usize = 4;
 
 /// The divider over pages (D-116): `page 1 of 3 · next: PCIe, Thermal`,
 /// then the next page's count of `noun`s, then the place alone, each with
@@ -745,7 +665,7 @@ pub(crate) fn page_divider_forms(
     (page, count): (usize, usize),
     next: &[String],
     noun: &str,
-) -> Vec<DividerForm> {
+) -> Vec<Tail> {
     if count < 2 {
         return Vec::new();
     }
@@ -771,77 +691,12 @@ pub(crate) fn page_divider_forms(
     forms
 }
 
-/// `──── page 1 of 2 · next: PCIe (j/k page) `: a divider's line `width`
-/// wide, ending in the first of `forms` that fits after a few columns of
-/// rule, as a panel's title row ends in its keys; a bare rule when none
-/// does.
-pub(crate) fn divider_line(
-    width: u16,
-    forms: &[DividerForm],
-    context: &DisplayContext,
-) -> Line<'static> {
-    let width = usize::from(width);
-    let spans_width = |spans: &[Span<'static>]| spans.iter().map(Span::width).sum::<usize>();
-    let tail = forms
-        .iter()
-        .map(|(note, keys)| divider_tail(note, keys, context))
-        .find(|tail| spans_width(tail) + DIVIDER_LEAD <= width)
-        .unwrap_or_default();
-    let rule = width.saturating_sub(spans_width(&tail));
-    let mut spans = vec![Span::styled(
-        "─".repeat(rule),
-        context.theme.border_style(false),
-    )];
-    spans.extend(tail);
-    Line::from(spans)
-}
-
-/// ` page 1 of 2 (j/k page) `: the note, then the keys as [`key_spans`]
-/// writes them.
-fn divider_tail(note: &str, keys: &str, context: &DisplayContext) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    if !note.is_empty() {
-        spans.push(Span::styled(
-            format!(" {note}"),
-            context.theme.label_style(),
-        ));
-    }
-    if !keys.is_empty() {
-        spans.extend(key_spans(keys, context));
-    } else if !spans.is_empty() {
-        spans.push(Span::raw(" "));
-    }
-    spans
-}
-
-/// [`divider_line`] across `row`, a row inside a bordered panel, joined to
-/// the panel's side borders: `├` and `┤` take the place of their `│`, so
-/// the divider parts the panel's fixed top from its pages (D-116).
-pub(crate) fn draw_divider(
-    buffer: &mut Buffer,
-    row: Rect,
-    forms: &[DividerForm],
-    context: &DisplayContext,
-) {
-    if row.is_empty() {
-        return;
-    }
-    draw_line(buffer, row, &divider_line(row.width, forms, context));
-    let style = context.theme.border_style(false);
-    for (x, joint) in [(row.x.checked_sub(1), "├"), (Some(row.right()), "┤")] {
-        if let Some(cell) = x.and_then(|x| buffer.cell_mut((x, row.y))) {
-            cell.set_symbol(joint).set_style(style);
-        }
-    }
-}
-
 /// A context for measuring text in the sizing hooks, which get none: the
 /// projection is taken as fresh.
 pub(crate) fn measuring_context(model: &ViewModel, slot: Slot) -> DisplayContext {
     DisplayContext {
         theme: ThemePalette::for_model(model),
         viewport: Rect::default(),
-        tick_for_animation: 0,
         compact: false,
         slot,
         projection_age_ms: 0,
@@ -939,7 +794,7 @@ const RATE_VALUE_WIDTH: u16 = 12;
 /// Rate rows (D-41): the colored label, the current rate, the history scaled
 /// to its own peak, then `peak <rate>` so the scale is never a guess.
 pub(crate) fn render_rate_rows(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     rates: &[RateHistory<'_>],
     context: &DisplayContext,
@@ -948,7 +803,7 @@ pub(crate) fn render_rate_rows(
     for rate in rates {
         let Some(row) = rows.next_row() else { break };
         let label_width = saturate_u16(display_width(rate.label)) + 1;
-        frame.buffer_mut().set_stringn(
+        canvas.buffer_mut().set_stringn(
             row.x,
             row.y,
             rate.label,
@@ -962,20 +817,21 @@ pub(crate) fn render_rate_rows(
             1,
         );
         draw_value(
-            frame.buffer_mut(),
+            canvas.buffer_mut(),
             value,
             &value_text(rate.current),
             context.theme.tone_style(cell_tone(rate.current)),
         );
         let history_x = value.right().saturating_add(2).min(row.right());
         let mut history = Rect::new(history_x, row.y, row.right() - history_x, 1);
-        let peak = GapSparkline::new(rate.points, Style::new()).peak(history.width);
+        let chart = Chart::new(rate.points, rate.color.into());
+        let peak = chart.peak(history.width);
         if let Some(peak) = peak {
             let text = format!("peak {}", format_value(peak, CanonicalUnit::BytesPerSecond));
             let width = saturate_u16(display_width(&text));
             if history.width > width.saturating_add(MIN_HISTORY_WIDTH + 2) {
                 history.width -= width + 2;
-                frame.buffer_mut().set_string(
+                canvas.buffer_mut().set_string(
                     history.right() + 2,
                     row.y,
                     &text,
@@ -984,7 +840,7 @@ pub(crate) fn render_rate_rows(
             }
         }
         if peak.is_none() {
-            frame.buffer_mut().set_stringn(
+            canvas.buffer_mut().set_stringn(
                 history.x,
                 history.y,
                 NO_HISTORY,
@@ -993,10 +849,7 @@ pub(crate) fn render_rate_rows(
             );
             continue;
         }
-        frame.render_widget(
-            GapSparkline::new(rate.points, Style::new().fg(rate.color)),
-            history,
-        );
+        chart.draw(canvas, history);
     }
 }
 
@@ -1437,18 +1290,16 @@ fn draw_aligned(buffer: &mut Buffer, row: Rect, column: &FittedColumn, text: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::at_rest;
     use crate::test_fixtures::{display_context, missing, ok};
     use dgxtop_core::view::CellState;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
 
     /// Cells after `draw` ran on a `width`×`height` terminal.
-    fn render_area(width: u16, height: u16, draw: impl FnOnce(&mut Frame<'_>, Rect)) -> Buffer {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| draw(frame, Rect::new(0, 0, width, height)))
-            .unwrap();
-        terminal.backend().buffer().clone()
+    fn render_area(width: u16, height: u16, draw: impl FnOnce(&mut Canvas<'_>, Rect)) -> Buffer {
+        let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
+            draw(canvas, Rect::new(0, 0, width, height));
+        });
+        buffer
     }
 
     fn row_text(buffer: &Buffer, y: u16) -> String {
@@ -1467,12 +1318,11 @@ mod tests {
         let hot = ok(83.0, CanonicalUnit::DegC);
         let spans = temperature_spans(&hot, CellDetail::GLANCE, &context);
         assert_eq!(spans[0].content, "83°C");
-        assert_eq!(spans[0].style.fg, Some(theme.temperature_color(83.0)));
-        assert_ne!(
+        assert_eq!(
             spans[0].style.fg,
-            Some(theme.gauge_high),
-            "red only at 100 °C"
+            Some(crate::test_fixtures::temperature_color(83.0))
         );
+        assert_ne!(spans[0].style.fg, Some(theme.danger), "red only at 100 °C");
         let stale = crate::test_fixtures::stale(CanonicalUnit::DegC, 83.0, 9_000);
         let spans = temperature_spans(&stale, CellDetail::GLANCE, &context);
         assert_eq!(
@@ -1564,9 +1414,9 @@ mod tests {
     #[test]
     fn a_value_wider_than_its_column_is_never_cut() {
         let context = display_context();
-        let buffer = render_area(40, 1, |frame, row| {
+        let buffer = render_area(40, 1, |canvas, row| {
             render_bar_row(
-                frame,
+                canvas,
                 row,
                 &BarRow {
                     label: "used",
@@ -1593,20 +1443,24 @@ mod tests {
         let context = display_context();
         let palette = &context.theme;
         let history = [Some(10.0), None, Some(95.0)];
-        let buffer = render_area(10, 2, |frame, area| {
-            render_chart(frame, area, &history, Some(100.0), &context);
+        let buffer = render_area(10, 2, |canvas, area| {
+            render_chart(canvas, area, &history, Some(100.0), &context);
         });
         // Two rows less the headroom give 14 levels: the newest sample
         // (95 %) at the right edge fills the bottom row and most of the top
         // one; the gap stays blank; 10 % is a low step on the bottom row.
-        let cell = |x: u16, y: u16| (buffer[(x, y)].symbol(), buffer[(x, y)].fg);
-        assert_eq!(cell(9, 1), ("█", palette.level_color(0.95)));
-        assert_eq!(cell(9, 0), ("▅", palette.level_color(0.95)));
-        assert_eq!((cell(8, 0).0, cell(8, 1).0), (" ", " "));
-        assert_eq!(cell(7, 1), ("▁", palette.level_color(0.1)));
-        assert_eq!(cell(7, 0).0, " ");
-        let empty = render_area(20, 3, |frame, area| {
-            render_chart(frame, area, &[None], Some(100.0), &context);
+        let symbol = |x: u16, y: u16| buffer[(x, y)].symbol();
+        let is = |x: u16, y: u16, level: f64| {
+            let color = palette.level_color(level);
+            crate::test_fixtures::is_shade(buffer[(x, y)].fg, color, palette.surface)
+        };
+        assert_eq!((symbol(9, 1), symbol(9, 0)), ("█", "▅"));
+        assert!(is(9, 1, 0.95) && is(9, 0, 0.95) && !is(9, 0, 0.1));
+        assert_eq!((symbol(8, 0), symbol(8, 1)), (" ", " "));
+        assert_eq!((symbol(7, 0), symbol(7, 1)), (" ", "▁"));
+        assert!(is(7, 1, 0.1) && !is(7, 1, 0.95));
+        let empty = render_area(20, 3, |canvas, area| {
+            render_chart(canvas, area, &[None], Some(100.0), &context);
         });
         assert!(row_text(&empty, 2).starts_with("no trend data"));
     }
@@ -1633,8 +1487,8 @@ mod tests {
                 points: &[],
             },
         ];
-        let buffer = render_area(60, 2, |frame, area| {
-            render_rate_rows(frame, area, &rates, &context);
+        let buffer = render_area(60, 2, |canvas, area| {
+            render_rate_rows(canvas, area, &rates, &context);
         });
         let read_row = row_text(&buffer, 0);
         assert!(read_row.starts_with("R    1.0 MiB/s  "), "{read_row:?}");
@@ -1667,9 +1521,9 @@ mod tests {
         let plain = fit_columns(&specs, 20);
         assert_eq!(plain[2].x, 5, "one space apart");
         assert!(plain.iter().all(|column| !column.separated));
-        let buffer = render_area(20, 1, |frame, area| {
-            draw_table_header(frame.buffer_mut(), area, &specs, &columns, Style::new());
-            draw_column_separators(frame.buffer_mut(), area, &columns, Style::new());
+        let buffer = render_area(20, 1, |canvas, area| {
+            draw_table_header(canvas.buffer_mut(), area, &specs, &columns, Style::new());
+            draw_column_separators(canvas.buffer_mut(), area, &columns, Style::new());
         });
         assert_eq!(row_text(&buffer, 0), "  ab │ cde │ f      ");
     }
@@ -1705,9 +1559,9 @@ mod tests {
             places(&fit_separated_columns(&without, 200))
         );
         let cells = ["one", "two", "three"].map(|text| TableCell::new(text, Style::new()));
-        let buffer = render_area(20, 1, |frame, area| {
+        let buffer = render_area(20, 1, |canvas, area| {
             let columns = fit_separated_columns(&specs, area.width);
-            draw_table_row(frame.buffer_mut(), area, &columns, &cells, None);
+            draw_table_row(canvas.buffer_mut(), area, &columns, &cells, None);
         });
         let row = row_text(&buffer, 0);
         assert!(row.contains("one") && row.contains("three"), "{row:?}");
@@ -1742,8 +1596,8 @@ mod tests {
         let columns = fit_columns(&specs, 9);
         let highlight = Style::new().fg(Color::White).bg(Color::DarkGray);
         let cells = [gpus, cut];
-        let buffer = render_area(9, 4, |frame, _| {
-            let buffer = frame.buffer_mut();
+        let buffer = render_area(9, 4, |canvas, _| {
+            let buffer = canvas.buffer_mut();
             draw_table_row(buffer, Rect::new(0, 0, 9, 1), &columns, &cells, None);
             let row = Rect::new(0, 1, 9, 1);
             draw_table_row(buffer, row, &columns, &cells, Some(highlight));
@@ -1767,78 +1621,32 @@ mod tests {
         assert_eq!(colors(3, &[8]), vec![blue]);
     }
 
-    /// A panel's keys: each key bright in the accent color, its action in
-    /// text color, brackets and dots muted (D-70).
+    /// A page's divider (D-116) names the page and what comes next, the
+    /// next page's titles giving way first, then the keys' arrows, then the
+    /// words.
     #[test]
-    fn panel_keys_light_the_key_and_name_its_action() {
-        let context = display_context();
-        let spans = key_spans("j/k select · F9 kill", &context);
-        let parts: Vec<(&str, Style)> = spans
-            .iter()
-            .map(|span| (span.content.as_ref(), span.style))
-            .collect();
-        let key = Style::new()
-            .fg(context.theme.accent)
-            .add_modifier(ratatui::style::Modifier::BOLD);
-        let muted = context.theme.muted_style();
-        let text = context.theme.text_style();
-        assert_eq!(
-            parts,
-            vec![
-                (" (", muted),
-                ("j/k", key),
-                (" select", text),
-                (" · ", muted),
-                ("F9", key),
-                (" kill", text),
-                (") ", muted),
-            ]
-        );
-    }
-
-    /// A divider (D-116) ends in the fullest note and keys that fit after
-    /// a few columns of rule, the next page's titles giving way first,
-    /// then the keys' arrows, then the words; with nothing to say it is a
-    /// bare rule. Drawn in a bordered panel it joins the side borders.
-    #[test]
-    fn a_divider_ends_in_the_fullest_note_that_fits() {
-        let context = display_context();
+    fn a_page_divider_gives_way_from_the_next_titles_on() {
         let next = ["Tasks".to_owned(), "Disk".to_owned()];
         let forms = page_divider_forms((0, 2), &next, "panel");
-        let text = |width: u16, forms: &[DividerForm]| -> String {
-            divider_line(width, forms, &context)
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect()
-        };
-        let full = text(60, &forms);
-        assert_eq!(full.chars().count(), 60);
-        assert!(
-            full.ends_with("─ page 1 of 2 · next: Tasks, Disk (j/k/↑/↓ page) "),
-            "{full}"
-        );
-        assert!(full.starts_with("────"), "{full}");
-        assert!(text(50, &forms).ends_with("─ page 1 of 2 · next: 2 panels (j/k/↑/↓ page) "));
-        assert!(text(32, &forms).ends_with("─ page 1 of 2 (j/k/↑/↓ page) "));
-        assert!(text(30, &forms).ends_with("─ page 1 of 2 (j/k page) "));
-        assert!(text(22, &forms).ends_with("─ 1/2 (j/k page) "));
-        assert!(text(9, &forms).ends_with("─ 1/2 "));
-        assert_eq!(text(5, &forms), "─────", "no room for any note");
-        let last = page_divider_forms((1, 2), &[], "panel");
-        assert!(text(60, &last).ends_with("─ page 2 of 2 (j/k/↑/↓ page) "));
-        assert_eq!(page_divider_forms((0, 1), &next, "panel").len(), 0);
-        assert_eq!(text(8, &[]), "────────");
-        // In a bordered panel the divider replaces the borders' `│`.
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 3));
-        let inner = Rect::new(1, 1, 10, 1);
-        draw_divider(&mut buffer, inner, &[], &context);
-        let row: String = (0..12).map(|x| buffer[(x, 1)].symbol()).collect();
-        assert_eq!(row, "├──────────┤");
         assert_eq!(
-            buffer[(0, 1)].fg,
-            context.theme.border_style(false).fg.unwrap()
+            forms
+                .iter()
+                .map(|(note, keys)| (note.as_str(), *keys))
+                .collect::<Vec<_>>(),
+            [
+                ("page 1 of 2 · next: Tasks, Disk", "j/k/↑/↓ page"),
+                ("page 1 of 2 · next: 2 panels", "j/k/↑/↓ page"),
+                ("page 1 of 2", "j/k/↑/↓ page"),
+                ("page 1 of 2", "j/k page"),
+                ("1/2", "j/k page"),
+                ("1/2", ""),
+            ]
         );
+        assert_eq!(
+            page_divider_forms((1, 2), &[], "panel").first(),
+            Some(&("page 2 of 2".to_owned(), "j/k/↑/↓ page"))
+        );
+        assert_eq!(page_divider_forms((0, 1), &next, "panel").len(), 0);
     }
 
     #[test]

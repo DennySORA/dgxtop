@@ -38,9 +38,8 @@ pub(crate) use self::panels::history_gpus;
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{DiskHistory, HISTORY_GUTTER_COLUMNS, HistoryView, ViewModel};
-use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
+use ratatui::text::Span;
 
 use self::axis::{Tick, clock_ticks, render_axis};
 use self::layout::{AXIS_ROWS, BAR_ROWS, HistoryLayout, plan_folded};
@@ -49,16 +48,20 @@ use self::runs::render_runs;
 use self::strip::{Window, plot_width, render_strip, strip_text, tallest_column};
 use super::ModuleBuildError;
 use super::common::{
-    DividerForm, ManifestSpec, Output, RowCursor, build_manifest, draw_caption, draw_divider,
-    draw_line, fitting_keys, gap, key_spans, message, no_data, panel_with_keys,
+    ManifestSpec, Output, RowCursor, build_manifest, fitting_keys, gap, message, no_data,
+    panel_with_keys,
 };
 use super::folds::{fold_keys, render_folded};
+use crate::color::Rgb;
 use crate::format::{CellTone, clean, counted, display_width, format_span_ns};
 use crate::num::saturate_u16;
 use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, RenderOutput, Slot, controls,
 };
+use crate::scene::Canvas;
+use crate::theme::ThemePalette;
 use crate::views::{GPU_HISTORY_PAGE, OVERVIEW_HISTORY_PAGE, PROCESS_LIST_PAGE, is_chart_page};
+use crate::widgets::{Choice, Tail, draw_choices, draw_divider, draw_rule};
 use dgxtop_core::num::ToF64Lossy;
 
 /// Module id of the History view, whose pages are the Overview History,
@@ -102,7 +105,7 @@ impl DisplayModule for HistoryModule {
         context: &DisplayContext,
         model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput {
         let mut output = Output::default();
         let several_gpus = model
@@ -126,11 +129,11 @@ impl DisplayModule for HistoryModule {
             _ => ("Process History · run", PROCESS_DETAIL_KEYS),
         };
         let keys = fitting_keys(area.width, title, keys);
-        let inner = panel_with_keys(frame, area, title, keys, context);
+        let inner = panel_with_keys(canvas, area, title, keys, context);
         if !is_chart_page(context.tab) {
             if let Some(runs) = model.modules.process_history.as_deref() {
                 render_runs(
-                    frame,
+                    canvas,
                     inner,
                     (runs, (&self.manifest, model)),
                     context,
@@ -138,7 +141,7 @@ impl DisplayModule for HistoryModule {
                 );
             } else {
                 message(
-                    frame,
+                    canvas,
                     inner,
                     &no_data("process history"),
                     context.theme.muted_style(),
@@ -149,7 +152,7 @@ impl DisplayModule for HistoryModule {
         }
         let Some(history) = model.modules.history.as_deref() else {
             message(
-                frame,
+                canvas,
                 inner,
                 &no_data("history"),
                 context.theme.muted_style(),
@@ -164,7 +167,7 @@ impl DisplayModule for HistoryModule {
             Page::Overview
         };
         render_history(
-            frame,
+            canvas,
             inner,
             (history, page),
             (&self.manifest, model),
@@ -178,7 +181,7 @@ impl DisplayModule for HistoryModule {
 /// The bar-size row, a divider while the panels scroll, the panels of
 /// `page` from the band scrolled to, and the axis (module docs).
 fn render_history(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     inner: Rect,
     (history, page): (&HistoryView, Page<'_>),
     (manifest, model): (&DisplayModuleManifest, &ViewModel),
@@ -220,8 +223,11 @@ fn render_history(
                 shown: None,
             },
         };
-        render_bar_size_row(frame, row, (history, &picker), context);
-        publish_picker(output, (manifest, model), (row, context), &picker);
+        let places = render_bar_size_row(canvas, row, (history, &picker), context);
+        for (place, gpu) in places.into_iter().zip(&picker.gpus) {
+            let entity = gpu.entity_id.clone();
+            output.entity_target(model, manifest, controls::HISTORY_GPU, place, entity);
+        }
     }
     output.label(format!(
         "history: last {}",
@@ -230,7 +236,7 @@ fn render_history(
     if let Some(error) = history.error.as_deref() {
         if let Some(body) = rows.rest() {
             message(
-                frame,
+                canvas,
                 body,
                 &format!("history unavailable: {}", clean(error)),
                 context.theme.tone_style(CellTone::Conflict),
@@ -244,20 +250,20 @@ fn render_history(
                 Page::Overview => "no series to chart yet",
                 Page::Gpu(_) => "no GPU to chart",
             };
-            message(frame, body, nothing, context.theme.muted_style());
+            message(canvas, body, nothing, context.theme.muted_style());
         }
         return;
     }
     if scrolls && let Some(row) = rows.next_row() {
         let forms = scroll_forms(layout.panels_above, layout.panels_below, scroll_keys(page));
-        draw_divider(frame.buffer_mut(), row, &forms, context);
+        draw_divider(canvas, row, &forms, context.theme);
     }
     let window = Window {
         start_ns: history.start_utc_ns,
         end_ns: history.end_utc_ns,
     };
     render_bands(
-        frame,
+        canvas,
         &mut rows,
         (&layout, &panels),
         (window, Some((manifest, model))),
@@ -268,7 +274,7 @@ fn render_history(
         // The bars follow the local clock (D-82), so the axis reads it.
         let span = (utc_i64(window.start_ns), utc_i64(window.end_ns));
         render_axes(
-            frame,
+            canvas,
             axis,
             &layout,
             |width| clock_ticks(span, history.utc_offset_s, width),
@@ -292,65 +298,27 @@ struct GpuPicker<'a> {
 }
 
 impl GpuPicker<'_> {
-    /// `[GPU 0 · RTX 5080]  GPU 1 · RTX 3060 `: each GPU's chip, in the
-    /// order of `gpus`, the shown one marked; none on a host of one GPU.
-    fn chips(&self) -> Vec<(String, bool)> {
+    /// `GPU 0 · RTX 5080`: each GPU in its color (D-123), in the order of
+    /// `gpus`, the shown one marked; none on a host of one GPU.
+    fn choices(&self, theme: &ThemePalette) -> Vec<Choice> {
         if self.gpus.len() < 2 {
             return Vec::new();
         }
         self.gpus
             .iter()
-            .map(|gpu| {
-                let picked = self.shown == Some(&gpu.entity_id);
-                let text = if picked {
-                    format!("[{}]", gpu.chip)
-                } else {
-                    format!(" {} ", gpu.chip)
-                };
-                (text, picked)
+            .map(|gpu| Choice {
+                text: gpu.chip.clone(),
+                chosen: self.shown == Some(&gpu.entity_id),
+                color: theme.gpu_label_color(&gpu.label),
             })
             .collect()
-    }
-}
-
-/// Where the bar-size row draws the picker: after the sizes and a gap.
-fn picker_x(row: Rect, context: &DisplayContext) -> u16 {
-    let sizes: usize = BarSize::fixed()
-        .map(|size| display_width(size.token()) + 2)
-        .sum();
-    row.x
-        .saturating_add(saturate_u16(sizes))
-        .saturating_add(saturate_u16(2 * gap(context).width()))
-}
-
-/// Each chip of the picker as a click target picking its GPU.
-fn publish_picker(
-    output: &mut Output,
-    (manifest, model): (&DisplayModuleManifest, &ViewModel),
-    (row, context): (Rect, &DisplayContext),
-    picker: &GpuPicker<'_>,
-) {
-    let mut x = picker_x(row, context);
-    for ((text, _), gpu) in picker.chips().iter().zip(&picker.gpus) {
-        let width = saturate_u16(display_width(text));
-        if x.saturating_add(width) > row.right() {
-            break;
-        }
-        output.entity_target(
-            model,
-            manifest,
-            controls::HISTORY_GPU,
-            Rect::new(x, row.y, width, 1),
-            gpu.entity_id.clone(),
-        );
-        x = x.saturating_add(width);
     }
 }
 
 /// The bands of `layout`, each its panels side by side, from the rows'
 /// next row on.
 fn render_bands(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     rows: &mut RowCursor,
     (layout, panels): (&HistoryLayout, &[Panel<'_>]),
     (window, frame_of): (Window, Option<(&DisplayModuleManifest, &ViewModel)>),
@@ -370,7 +338,7 @@ fn render_bands(
                 && is_folded(panel, context)
             {
                 render_folded(
-                    frame,
+                    canvas,
                     panel_area,
                     (&panel.title, fold),
                     frame_of,
@@ -379,7 +347,7 @@ fn render_bands(
                 );
                 continue;
             }
-            render_panel(frame, panel_area, panel, window, context);
+            render_panel(canvas, panel_area, panel, window, context);
             for strip in &panel.strips {
                 output.label(format!("history {}: {}", panel.title, strip_text(strip)));
             }
@@ -392,7 +360,7 @@ fn render_bands(
 /// other panel of its band (the power panel leads with the host's power,
 /// D-106), so no rows stay blank under it.
 fn render_panel(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     panel: &Panel<'_>,
     window: Window,
@@ -400,12 +368,7 @@ fn render_panel(
 ) {
     let mut rows = RowCursor::new(area);
     if let Some(row) = rows.next_row() {
-        let error = panel.strips.iter().find_map(|strip| strip.series.error());
-        draw_line(
-            frame.buffer_mut(),
-            row,
-            &title_rule(panel, error, row.width, context),
-        );
+        draw_title(canvas, row, panel, context);
     }
     let alone = panel.strips.len() == 1;
     let rate_scale = panel
@@ -421,7 +384,7 @@ fn render_panel(
             scale: rate_scale.or(strip.scale),
             ..strip.clone()
         };
-        render_strip(frame, strip_area, (&strip, alone), window, context);
+        render_strip(canvas, strip_area, (&strip, alone), window, context);
     }
 }
 
@@ -435,41 +398,28 @@ fn strip_shares(rows: u16, strips: usize) -> Vec<u16> {
         .collect()
 }
 
-/// `GPU power ────── (p fold)`: the title, why a query failed, a rule to
-/// the panel's edge and the key folding the panel away (D-114), with the
-/// key that folds some of its strips away (D-144, `m fold · s pressure`),
-/// left out when the row has no room for them.
-fn title_rule(
-    panel: &Panel<'_>,
-    error: Option<&str>,
-    width: u16,
-    context: &DisplayContext,
-) -> Line<'static> {
-    let theme = &context.theme;
-    let mut spans = title_spans(panel, context);
-    if let Some(error) = error {
-        spans.push(gap(context));
-        spans.push(Span::styled(
+/// `GPU power ────── p fold`: the title, why a query failed, a rule to the
+/// panel's edge and the key folding the panel away (D-114), with the key
+/// that folds some of its strips away (D-144, `m fold · s pressure`).
+fn draw_title(canvas: &mut Canvas<'_>, row: Rect, panel: &Panel<'_>, context: &DisplayContext) {
+    let theme = context.theme;
+    let mut lead = title_spans(panel, context);
+    if let Some(error) = panel.strips.iter().find_map(|strip| strip.series.error()) {
+        lead.push(gap(context));
+        lead.push(Span::styled(
             format!("query failed: {}", clean(error)),
             theme.tone_style(CellTone::Conflict),
         ));
     }
-    let keys = panel_keys(panel);
-    let mut tail = if keys.is_empty() {
-        Vec::new()
-    } else {
-        key_spans(&keys, context)
-    };
-    let used: usize = spans.iter().chain(&tail).map(Span::width).sum();
-    if used + 4 > usize::from(width) {
-        tail.clear();
-    }
-    let used: usize = spans.iter().chain(&tail).map(Span::width).sum();
-    let rule = usize::from(width).saturating_sub(used + 1);
-    spans.push(Span::raw(" "));
-    spans.push(Span::styled("─".repeat(rule), theme.border_style(false)));
-    spans.extend(tail);
-    Line::from(spans)
+    let title = theme.section_title_style(&panel.title);
+    let hue = title.fg.map_or_else(Rgb::default, Rgb::from);
+    draw_rule(
+        canvas,
+        row,
+        (&lead, hue),
+        &[("", &panel_keys(panel))],
+        theme,
+    );
 }
 
 /// The panel's title in its resource's color (D-74), each GPU it names in
@@ -513,7 +463,7 @@ fn is_folded(panel: &Panel<'_>, context: &DisplayContext) -> bool {
 
 /// The time axis under each column of panels, `ticks` of a plot's width.
 fn render_axes(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     row: Rect,
     layout: &HistoryLayout,
     ticks: impl Fn(u16) -> Vec<Tick>,
@@ -523,7 +473,7 @@ fn render_axes(
     for column in 0..saturate_u16(columns) {
         let x = row.x + layout.panel_offset(column) + HISTORY_GUTTER_COLUMNS;
         let width = plot_width(layout.panel_width);
-        render_axis(frame, row, (x, width), ticks(width), context);
+        render_axis(canvas, row, (x, width), ticks(width), context);
     }
 }
 
@@ -546,7 +496,7 @@ const fn scroll_keys(page: Page<'_>) -> [&'static str; 2] {
 /// panels above and below the ones shown, both ways told even in the short
 /// form, with the `keys` scrolling to them; nothing while every panel
 /// shows.
-fn scroll_forms(above: usize, below: usize, keys: [&'static str; 2]) -> Vec<DividerForm> {
+fn scroll_forms(above: usize, below: usize, keys: [&'static str; 2]) -> Vec<Tail> {
     let panels = |count: usize| counted(count, "panel");
     let (long, short) = match (above, below) {
         (0, 0) => return Vec::new(),
@@ -594,46 +544,65 @@ const PROCESS_DETAIL_KEYS: &[&str] = &[
 
 /// ` 1m  5m  10m … 24h ` with the current size marked, the GPU picker on
 /// a host of several, then at the right how much of the charts' span is
-/// recorded, as much as fits.
+/// recorded, as much as fits; the places of the GPUs.
 fn render_bar_size_row(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     row: Rect,
     (history, picker): (&HistoryView, &GpuPicker<'_>),
     context: &DisplayContext,
-) {
-    let theme = &context.theme;
-    let current = clean(&history.window_label);
-    let mut spans = Vec::new();
+) -> Vec<Rect> {
+    let theme = context.theme;
     // The chart pages' bar sizes (D-78): every size but `auto`.
-    for size in BarSize::fixed().map(BarSize::token) {
-        let style = if size == current {
-            theme.selected_row_style()
-        } else {
-            theme.muted_style()
-        };
-        spans.push(Span::styled(format!(" {size} "), style));
-    }
-    let chips = picker.chips();
-    if !chips.is_empty() {
-        spans.push(gap(context));
-        spans.push(gap(context));
-        for ((text, picked), gpu) in chips.into_iter().zip(&picker.gpus) {
-            let style = if picked {
-                theme.selected_row_style()
-            } else {
-                theme.label_style()
-            };
-            // Each GPU in its color (D-123).
-            let style = theme.gpu_style(&gpu.label, style);
-            spans.push(Span::styled(text, style));
-        }
-    }
-    let left = Line::from(spans);
-    let room = usize::from(row.width).saturating_sub(left.width() + 2 * gap(context).width());
-    let note = bar_notes(recorded_note(history), why_partly(&history.disk))
+    let places = draw_bar_sizes(
+        canvas,
+        row,
+        BarSize::fixed(),
+        &clean(&history.window_label),
+        theme,
+    );
+    let after = |places: &[Rect], start: u16| places.last().map_or(start, |place| place.right());
+    let start = after(&places, row.x).saturating_add(PICKER_GAP);
+    let rest = Rect::new(start, row.y, row.right().saturating_sub(start), 1);
+    let gpus = draw_choices(canvas, rest, "gpu", &picker.choices(theme), theme);
+    let start = after(&gpus, start).saturating_add(PICKER_GAP);
+    let rest = Rect::new(start, row.y, row.right().saturating_sub(start), 1);
+    let notes = bar_notes(recorded_note(history), why_partly(&history.disk));
+    draw_note(canvas, rest, &notes, theme);
+    gpus
+}
+
+/// Between the bar sizes, the GPUs and the note.
+const PICKER_GAP: u16 = 4;
+
+/// The sizes a bar may have, `current` lit.
+fn draw_bar_sizes(
+    canvas: &mut Canvas<'_>,
+    row: Rect,
+    sizes: impl IntoIterator<Item = BarSize>,
+    current: &str,
+    theme: &ThemePalette,
+) -> Vec<Rect> {
+    let sizes: Vec<Choice> = sizes
         .into_iter()
-        .find(|note| display_width(note) <= room);
-    draw_caption(frame.buffer_mut(), row, &left, note.as_deref(), context);
+        .map(|size| Choice {
+            text: size.token().to_owned(),
+            chosen: size.token() == current,
+            color: None,
+        })
+        .collect();
+    draw_choices(canvas, row, "bar", &sizes, theme)
+}
+
+/// The first of `notes` that fits, at the right end of `area`.
+fn draw_note(canvas: &mut Canvas<'_>, area: Rect, notes: &[String], theme: &ThemePalette) {
+    let width = |note: &String| saturate_u16(display_width(note));
+    let Some(note) = notes.iter().find(|note| width(note) < area.width) else {
+        return;
+    };
+    let x = area.right() - width(note) - 1;
+    canvas
+        .buffer_mut()
+        .set_string(x, area.y, note, theme.muted_style());
 }
 
 /// Why a window is only partly recorded (D-51): without the archive the
@@ -700,6 +669,7 @@ fn recorded_text(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::at_rest;
     use crate::test_fixtures::history_view;
 
     /// A panel of fewer strips than its band's other panel shares the
@@ -721,8 +691,7 @@ mod tests {
         scroll: u16,
         expanded: bool,
     ) -> Vec<String> {
-        let terminal = render_runs_at(view, (tab, scroll, expanded), (120, 30));
-        let buffer = terminal.backend().buffer();
+        let buffer = render_runs_at(view, (tab, scroll, expanded), (120, 30));
         (0..30)
             .map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
@@ -732,7 +701,7 @@ mod tests {
         view: Option<dgxtop_core::view::ProcessHistoryView>,
         (tab, scroll, expanded): (u8, u16, bool),
         (width, height): (u16, u16),
-    ) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+    ) -> ratatui::buffer::Buffer {
         let mut context = crate::test_fixtures::display_context();
         context.tab = tab;
         context.scroll = scroll;
@@ -740,16 +709,12 @@ mod tests {
         let mut model =
             crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::History, 1);
         model.modules.process_history = view.map(std::sync::Arc::new);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| {
-                HistoryModule::new()
-                    .unwrap()
-                    .render(&context, &model, frame.area(), frame);
-            })
-            .unwrap();
-        terminal
+        let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
+            HistoryModule::new()
+                .unwrap()
+                .render(&context, &model, canvas.area(), canvas);
+        });
+        buffer
     }
 
     /// The text colors of `needle`'s first character wherever it shows.
@@ -779,15 +744,11 @@ mod tests {
                 crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::History, 1);
             model.modules.history = Some(std::sync::Arc::new(history_view()));
             model.modules.process_history = Some(std::sync::Arc::new(runs));
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(213, 70)).unwrap();
-            terminal
-                .draw(|frame| {
-                    let module = HistoryModule::new().unwrap();
-                    module.render(context, &model, frame.area(), frame);
-                })
-                .unwrap();
-            terminal.backend().buffer().clone()
+            let (buffer, ()) = at_rest(Rect::new(0, 0, 213, 70), |canvas| {
+                let module = HistoryModule::new().unwrap();
+                module.render(context, &model, canvas.area(), canvas);
+            });
+            buffer
         };
         let draw = |context: &DisplayContext| {
             draw_runs(context, crate::test_fixtures::process_history_view())
@@ -797,14 +758,14 @@ mod tests {
         let (first, second) = (theme.gpu_color(0), theme.gpu_color(1));
         context.tab = GPU_HISTORY_PAGE;
         let gpu_page = draw(&context);
-        assert_eq!(colors_of(&gpu_page, "[GPU 0 · GB10]"), vec![first]);
+        assert_eq!(colors_of(&gpu_page, " GPU 0 · GB10 "), vec![first]);
         assert_eq!(colors_of(&gpu_page, " GPU 1 · GB10 "), vec![second]);
         // The whole machine's temperature and power strips of each GPU.
         context.tab = OVERVIEW_HISTORY_PAGE;
         let machine = draw(&context);
         assert_eq!(colors_of(&machine, " GPU 0┤"), vec![first, first]);
         assert_eq!(colors_of(&machine, " GPU 1┤"), vec![second, second]);
-        assert_eq!(colors_of(&machine, "[GPU 0 · GB10]").len(), 0);
+        assert_eq!(colors_of(&machine, " GPU 0 · GB10 ").len(), 0);
         context.tab = 1;
         let list = draw(&context);
         // The ended run on GPU 0, the training on GPU 0 and GPU 1.
@@ -844,8 +805,7 @@ mod tests {
     fn a_tall_run_page_has_full_legends_and_level_colors() {
         let view = crate::test_fixtures::process_history_view();
         let (width, height) = (213, 70);
-        let terminal = render_runs_at(Some(view), (2, 0, false), (width, height));
-        let buffer = terminal.backend().buffer();
+        let buffer = render_runs_at(Some(view), (2, 0, false), (width, height));
         let rows: Vec<String> = (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
@@ -959,20 +919,15 @@ mod tests {
         let mut model =
             crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::History, 1);
         model.modules.process_history = Some(std::sync::Arc::new(view.clone()));
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         let mut output = None;
-        terminal
-            .draw(|frame| {
-                output = Some(HistoryModule::new().unwrap().render(
-                    &context,
-                    &model,
-                    frame.area(),
-                    frame,
-                ));
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
+            output = Some(HistoryModule::new().unwrap().render(
+                &context,
+                &model,
+                canvas.area(),
+                canvas,
+            ));
+        });
         let rows = (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
@@ -1008,7 +963,7 @@ mod tests {
         assert!(divider.starts_with('├') && divider.ends_with('┤'), "{text}");
         assert!(
             divider.ends_with(
-                "─ page 1 of 2 · next: GPU 0 · GB10, Tasks, Disk, Network · host (j/k/↑/↓ page) ┤"
+                "─ page 1 of 2 · next: GPU 0 · GB10, Tasks, Disk, Network · host  j/k/↑/↓ page ┤"
             ),
             "{text}"
         );
@@ -1037,7 +992,7 @@ mod tests {
             "the top stays put: {text}"
         );
         assert!(
-            second[DIVIDER].ends_with("─ page 2 of 2 (j/k/↑/↓ page) ┤"),
+            second[DIVIDER].ends_with("─ page 2 of 2  j/k/↑/↓ page ┤"),
             "{text}"
         );
         assert!(
@@ -1241,20 +1196,15 @@ mod tests {
         let mut model =
             crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::History, 1);
         model.modules.process_history = Some(std::sync::Arc::new(view));
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10)).unwrap();
         let mut output = None;
-        terminal
-            .draw(|frame| {
-                output = Some(HistoryModule::new().unwrap().render(
-                    &context,
-                    &model,
-                    frame.area(),
-                    frame,
-                ));
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, 120, 10), |canvas| {
+            output = Some(HistoryModule::new().unwrap().render(
+                &context,
+                &model,
+                canvas.area(),
+                canvas,
+            ));
+        });
         let rows: Vec<String> = (0..10)
             .map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
@@ -1294,8 +1244,7 @@ mod tests {
         let view = crate::test_fixtures::process_history_view();
         // Tall enough for an opened run's charts on one page.
         let title_row = |tab: u8, width: u16| {
-            let terminal = render_runs_at(Some(view.clone()), (tab, 0, false), (width, 80));
-            let buffer = terminal.backend().buffer();
+            let buffer = render_runs_at(Some(view.clone()), (tab, 0, false), (width, 80));
             (0..width)
                 .map(|x| buffer[(x, 0)].symbol())
                 .collect::<String>()
@@ -1321,20 +1270,24 @@ mod tests {
                 120,
                 "h/l/←/→ bar · Enter back · e command · y copy · d delete",
             ),
-            (85, "h/l bar · Enter back · e command · y copy · d delete"),
+            (
+                85,
+                "h/l/←/→ bar · Enter back · e command · y copy · d delete",
+            ),
+            (82, "h/l bar · Enter back · e command · y copy · d delete"),
             (75, "h/l bar · Enter back · y copy · d delete"),
             (60, "Enter back · d delete"),
         ] {
             let row = title_row(2, width);
             assert!(row.contains(keys), "{width}: {row}");
         }
-        assert!(!title_row(2, 50).contains("delete"), "no room for any");
+        assert!(!title_row(2, 46).contains("delete"), "no room for any");
         // Its charts on pages: the divider names the keys turning them, the
         // title the same keys as on one page; no key switches the run
         // (D-116).
         let (paged, _) = run_page(0, (213, 37));
         assert!(
-            paged[0].contains("(h/l/←/→ bar · Enter back · e command · y copy · d delete)"),
+            paged[0].ends_with(" h/l/←/→ bar · Enter back · e command · y copy · d delete ╮"),
             "{}",
             paged[0]
         );
@@ -1357,32 +1310,27 @@ mod tests {
         model.modules.history = Some(std::sync::Arc::new(history));
         // Rows for two of the GPU's four panels.
         let (width, height) = (100, 10);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         let mut output = None;
-        terminal
-            .draw(|frame| {
-                output = Some(HistoryModule::new().unwrap().render(
-                    &context,
-                    &model,
-                    frame.area(),
-                    frame,
-                ));
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
+            output = Some(HistoryModule::new().unwrap().render(
+                &context,
+                &model,
+                canvas.area(),
+                canvas,
+            ));
+        });
         let rows: Vec<String> = (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
         let text = rows.join("\n");
         assert!(rows[0].contains("↑/↓ GPU"), "{text}");
-        assert!(rows[1].contains(" GPU 0 · GB10 [GPU 1 · GB10]"), "{text}");
+        assert!(rows[1].contains(" GPU 0 · GB10  GPU 1 · GB10 "), "{text}");
         assert!(!rows[1].contains("panel"), "{text}");
         // Its panels scroll: a divider says what is above and below (D-116).
         assert!(rows[2].starts_with('├') && rows[2].ends_with('┤'), "{text}");
         assert!(rows[2].contains("─ 1 panel above · "), "{text}");
         assert!(
-            rows[2].ends_with(" below (PgUp/PgDn/^U/^D scroll) ┤"),
+            rows[2].ends_with(" below  PgUp/PgDn/^U/^D scroll ┤"),
             "{text}"
         );
         assert!(!text.contains("GPU utilization"), "scrolled past: {text}");
@@ -1426,16 +1374,11 @@ mod tests {
                 view.opened = None;
             }
             model.modules.process_history = Some(std::sync::Arc::new(view));
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 8)).unwrap();
-            terminal
-                .draw(|frame| {
-                    HistoryModule::new()
-                        .unwrap()
-                        .render(&context, &model, frame.area(), frame);
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
+            let (buffer, ()) = at_rest(Rect::new(0, 0, 140, 8), |canvas| {
+                HistoryModule::new()
+                    .unwrap()
+                    .render(&context, &model, canvas.area(), canvas);
+            });
             (0..8)
                 .map(|y| {
                     (0..140)

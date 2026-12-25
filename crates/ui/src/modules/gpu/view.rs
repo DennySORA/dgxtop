@@ -13,20 +13,17 @@
 use std::ops::Range;
 
 use dgxtop_core::view::{GpuCard, GpuView, ViewModel};
-use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
 
 use super::blocks::{Block, block_text, blocks};
 use super::columns::{Arrangement, arrange, render_columns};
 use super::readings::{render_bar, status_readings};
 use crate::format::{clean, display_width, gpu_with_model};
-use crate::modules::common::{
-    Output, RowCursor, draw_divider, draw_line, fitting_keys, page_divider_forms,
-    styled_panel_with_keys,
-};
+use crate::modules::common::{Output, RowCursor, fitting_keys, page_divider_forms};
 use crate::num::saturate_u16;
 use crate::registry::{DisplayContext, DisplayModuleManifest, controls};
+use crate::scene::Canvas;
+use crate::widgets::{Choice, draw_choices, draw_divider, draw_panel};
 
 /// Draws the GPU view of `selected` into `area`.
 pub(super) fn render_gpu_view(
@@ -35,7 +32,7 @@ pub(super) fn render_gpu_view(
     model: &ViewModel,
     (gpu, selected): (&GpuView, &GpuCard),
     area: Rect,
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     output: &mut Output,
 ) {
     let readings = status_readings(selected);
@@ -50,9 +47,9 @@ pub(super) fn render_gpu_view(
     // The keys turning pages are on the divider (D-116).
     let keys = fitting_keys(area.width, &title, SWITCH_KEYS);
     // The GPU's name in its color (D-123).
-    let theme = &context.theme;
+    let theme = context.theme;
     let style = theme.gpu_style(&selected.label, theme.section_title_style(&title));
-    let inner = styled_panel_with_keys(frame, area, (&title, style), keys, context);
+    let inner = draw_panel(canvas, area, (&title, style), keys, theme);
     let mut rows = RowCursor::new(inner);
     let Some(selector) = rows.next_row() else {
         return;
@@ -64,7 +61,7 @@ pub(super) fn render_gpu_view(
         .unwrap_or(0);
     for reading in &readings {
         if let Some(bar) = rows.next_row() {
-            render_bar(frame, bar, reading, (0, column), context);
+            render_bar(canvas, bar, reading, (0, column), context);
         }
     }
     let body = rows
@@ -73,7 +70,7 @@ pub(super) fn render_gpu_view(
     let plan = pages.plan(page, &blocks, (body.width, body.height));
     let hidden = pages.hidden_note(&blocks, &plan, selector_room(selector, gpu));
     render_selector(
-        frame,
+        canvas,
         selector,
         (manifest, model),
         (gpu, selected),
@@ -88,12 +85,12 @@ pub(super) fn render_gpu_view(
     {
         let next = pages.titles(page + 1, &blocks);
         let forms = page_divider_forms((page, pages.count()), &next, "section");
-        draw_divider(frame.buffer_mut(), row, &forms, context);
+        draw_divider(canvas, row, &forms, context.theme);
     }
     let shown = &blocks[plan.range.clone()];
     let block_height = plan.arrangement.height(shown).min(cursor.remaining());
     if let Some(area) = cursor.take(block_height) {
-        render_columns(frame, area, shown, &plan.arrangement, context);
+        render_columns(canvas, area, shown, &plan.arrangement, context);
     }
     let label = clean(&selected.label);
     super::add_card_labels(output, selected, context);
@@ -265,8 +262,6 @@ fn hidden_blocks(titles: &[&str], width: usize) -> Option<String> {
 /// keyboard without them (D-111). The divider names the keys turning pages
 /// (D-116).
 const SWITCH_KEYS: &[&str] = &["h/l/←/→ switch GPU", "h/l switch GPU"];
-/// Between the hint and what the panel leaves out.
-const HIDDEN_GAP: &str = "   ";
 
 /// Columns of `row` left for the note after the selector's chips.
 fn selector_room(row: Rect, gpu: &GpuView) -> usize {
@@ -278,9 +273,9 @@ fn selector_width(gpu: &GpuView) -> usize {
     let labels: usize = gpu
         .cards
         .iter()
-        .map(|card| display_width(&chip(card)) + 3)
+        .map(|card| display_width(&chip(card)) + 2)
         .sum();
-    labels + display_width(HIDDEN_GAP)
+    labels + 1
 }
 
 /// `GPU 0 · RTX 5080`: a card's label and short model, so the selector
@@ -289,10 +284,10 @@ fn chip(card: &GpuCard) -> String {
     gpu_with_model(&clean(&card.label), &clean(&card.name))
 }
 
-/// `[GPU 0 · RTX 5080]  GPU 1 · RTX 3060`, each in its GPU's color (D-123),
-/// then what the panel could not show.
+/// `GPU 0 · RTX 5080   GPU 1 · RTX 3060`, each in its GPU's color (D-123)
+/// and the shown one lit, then what the panel could not show.
 fn render_selector(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     row: Rect,
     (manifest, model): (&DisplayModuleManifest, &ViewModel),
     (gpu, selected): (&GpuView, &GpuCard),
@@ -300,48 +295,35 @@ fn render_selector(
     context: &DisplayContext,
     output: &mut Output,
 ) {
-    let mut x = row.x;
-    for card in &gpu.cards {
-        let is_selected = card.entity_id == selected.entity_id;
-        let text = if is_selected {
-            format!("[{}]", chip(card))
-        } else {
-            format!(" {} ", chip(card))
-        };
-        let width = saturate_u16(display_width(&text));
-        if x.saturating_add(width) > row.right() {
-            break;
-        }
-        let style = if is_selected {
-            context.theme.selected_row_style()
-        } else {
-            context.theme.label_style()
-        };
-        let style = context.theme.gpu_style(&card.label, style);
-        frame.buffer_mut().set_string(x, row.y, &text, style);
-        output.entity_target(
-            model,
-            manifest,
-            controls::GPU_CARD,
-            Rect::new(x, row.y, width, 1),
-            card.entity_id.clone(),
-        );
-        x = x.saturating_add(width).saturating_add(1);
+    let theme = context.theme;
+    let choices: Vec<Choice> = gpu
+        .cards
+        .iter()
+        .map(|card| Choice {
+            text: chip(card),
+            chosen: card.entity_id == selected.entity_id,
+            color: theme.gpu_label_color(&card.label),
+        })
+        .collect();
+    let places = draw_choices(canvas, row, "gpu", &choices, theme);
+    let end = places.last().map_or(row.x, |place| place.right());
+    for (place, card) in places.into_iter().zip(&gpu.cards) {
+        let entity = card.entity_id.clone();
+        output.entity_target(model, manifest, controls::GPU_CARD, place, entity);
     }
-    let mut spans = Vec::new();
     if let Some(hidden) = hidden {
-        spans.push(Span::raw(HIDDEN_GAP));
-        spans.push(Span::styled(hidden.to_owned(), context.theme.label_style()));
-    }
-    if x < row.right() {
-        let rest = Rect::new(x, row.y, row.right() - x, 1);
-        draw_line(frame.buffer_mut(), rest, &Line::from(spans));
+        let x = end + 1;
+        let room = usize::from(row.right().saturating_sub(x));
+        canvas
+            .buffer_mut()
+            .set_stringn(x, row.y, hidden, room, theme.label_style());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::at_rest;
 
     use crate::modules::gpu::blocks::BlockRow;
 
@@ -355,7 +337,7 @@ mod tests {
                 rows: (1..*height)
                     .map(|_| BlockRow {
                         key: "key",
-                        cells: vec![vec![Span::raw("value")]],
+                        cells: vec![vec!["value".into()]],
                     })
                     .collect(),
             })
@@ -451,21 +433,16 @@ mod tests {
             let model =
                 crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::GpuDetail, 1);
             let module = crate::modules::gpu::GpuModule::new().unwrap();
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| {
-                    module.render(&context, &model, frame.area(), frame);
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
+            let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
+                module.render(&context, &model, canvas.area(), canvas);
+            });
             (0..height)
                 .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
                 .collect()
         };
         let first = draw(0, (137, 38));
         let text = first.join("\n");
-        assert!(first[0].contains("(h/l/←/→ switch GPU)"), "{text}");
+        assert!(first[0].ends_with(" h/l/←/→ switch GPU ╮"), "{text}");
         assert!(
             !first[0].contains("page") && !first[1].contains("page"),
             "{text}"
@@ -473,11 +450,11 @@ mod tests {
         let divider = &first[DIVIDER];
         assert!(divider.starts_with('├'), "{text}");
         assert!(divider.contains("─ page 1 of 2 · next: "), "{text}");
-        assert!(divider.ends_with(" (j/k/↑/↓ page) ┤"), "{text}");
+        assert!(divider.ends_with("  j/k/↑/↓ page ┤"), "{text}");
         let second = draw(1, (137, 38));
         assert_eq!(second[..DIVIDER], first[..DIVIDER], "the bars stay put");
         assert!(
-            second[DIVIDER].ends_with("─ page 2 of 2 (j/k/↑/↓ page) ┤"),
+            second[DIVIDER].ends_with("─ page 2 of 2  j/k/↑/↓ page ┤"),
             "{}",
             second.join("\n")
         );
@@ -498,27 +475,22 @@ mod tests {
         let mut context = crate::test_fixtures::display_context();
         context.slot = crate::registry::Slot::Detail;
         let model = crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::GpuDetail, 1);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(137, 38)).unwrap();
-        terminal
-            .draw(|frame| {
-                let module = crate::modules::gpu::GpuModule::new().unwrap();
-                module.render(&context, &model, frame.area(), frame);
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, 137, 38), |canvas| {
+            let module = crate::modules::gpu::GpuModule::new().unwrap();
+            module.render(&context, &model, canvas.area(), canvas);
+        });
         let theme = &context.theme;
         let title: String = (0..137).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(title.starts_with("╭ GPU 0 · NVIDIA GB10 "), "{title}");
         assert_eq!(buffer[(2, 0)].fg, theme.gpu_color(0));
         let row: String = (0..137).map(|x| buffer[(x, 1)].symbol()).collect();
-        for (number, chip) in [(0, "[GPU 0 · GB10]"), (1, " GPU 1 · GB10 ")] {
+        for (number, chip) in [(0, " GPU 0 · GB10 "), (1, " GPU 1 · GB10 ")] {
             let at = row.find(chip).unwrap_or_else(|| panic!("{chip} in {row}"));
             let x = u16::try_from(row.get(..at).unwrap().chars().count()).unwrap() + 1;
             assert_eq!(buffer[(x, 1)].fg, theme.gpu_color(number), "{chip}");
         }
         let selected = &buffer[(2, 1)];
-        assert_eq!(selected.bg, theme.highlight_background);
+        assert_ne!(selected.bg, buffer[(20, 1)].bg, "a light is behind it");
         assert!(selected.modifier.contains(ratatui::style::Modifier::BOLD));
     }
 

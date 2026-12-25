@@ -16,11 +16,11 @@ use dgxtop_core::commands::{
 use dgxtop_core::errors::ErrorCode;
 use dgxtop_core::identity::{EntityId, ModuleId, ProcessKey, SessionId};
 use dgxtop_core::view::{BannerLevel, ViewModel};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
 
 use super::*;
 use crate::registry::controls;
+use crate::stage::at_rest;
 use crate::test_fixtures::{self, token};
 use crate::viewer::{RenderInput, Viewer};
 
@@ -60,26 +60,17 @@ impl CommandSink for FakeSink {
 }
 
 fn render_hit_map(model: &ViewModel, ui: &UiState) -> HitMap {
-    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
-    let mut map = None;
-    terminal
-        .draw(|frame| {
-            map = Some(
-                Viewer::builtin()
-                    .render(
-                        frame,
-                        &RenderInput {
-                            model: Some(model),
-                            ui,
-                            projection_age_ms: 0,
-                            tick: 0,
-                        },
-                    )
-                    .hit_map,
-            );
-        })
-        .unwrap();
-    map.unwrap()
+    let (_, (_, hits)) = at_rest(Rect::new(0, 0, 160, 50), |canvas| {
+        Viewer::builtin().render(
+            canvas,
+            &RenderInput {
+                model: Some(model),
+                ui,
+                projection_age_ms: 0,
+            },
+        )
+    });
+    hits
 }
 
 struct Harness {
@@ -400,7 +391,7 @@ fn the_memory_legend_scrolls_apart_from_the_process_selection() {
     assert_eq!(scroll(&harness), 1);
     harness.keys(&[key('['), key('[')]);
     assert_eq!(scroll(&harness), 0, "never above the start");
-    let area = ratatui::layout::Rect::new(150, 2, 10, 2);
+    let area = Rect::new(150, 2, 10, 2);
     let revision = harness.hit_map.frame_revision();
     harness.hit_map.push_clipped(
         crate::registry::HitTarget {
@@ -996,7 +987,7 @@ fn history_bands(harness: &mut Harness, above: usize, below: usize) {
 /// and `below` waiting (D-107, D-110).
 fn page_frame(harness: &mut Harness, module: &ModuleId, (above, below): (usize, usize)) {
     let mut map = HitMap::new(harness.hit_map.frame_revision());
-    let rows = ratatui::layout::Rect::new(1, 40, 120, 1);
+    let rows = Rect::new(1, 40, 120, 1);
     for (control_id, count) in [(controls::PAGE_ABOVE, above), (controls::PAGE_BELOW, below)] {
         for _ in 0..count {
             map.push_clipped(
@@ -1153,7 +1144,7 @@ fn up_and_down_pick_the_gpu_the_gpu_history_shows() {
             target.control_id == controls::HISTORY_GPU
                 && target.entity_id.as_ref() == Some(&gpus[1])
         })
-        .expect("the frame drew GPU 1's chip")
+        .expect("the canvas drew GPU 1's chip")
         .rect;
     harness.keys(&[click(chip.x, chip.y)]);
     assert_eq!(picked(&harness), Some(gpus[1].clone()));
@@ -1250,7 +1241,7 @@ fn the_arrows_scroll_the_overview_history() {
     assert_eq!(
         history_offset(&harness),
         1,
-        "from the bands the frame showed"
+        "from the bands the canvas showed"
     );
     harness.keys(&[key('4')]);
     history_bands(&mut harness, 0, 2);

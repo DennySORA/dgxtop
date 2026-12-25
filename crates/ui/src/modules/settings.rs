@@ -7,7 +7,6 @@ use dgxtop_core::action::{PersistenceState, PersistenceStatus};
 use dgxtop_core::config::ValueOrigin;
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::view::{SettingField, SettingsView, ViewModel};
-use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
@@ -23,6 +22,8 @@ use crate::num::saturate_u16;
 use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, RenderOutput, Slot, controls,
 };
+use crate::scene::Canvas;
+use crate::widgets::light_row;
 use std::fmt::Write as _;
 
 const MODULE_LIST_WIDTH: u16 = 26;
@@ -75,13 +76,13 @@ impl DisplayModule for SettingsModule {
         context: &DisplayContext,
         model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput {
         let mut output = Output::default();
         let Some(settings) = model.modules.settings.as_deref() else {
-            let inner = panel(frame, area, "Settings", context);
+            let inner = panel(canvas, area, "Settings", context);
             message(
-                frame,
+                canvas,
                 inner,
                 &no_data("settings"),
                 context.theme.muted_style(),
@@ -90,7 +91,7 @@ impl DisplayModule for SettingsModule {
             return output.finish();
         };
         let inner = panel_with_keys(
-            frame,
+            canvas,
             area,
             &format!("Settings · revision {}", settings.revision),
             SETTINGS_KEYS,
@@ -101,7 +102,7 @@ impl DisplayModule for SettingsModule {
             output.label(format!("settings {line}"));
             let Some(row) = rows.next_row() else { break };
             draw_line(
-                frame.buffer_mut(),
+                canvas.buffer_mut(),
                 row,
                 &Line::from(Span::styled(line, context.theme.text_style())),
             );
@@ -115,7 +116,7 @@ impl DisplayModule for SettingsModule {
                 .generated_boot_ns
                 .saturating_add(context.projection_age_ms.saturating_mul(NANOS_PER_MILLI));
             render_host_status(
-                frame,
+                canvas,
                 hosts,
                 (&settings.hosts, now_boot_ns),
                 context,
@@ -128,17 +129,17 @@ impl DisplayModule for SettingsModule {
         if body.width >= SIDE_BY_SIDE {
             let (fields, modules) =
                 split_columns(body, body.width.saturating_sub(MODULE_LIST_WIDTH + 1));
-            render_fields(frame, fields, &settings.fields, context, &mut output);
-            self.render_modules(frame, modules, model, settings, context, &mut output);
+            render_fields(canvas, fields, &settings.fields, context, &mut output);
+            self.render_modules(canvas, modules, model, settings, context, &mut output);
         } else {
             let module_rows = saturate_u16(settings.modules.len() + 1).min(body.height / 2);
             let mut stacked = RowCursor::new(body);
             let fields = stacked
                 .take(body.height.saturating_sub(module_rows))
                 .unwrap_or_default();
-            render_fields(frame, fields, &settings.fields, context, &mut output);
+            render_fields(canvas, fields, &settings.fields, context, &mut output);
             if let Some(modules) = stacked.rest() {
-                self.render_modules(frame, modules, model, settings, context, &mut output);
+                self.render_modules(canvas, modules, model, settings, context, &mut output);
             }
         }
         output.finish()
@@ -197,7 +198,7 @@ const fn origin_word(origin: ValueOrigin) -> &'static str {
 }
 
 fn render_fields(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     fields: &[SettingField],
     context: &DisplayContext,
@@ -211,7 +212,7 @@ fn render_fields(
     let mut rows = RowCursor::new(area);
     if let Some(header) = rows.next_row() {
         draw_table_header(
-            frame.buffer_mut(),
+            canvas.buffer_mut(),
             header,
             &FIELD_COLUMNS,
             &columns,
@@ -245,7 +246,7 @@ fn render_fields(
                 palette.label_style(),
             ),
         ];
-        draw_table_row(frame.buffer_mut(), row, &columns, &cells, None);
+        draw_table_row(canvas.buffer_mut(), row, &columns, &cells, None);
         output.label(format!(
             "setting {}: saved {} effective {} origin {} {}{}",
             clean(&field.path),
@@ -264,7 +265,7 @@ fn render_fields(
 impl SettingsModule {
     fn render_modules(
         &self,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
         area: Rect,
         model: &ViewModel,
         settings: &SettingsView,
@@ -281,7 +282,7 @@ impl SettingsModule {
             .map(EntityId::as_str);
         let mut rows = RowCursor::new(area);
         if let Some(header) = rows.next_row() {
-            frame.buffer_mut().set_stringn(
+            canvas.buffer_mut().set_stringn(
                 header.x,
                 header.y,
                 "modules",
@@ -297,11 +298,12 @@ impl SettingsModule {
             let state = if *enabled { "enabled" } else { "disabled" };
             let text = format!("{marker} {check} {} · {state}", module_id.as_str());
             let style = if is_selected {
-                context.theme.selected_row_style()
+                light_row(canvas, row, "setting", context.theme);
+                context.theme.chosen_style()
             } else {
                 context.theme.text_style()
             };
-            frame.buffer_mut().set_stringn(
+            canvas.buffer_mut().set_stringn(
                 row.x,
                 row.y,
                 truncate_to_width(&text, usize::from(row.width)),

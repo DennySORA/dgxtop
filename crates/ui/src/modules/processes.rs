@@ -14,7 +14,6 @@
 use dgxtop_core::canonical::GpuUsageKind;
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::view::{ProcessGpuView, ProcessRowView, ProcessesView, ViewModel};
-use ratatui::Frame;
 use ratatui::layout::Rect;
 
 use super::ModuleBuildError;
@@ -23,15 +22,17 @@ use super::common::{
     draw_column_separators, draw_table_header, draw_table_row, fit_separated_columns, fitting_keys,
     message, no_data, panel, panel_with_keys,
 };
+use super::gpu::busiest_gpu;
 use crate::format::{
     NOT_AVAILABLE, clean, display_width, format_optional_bytes, format_optional_percent,
-    truncate_to_width,
 };
-use crate::num::saturate_u16;
+use crate::num::{mark, saturate_u16};
 use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
     controls,
 };
+use crate::scene::{Canvas, Sky};
+use crate::widgets::light_row;
 use std::fmt::Write as _;
 
 /// Its id; expanded, it takes the whole Overview (`z`, D-121).
@@ -110,16 +111,15 @@ impl DisplayModule for ProcessesModule {
         Some(OverviewCell::at(3, 0, 100).filling())
     }
 
-    /// Enough rows for every GPU process (borders, column header, rows and
-    /// the status line), so a short list leaves its rows to the GPU panel.
+    /// Enough rows for every GPU process, so a short list leaves its rows to
+    /// the GPU panel.
     fn preferred_rows(&self, model: &ViewModel, _width: u16, _slot: Slot) -> Option<u16> {
         let rows = model.modules.processes.as_deref().map_or(1, |view| {
             usize::try_from(view.total_rows).unwrap_or(usize::MAX)
         });
-        // Borders, header, its rule, the status line and one row per
-        // process (D-100).
+        // Borders, header, its rule and one row per process (D-100).
         let rows = saturate_u16(rows.max(1));
-        Some(rows.saturating_add(5))
+        Some(rows.saturating_add(4))
     }
 
     fn render(
@@ -127,13 +127,13 @@ impl DisplayModule for ProcessesModule {
         context: &DisplayContext,
         model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput {
         let mut output = Output::default();
         let Some(view) = model.modules.processes.as_deref() else {
-            let inner = panel(frame, area, "Processes", context);
+            let inner = panel(canvas, area, "Processes", context);
             message(
-                frame,
+                canvas,
                 inner,
                 &no_data("processes"),
                 context.theme.muted_style(),
@@ -146,7 +146,7 @@ impl DisplayModule for ProcessesModule {
         let forms = PROCESS_KEY_FORMS.map(|keys| format!("{keys} · {zoom}"));
         let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
         let keys = fitting_keys(area.width, &title, &forms);
-        let inner = panel_with_keys(frame, area, &title, keys, context);
+        let inner = panel_with_keys(canvas, area, &title, keys, context);
         output.label(format!(
             "processes: {} rows, sort {} {}",
             view.total_rows,
@@ -160,13 +160,50 @@ impl DisplayModule for ProcessesModule {
         if inner.is_empty() {
             return output.finish();
         }
+        let mut rows = RowCursor::new(inner);
         if view.rows.is_empty() {
-            message(frame, inner, &empty_text(view), context.theme.muted_style());
+            if let Some(row) = rows.next_row() {
+                message(canvas, row, &empty_text(view), context.theme.muted_style());
+            }
             output.label(empty_text(view));
-            return output.finish();
+        } else {
+            self.draw_table(canvas, &mut rows, (model, view), context, &mut output);
         }
-        let table = TableLayout::new(inner);
-        let window = DisplayWindow::new(view, table.body.height);
+        if let Some(blank) = rows.rest() {
+            canvas.sky(Sky {
+                area: blank,
+                load: mark(busiest_gpu(model)),
+                ground: context.theme.surface,
+                hues: context.theme.brand,
+            });
+        }
+        output.finish()
+    }
+}
+
+impl ProcessesModule {
+    /// The table in the first of `rows`: its header, as many processes as
+    /// fit, and what the list leaves out or lost.
+    fn draw_table(
+        &self,
+        canvas: &mut Canvas<'_>,
+        rows: &mut RowCursor,
+        (model, view): (&ViewModel, &ProcessesView),
+        context: &DisplayContext,
+        output: &mut Output,
+    ) {
+        let theme = context.theme;
+        let Some(header) = rows.next_row() else {
+            return;
+        };
+        // The rule needs a row besides the header and two processes.
+        let rule = (rows.remaining() >= 3).then(|| rows.next_row()).flatten();
+        let status = status_text(view, usize::from(rows.remaining()));
+        let told = u16::from(status.is_some() && rows.remaining() >= 2);
+        let window = DisplayWindow::new(view, rows.remaining() - told);
+        let Some(body) = rows.take(saturate_u16(window.count)) else {
+            return;
+        };
         let filter = view.gpu_filter.as_ref().map(|(id, _)| id);
         let drawn: Vec<(&ProcessRowView, bool, [TableCell; COLUMN_COUNT])> = view
             .rows
@@ -182,30 +219,23 @@ impl DisplayModule for ProcessesModule {
             drawn.iter().map(|(_, _, cells)| cells),
             view.video_engines_busy,
         );
-        let columns = fit_table(&specs, table.body.width.saturating_sub(1));
+        let columns = fit_table(&specs, body.width.saturating_sub(1));
         let video = shows_video(&columns);
-        let buffer = frame.buffer_mut();
-        draw_table_header(
-            buffer,
-            table.header,
-            &specs,
-            &columns,
-            context.theme.header_style(),
-        );
-        draw_column_separators(buffer, table.header, &columns, context.theme.muted_style());
-        if let Some(rule) = table.rule {
-            draw_header_rule(buffer, rule, &columns, context);
+        let cells = canvas.buffer_mut();
+        draw_table_header(cells, header, &specs, &columns, theme.header_style());
+        draw_column_separators(cells, header, &columns, theme.border_style());
+        if let Some(rule) = rule {
+            draw_header_rule(cells, rule, &columns, context);
         }
-        let mut cursor = RowCursor::new(table.body);
+        let mut lines = RowCursor::new(body);
         for (row, selected, cells) in drawn {
-            let Some(rect) = cursor.next_row() else { break };
-            let style = selected.then(|| context.theme.selected_row_style());
-            draw_table_row(frame.buffer_mut(), rect, &columns, &cells, style);
-            let separator = style.map_or_else(
-                || context.theme.muted_style(),
-                |row| context.theme.muted_style().patch(row),
-            );
-            draw_column_separators(frame.buffer_mut(), rect, &columns, separator);
+            let Some(rect) = lines.next_row() else { break };
+            let style = selected.then(|| theme.chosen_style());
+            draw_table_row(canvas.buffer_mut(), rect, &columns, &cells, style);
+            draw_column_separators(canvas.buffer_mut(), rect, &columns, theme.border_style());
+            if selected {
+                light_row(canvas, rect, "process", theme);
+            }
             let control = if selected {
                 controls::PROCESS_ROW_SELECTED
             } else {
@@ -214,46 +244,9 @@ impl DisplayModule for ProcessesModule {
             output.process_target(model, &self.manifest, control, rect, row.key.clone());
             output.label(row_label(row, selected, filter, video));
         }
-        draw_scrollbar(frame, table.body, view, &window, context);
-        if let Some(status) = table.status {
-            let text = status_text(view, &window, filter);
-            frame.buffer_mut().set_stringn(
-                status.x,
-                status.y,
-                truncate_to_width(&text, usize::from(status.width)),
-                usize::from(status.width),
-                context.theme.label_style(),
-            );
-        }
-        output.finish()
-    }
-}
-
-/// Header, the rule under it, body and optional status row of the table
-/// area.
-struct TableLayout {
-    header: Rect,
-    rule: Option<Rect>,
-    body: Rect,
-    status: Option<Rect>,
-}
-
-impl TableLayout {
-    fn new(inner: Rect) -> Self {
-        let mut rows = RowCursor::new(inner);
-        let header = rows.next_row().unwrap_or_default();
-        // The rule needs a row besides the header, a process and the status.
-        let rule = (inner.height >= 4).then(|| rows.next_row()).flatten();
-        let status_rows = u16::from(inner.height >= 4);
-        let body = rows
-            .take(rows.remaining().saturating_sub(status_rows))
-            .unwrap_or_default();
-        let status = rows.next_row();
-        Self {
-            header,
-            rule,
-            body,
-            status,
+        draw_scrollbar(canvas, body, view, &window, context);
+        if let (Some(text), Some(row)) = (status, rows.take(told)) {
+            message(canvas, row, &text, theme.label_style());
         }
     }
 }
@@ -266,7 +259,7 @@ fn draw_header_rule(
     columns: &[FittedColumn],
     context: &DisplayContext,
 ) {
-    let style = context.theme.muted_style();
+    let style = context.theme.border_style();
     buffer.set_stringn(
         rule.x,
         rule.y,
@@ -553,53 +546,32 @@ fn row_label(
     )
 }
 
-fn status_text(view: &ProcessesView, window: &DisplayWindow, filter: Option<&EntityId>) -> String {
-    let first = window.first_absolute(view).saturating_add(1);
-    let last = first
-        .saturating_add(u64::try_from(window.count).unwrap_or(u64::MAX))
-        .saturating_sub(1);
-    let mut text = format!("rows {first}–{last} of {}", view.total_rows);
+/// What the table's `rows` lines cannot show: that the list goes on or was
+/// cut, and that the selected process is gone; none while it shows all.
+fn status_text(view: &ProcessesView, rows: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    let total = usize::try_from(view.total_rows).unwrap_or(usize::MAX);
+    if total > rows {
+        // The line itself takes one row.
+        let window = DisplayWindow::new(view, saturate_u16(rows.saturating_sub(1)));
+        let first = window.first_absolute(view);
+        let last = first.saturating_add(u64::try_from(window.count).unwrap_or(u64::MAX));
+        parts.push(format!(
+            "rows {}–{last} of {total}",
+            first.saturating_add(1)
+        ));
+    }
     if view.truncated {
-        text.push_str(" · list truncated at the process limit");
+        parts.push("list truncated at the process limit".to_owned());
     }
-    match view
-        .selected
-        .as_ref()
-        .and_then(|key| view.rows.iter().find(|row| &row.key == key))
-    {
-        Some(row) => {
-            write!(
-                text,
-                " · selected pid {} {} · start {}",
-                row.key.pid,
-                clean(&row.name),
-                row.key.start_time_ticks
-            )
-            .unwrap_or_default();
-            if let Some(reason) = row.missing_reason.as_deref() {
-                write!(text, " · missing: {}", clean(reason)).unwrap_or_default();
-            }
-            let gpus = gpu_entries(row, filter);
-            if gpus.len() > 1 {
-                write!(text, " · {} GPUs", gpus.len()).unwrap_or_default();
-            }
-        }
-        None if view.selected.is_some() => text.push_str(" · selection outside the visible rows"),
-        None => match &view.selected_missing {
-            Some(gone) => write!(
-                text,
-                " · selected pid {} exited; its values are unavailable",
-                gone.pid
-            )
-            .unwrap_or_default(),
-            None => text.push_str(" · no selection (j/k to select)"),
-        },
+    if let Some(gone) = &view.selected_missing {
+        parts.push(format!("the selected pid {} has ended", gone.pid));
     }
-    text
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn draw_scrollbar(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     body: Rect,
     view: &ProcessesView,
     window: &DisplayWindow,
@@ -622,7 +594,7 @@ fn draw_scrollbar(
         } else {
             ("│", context.theme.muted_style())
         };
-        frame
+        canvas
             .buffer_mut()
             .set_string(x, body.y + offset, symbol, style);
     }
@@ -632,40 +604,34 @@ fn draw_scrollbar(
 mod tests {
     use super::*;
     use crate::modules::common::Tint;
+    use crate::stage::at_rest;
     use crate::test_fixtures;
 
     /// Position of the swatch column in [`COLUMNS`].
     const SWATCH_COLUMN: usize = 11;
 
+    /// The table says what it cannot show, and nothing while it shows
+    /// everything.
     #[test]
-    fn status_reports_absolute_rows_and_missing_reasons() {
+    fn the_status_tells_only_what_the_table_leaves_out() {
         let mut view = test_fixtures::processes_view(10, 40, 412);
         view.selected = Some(view.rows[2].key.clone());
-        view.rows[2].missing_reason = Some("cpu: permission denied".into());
+        let shown = |view: &ProcessesView, rows| status_text(view, rows).unwrap_or_default();
+        assert_eq!(shown(&view, 9), "rows 41–48 of 412");
         view.truncated = true;
-        let window = DisplayWindow::new(&view, 8);
-        let text = status_text(&view, &window, None);
-        assert!(text.starts_with("rows 41–48 of 412"), "{text}");
-        assert!(text.contains("truncated"));
-        assert!(text.contains("missing: cpu: permission denied"));
-    }
-
-    #[test]
-    fn an_exited_selection_is_reported_as_unavailable() {
-        let mut view = test_fixtures::processes_view(3, 0, 3);
-        let gone = view.rows[1].key.clone();
-        view.rows.remove(1);
-        view.total_rows = 2;
-        view.selected = None;
-        view.selected_index = None;
-        view.selected_missing = Some(gone.clone());
-        let window = DisplayWindow::new(&view, 8);
-        let text = status_text(&view, &window, None);
-        assert!(
-            text.contains(&format!("selected pid {} exited", gone.pid)),
-            "{text}"
+        assert_eq!(
+            shown(&view, 9),
+            "rows 41–48 of 412 · list truncated at the process limit"
         );
-        assert!(text.contains("unavailable"), "{text}");
+        let mut whole = test_fixtures::processes_view(3, 0, 3);
+        assert_eq!(status_text(&whole, 3), None);
+        whole.selected = None;
+        whole.selected_missing = Some(whole.rows[1].key.clone());
+        let gone = &whole.rows[1].key;
+        assert_eq!(
+            shown(&whole, 3),
+            format!("the selected pid {} has ended", gone.pid)
+        );
     }
 
     #[test]
@@ -699,23 +665,18 @@ mod tests {
             row_cells(&view.rows[1], false, None, &context)[SWATCH_COLUMN].text,
             ""
         );
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 6)).unwrap();
         let mut model = test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
         model.modules.processes = Some(std::sync::Arc::new(view));
-        terminal
-            .draw(|frame| {
-                ProcessesModule::new()
-                    .unwrap()
-                    .render(&context, &model, frame.area(), frame);
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, 120, 6), |canvas| {
+            ProcessesModule::new()
+                .unwrap()
+                .render(&context, &model, canvas.area(), canvas);
+        });
         let swatch = (0..120)
             .find(|x| buffer[(*x, 3)].symbol() == COLOR_SWATCH)
             .expect("the selected row draws its swatch");
         assert_eq!(buffer[(swatch, 3)].fg, context.theme.process_color(1));
-        assert_eq!(buffer[(swatch, 3)].bg, context.theme.highlight_background);
+        assert_ne!(buffer[(swatch, 3)].bg, buffer[(swatch, 4)].bg, "lit");
     }
 
     /// Each GPU a process uses reads in its color (D-123), which the row's
@@ -754,18 +715,13 @@ mod tests {
     fn the_table_leads_with_the_gpu_and_sets_its_columns_apart() {
         let context = test_fixtures::display_context();
         let view = test_fixtures::processes_view(2, 0, 2);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 6)).unwrap();
         let mut model = test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
         model.modules.processes = Some(std::sync::Arc::new(view));
-        terminal
-            .draw(|frame| {
-                ProcessesModule::new()
-                    .unwrap()
-                    .render(&context, &model, frame.area(), frame);
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, 120, 6), |canvas| {
+            ProcessesModule::new()
+                .unwrap()
+                .render(&context, &model, canvas.area(), canvas);
+        });
         let row = |y: u16| -> String { (0..120).map(|x| buffer[(x, y)].symbol()).collect() };
         let header = row(1);
         let titles = [
@@ -821,19 +777,14 @@ mod tests {
         let context = test_fixtures::display_context();
         let mut model = test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
         model.modules.processes = Some(std::sync::Arc::new(view));
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 7)).unwrap();
         let mut labels = Vec::new();
-        terminal
-            .draw(|frame| {
-                let output =
-                    ProcessesModule::new()
-                        .unwrap()
-                        .render(&context, &model, frame.area(), frame);
-                labels = output.accessibility_labels;
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let (buffer, ()) = at_rest(Rect::new(0, 0, width, 7), |canvas| {
+            let output =
+                ProcessesModule::new()
+                    .unwrap()
+                    .render(&context, &model, canvas.area(), canvas);
+            labels = output.accessibility_labels;
+        });
         let lines = (0..7)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
@@ -970,16 +921,11 @@ mod tests {
             let view = test_fixtures::processes_view(count, 0, u32::try_from(count).unwrap());
             let mut model = test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
             model.modules.processes = Some(std::sync::Arc::new(view));
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, height)).unwrap();
-            terminal
-                .draw(|frame| {
-                    ProcessesModule::new()
-                        .unwrap()
-                        .render(&context, &model, frame.area(), frame);
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
+            let (buffer, ()) = at_rest(Rect::new(0, 0, 120, height), |canvas| {
+                ProcessesModule::new()
+                    .unwrap()
+                    .render(&context, &model, canvas.area(), canvas);
+            });
             (0..height)
                 .map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect())
                 .collect()
@@ -996,14 +942,13 @@ mod tests {
         let few = draw(3, 10);
         assert!(few[2].contains("─┼─"), "{}", few.join("\n"));
         assert_eq!(rows_of(&few), vec![3, 4, 5], "{}", few.join("\n"));
-        // Six processes in the same body of five rows: one row each.
+        // Six processes fill the same body, seven leave one row to tell of
+        // the rest.
         let packed = draw(6, 10);
-        assert_eq!(
-            rows_of(&packed),
-            vec![3, 4, 5, 6, 7],
-            "{}",
-            packed.join("\n")
-        );
+        assert_eq!(rows_of(&packed), vec![3, 4, 5, 6, 7, 8]);
+        let more = draw(7, 10);
+        assert_eq!(rows_of(&more), vec![3, 4, 5, 6, 7]);
+        assert!(more[8].contains("rows 1–5 of 7"), "{}", more.join("\n"));
     }
 
     #[test]

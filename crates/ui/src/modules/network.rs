@@ -4,7 +4,6 @@
 //! names. A narrow panel gives up the packets, then the drops.
 
 use dgxtop_core::view::{InterfaceView, MetricCell, NetworkView, ViewModel};
-use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
@@ -20,6 +19,7 @@ use crate::num::saturate_u16;
 use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
 };
+use crate::scene::Canvas;
 
 /// Table rows asked for before the rest scrolls into "+N more".
 const PREFERRED_TABLE_ROWS: u16 = 4;
@@ -86,13 +86,13 @@ impl DisplayModule for NetworkModule {
         context: &DisplayContext,
         model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput {
         let mut output = Output::default();
         let Some(network) = model.modules.network.as_deref() else {
-            let inner = panel(frame, area, "Network", context);
+            let inner = panel(canvas, area, "Network", context);
             message(
-                frame,
+                canvas,
                 inner,
                 &no_data("network"),
                 context.theme.muted_style(),
@@ -106,7 +106,7 @@ impl DisplayModule for NetworkModule {
         );
         if context.folded.contains("network") {
             render_folded(
-                frame,
+                canvas,
                 area,
                 (&title, "network"),
                 (&self.manifest, model),
@@ -116,10 +116,10 @@ impl DisplayModule for NetworkModule {
             return output.finish();
         }
         // Its fold key, where it acts (D-114).
-        let inner = panel_with_keys(frame, area, &title, &fold_keys("network"), context);
+        let inner = panel_with_keys(canvas, area, &title, &fold_keys("network"), context);
         if network.interfaces.is_empty() {
             message(
-                frame,
+                canvas,
                 inner,
                 "no network interfaces reported",
                 context.theme.muted_style(),
@@ -132,7 +132,7 @@ impl DisplayModule for NetworkModule {
         let history_rows = rate_rows(inner.height);
         let mut cursor = RowCursor::new(inner);
         if let Some(table) = cursor.take(inner.height - history_rows) {
-            render_table(frame, table, network, context);
+            render_table(canvas, table, network, context);
         }
         if let (Some(history), Some(busiest)) = (cursor.rest(), network.interfaces.first()) {
             let theme = &context.theme;
@@ -150,7 +150,7 @@ impl DisplayModule for NetworkModule {
                     points: &network.tx_trend.points,
                 },
             ];
-            render_rate_rows(frame, history, &rates, context);
+            render_rate_rows(canvas, history, &rates, context);
         }
         for interface in network.interfaces.iter().take(8) {
             let name = clean(&interface.name);
@@ -176,7 +176,7 @@ fn visible_count(network: &NetworkView) -> usize {
 }
 
 fn render_table(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     network: &NetworkView,
     context: &DisplayContext,
@@ -186,7 +186,7 @@ fn render_table(
     let mut cursor = RowCursor::new(area);
     if let Some(header) = cursor.next_row() {
         draw_colored_header(
-            frame.buffer_mut(),
+            canvas.buffer_mut(),
             header,
             &COLUMNS,
             &columns,
@@ -209,9 +209,9 @@ fn render_table(
     for (position, interface) in network.interfaces.iter().take(shown).enumerate() {
         let Some(row) = cursor.next_row() else { break };
         // The first interface is the one the chart draws.
-        let highlight = (position == 0).then(|| Style::new().bg(palette.highlight_background));
+        let highlight = (position == 0).then(|| Style::new().bg(palette.raised.into()));
         draw_table_row(
-            frame.buffer_mut(),
+            canvas.buffer_mut(),
             row,
             &columns,
             &interface_cells(interface, context),
@@ -219,7 +219,7 @@ fn render_table(
         );
     }
     if overflow && let Some(row) = cursor.next_row() {
-        frame.buffer_mut().set_stringn(
+        canvas.buffer_mut().set_stringn(
             row.x,
             row.y,
             format!("+{} more", total - shown),

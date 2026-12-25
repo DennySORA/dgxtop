@@ -12,7 +12,6 @@ mod view;
 use dgxtop_core::view::{
     GpuCard, GpuView, OVERVIEW_GPU_CHART_ROWS, OVERVIEW_GPU_ROWS, ViewModel, overview_gpus_rows,
 };
-use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -31,11 +30,24 @@ use crate::registry::{
     DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
     controls,
 };
+use crate::scene::Canvas;
+use crate::widgets::draw_divider;
 
 const MAX_CARD_ROWS: u16 = 3;
 
 /// Module id of the GPU panel and the GPU view.
 pub const GPU_MODULE_ID: &str = "gpu";
+
+/// How busy the busiest GPU is, 0 to 1.
+pub(crate) fn busiest_gpu(model: &ViewModel) -> f64 {
+    let cards = model.modules.gpu.as_deref().map(|gpu| gpu.cards.iter());
+    cards
+        .into_iter()
+        .flatten()
+        .filter_map(|card| card.utilization.value_f64())
+        .fold(0.0, f64::max)
+        / 100.0
+}
 
 #[derive(Debug)]
 pub struct GpuModule {
@@ -91,29 +103,29 @@ impl DisplayModule for GpuModule {
         context: &DisplayContext,
         model: &ViewModel,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
     ) -> RenderOutput {
         let mut output = Output::default();
         let Some(gpu) = model.modules.gpu.as_deref() else {
-            let inner = panel(frame, area, "GPU", context);
-            message(frame, inner, &no_data("gpu"), context.theme.muted_style());
+            let inner = panel(canvas, area, "GPU", context);
+            message(canvas, inner, &no_data("gpu"), context.theme.muted_style());
             output.label("gpu: no data");
             return output.finish();
         };
         if gpu.cards.is_empty() {
-            let inner = panel(frame, area, "GPU", context);
+            let inner = panel(canvas, area, "GPU", context);
             let reason = gpu.unavailable_reason.as_deref().map_or_else(
                 || "no GPUs reported".to_owned(),
                 |reason| format!("GPU unavailable: {}", clean(reason)),
             );
-            message(frame, inner, &reason, context.theme.muted_style());
+            message(canvas, inner, &reason, context.theme.muted_style());
             output.label(format!("gpu: {reason}"));
             return output.finish();
         }
         if context.slot == Slot::Detail {
-            self.render_detail(context, model, gpu, area, frame, &mut output);
+            self.render_detail(context, model, gpu, area, canvas, &mut output);
         } else {
-            self.render_overview(context, model, gpu, area, frame, &mut output);
+            self.render_overview(context, model, gpu, area, canvas, &mut output);
         }
         output.finish()
     }
@@ -129,17 +141,17 @@ impl GpuModule {
         model: &ViewModel,
         gpu: &GpuView,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
         output: &mut Output,
     ) {
         let count = gpu.cards.len();
         let title = format!("GPUs  {count}x");
-        let inner = panel(frame, area, &title, context);
+        let inner = panel(canvas, area, &title, context);
         let mut rows = RowCursor::new(inner);
-        Self::render_partial_reason(gpu, &mut rows, frame, context);
+        Self::render_partial_reason(gpu, &mut rows, canvas, context);
         if rows.remaining() / saturate_u16(count).max(1) < OVERVIEW_GPU_ROWS {
             if let Some(list) = rows.rest() {
-                self.render_card_list(context, model, gpu, list, frame, output);
+                self.render_card_list(context, model, gpu, list, canvas, output);
             }
             return;
         }
@@ -150,12 +162,12 @@ impl GpuModule {
                 && dividers
                 && let Some(row) = rows.next_row()
             {
-                draw_divider(frame, row, context);
+                draw_divider(canvas, row, &[], context.theme);
             }
             let Some(block) = rows.take(OVERVIEW_GPU_ROWS) else {
                 break;
             };
-            render_overview_gpu(frame, block, card, widths, context);
+            render_overview_gpu(canvas, block, card, widths, context);
             output.entity_target(
                 model,
                 &self.manifest,
@@ -171,7 +183,7 @@ impl GpuModule {
     fn render_partial_reason(
         gpu: &GpuView,
         rows: &mut RowCursor,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
         context: &DisplayContext,
     ) {
         if let Some(reason) = gpu.unavailable_reason.as_deref()
@@ -179,7 +191,7 @@ impl GpuModule {
         {
             let text = format!("partial: {}", clean(reason));
             draw_line(
-                frame.buffer_mut(),
+                canvas.buffer_mut(),
                 row,
                 &Line::from(Span::styled(text, context.theme.label_style())),
             );
@@ -193,7 +205,7 @@ impl GpuModule {
         model: &ViewModel,
         gpu: &GpuView,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
         output: &mut Output,
     ) {
         let mut rows = RowCursor::new(area);
@@ -210,7 +222,7 @@ impl GpuModule {
             let Some(card_area) = rows.take(per_card) else {
                 break;
             };
-            render_card(frame, card_area, card, context);
+            render_card(canvas, card_area, card, context);
             output.entity_target(
                 model,
                 &self.manifest,
@@ -225,7 +237,7 @@ impl GpuModule {
                 "+{} more GPUs (press 2 for the GPU view)",
                 gpu.cards.len() - shown
             );
-            frame.buffer_mut().set_stringn(
+            canvas.buffer_mut().set_stringn(
                 row.x,
                 row.y,
                 text,
@@ -242,7 +254,7 @@ impl GpuModule {
         model: &ViewModel,
         gpu: &GpuView,
         area: Rect,
-        frame: &mut Frame<'_>,
+        canvas: &mut Canvas<'_>,
         output: &mut Output,
     ) {
         if let Some(selected) = selected_card(gpu, model) {
@@ -252,29 +264,18 @@ impl GpuModule {
                 model,
                 (gpu, selected),
                 area,
-                frame,
+                canvas,
                 output,
             );
         }
     }
 }
 
-/// `────` across `row` in gray, between two GPUs.
-fn draw_divider(frame: &mut Frame<'_>, row: Rect, context: &DisplayContext) {
-    frame.buffer_mut().set_stringn(
-        row.x,
-        row.y,
-        "─".repeat(usize::from(row.width)),
-        usize::from(row.width),
-        context.theme.muted_style(),
-    );
-}
-
 /// One GPU in the overview (D-43): the headline, the utilization bar with
 /// its chart under it, and the memory bar (VRAM, or the RAM a unified GPU's
 /// processes hold), which has no chart.
 fn render_overview_gpu(
-    frame: &mut Frame<'_>,
+    canvas: &mut Canvas<'_>,
     area: Rect,
     card: &GpuCard,
     widths: ReadingWidths,
@@ -282,13 +283,13 @@ fn render_overview_gpu(
 ) {
     let mut rows = RowCursor::new(area);
     if let Some(row) = rows.next_row() {
-        draw_line(frame.buffer_mut(), row, &overview_headline(card, context));
+        draw_line(canvas.buffer_mut(), row, &overview_headline(card, context));
     }
     let [utilization, memory] = overview_readings(card);
     let [utilization_width, memory_width] = widths.kinds;
     if let Some(bar) = rows.take(1 + OVERVIEW_GPU_CHART_ROWS) {
         render_bar(
-            frame,
+            canvas,
             bar,
             &utilization,
             (utilization_width, widths.column),
@@ -296,7 +297,7 @@ fn render_overview_gpu(
         );
     }
     if let Some(bar) = rows.next_row() {
-        render_bar(frame, bar, &memory, (memory_width, widths.column), context);
+        render_bar(canvas, bar, &memory, (memory_width, widths.column), context);
     }
 }
 
@@ -381,15 +382,15 @@ fn selected_card<'a>(gpu: &'a GpuView, model: &ViewModel) -> Option<&'a GpuCard>
         .or_else(|| gpu.cards.first())
 }
 
-fn render_card(frame: &mut Frame<'_>, area: Rect, card: &GpuCard, context: &DisplayContext) {
+fn render_card(canvas: &mut Canvas<'_>, area: Rect, card: &GpuCard, context: &DisplayContext) {
     let mut rows = RowCursor::new(area);
     if let Some(row) = rows.next_row() {
-        draw_line(frame.buffer_mut(), row, &card_headline(card, context));
+        draw_line(canvas.buffer_mut(), row, &card_headline(card, context));
     }
     if let Some(row) = rows.next_row() {
         let (left, right) = split_columns(row, row.width / 2);
         gauge_row(
-            frame,
+            canvas,
             left,
             "util",
             5,
@@ -406,7 +407,7 @@ fn render_card(frame: &mut Frame<'_>, area: Rect, card: &GpuCard, context: &Disp
                 CellDetail::COMPACT,
                 context,
             ));
-            draw_line(frame.buffer_mut(), right, &Line::from(spans));
+            draw_line(canvas.buffer_mut(), right, &Line::from(spans));
         } else {
             let memory = format!(
                 "{} / {}",
@@ -414,7 +415,7 @@ fn render_card(frame: &mut Frame<'_>, area: Rect, card: &GpuCard, context: &Disp
                 value_text(&card.framebuffer_total)
             );
             gauge_row(
-                frame,
+                canvas,
                 right,
                 "mem",
                 4,
@@ -426,7 +427,7 @@ fn render_card(frame: &mut Frame<'_>, area: Rect, card: &GpuCard, context: &Disp
     }
     if let Some(row) = rows.next_row() {
         render_chart(
-            frame,
+            canvas,
             row,
             &card.utilization_trend.points,
             Some(100.0),
@@ -496,6 +497,7 @@ fn add_card_labels(output: &mut Output, card: &GpuCard, context: &DisplayContext
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::at_rest;
     use crate::test_fixtures::{display_context, gpu_view, missing, ok};
     use dgxtop_core::metric::CanonicalUnit;
     use dgxtop_core::view::CellState;
@@ -549,7 +551,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 temperature.style.fg,
-                Some(context.theme.temperature_color(71.0))
+                Some(crate::test_fixtures::temperature_color(71.0))
             );
         }
     }
@@ -580,7 +582,7 @@ mod tests {
         let theme = &context.theme;
         let mut card = gpu_view().cards.remove(0);
         // The fan speed in its level color, green up to 50 % (D-126).
-        for (speed, color) in [(45.0, theme.gauge_low), (75.0, theme.gauge_mid)] {
+        for (speed, color) in [(45.0, theme.success), (75.0, theme.warning)] {
             card.fan = ok(speed, CanonicalUnit::Percent);
             for headline in [
                 overview_headline(&card, &context),
@@ -608,14 +610,9 @@ mod tests {
         let module = GpuModule::new().unwrap();
         let rows = module.preferred_rows(&model, 120, Slot::Overview).unwrap();
         let draw = |height: u16| -> Vec<String> {
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, height)).unwrap();
-            terminal
-                .draw(|frame| {
-                    module.render(&context, &model, frame.area(), frame);
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
+            let (buffer, ()) = at_rest(Rect::new(0, 0, 120, height), |canvas| {
+                module.render(&context, &model, canvas.area(), canvas);
+            });
             (0..height)
                 .map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect())
                 .collect()
@@ -632,7 +629,7 @@ mod tests {
         assert_eq!(divider, first + usize::from(OVERVIEW_GPU_ROWS));
         assert!(
             lines[divider]
-                .trim_matches('│')
+                .trim_matches(['├', '┤'])
                 .chars()
                 .all(|symbol| symbol == '─'),
             "{}",
@@ -643,18 +640,12 @@ mod tests {
             .position(|symbol| symbol == '─')
             .unwrap();
         let cell = {
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, rows)).unwrap();
-            terminal
-                .draw(|frame| {
-                    module.render(&context, &model, frame.area(), frame);
-                })
-                .unwrap();
-            terminal.backend().buffer()
-                [(u16::try_from(x).unwrap(), u16::try_from(divider).unwrap())]
-                .clone()
+            let (buffer, _) = at_rest(Rect::new(0, 0, 120, rows), |canvas| {
+                module.render(&context, &model, canvas.area(), canvas)
+            });
+            buffer[(u16::try_from(x).unwrap(), u16::try_from(divider).unwrap())].clone()
         };
-        assert_eq!(Some(cell.fg), context.theme.muted_style().fg, "gray");
+        assert_eq!(Some(cell.fg), context.theme.border_style().fg, "gray");
         let short = draw(rows - 1);
         let (first, second) = (headline(&short, "GPU 0"), headline(&short, "GPU 1"));
         assert_eq!(second, first + usize::from(OVERVIEW_GPU_ROWS), "no line");
