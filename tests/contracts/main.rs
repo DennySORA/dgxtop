@@ -575,13 +575,6 @@ fn failed_reads_carry_null_values_in_both_layers() {
 }
 
 #[test]
-fn performance_report_schema_rejects_synthetic_shape_gaps() {
-    // The schema itself must compile; a synthetic example is not measured evidence.
-    let report = json!({"schema_version": 1, "kind": "synthetic_example"});
-    assert_invalid("performance-report.schema.json", &report);
-}
-
-#[test]
 fn every_schema_compiles() {
     for name in [
         "adapter-manifest.schema.json",
@@ -593,7 +586,6 @@ fn every_schema_compiles() {
         "ipc-request.schema.json",
         "observation-batch.schema.json",
         "observation.schema.json",
-        "performance-report.schema.json",
     ] {
         let _ = validator(name);
     }

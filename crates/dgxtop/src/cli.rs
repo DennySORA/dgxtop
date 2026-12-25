@@ -111,11 +111,6 @@ pub struct Cli {
     /// Internal: replay fixture served by a replay adapter host.
     #[arg(long, hide = true, value_name = "FIXTURE")]
     pub replay_fixture: Option<PathBuf>,
-
-    /// Internal: `INDEX/COUNT` slice of the replay fixture served by this
-    /// host (the live adapter families of that slice).
-    #[arg(long, hide = true, value_name = "INDEX/COUNT")]
-    pub replay_slice: Option<String>,
 }
 
 /// Invalid command line values (reported before anything starts).
@@ -129,8 +124,6 @@ pub enum CliError {
     NetMax(u32),
     #[error("{flag} must be an absolute path (got {path})")]
     RelativePath { flag: &'static str, path: String },
-    #[error("--replay-slice must look like INDEX/COUNT with INDEX < COUNT (got {0})")]
-    ReplaySlice(String),
 }
 
 impl Cli {
@@ -189,27 +182,6 @@ impl Cli {
     #[must_use]
     pub const fn keeps_private_state(&self) -> bool {
         self.replay.is_some() || self.snapshot_json
-    }
-
-    /// Parsed `--replay-slice`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `CliError` when a command line value is out of its range or
-    /// not of its form.
-    pub fn replay_slice(&self) -> Result<Option<(u32, u32)>, CliError> {
-        let Some(text) = self.replay_slice.as_deref() else {
-            return Ok(None);
-        };
-        let parsed = text
-            .split_once('/')
-            .and_then(|(index, count)| {
-                Some((index.parse::<u32>().ok()?, count.parse::<u32>().ok()?))
-            })
-            .filter(|(index, count)| index < count);
-        parsed
-            .map(Some)
-            .ok_or_else(|| CliError::ReplaySlice(text.to_owned()))
     }
 }
 

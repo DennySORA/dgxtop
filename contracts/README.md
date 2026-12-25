@@ -2,7 +2,7 @@
 
 The JSON Schemas here are the documents dgxtop reads and writes: commands and their results,
 the configuration, adapter manifests, observations and observation batches over the adapter IPC,
-canonical samples, display modules and the benchmark report. The contract tests
+canonical samples and display modules. The contract tests
 (`tests/contracts`) hold every document dgxtop writes to them, parse every example in
 `examples/` into its Rust type and write it back schema-valid, and check that the closed enum
 sets of the schemas equal the Rust enums. Change a schema together with the Rust type it

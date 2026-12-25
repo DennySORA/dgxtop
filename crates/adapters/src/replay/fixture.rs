@@ -121,12 +121,6 @@ fn violation(code: &'static str, detail: impl Into<String>) -> FixtureViolation 
     }
 }
 
-/// Live adapter family of a replay read group (`hwmon.fast` -> `hwmon`).
-#[must_use]
-pub fn family_of(read_group: &str) -> &str {
-    read_group.split('.').next().unwrap_or(read_group)
-}
-
 /// Replay errors: infrastructure (`Io`) is kept apart from domain violations.
 #[derive(Debug, Error)]
 pub enum ReplayError {
@@ -142,12 +136,9 @@ pub enum ReplayError {
     /// The adapter id is outside the replay namespace (`replay`, `replay-N`).
     #[error("adapter id {0:?} is not a replay adapter id")]
     NotReplayAdapter(String),
-    /// The slice is not `(index, count)` with `index < count`.
-    #[error("invalid replay slice {index}/{count}")]
-    InvalidSlice { index: u32, count: u32 },
-    /// One replay host may serve at most the manifest source limit.
-    #[error("replay slice holds {sources} sources; one host serves at most {limit}")]
-    SliceTooLarge { sources: usize, limit: usize },
+    /// The replay serves at most the manifest source limit.
+    #[error("the fixture holds {sources} sources; a replay serves at most {limit}")]
+    TooManySources { sources: usize, limit: usize },
     /// The fixture could not be encoded.
     #[error("replay fixture could not be encoded: {0}")]
     Encode(String),
@@ -426,128 +417,6 @@ impl ReplayFixture {
             .map_err(|error| violation("DECODE", error.to_string()))?;
         fixture.validate()?;
         Ok(fixture)
-    }
-
-    /// The part one of `count` replay hosts serves (REF: one host per live
-    /// adapter): the live adapter families (read-group
-    /// prefixes, ordered) whose ordinal is `index` modulo `count`, with their
-    /// sources, their samples of every cycle, the faults of their read
-    /// groups (and the faults of every group), and the entities their
-    /// sources reference plus those entities' ancestors. Entities no source
-    /// references go to slice 0.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `ReplayError` when the fixture cannot be read or encoded, or
-    /// breaks a rule of replay.
-    pub fn slice(&self, index: u32, count: u32) -> Result<Self, ReplayError> {
-        let invalid = ReplayError::InvalidSlice { index, count };
-        let (Ok(position), Ok(hosts)) = (usize::try_from(index), usize::try_from(count)) else {
-            return Err(invalid);
-        };
-        if position >= hosts {
-            return Err(invalid);
-        }
-        let families: BTreeSet<&str> = self
-            .sources
-            .iter()
-            .map(|source| family_of(&source.read_group))
-            .collect();
-        let chosen: BTreeSet<&str> = families
-            .into_iter()
-            .enumerate()
-            .filter(|(ordinal, _)| ordinal % hosts == position)
-            .map(|(_, family)| family)
-            .collect();
-        let sources: Vec<FixtureSource> = self
-            .sources
-            .iter()
-            .filter(|source| chosen.contains(family_of(&source.read_group)))
-            .cloned()
-            .collect();
-        let served: BTreeSet<&SourceId> = sources.iter().map(|source| &source.source_id).collect();
-        let cycles = self
-            .cycles
-            .iter()
-            .map(|cycle| {
-                cycle
-                    .iter()
-                    .filter(|sample| served.contains(&sample.source_id))
-                    .cloned()
-                    .collect()
-            })
-            .collect();
-        let faults = self
-            .faults
-            .iter()
-            .filter(|fault| {
-                fault
-                    .read_group
-                    .as_deref()
-                    .is_none_or(|group| chosen.contains(family_of(group)))
-            })
-            .cloned()
-            .collect();
-        let entities = self.entities_for(&sources, position == 0);
-        Ok(Self {
-            format: self.format.clone(),
-            seed: self.seed,
-            namespace_label: self.namespace_label.clone(),
-            host_id: self.host_id.clone(),
-            sampling_ms: self.sampling_ms,
-            simulated_latency_us: self.simulated_latency_us,
-            entities,
-            sources,
-            cycles,
-            faults,
-        })
-    }
-
-    /// Entities `sources` reference with their ancestors (in fixture order);
-    /// `with_unreferenced` adds the entities no source of the fixture uses.
-    fn entities_for(
-        &self,
-        sources: &[FixtureSource],
-        with_unreferenced: bool,
-    ) -> Vec<FixtureEntity> {
-        let parents: BTreeMap<&EntityId, &EntityId> = self
-            .entities
-            .iter()
-            .filter_map(|entity| {
-                entity
-                    .parent_id
-                    .as_ref()
-                    .map(|parent| (&entity.entity_id, parent))
-            })
-            .collect();
-        let mut wanted: BTreeSet<&EntityId> = BTreeSet::new();
-        for source in sources {
-            let mut next = Some(&source.entity_id);
-            while let Some(entity) = next {
-                if !wanted.insert(entity) {
-                    break;
-                }
-                next = parents.get(entity).copied();
-            }
-        }
-        if with_unreferenced {
-            let referenced: BTreeSet<&EntityId> = self
-                .sources
-                .iter()
-                .map(|source| &source.entity_id)
-                .collect();
-            wanted.extend(
-                self.entities
-                    .iter()
-                    .map(|entity| &entity.entity_id)
-                    .filter(|entity| !referenced.contains(entity)),
-            );
-        }
-        self.entities
-            .iter()
-            .filter(|entity| wanted.contains(&entity.entity_id))
-            .cloned()
-            .collect()
     }
 
     /// Stable compact JSON (identical bytes for identical fixtures).

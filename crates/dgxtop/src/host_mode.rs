@@ -59,11 +59,11 @@ fn prepare(cli: &Cli) -> Result<Prepared, String> {
             .replay_fixture
             .as_deref()
             .ok_or("replay adapter hosts need --replay-fixture")?;
-        let slice = cli.replay_slice().map_err(|error| error.to_string())?;
         let adapter_id = AdapterId::new(adapter_name).map_err(|error| error.to_string())?;
         Box::new(
-            ReplayAdapter::from_path(fixture, adapter_id, Arc::clone(&clock), &host_id, slice)
-                .map_err(|error| error.to_string())?,
+            ReplayAdapter::from_path(fixture, adapter_id, Arc::clone(&clock), &host_id)
+                .map_err(|error| error.to_string())?
+                .in_host_process(),
         )
     } else {
         build_live_adapter(

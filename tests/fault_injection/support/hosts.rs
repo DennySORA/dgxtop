@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use dgxtop_adapters::replay::{FaultKind, FixtureFault, FixtureSource, ReplayFixture};
 use dgxtop_core::errors::InfraError;
 use dgxtop_core::identity::AdapterId;
-use dgxtop_core::observation::AdapterManifest;
+use dgxtop_core::observation::{AdapterManifest, Isolation};
 use dgxtop_runtime::supervisor::{
     ChildControl, ExitSummary, HostLaunch, HostLauncher, HostSpec, LaunchRequest, LaunchedHost,
     SignalDelivery, StandardLauncher,
@@ -126,7 +126,10 @@ pub fn adapter_id(name: &str) -> AdapterId {
 
 /// Manifest of a replay host running as a persistent child process.
 pub fn child_manifest(adapter: &str) -> AdapterManifest {
-    dgxtop_adapters::replay::manifest(&adapter_id(adapter), false)
+    AdapterManifest {
+        isolation: Isolation::PersistentProcess,
+        ..dgxtop_adapters::replay::manifest(&adapter_id(adapter))
+    }
 }
 
 /// The real `dgxtop` binary as a managed adapter host serving `fixture`.

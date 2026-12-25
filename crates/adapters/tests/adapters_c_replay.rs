@@ -1,4 +1,4 @@
-//! Replay adapter, fixture validation and REF generator integration tests.
+//! Replay adapter and fixture validation integration tests.
 // A test-only crate: its helpers may unwrap and panic, so a broken fixture
 // fails loudly (`allow-*-in-tests` reaches the whole crate).
 #![cfg(test)]
@@ -7,12 +7,11 @@
 #[path = "fixtures/adapters_c/support.rs"]
 mod support;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use dgxtop_adapters::replay::{
-    self, FaultKind, FixtureFault, FixtureSample, FixtureSource, FixtureValue, RefProfile,
-    ReplayAdapter, ReplayError, ReplayFixture, generate_ref_fixture,
+    self, FaultKind, FixtureFault, FixtureSample, FixtureSource, FixtureValue, ReplayAdapter,
+    ReplayError, ReplayFixture,
 };
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::identity::{
@@ -163,7 +162,7 @@ fn replay_adapter(
     fixture: &ReplayFixture,
     clock: &std::sync::Arc<dgxtop_core::testing::FakeClock>,
 ) -> ReplayAdapter {
-    ReplayAdapter::from_fixture(fixture, adapter_id(ADAPTER), time(clock), &host(), None).unwrap()
+    ReplayAdapter::from_fixture(fixture, adapter_id(ADAPTER), time(clock), &host()).unwrap()
 }
 
 fn read_group_records(
@@ -189,197 +188,6 @@ fn violation_of(fixture: &ReplayFixture) -> &'static str {
         .code
 }
 
-fn small_profile() -> RefProfile {
-    RefProfile {
-        id: "SMALL".to_owned(),
-        series: 48,
-        sources: 160,
-        processes: 12,
-        process_gpu_links: 24,
-        cycles: 4,
-        ..RefProfile::reference()
-    }
-}
-
-#[test]
-fn same_seed_produces_identical_bytes_and_other_seeds_differ() {
-    let first = generate_ref_fixture(20_261_004, &small_profile())
-        .to_json_bytes()
-        .unwrap();
-    let second = generate_ref_fixture(20_261_004, &small_profile())
-        .to_json_bytes()
-        .unwrap();
-    assert_eq!(
-        first, second,
-        "AT35: byte-identical output for the same seed"
-    );
-    let other = generate_ref_fixture(20_261_005, &small_profile())
-        .to_json_bytes()
-        .unwrap();
-    assert_ne!(first, other);
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario walked from start to end: its steps share their state"
-)]
-fn reference_fixture_is_byte_identical_and_matches_the_ref_workload() {
-    let profile = RefProfile::reference();
-    let fixture = generate_ref_fixture(20_261_004, &profile);
-    let bytes = fixture.to_json_bytes().unwrap();
-    assert_eq!(
-        bytes,
-        generate_ref_fixture(20_261_004, &profile)
-            .to_json_bytes()
-            .unwrap()
-    );
-    assert!(bytes.len() as u64 <= replay::MAX_FIXTURE_BYTES);
-    fixture.validate().unwrap();
-    assert_eq!(ReplayFixture::from_json_slice(&bytes).unwrap(), fixture);
-
-    // The REF profile: 2048 sources in all (the catalog cap counts the
-    // process row sources as well).
-    assert_eq!(fixture.sources.len(), 2048);
-    let key_sources: Vec<&FixtureSource> = fixture
-        .sources
-        .iter()
-        .filter(|source| !source.rows)
-        .collect();
-    assert!(key_sources.len() < 2048);
-    let mut candidates: BTreeMap<(String, String, String), Vec<&FixtureSource>> = BTreeMap::new();
-    for source in &key_sources {
-        candidates
-            .entry((
-                source.entity_id.to_string(),
-                source.metric_id.to_string(),
-                source.scope.to_string(),
-            ))
-            .or_default()
-            .push(source);
-    }
-    assert_eq!(candidates.len(), 512, "512 series");
-    assert!(candidates.values().all(|list| list.len() <= 4));
-    let aliases = candidates.values().any(|list| {
-        let confirmed: Vec<_> = list
-            .iter()
-            .filter_map(|source| source.origin.confirmed_id())
-            .collect();
-        confirmed.len() >= 2 && confirmed.iter().collect::<BTreeSet<_>>().len() < confirmed.len()
-    });
-    assert!(aliases, "confirmed aliases share an origin");
-    let independent = candidates.values().any(|list| {
-        list.iter()
-            .filter_map(|source| source.origin.confirmed_id())
-            .collect::<BTreeSet<_>>()
-            .len()
-            >= 2
-    });
-    assert!(independent, "independent confirmed origins exist");
-    assert!(
-        fixture
-            .sources
-            .iter()
-            .all(|source| source.sample_kind == SampleKind::Simulated)
-    );
-
-    let metrics: BTreeSet<&str> = fixture
-        .sources
-        .iter()
-        .map(|source| source.metric_id.as_str())
-        .collect();
-    for family in [
-        ids::CPU_TIME_USER,
-        ids::CPU_TIME_IDLE,
-        ids::CPU_LOAD_1M,
-        ids::CPU_TASKS_TOTAL,
-        ids::CPU_TEMPERATURE_PACKAGE,
-        ids::CPU_TEMPERATURE_CORE,
-        ids::SOC_TEMPERATURE,
-        ids::CPU_ENERGY_PACKAGE,
-        ids::CPU_POWER_CLUSTER,
-        ids::MEMORY_TOTAL,
-        ids::MEMORY_AVAILABLE,
-        ids::DISK_SECTORS_READ,
-        ids::NET_RX_BYTES,
-        ids::NET_TX_PACKETS,
-        ids::FS_AVAILABLE,
-        ids::GPU_UTILIZATION_COMPUTE,
-        ids::GPU_TEMPERATURE,
-        ids::GPU_ENERGY_TOTAL,
-        ids::PROCESS_CPU_TICKS,
-        ids::PROCESS_GPU_MEMORY,
-        ids::PROCESS_GPU_UTILIZATION,
-    ] {
-        assert!(metrics.contains(family), "{family} missing from REF");
-    }
-
-    let samples: Vec<&FixtureSample> = fixture.cycles.iter().flatten().collect();
-    let has_reason = |code: &str| {
-        samples
-            .iter()
-            .any(|sample| sample.reasons.iter().any(|reason| reason == code))
-    };
-    assert!(has_reason("SENSOR_FAULT"), "intermittent faults");
-    assert!(has_reason("ALARM"), "intermittent alarms");
-    assert!(
-        samples
-            .iter()
-            .any(|sample| sample.status == Some(ReadStatus::Timeout)),
-        "missing samples"
-    );
-    assert!(
-        fixture.cycles[0].len() < fixture.sources.len() - 17 + 256 + 1024 * 2,
-        "some samples are absent"
-    );
-    // One sample per process, its stat as tags, like the live adapter (D-86).
-    let process_samples: Vec<&&FixtureSample> = samples
-        .iter()
-        .filter(|sample| sample.source_id.as_str() == "procfs:process:cpu.ticks")
-        .collect();
-    assert!(process_samples.iter().all(|sample| {
-        let stat = ProcessStat::from_reason_codes(&sample.reasons);
-        stat.rss_bytes.is_some() && stat.uid.is_some() && stat.descendants.is_some()
-    }));
-    let processes: BTreeSet<&str> = process_samples
-        .iter()
-        .filter_map(|sample| sample.entity_id.as_ref().map(EntityId::as_str))
-        .collect();
-    assert_eq!(processes.len(), 256);
-    let links: BTreeSet<&str> = samples
-        .iter()
-        .filter(|sample| sample.source_id.as_str().ends_with(":memory_allocated"))
-        .filter_map(|sample| sample.entity_id.as_ref().map(EntityId::as_str))
-        .collect();
-    assert_eq!(links.len(), 1024);
-    assert_eq!(profile.adapter_hosts, 7);
-    assert_eq!(fixture.sampling_ms, 1000);
-}
-
-#[test]
-fn overload_fixture_stays_within_bounds() {
-    let profile = RefProfile::overload();
-    let fixture = generate_ref_fixture(1, &profile);
-    fixture.validate().unwrap();
-    assert!(fixture.sources.len() <= replay::MAX_SOURCES);
-    assert!(
-        fixture
-            .cycles
-            .iter()
-            .all(|cycle| cycle.len() <= replay::MAX_SAMPLES_PER_CYCLE)
-    );
-    let one_cycle = ReplayFixture {
-        cycles: vec![fixture.cycles[0].clone()],
-        ..fixture.clone()
-    };
-    let bytes_per_cycle = one_cycle.to_json_bytes().unwrap().len();
-    assert!(
-        bytes_per_cycle * fixture.cycles.len()
-            <= usize::try_from(replay::MAX_FIXTURE_BYTES).unwrap()
-    );
-    assert_eq!(fixture.sampling_ms, 100);
-}
-
 #[test]
 fn validation_rejects_live_sample_kinds() {
     for live in [
@@ -392,7 +200,7 @@ fn validation_rejects_live_sample_kinds() {
         assert_eq!(violation_of(&fixture), "LIVE_SAMPLE_KIND");
         let clock = clock();
         let error =
-            ReplayAdapter::from_fixture(&fixture, adapter_id(ADAPTER), time(&clock), &host(), None)
+            ReplayAdapter::from_fixture(&fixture, adapter_id(ADAPTER), time(&clock), &host())
                 .err()
                 .unwrap();
         assert_eq!(code_of(&error), Some("LIVE_SAMPLE_KIND"));
@@ -474,43 +282,19 @@ fn validation_rejects_oversize_inputs() {
 #[test]
 fn adapter_ids_and_manifests_stay_in_the_replay_namespace() {
     let clock = clock();
-    let wrong = ReplayAdapter::from_fixture(
-        &base_fixture(),
-        adapter_id("hwmon"),
-        time(&clock),
-        &host(),
-        None,
-    );
+    let wrong =
+        ReplayAdapter::from_fixture(&base_fixture(), adapter_id("hwmon"), time(&clock), &host());
     assert!(matches!(wrong, Err(ReplayError::NotReplayAdapter(_))));
-    let slice = ReplayAdapter::from_fixture(
-        &base_fixture(),
-        adapter_id(ADAPTER),
-        time(&clock),
-        &host(),
-        Some((2, 2)),
-    );
-    assert!(matches!(slice, Err(ReplayError::InvalidSlice { .. })));
     let adapter = ReplayAdapter::from_fixture(
         &base_fixture(),
         adapter_id("replay-3"),
         time(&clock),
         &host(),
-        None,
     )
     .unwrap();
     assert_eq!(adapter.manifest().sample_namespace, Namespace::Replay);
-    assert_eq!(adapter.manifest().isolation, Isolation::PersistentProcess);
-    let in_process = adapter.with_in_process(true);
-    assert_eq!(in_process.manifest().isolation, Isolation::InProcessReplay);
-    in_process.manifest().validate().unwrap();
-    let manifest = replay::manifest(&adapter_id("replay-1"), false);
-    manifest.validate().unwrap();
-    assert_eq!(manifest.sample_namespace, Namespace::Replay);
-    assert_eq!(manifest.isolation, Isolation::PersistentProcess);
-    assert_eq!(
-        replay::manifest(&adapter_id("replay"), true).isolation,
-        Isolation::InProcessReplay
-    );
+    assert_eq!(adapter.manifest().isolation, Isolation::InProcessReplay);
+    adapter.manifest().validate().unwrap();
 }
 
 #[test]
@@ -584,7 +368,6 @@ fn cycles_wrap_and_counters_keep_increasing_across_loops() {
     let clock = clock();
     let mut adapter = replay_adapter(&base_fixture(), &clock);
     discover(&mut adapter, ADAPTER, 0, deadline(&clock));
-    assert_eq!(adapter.cycle_count(), 3);
     let values: Vec<u64> = (0..8)
         .map(|cycle| {
             read_group_records(&mut adapter, "procfs.cpu", cycle, &clock)[0]
@@ -637,7 +420,6 @@ fn removed_source_reads_removed_then_leaves_the_catalog() {
         read_group_records(&mut adapter, "hwmon.fast", 3, &clock),
         [] as [dgxtop_core::observation::Observation; 0]
     );
-    assert_eq!(adapter.source_count(), 3);
 }
 
 #[test]
@@ -778,7 +560,7 @@ fn slot_selection_and_invalid_plans() {
     ));
     assert!(
         other_group.is_empty(),
-        "known group without sources in this slice"
+        "known group without sources in this fixture"
     );
     adapter.shutdown();
     let after = adapter.read(&read_plan(
@@ -808,15 +590,9 @@ fn shipped_demo_fixture_loads_and_shows_package_soc_and_conflict() {
         ReplayFixture::from_json_slice(&fixture.to_json_bytes().unwrap()).unwrap(),
         fixture
     );
-    let mut adapter = ReplayAdapter::from_path(
-        Path::new(DEMO),
-        adapter_id(ADAPTER),
-        time(&clock),
-        &host(),
-        None,
-    )
-    .unwrap()
-    .with_in_process(true);
+    let mut adapter =
+        ReplayAdapter::from_path(Path::new(DEMO), adapter_id(ADAPTER), time(&clock), &host())
+            .unwrap();
     let (_, pages) = discover(&mut adapter, ADAPTER, 0, deadline(&clock));
     let catalog = sources(&pages);
     assert!(

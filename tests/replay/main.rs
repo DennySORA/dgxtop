@@ -51,9 +51,7 @@ impl Pipeline {
         let adapter_id = AdapterId::new("replay").unwrap();
         let time: Arc<dyn TimeProvider> = clock.clone();
         let mut adapter =
-            ReplayAdapter::from_path(&fixture(), adapter_id.clone(), time, &host_id, None)
-                .unwrap()
-                .with_in_process(true);
+            ReplayAdapter::from_path(&fixture(), adapter_id.clone(), time, &host_id).unwrap();
         let catalog = discover_all(&mut adapter, &adapter_id, clock.now_boot_ns());
         let policy = PolicySnapshot {
             revision: 1,

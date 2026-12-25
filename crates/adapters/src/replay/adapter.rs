@@ -17,9 +17,6 @@
 //!   `read` (so the host misses its deadline), `fail` fails every record,
 //!   `generation_change` bumps source generations once per cycle id,
 //!   `remove_source` reports `removed` until the next discovery removes it.
-//! * `slice = (index, count)` serves [`ReplayFixture::slice`]: the live
-//!   adapter families of that slice, so several replay hosts stand for the
-//!   live hosts (one per adapter family) like the REF workload describes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -31,7 +28,7 @@ use dgxtop_core::identity::{AdapterId, EntityId, HostId, MetricKey, ReadGroup, S
 use dgxtop_core::metric::Scalar;
 use dgxtop_core::naming;
 use dgxtop_core::observation::{
-    AdapterManifest, Capability, CatalogDelta, DiscoverRequest, EntityRecord,
+    AdapterManifest, Capability, CatalogDelta, DiscoverRequest, EntityRecord, Isolation,
     MAX_RECORDS_PER_BATCH, Observation, ObservationBatch, ReadPlan, SourceDescriptor, split_page,
 };
 use dgxtop_core::ports::TelemetryPort;
@@ -108,8 +105,6 @@ enum ResolvedFault {
     Fail(ReadStatus),
     GenerationChange,
     RemoveSource(usize),
-    /// Removal of a source served by another slice.
-    Elsewhere,
 }
 
 /// Effects of the faults firing in one read.
@@ -124,7 +119,6 @@ struct FaultEffects {
 pub struct ReplayAdapter {
     manifest: AdapterManifest,
     clock: Arc<dyn TimeProvider>,
-    seed: u64,
     sampling_ms: u32,
     latency: Duration,
     sources: Vec<ReplaySource>,
@@ -159,10 +153,9 @@ impl ReplayAdapter {
         adapter_id: AdapterId,
         clock: Arc<dyn TimeProvider>,
         host_id: &HostId,
-        slice: Option<(u32, u32)>,
     ) -> Result<Self, ReplayError> {
         let fixture = ReplayFixture::load(path)?;
-        Self::from_fixture(&fixture, adapter_id, clock, host_id, slice)
+        Self::from_fixture(&fixture, adapter_id, clock, host_id)
     }
 
     /// Serves an in-memory fixture (validated here).
@@ -176,23 +169,20 @@ impl ReplayAdapter {
         adapter_id: AdapterId,
         clock: Arc<dyn TimeProvider>,
         host_id: &HostId,
-        slice: Option<(u32, u32)>,
     ) -> Result<Self, ReplayError> {
         if !naming::is_replay_adapter(adapter_id.as_str()) {
             return Err(ReplayError::NotReplayAdapter(adapter_id.to_string()));
         }
         fixture.validate()?;
-        let (index, count) = slice_bounds(slice)?;
-        let fixture = fixture.slice(index, count)?;
         let builder = Builder {
-            fixture: &fixture,
+            fixture,
             adapter_id: &adapter_id,
             host_id,
             clock: &clock,
         };
         let (sources, positions) = builder.sources();
         if sources.len() > MAX_SOURCES_PER_HOST {
-            return Err(ReplayError::SliceTooLarge {
+            return Err(ReplayError::TooManySources {
                 sources: sources.len(),
                 limit: MAX_SOURCES_PER_HOST,
             });
@@ -201,10 +191,9 @@ impl ReplayAdapter {
         let faults = builder.faults(&positions);
         let entities = fixture.entities.clone();
         Ok(Self {
-            manifest: manifest(&adapter_id, false),
+            manifest: manifest(&adapter_id),
             publisher: CatalogPublisher::new(adapter_id, MAX_RECORDS_PER_BATCH),
             clock,
-            seed: fixture.seed,
             sampling_ms: fixture.sampling_ms,
             latency: Duration::from_micros(u64::from(fixture.simulated_latency_us)),
             sources,
@@ -218,29 +207,11 @@ impl ReplayAdapter {
         })
     }
 
-    /// Declares in-process isolation (`--replay`) instead of a host process.
+    /// The adapter as an adapter host process serves it.
     #[must_use]
-    pub fn with_in_process(mut self, in_process: bool) -> Self {
-        self.manifest = manifest(&self.manifest.adapter_id, in_process);
+    pub const fn in_host_process(mut self) -> Self {
+        self.manifest.isolation = Isolation::PersistentProcess;
         self
-    }
-
-    /// Seed recorded in the fixture.
-    #[must_use]
-    pub const fn seed(&self) -> u64 {
-        self.seed
-    }
-
-    /// Number of fixture cycles before the replay loops.
-    #[must_use]
-    pub const fn cycle_count(&self) -> usize {
-        self.cycles.len()
-    }
-
-    /// Number of sources served by this host (removed ones excluded).
-    #[must_use]
-    pub fn source_count(&self) -> usize {
-        self.sources.iter().filter(|source| !source.removed).count()
     }
 
     fn catalog_content(&self, discovered_boot_ns: u64) -> CatalogContent {
@@ -330,7 +301,6 @@ impl ReplayAdapter {
                         source.removed = true;
                     }
                 }
-                ResolvedFault::Elsewhere => {}
             }
         }
         if let Some(only) = bump_generation {
@@ -577,14 +547,6 @@ impl TelemetryPort for ReplayAdapter {
     }
 }
 
-fn slice_bounds(slice: Option<(u32, u32)>) -> Result<(u32, u32), ReplayError> {
-    let (index, count) = slice.unwrap_or((0, 1));
-    if count == 0 || index >= count {
-        return Err(ReplayError::InvalidSlice { index, count });
-    }
-    Ok((index, count))
-}
-
 /// `raw + loops * advance`, modulo the declared modulus (exact, no overflow).
 fn advance_counter(raw: u64, advance: u64, loops: u64, modulus: Option<u64>) -> u64 {
     let offset = u128::from(advance) * u128::from(loops);
@@ -638,7 +600,7 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// The slice's sources plus the source-id -> index map.
+    /// The fixture's sources plus the source-id -> index map.
     fn sources(&self) -> (Vec<ReplaySource>, BTreeMap<SourceId, usize>) {
         let boot_id = self.clock.boot_id();
         let mut interner = SlotInterner::new();
@@ -717,7 +679,7 @@ impl Builder<'_> {
         }
     }
 
-    /// Slice samples per cycle plus per-series counter advances.
+    /// Samples per cycle plus per-series counter advances.
     fn cycles(
         &self,
         sources: &[ReplaySource],
@@ -786,20 +748,21 @@ impl Builder<'_> {
         self.fixture
             .faults
             .iter()
-            .map(|fault| ReplayFault {
-                cycle: usize::try_from(fault.cycle).unwrap_or(usize::MAX),
-                base_group: fault.read_group.clone(),
-                kind: match &fault.kind {
+            .filter_map(|fault| {
+                let kind = match &fault.kind {
                     FaultKind::Hang { ms } => ResolvedFault::Hang(*ms),
                     FaultKind::Fail { status } => ResolvedFault::Fail(*status),
                     FaultKind::GenerationChange => ResolvedFault::GenerationChange,
-                    FaultKind::RemoveSource { source_id } => positions
-                        .get(source_id)
-                        .map_or(ResolvedFault::Elsewhere, |index| {
-                            ResolvedFault::RemoveSource(*index)
-                        }),
-                },
-                last_applied_cycle: None,
+                    FaultKind::RemoveSource { source_id } => {
+                        ResolvedFault::RemoveSource(*positions.get(source_id)?)
+                    }
+                };
+                Some(ReplayFault {
+                    cycle: usize::try_from(fault.cycle).unwrap_or(usize::MAX),
+                    base_group: fault.read_group.clone(),
+                    kind,
+                    last_applied_cycle: None,
+                })
             })
             .collect()
     }
@@ -847,18 +810,5 @@ impl Interner {
         let shared: Arc<str> = Arc::from(text);
         self.texts.insert(text.to_owned(), Arc::clone(&shared));
         shared
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slice_bounds_reject_invalid_partitions() {
-        assert!(slice_bounds(Some((0, 0))).is_err());
-        assert!(slice_bounds(Some((3, 3))).is_err());
-        assert_eq!(slice_bounds(None).unwrap(), (0, 1));
-        assert_eq!(slice_bounds(Some((2, 7))).unwrap(), (2, 7));
     }
 }

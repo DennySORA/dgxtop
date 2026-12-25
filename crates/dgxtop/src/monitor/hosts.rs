@@ -64,15 +64,8 @@ fn replay_host(
         .ok_or_else(|| StartError::invalid("--replay requires a fixture"))?;
     let adapter_id = AdapterId::new(naming::adapters::REPLAY)?;
     // Validate the fixture up front so a bad file is reported before the UI starts.
-    let probe = ReplayAdapter::from_path(
-        &fixture,
-        adapter_id.clone(),
-        Arc::clone(clock),
-        &host_id.clone(),
-        None,
-    )
-    .map_err(|error| StartError::invalid(format!("replay fixture: {error}")))?
-    .with_in_process(true);
+    let probe = ReplayAdapter::from_path(&fixture, adapter_id.clone(), Arc::clone(clock), host_id)
+        .map_err(|error| StartError::invalid(format!("replay fixture: {error}")))?;
     let manifest = probe.manifest().clone();
     drop(probe);
     let factory_clock = Arc::clone(clock);
@@ -83,10 +76,9 @@ fn replay_host(
             &fixture,
             factory_adapter.clone(),
             Arc::clone(&factory_clock),
-            &factory_host.clone(),
-            None,
+            &factory_host,
         ) {
-            Ok(adapter) => Box::new(adapter.with_in_process(true)),
+            Ok(adapter) => Box::new(adapter),
             Err(_) => Box::new(crate::replay_unavailable::UnavailableReplay::new(
                 &factory_adapter.clone(),
             )),

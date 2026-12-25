@@ -16,8 +16,6 @@ pub mod live_store;
 pub mod modes;
 pub mod monitor;
 pub mod output;
-#[cfg(any(test, feature = "benchmarks"))]
-pub mod perf;
 #[cfg(test)]
 mod provenance;
 pub mod replay_unavailable;

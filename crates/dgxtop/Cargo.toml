@@ -9,7 +9,6 @@ repository.workspace = true
 publish = false
 build = "build.rs"
 autotests = false
-autobenches = false
 
 [lib]
 name = "dgxtop"
@@ -18,10 +17,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "dgxtop"
 path = "src/main.rs"
-
-[features]
-# The benchmark harness (`dgxtop::perf`); the benches require it.
-benchmarks = ["dgxtop-core/testing"]
 
 [dependencies]
 dgxtop-core.workspace = true
@@ -102,30 +97,6 @@ path = "../../tests/live_store/store_hot_properties.rs"
 [[test]]
 name = "store_hot_query_limits"
 path = "../../tests/live_store/store_hot_query_limits.rs"
-
-[[bench]]
-name = "ref"
-path = "../../benches/ref/main.rs"
-harness = false
-required-features = ["benchmarks"]
-
-[[bench]]
-name = "history"
-path = "../../benches/history/main.rs"
-harness = false
-required-features = ["benchmarks"]
-
-[[bench]]
-name = "arbitration"
-path = "../../benches/arbitration/main.rs"
-harness = false
-required-features = ["benchmarks"]
-
-[[bench]]
-name = "projection"
-path = "../../benches/projection/main.rs"
-harness = false
-required-features = ["benchmarks"]
 
 [lints]
 workspace = true
