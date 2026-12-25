@@ -13,8 +13,6 @@ pub(crate) const PROCESSES: &str = "processes";
 pub(crate) const HISTORY: &str = "history";
 pub(crate) const SETTINGS: &str = "settings";
 
-/// Viewport assumed until the session reports its terminal size.
-const DEFAULT_VIEWPORT: (u16, u16) = (80, 24);
 /// Upper bound of copied trend points (`TrendBook` capacity bounds it too).
 const MAX_TREND_POINTS: usize = 512;
 const MIN_TREND_POINTS: usize = 16;
@@ -64,12 +62,7 @@ pub(crate) struct ViewportLayout {
 }
 
 impl ViewportLayout {
-    pub(crate) const fn new(viewport: (u16, u16)) -> Self {
-        let (columns, rows) = if viewport.0 == 0 || viewport.1 == 0 {
-            DEFAULT_VIEWPORT
-        } else {
-            viewport
-        };
+    pub(crate) const fn new((columns, rows): (u16, u16)) -> Self {
         Self { columns, rows }
     }
 
@@ -124,9 +117,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_defaults_and_chart_widths() {
-        let unknown = ViewportLayout::new((0, 0));
-        assert_eq!((unknown.columns, unknown.rows), (80, 24));
+    fn charts_follow_the_width_of_the_terminal() {
         let wide = ViewportLayout::new((160, 50));
         assert_eq!(wide.chart_points(), 160);
         assert_eq!(wide.half_chart_points(), 80);

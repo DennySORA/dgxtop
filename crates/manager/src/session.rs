@@ -20,7 +20,8 @@ use crate::shutdown::ShutdownSignal;
 const COMMAND_QUEUE: usize = 128;
 /// Results waiting for the screen at most; it takes them with every look.
 const RESULT_QUEUE: usize = 128;
-/// Viewport assumed until the screen reports its size.
+/// Viewport assumed until the screen reports its size, and in a terminal that
+/// knows none.
 const DEFAULT_VIEWPORT: (u16, u16) = (80, 24);
 
 /// What both ends see.
@@ -34,16 +35,9 @@ struct Shared {
     frontend: OnceLock<Arc<dyn Wake>>,
 }
 
-/// Columns and rows of the terminal, written as one.
+/// Columns and rows of the terminal, written as one; zero while unknown.
+#[derive(Default)]
 struct Viewport(AtomicU32);
-
-impl Default for Viewport {
-    fn default() -> Self {
-        let viewport = Self(AtomicU32::new(0));
-        viewport.store(DEFAULT_VIEWPORT);
-        viewport
-    }
-}
 
 impl Viewport {
     fn store(&self, (columns, rows): (u16, u16)) {
@@ -54,7 +48,10 @@ impl Viewport {
     fn load(&self) -> (u16, u16) {
         let packed = self.0.load(Ordering::Acquire);
         let half = |value: u32| u16::try_from(value & 0xFFFF).unwrap_or(u16::MAX);
-        (half(packed >> 16), half(packed))
+        match (half(packed >> 16), half(packed)) {
+            (0, _) | (_, 0) => DEFAULT_VIEWPORT,
+            known => known,
+        }
     }
 }
 
@@ -246,6 +243,8 @@ mod tests {
         let fixture = fixture();
         assert_eq!(fixture.session.viewport(), DEFAULT_VIEWPORT);
         assert!(fixture.control_wake.try_recv().is_err());
+        fixture.handle.set_viewport(0, 0);
+        assert_eq!(fixture.session.viewport(), DEFAULT_VIEWPORT);
         fixture.handle.set_viewport(132, 43);
         assert_eq!(fixture.session.viewport(), (132, 43));
         assert!(fixture.control_wake.try_recv().is_ok());
