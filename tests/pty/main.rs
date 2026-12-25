@@ -397,7 +397,6 @@ fn replay_starts_shows_simulated_label_and_quits_with_q() {
 fn ctrl_c_quits_even_in_filter_mode_where_q_is_text() {
     let mut session = spawn_replay("filter", 160, 50);
     assert!(session.wait_for_text("Overview", STARTUP));
-    session.send(b"3");
     session.send(b"/");
     session.send(b"q");
     assert!(
