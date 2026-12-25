@@ -6,6 +6,7 @@ use std::time::Duration;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::Color;
 
+use super::frame::Frame;
 use crate::color::Rgb;
 use crate::motion::Spring;
 use crate::scene::{Above, Layer};
@@ -76,7 +77,7 @@ impl Layers {
 
     /// Paints them where they are at `now`, a question over the messages;
     /// whether any still moves.
-    pub(super) fn paint(&mut self, frame: &mut Buffer, now: Duration) -> bool {
+    pub(super) fn paint(&mut self, frame: &mut Frame, now: Duration) -> bool {
         for shown in &mut self.0 {
             let (open, top) = (shown.open.target(), shown.top.target());
             shown.open.follow(open, now);
@@ -99,12 +100,12 @@ impl Layers {
 }
 
 /// Paints a message `open` of the way in from the right edge.
-fn slide(frame: &mut Buffer, layer: &Layer, open: f32, top: f32) {
-    let away = f32::from(frame.area.right() - layer.area.x);
+fn slide(frame: &mut Frame, layer: &Layer, open: f32, top: f32) {
+    let away = f32::from(frame.area().right() - layer.area.x);
     let left = layer.area.x.saturating_add(cells((1.0 - open) * away));
     let top = cells(top);
-    for (y, row) in (top..frame.area.bottom()).zip(rows(&layer.cells)) {
-        for (x, cell) in (left..frame.area.right()).zip(row) {
+    for (y, row) in (top..frame.area().bottom()).zip(rows(&layer.cells)) {
+        for (x, cell) in (left..frame.area().right()).zip(row) {
             if let Some(under) = frame.cell_mut((x, y)) {
                 lay(under, cell);
             }
@@ -113,7 +114,7 @@ fn slide(frame: &mut Buffer, layer: &Layer, open: f32, top: f32) {
 }
 
 /// Paints a question opened `open` of the way from its middle row.
-fn unfold(frame: &mut Buffer, layer: &Layer, open: f32) {
+fn unfold(frame: &mut Frame, layer: &Layer, open: f32) {
     let hidden = cells((1.0 - open) * f32::from(layer.area.height) / 2.0);
     let shown = usize::from(layer.area.height.saturating_sub(2 * hidden));
     for (index, row) in rows(&layer.cells).enumerate() {
@@ -139,11 +140,13 @@ fn lay(under: &mut Cell, cell: &Cell) {
     }
 }
 
-fn dim(frame: &mut Buffer, ground: Rgb, open: f32) {
+fn dim(frame: &mut Frame, ground: Rgb, open: f32) {
     let share = DIM * open;
-    for cell in &mut frame.content {
-        cell.fg = Rgb::of(cell.fg, ground).mix(ground, share).into();
-        cell.bg = Rgb::of(cell.bg, ground).mix(ground, share).into();
+    for position in frame.area().positions() {
+        if let Some(cell) = frame.cell_mut(position) {
+            cell.fg = Rgb::of(cell.fg, ground).mix(ground, share).into();
+            cell.bg = Rgb::of(cell.bg, ground).mix(ground, share).into();
+        }
     }
 }
 

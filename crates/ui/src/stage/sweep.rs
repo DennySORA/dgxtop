@@ -8,6 +8,7 @@ use std::time::Duration;
 use ratatui::buffer::Buffer;
 
 use super::Place;
+use super::frame::Frame;
 use crate::color::Rgb;
 use crate::motion::{ease_in_out, ease_out, glow, progress};
 
@@ -47,7 +48,7 @@ impl Sweep {
 
     /// Paints the crossing at `now` over the new view in `frame`; false
     /// once it is over.
-    pub(super) fn paint(&self, frame: &mut Buffer, now: Duration) -> bool {
+    pub(super) fn paint(&self, frame: &mut Frame, now: Duration) -> bool {
         let span = if self.opening { OPENING } else { CROSSING };
         let at = progress(self.began, span, now);
         if at >= 1.0 {
@@ -56,9 +57,9 @@ impl Sweep {
         let band = if self.opening { OPENING_BAND } else { BAND };
         // The opening crosses the whole screen, a change of view its body.
         let area = if self.opening {
-            frame.area
+            frame.area()
         } else {
-            self.place.body.intersection(frame.area)
+            self.place.body.intersection(frame.area())
         };
         let way = f32::from(area.width) + f32::from(area.height) * LEAN + 4.0 * band;
         let eased = if self.opening {

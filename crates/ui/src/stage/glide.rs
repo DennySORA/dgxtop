@@ -5,9 +5,9 @@
 
 use std::time::Duration;
 
-use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
 
+use super::frame::Frame;
 use crate::color::Rgb;
 use crate::motion::Spring;
 use crate::scene::Light;
@@ -92,12 +92,12 @@ impl Glides {
     }
 
     /// Paints them where they are at `now`; whether any still moves.
-    pub(super) fn paint(&mut self, buffer: &mut Buffer, now: Duration) -> bool {
+    pub(super) fn paint(&mut self, frame: &mut Frame, now: Duration) -> bool {
         let mut moving = false;
         for glide in &mut self.0 {
             let columns = glide.columns.at(now);
             let rows = glide.rows.at(now);
-            paint_light(buffer, &glide.light, columns, rows);
+            paint_light(frame, &glide.light, columns, rows);
             moving |= glide.columns.moving() || glide.rows.moving();
         }
         moving
@@ -106,12 +106,12 @@ impl Glides {
 
 /// Lights the cells between `columns` and `rows`; a cell only partly inside
 /// takes that share of the light.
-fn paint_light(buffer: &mut Buffer, light: &Light, columns: (f32, f32), rows: (f32, f32)) {
+fn paint_light(frame: &mut Frame, light: &Light, columns: (f32, f32), rows: (f32, f32)) {
     let width = (columns.1 - columns.0).max(1.0);
-    for y in cells(rows, buffer.area.top(), buffer.area.bottom()) {
-        for x in cells(columns, buffer.area.left(), buffer.area.right()) {
+    for y in cells(rows, frame.area().top(), frame.area().bottom()) {
+        for x in cells(columns, frame.area().left(), frame.area().right()) {
             let share = overlap(columns, x) * overlap(rows, y);
-            let Some(cell) = buffer.cell_mut((x, y)).filter(|_| share > 0.0) else {
+            let Some(cell) = frame.cell_mut((x, y)).filter(|_| share > 0.0) else {
                 continue;
             };
             let at = (f32::from(x) - columns.0) / width;

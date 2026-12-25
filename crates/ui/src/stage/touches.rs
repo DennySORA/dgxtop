@@ -3,9 +3,9 @@
 
 use std::time::Duration;
 
-use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
+use super::frame::Frame;
 use crate::color::Rgb;
 use crate::motion::{ease_out, progress};
 use crate::scene::KeyCap;
@@ -30,12 +30,7 @@ impl Touches {
     }
 
     /// Lights the caps of the key pressed; whether one still glows.
-    pub(super) fn paint_keys(
-        &mut self,
-        frame: &mut Buffer,
-        caps: &[KeyCap],
-        now: Duration,
-    ) -> bool {
+    pub(super) fn paint_keys(&mut self, frame: &mut Frame, caps: &[KeyCap], now: Duration) -> bool {
         let Some((key, at)) = &self.pressed else {
             return false;
         };
@@ -45,7 +40,7 @@ impl Touches {
             return false;
         }
         for cap in caps.iter().filter(|cap| cap.name == *key) {
-            for position in cap.area.intersection(frame.area).positions() {
+            for position in cap.area.intersection(frame.area()).positions() {
                 if let Some(cell) = frame.cell_mut(position) {
                     let ground = Rgb::of(cell.bg, Rgb::default());
                     let ink = Rgb::of(cell.fg, Rgb::WHITE);
@@ -58,14 +53,14 @@ impl Touches {
     }
 
     /// Flashes `area` while the last beat is fresh; whether it still does.
-    pub(super) fn paint_pulse(&mut self, frame: &mut Buffer, area: Rect, now: Duration) -> bool {
+    pub(super) fn paint_pulse(&mut self, frame: &mut Frame, area: Rect, now: Duration) -> bool {
         let Some(at) = self.beat else { return false };
         let gone = ease_out(progress(at, PULSE, now));
         if gone >= 1.0 {
             self.beat = None;
             return false;
         }
-        for position in area.intersection(frame.area).positions() {
+        for position in area.intersection(frame.area()).positions() {
             if let Some(cell) = frame.cell_mut(position) {
                 let calm = Rgb::of(cell.fg, Rgb::WHITE);
                 cell.fg = calm.mix(Rgb::WHITE, 0.85 * (1.0 - gone)).into();

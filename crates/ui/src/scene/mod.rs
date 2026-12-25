@@ -17,7 +17,7 @@ use crate::color::Rgb;
 
 #[cfg(test)]
 pub(crate) use paint::BAR;
-pub(crate) use paint::paint_part;
+pub(crate) use paint::{Surface, paint_part};
 
 /// One number of a part and its color: where a segment of a bar ends, in
 /// cells, or a layer of a column, in eighths of a row.

@@ -10,6 +10,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use unicode_width::UnicodeWidthStr;
 
+use crate::stage::Frame;
+
 /// Begin and end of a synchronized update; other terminals ignore the mode.
 const BEGIN: &[u8] = b"\x1b[?2026h";
 const END: &[u8] = b"\x1b[?2026l";
@@ -52,13 +54,14 @@ impl Screen {
         self.known = false;
     }
 
-    /// Appends to `out` what turns the screen into `frame`.
-    pub(super) fn update(&mut self, frame: &Buffer, out: &mut Vec<u8>) {
+    /// Appends to `out` what turns the screen into `frame`, the frame after
+    /// the one it was given last.
+    pub(super) fn update(&mut self, frame: &Frame, out: &mut Vec<u8>) {
         let start = out.len();
-        let resized = self.shown.area != frame.area;
+        let resized = self.shown.area != frame.area();
         let whole = resized || !self.known;
         if resized {
-            self.shown = Buffer::empty(frame.area);
+            self.shown = Buffer::empty(frame.area());
         }
         self.known = true;
         let mut encoder = Encoder {
@@ -70,14 +73,12 @@ impl Screen {
         if resized {
             encoder.put(b"\x1b[m\x1b[2J");
         }
-        let width = usize::from(frame.area.width);
-        for (y, (shown, next)) in (0_u16..).zip(
-            self.shown
-                .content
-                .chunks_mut(width.max(1))
-                .zip(frame.content.chunks(width.max(1))),
-        ) {
-            update_row(y, shown, next, whole, &mut encoder);
+        let width = usize::from(frame.area().width).max(1);
+        let rows = self.shown.content.chunks_mut(width).zip(frame.rows());
+        for (y, (shown, (next, changed))) in (0_u16..).zip(rows) {
+            if whole || changed {
+                update_row(y, shown, next, whole, &mut encoder);
+            }
         }
         encoder.finish();
     }
@@ -301,7 +302,7 @@ mod tests {
 
     fn sent(screen: &mut Screen, frame: &Buffer) -> String {
         let mut out = Vec::new();
-        screen.update(frame, &mut out);
+        screen.update(&Frame::of(frame), &mut out);
         String::from_utf8(out).unwrap()
     }
 

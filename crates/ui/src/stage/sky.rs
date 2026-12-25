@@ -5,8 +5,7 @@
 use std::f32::consts::TAU;
 use std::time::Duration;
 
-use ratatui::buffer::Buffer;
-
+use super::frame::Frame;
 use crate::color::Rgb;
 use crate::motion::Spring;
 use crate::scene::{Brand, Sky};
@@ -62,10 +61,10 @@ impl Drift {
     }
 
     /// Lights the brand's letters: a bright spot wanders over its gradient.
-    pub(super) fn paint_brand(&self, frame: &mut Buffer, brand: &Brand) {
+    pub(super) fn paint_brand(&self, frame: &mut Frame, brand: &Brand) {
         let last = f32::from(brand.area.width.saturating_sub(1)).max(1.0);
         let spot = (self.seconds * 0.16).fract() * 3.4 - 0.7;
-        for position in brand.area.intersection(frame.area).positions() {
+        for position in brand.area.intersection(frame.area()).positions() {
             let at = f32::from(position.x - brand.area.x) / last;
             let shine = 1.0 - ((at - spot).abs() / 0.34).min(1.0);
             let hue = blend(&brand.hues, at).mix(Rgb::WHITE, shine * shine * 0.75);
@@ -76,7 +75,7 @@ impl Drift {
     }
 
     /// Paints the northern lights over the blank cells of `sky`.
-    pub(super) fn paint_sky(&mut self, frame: &mut Buffer, sky: &Sky, now: Duration) {
+    pub(super) fn paint_sky(&mut self, frame: &mut Frame, sky: &Sky, now: Duration) {
         let load = self.load.follow(sky.load.clamp(0.0, 1.0), now);
         if sky.area.height < LOWEST {
             return;
@@ -105,7 +104,7 @@ impl Drift {
 
     fn paint_cell(
         &self,
-        frame: &mut Buffer,
+        frame: &mut Frame,
         sky: &Sky,
         (x, y): (u16, u16),
         hue: Rgb,

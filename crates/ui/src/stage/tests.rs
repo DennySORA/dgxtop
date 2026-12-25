@@ -61,23 +61,30 @@ fn a_new_value_glides_to_its_place_and_then_nothing_moves() {
     let mut stage = stage();
     stage.draw(AREA, ms(0), |canvas| (None, bar(canvas, 4.0)));
     let (frame, need) = stage.frame(ms(0));
-    assert!((filled(frame) - 4.0).abs() < 0.05, "{}", filled(frame));
+    assert!(
+        (filled(frame.cells()) - 4.0).abs() < 0.05,
+        "{}",
+        filled(frame.cells())
+    );
     assert_eq!(need, Need::Rest);
 
     stage.draw(AREA, ms(1000), |canvas| (None, bar(canvas, 12.0)));
     let (frame, need) = stage.frame(ms(1000));
-    assert!((filled(frame) - 4.0).abs() < 0.05, "it starts where it was");
+    assert!(
+        (filled(frame.cells()) - 4.0).abs() < 0.05,
+        "it starts where it was"
+    );
     assert_eq!(need, Need::Glide);
     let (frame, _) = stage.frame(ms(1150));
-    let on_the_way = filled(frame);
+    let on_the_way = filled(frame.cells());
     assert!((5.0..11.9).contains(&on_the_way), "{on_the_way}");
 
     // A newer value on the way: no jump back and none forward.
     stage.draw(AREA, ms(1150), |canvas| (None, bar(canvas, 2.0)));
     let (frame, _) = stage.frame(ms(1150));
-    assert!((filled(frame) - on_the_way).abs() < 0.1);
+    assert!((filled(frame.cells()) - on_the_way).abs() < 0.1);
     let (frame, need) = stage.frame(ms(1150) + SETTLE);
-    assert!((filled(frame) - 2.0).abs() < 0.05);
+    assert!((filled(frame.cells()) - 2.0).abs() < 0.05);
     assert_eq!(need, Need::Rest);
 }
 
@@ -91,7 +98,7 @@ fn the_parts_of_a_new_view_rise_from_nothing() {
     let (_, need) = stage.frame(ms(5000));
     assert_eq!(need, Need::Answer, "the new view uncovers itself");
     let (frame, need) = stage.frame(ms(6000));
-    assert!((filled(frame) - 4.0).abs() < 0.05);
+    assert!((filled(frame.cells()) - 4.0).abs() < 0.05);
     assert_eq!(need, Need::Rest);
     // Without motion it stands at once.
     let (frame, ()) = at_rest(AREA, |canvas| bar(canvas, 4.0));
@@ -115,13 +122,20 @@ fn a_light_glides_to_the_row_that_is_chosen() {
             .collect()
     };
     stage.draw(AREA, ms(0), |canvas| (None, light(canvas, 0)));
-    assert_eq!(lit(stage.frame(ms(0)).0), [true, false, false, false]);
+    assert_eq!(
+        lit(stage.frame(ms(0)).0.cells()),
+        [true, false, false, false]
+    );
     stage.draw(AREA, ms(100), |canvas| (None, light(canvas, 3)));
     let (frame, need) = stage.frame(ms(150));
-    assert!(lit(frame)[1..3].contains(&true), "{:?}", lit(frame));
+    assert!(
+        lit(frame.cells())[1..3].contains(&true),
+        "{:?}",
+        lit(frame.cells())
+    );
     assert_eq!(need, Need::Answer);
     let (frame, need) = stage.frame(ms(900));
-    assert_eq!(lit(frame), [false, false, false, true]);
+    assert_eq!(lit(frame.cells()), [false, false, false, true]);
     assert_eq!(need, Need::Rest);
 }
 
@@ -136,13 +150,17 @@ fn a_message_slides_in_and_out_again() {
     let row =
         |frame: &Buffer| -> String { (0..AREA.width).map(|x| frame[(x, 1)].symbol()).collect() };
     stage.draw(AREA, ms(0), |canvas| (None, toast(canvas)));
-    assert_eq!(row(stage.frame(ms(0)).0).trim(), "", "still outside");
-    assert_eq!(row(stage.frame(ms(600)).0), "          a message ");
+    assert_eq!(
+        row(stage.frame(ms(0)).0.cells()).trim(),
+        "",
+        "still outside"
+    );
+    assert_eq!(row(stage.frame(ms(600)).0.cells()), "          a message ");
     assert_eq!(stage.frame(ms(700)).1, Need::Rest);
     stage.draw(AREA, ms(1000), |_| (None, ()));
     assert_eq!(stage.frame(ms(1050)).1, Need::Answer);
     let (frame, need) = stage.frame(ms(1600));
-    assert_eq!(row(frame).trim(), "");
+    assert_eq!(row(frame.cells()).trim(), "");
     assert_eq!(need, Need::Rest);
 }
 
@@ -152,12 +170,54 @@ fn a_pressed_key_lights_up_where_it_is_named() {
     let cap = Rect::new(2, 2, 3, 1);
     stage.draw(AREA, ms(0), |canvas| (None, canvas.key(cap, "q", FILL)));
     stage.press("x".into(), ms(0));
-    assert_eq!(stage.frame(ms(0)).0[(3, 2)].bg, Color::Reset);
+    assert_eq!(stage.frame(ms(0)).0.cells()[(3, 2)].bg, Color::Reset);
     stage.press("q".into(), ms(10));
     let (frame, need) = stage.frame(ms(10));
-    assert_eq!(frame[(3, 2)].bg, Color::from(FILL));
+    assert_eq!(frame.cells()[(3, 2)].bg, Color::from(FILL));
     assert_eq!(need, Need::Answer);
     let (frame, need) = stage.frame(ms(500));
-    assert_eq!(frame[(3, 2)].bg, Color::Reset);
+    assert_eq!(frame.cells()[(3, 2)].bg, Color::Reset);
     assert_eq!(need, Need::Rest);
+}
+
+/// A frame is composed from the rows that were painted on; it must look as
+/// if the whole screen had been composed, and tell every row that changed.
+#[test]
+fn a_frame_from_some_rows_shows_what_a_whole_one_shows() {
+    let draw = |canvas: &mut Canvas<'_>, step: u16| {
+        canvas.buffer_mut().set_string(0, 1, "text", Style::new());
+        bar(canvas, f32::from(step * 7 % 20));
+        canvas.light(Light {
+            of: "row",
+            area: Rect::new(0, 1 + step % 3, 20, 1),
+            fill: (TRACK, FILL),
+            ink: None,
+        });
+        if step % 4 == 2 {
+            canvas.layer("one", Above::Toast, Rect::new(12, 2, 7, 1), |cells| {
+                cells.set_string(0, 0, "message", Style::new());
+            });
+        }
+        Some(place(usize::from(step / 5)))
+    };
+    let mut some = stage();
+    let mut whole = stage();
+    let mut before = Buffer::empty(AREA);
+    for tick in 0..400_u16 {
+        let now = ms(u64::from(tick) * 17);
+        for stage in [&mut some, &mut whole] {
+            if tick % 30 == 0 {
+                stage.draw(AREA, now, |canvas| (draw(canvas, tick / 30), ()));
+            }
+        }
+        whole.redrawn = true;
+        let expected = whole.frame(now).0.cells().clone();
+        let (frame, _) = some.frame(now);
+        assert_eq!(*frame.cells(), expected, "at {now:?}");
+        let old_rows = before.content.chunks(20);
+        for ((row, changed), old) in frame.rows().zip(old_rows) {
+            assert!(changed || row == old, "a silent change at {now:?}");
+        }
+        before = expected;
+    }
 }

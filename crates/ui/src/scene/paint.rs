@@ -5,7 +5,7 @@
 //! of its rows empty, so neither ever touches its neighbor. Ends between two
 //! cells show as a share of color, which reads as a smooth edge.
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 
 use super::{Mark, Paint, Part};
@@ -34,19 +34,31 @@ const SPARK: f32 = 0.22;
 const FADE: f32 = 0.62;
 const FADE_ROWS: f32 = 3.0;
 
+/// Cells a part can be painted on.
+pub(crate) trait Surface {
+    /// The cell in column `x` of row `y`, if there is one.
+    fn at(&mut self, x: u16, y: u16) -> Option<&mut Cell>;
+}
+
+impl Surface for Buffer {
+    fn at(&mut self, x: u16, y: u16) -> Option<&mut Cell> {
+        self.cell_mut((x, y))
+    }
+}
+
 /// Paints `part`, whose marks stand at `marks` now.
-pub(crate) fn paint_part(buffer: &mut Buffer, part: &Part, marks: &[Mark]) {
+pub(crate) fn paint_part(surface: &mut impl Surface, part: &Part, marks: &[Mark]) {
     match part.paint {
-        Paint::Bar { track, lit } => paint_bar(buffer, part.area, marks, track, lit),
+        Paint::Bar { track, lit } => paint_bar(surface, part.area, marks, track, lit),
         Paint::Chart { layers, ground } => {
             for (x, column) in (part.area.left()..part.area.right()).zip(marks.chunks(layers)) {
-                paint_column(buffer, part.area, x, column, ground);
+                paint_column(surface, part.area, x, column, ground);
             }
         }
     }
 }
 
-fn paint_bar(buffer: &mut Buffer, area: Rect, marks: &[Mark], track: Rgb, lit: bool) {
+fn paint_bar(surface: &mut impl Surface, area: Rect, marks: &[Mark], track: Rgb, lit: bool) {
     let tip = marks.last().map_or(0.0, |mark| mark.end);
     for (index, x) in (0_u16..).zip(area.left()..area.right()) {
         let left = f32::from(index);
@@ -64,7 +76,7 @@ fn paint_bar(buffer: &mut Buffer, area: Rect, marks: &[Mark], track: Rgb, lit: b
                 cell_color.add(own, share);
             }
         }
-        if let Some(cell) = buffer.cell_mut((x, area.y)) {
+        if let Some(cell) = surface.at(x, area.y) {
             cell.set_symbol(BAR).set_fg(cell_color.over(track).into());
         }
     }
@@ -107,14 +119,20 @@ fn lit_color(color: Rgb, track: Rgb, before: f32) -> Rgb {
 /// glyph. Where the column ends inside a cell it keeps its height in one
 /// color: the top layer's, but the widest part's where the whole column is
 /// in that cell, so a part never vanishes from a short column.
-fn paint_column(buffer: &mut Buffer, area: Rect, x: u16, layers: &[Mark], ground: Option<Rgb>) {
+fn paint_column(
+    surface: &mut impl Surface,
+    area: Rect,
+    x: u16,
+    layers: &[Mark],
+    ground: Option<Rgb>,
+) {
     let top = layers.last().map_or(0, |layer| eighths(layer.end));
     let top_row = top.saturating_sub(1) / ROW;
     for row in 0..area.height.min(top.div_ceil(ROW)) {
         let floor = row * ROW;
         let (reach, color, behind) = cell_of(layers, floor, top.min(floor + ROW));
         let level = usize::from(reach.saturating_sub(floor).clamp(1, ROW) - 1);
-        let Some(cell) = buffer.cell_mut((x, area.bottom() - 1 - row)) else {
+        let Some(cell) = surface.at(x, area.bottom() - 1 - row) else {
             continue;
         };
         let color = ground.map_or(color, |ground| {
