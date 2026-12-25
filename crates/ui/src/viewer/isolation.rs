@@ -1,76 +1,94 @@
-//! Panic isolation for module renders. A panicking module is caught inside
-//! unwinding (`catch_unwind`); its area then shows a module-error box while
-//! the other modules keep rendering. Aborts and UB cannot be caught and are
-//! not claimed to be.
+//! A panel that fails while it is drawn says so in its place; the others go
+//! on.
 
 use std::any::Any;
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use dgxtop_core::text::truncate_utf8;
+use ratatui::layout::Rect;
 
-/// Longest panic message kept for display.
+use super::notes;
+use crate::format::clean;
+use crate::scene::Canvas;
+use crate::theme::ThemePalette;
+
+/// The most of a panic's message that is shown.
 const MAX_MESSAGE_BYTES: usize = 200;
 
 thread_local! {
-    static ISOLATION_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static DRAWING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// True while this thread renders a module inside isolation.
-///
-/// The panic hook installed by [`crate::install_panic_hook`] stays quiet
-/// then, because the panic is caught and drawn as a module error instead of
-/// ending the TUI.
-#[must_use]
-pub fn in_isolated_render() -> bool {
-    ISOLATION_DEPTH.with(|depth| depth.get() > 0)
+/// Whether this thread draws a panel: a panic in it ends the panel, not the
+/// program, so the panic hook keeps quiet.
+pub(crate) fn is_drawing() -> bool {
+    DRAWING.with(Cell::get)
 }
 
-struct DepthGuard;
-
-impl DepthGuard {
-    fn enter() -> Self {
-        ISOLATION_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self
+/// Draws the panel `title` in `area`, or what went wrong with it.
+pub(super) fn draw(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    title: &str,
+    theme: &ThemePalette,
+    paint: impl FnOnce(&mut Canvas<'_>),
+) {
+    let before = canvas.mark();
+    DRAWING.with(|drawing| drawing.set(true));
+    // What a failed panel left behind is taken back below.
+    let drawn = catch_unwind(AssertUnwindSafe(|| paint(canvas)));
+    DRAWING.with(|drawing| drawing.set(false));
+    if let Err(panic) = drawn {
+        canvas.take_back(&before, area);
+        notes::draw_failure(canvas, area, title, &message(panic.as_ref()), theme);
     }
 }
 
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        ISOLATION_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
-
-/// Runs `render`, converting a panic into its (bounded) message.
-pub fn render_isolated<T>(render: impl FnOnce() -> T) -> Result<T, String> {
-    let _guard = DepthGuard::enter();
-    // The frame buffer touched by a panicking module is cleared by the caller
-    // before reuse, so observing it after unwinding is sound.
-    catch_unwind(AssertUnwindSafe(render)).map_err(|payload| panic_message(payload.as_ref()))
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    let message = payload
+fn message(panic: &(dyn Any + Send)) -> String {
+    let text = panic
         .downcast_ref::<&str>()
-        .map(|text| (*text).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "panic without message".to_owned());
-    crate::format::clean(truncate_utf8(&message, MAX_MESSAGE_BYTES))
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    let text = text.unwrap_or("it did not say why");
+    clean(truncate_utf8(text, MAX_MESSAGE_BYTES))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::Rgb;
+    use crate::scene::{Hit, Mark, Paint};
+    use crate::stage::at_rest;
 
+    /// Nothing it drew stays, and what stood before does.
     #[test]
-    fn panics_become_messages_and_depth_is_restored() {
-        assert!(!in_isolated_render());
-        let result: Result<(), String> = render_isolated(|| {
-            assert!(in_isolated_render());
-            panic!("boom {}", 42);
+    fn a_failed_panel_leaves_only_its_message() {
+        let area = Rect::new(0, 0, 60, 6);
+        let theme = ThemePalette::dark();
+        let failed = Rect::new(0, 1, 60, 5);
+        let screen = at_rest(area, |canvas| {
+            canvas.hit(Rect::new(0, 0, 5, 1), Hit::Cpu);
+            canvas
+                .buffer_mut()
+                .set_string(0, 0, "stays", theme.text_style());
+            draw(canvas, failed, "Disk", theme, |canvas| {
+                assert!(is_drawing());
+                canvas.hit(failed, Hit::Cpu);
+                let paint = Paint::Bar {
+                    track: Rgb(9, 9, 9),
+                    lit: false,
+                };
+                canvas.part(Rect::new(0, 1, 60, 1), paint, [Mark::default()]);
+                canvas
+                    .buffer_mut()
+                    .set_string(0, 3, "goes", theme.text_style());
+                panic!("no room for {}", 42);
+            });
+            assert!(!is_drawing());
         });
-        assert_eq!(result, Err("boom 42".to_owned()));
-        assert!(!in_isolated_render());
-        assert_eq!(render_isolated(|| 7), Ok(7));
+        assert_eq!(screen.scene.hits.len(), 1);
+        assert!(screen.contains("stays") && !screen.contains("goes"));
+        assert!(screen.contains("Disk") && screen.contains("no room for 42"));
     }
 }

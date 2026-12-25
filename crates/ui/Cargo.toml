@@ -1,6 +1,6 @@
 [package]
 name = "dgxtop-ui"
-description = "dgxtop viewer and controller: Ratatui display modules, layout, keymap and non-blocking terminal output"
+description = "The terminal interface of dgxtop: its views, keys, motion and output"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -10,8 +10,8 @@ use ratatui::layout::Rect;
 
 use crate::format::{display_width, format_local_clock, format_local_date};
 use crate::num::saturate_u16;
-use crate::registry::DisplayContext;
 use crate::scene::Canvas;
+use crate::theme::ThemePalette;
 
 /// Most ticks a window gets besides its latest.
 const MAX_TICKS: u64 = 6;
@@ -73,9 +73,9 @@ pub(super) fn render_axis(
     row: Rect,
     (plot_x, width): (u16, u16),
     ticks: Vec<Tick>,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
-    let style = context.theme.muted_style();
+    let style = theme.muted_style();
     let right_edge = (plot_x + width).min(row.right());
     // Right to left, so the recent ticks win when crowded.
     let mut free_until = right_edge;

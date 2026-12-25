@@ -2,8 +2,7 @@
 //!
 //! Contract between the Manager control loop (which owns state and calls
 //! [`build_view_model_measured`]) and the projection builders (pure functions over
-//! immutable inputs). Builders never perform I/O, never block and only copy
-//! the visible window of large tables (processes) plus a small overscan.
+//! immutable inputs). Builders never perform I/O and never block.
 
 mod banners;
 mod budget;
@@ -37,7 +36,6 @@ pub use crate::slowdown::GpuSlowdown;
 pub use cell::build_metric_cell;
 pub(crate) use history_charts::history_charts;
 pub use plan::visible_modules;
-pub use processes::PROCESS_OVERSCAN_ROWS;
 pub(crate) use run_history::{ended_runs_kept, run_request};
 
 use std::collections::BTreeMap;
@@ -59,8 +57,7 @@ use dgxtop_core::view::{
 };
 
 use banners::BannerFacts;
-use budget::BudgetHints;
-use gpu::{GpuEnvironment, GpuTrendWidths};
+use gpu::{CardDetail, GpuEnvironment};
 use gpu_directory::GpuDirectory;
 use plan::{ViewPlan, ViewportLayout};
 use reader::MetricReader;
@@ -170,8 +167,8 @@ fn build_header(context: &PresentationContext<'_>, reader: &MetricReader<'_>) ->
 /// Builds one immutable projection for one session.
 ///
 /// Only the modules visible in the session's view (and enabled) are filled,
-/// large tables are windowed, and the result is kept within
-/// `runtime.max_projection_bytes`. Returns it with the size it is accounted
+/// and the result is kept within `runtime.max_projection_bytes`. Returns it
+/// with the size it is accounted
 /// at ([`ViewModel::accounted_bytes`]), so the caller can size its byte
 /// permit without measuring the projection a second time.
 #[must_use]
@@ -181,19 +178,11 @@ pub fn build_view_model_measured(context: &PresentationContext<'_>) -> (ViewMode
     let reader = MetricReader::new(context.snapshot, context.catalog, context.now_boot_ns)
         .with_trends(context.trends);
     let directory = GpuDirectory::new(context.catalog, *reader.index());
-    let visible_process_rows = processes::visible_process_rows(layout.rows);
-    let gpu_count = if plan.shows(plan::GPU) {
-        directory.gpus().len()
-    } else {
-        0
-    };
-    let beside_process_rows = processes::beside_process_rows(layout.rows, gpu_count);
     let inputs = ModuleInputs {
         reader: &reader,
         directory: &directory,
         processes: context.processes,
         layout,
-        visible_process_rows,
     };
     let facts = BannerFacts {
         disabled_in_view: plan.disabled(),
@@ -213,14 +202,7 @@ pub fn build_view_model_measured(context: &PresentationContext<'_>) -> (ViewMode
     };
     let max_bytes = usize::try_from(context.settings.effective.runtime.max_projection_bytes)
         .unwrap_or(usize::MAX);
-    let size = budget::fit_projection(
-        &mut model,
-        max_bytes,
-        &BudgetHints {
-            visible_process_rows,
-            beside_process_rows,
-        },
-    );
+    let size = budget::fit_projection(&mut model, max_bytes);
     (model, size)
 }
 
@@ -231,7 +213,6 @@ struct ModuleInputs<'a> {
     /// The GPU processes' colors and runs.
     processes: &'a ProcessHistoryModel,
     layout: ViewportLayout,
-    visible_process_rows: usize,
 }
 
 fn build_modules(
@@ -279,13 +260,11 @@ fn build_modules(
     if plan.shows(plan::PROCESSES) {
         modules.processes = Some(Arc::new(processes::build_processes_view(
             &context.snapshot.process_table,
-            context.session,
             &processes::RowNames {
                 directory: inputs.directory,
                 colors: inputs.processes,
                 users: &context.facts.users,
             },
-            inputs.visible_process_rows,
         )));
     }
     if plan.shows(plan::HISTORY) {
@@ -318,25 +297,22 @@ fn build_modules(
     modules
 }
 
-/// Overview shows every card as a summary with the utilization chart it
-/// draws; the GPU view gives the selected card full-width trends of every
-/// charted series and copies no trends for the others, and each card the
-/// power the history recorded where it scales the power bar (D-118).
+/// The Overview charts each card's utilization; the GPU view tells
+/// everything of each, with the power the history recorded where it scales
+/// the power bar (D-118).
 fn build_gpu(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> GpuView {
-    let widths = if context.session.view == ViewKind::GpuDetail {
-        GpuTrendWidths {
-            selected: inputs.layout.chart_points(),
-            others: 0,
-            detail: true,
+    let layout = inputs.layout;
+    let detail = if context.session.view == ViewKind::GpuDetail {
+        CardDetail {
+            utilization_points: 0,
+            power_points: layout.chart_points(),
+            deep: true,
         }
     } else {
-        let summary = inputs
-            .layout
-            .gpu_summary_points(inputs.directory.gpus().len());
-        GpuTrendWidths {
-            selected: summary,
-            others: summary,
-            detail: false,
+        CardDetail {
+            utilization_points: layout.gpu_summary_points(inputs.directory.gpus().len()),
+            power_points: 0,
+            deep: false,
         }
     };
     let environment = GpuEnvironment {
@@ -346,13 +322,7 @@ fn build_gpu(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> Gp
             .find(|host| host.adapter_id == adapters::NVML),
         gpu_enabled: context.settings.effective.sampling.gpu_enabled,
     };
-    let mut view = gpu::build_gpu_view(
-        inputs.reader,
-        inputs.directory,
-        context.session.selected_entity_id.as_ref(),
-        environment,
-        widths,
-    );
+    let mut view = gpu::build_gpu_view(inputs.reader, inputs.directory, environment, detail);
     if let Some(history) = &context.history {
         gpu::add_recorded_power(&mut view, history);
     }

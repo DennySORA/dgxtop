@@ -5,8 +5,8 @@
 //! started, ended and how long it ran, and its parent, at the left; its
 //! folder, program, control group and command line at the right, where
 //! the long values have room. A path too long is cut in its middle, so
-//! its file stays; the command is cut at its end, or with `expanded`
-//! wrapped onto at most [`MAX_COMMAND_LINES`] rows. A panel too narrow for
+//! its file stays; the command is cut at its end, or when `e` asks for the
+//! whole of it wrapped onto at most [`MAX_COMMAND_LINES`] rows. A panel too narrow for
 //! two columns stacks them. What was not read is a dim `n/a`.
 
 use dgxtop_core::process_history::RunInfo;
@@ -17,10 +17,10 @@ use ratatui::text::{Line, Span};
 use super::runs::{gpu_parts, runtime_text, status_style, status_text};
 use crate::format::{
     NOT_AVAILABLE, clean, display_width, format_local_datetime, pad_right, truncate_middle,
-    truncate_to_width,
+    truncate_to_width, wrap_words,
 };
 use crate::modules::common::separator;
-use crate::registry::DisplayContext;
+use crate::theme::ThemePalette;
 
 /// Columns before the rows under the identity line, as wide as its color
 /// swatch, so the keys line up with the run's name.
@@ -38,18 +38,19 @@ const MAX_COMMAND_LINES: usize = 8;
 
 /// The run's identity line, then its `key value` rows for a panel `width`
 /// columns wide (module docs).
+///
+/// The `whole` command line or its start.
 pub(super) fn header_lines(
-    run: &RunRowView,
-    detail: Option<&RunDetailView>,
+    (run, detail): (&RunRowView, Option<&RunDetailView>),
     offset_s: i32,
-    width: u16,
-    context: &DisplayContext,
+    (width, whole): (u16, bool),
+    theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
     let info = detail.map(|detail| &detail.info);
-    let mut lines = vec![identity_line(run, detail, context)];
-    let left = time_fields(run, info, offset_s, context);
-    let right = place_fields(info, context);
-    lines.extend(Grid { left, right }.lines(usize::from(width), context));
+    let mut lines = vec![identity_line(run, detail, theme)];
+    let left = time_fields(run, info, offset_s, theme);
+    let right = place_fields(info, whole, theme);
+    lines.extend(Grid { left, right }.lines(usize::from(width), theme));
     lines
 }
 
@@ -70,9 +71,8 @@ fn owner_field(detail: Option<&RunDetailView>) -> (&'static str, Option<String>)
 fn identity_line(
     run: &RunRowView,
     detail: Option<&RunDetailView>,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Line<'static> {
-    let theme = &context.theme;
     let info = detail.map(|detail| &detail.info);
     let swatch = run.slot.map_or_else(
         || Span::raw(" ".repeat(INDENT)),
@@ -89,11 +89,11 @@ fn identity_line(
     ];
     for (label, value) in labeled {
         let Some(value) = value else { continue };
-        spans.push(separator(context));
+        spans.push(separator(theme));
         spans.push(Span::styled(format!("{label} "), theme.label_style()));
         spans.push(Span::styled(value, theme.text_style()));
     }
-    spans.push(separator(context));
+    spans.push(separator(theme));
     // Each GPU in its color (D-123).
     spans.extend(
         gpu_parts(&run.gpus, &run.gpu_names)
@@ -104,8 +104,8 @@ fn identity_line(
                 Span::styled(text, style)
             }),
     );
-    spans.push(separator(context));
-    spans.push(Span::styled(status_text(run), status_style(run, context)));
+    spans.push(separator(theme));
+    spans.push(Span::styled(status_text(run), status_style(run, theme)));
     Line::from(spans)
 }
 
@@ -114,46 +114,47 @@ fn time_fields(
     run: &RunRowView,
     info: Option<&RunInfo>,
     offset_s: i32,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Field> {
     let date = |utc_ns| format_local_datetime(utc_ns, offset_s);
     let mut fields = vec![Field::text(
         "started",
         &date(run.started_utc_ns),
         Fit::End,
-        context,
+        theme,
     )];
     if let Some(end) = run.end {
-        fields.push(Field::text("ended", &date(end.utc_ns), Fit::End, context));
+        fields.push(Field::text("ended", &date(end.utc_ns), Fit::End, theme));
     }
     fields.push(Field::text(
         "runtime",
         &runtime_text(run.runtime_ns),
         Fit::End,
-        context,
+        theme,
     ));
-    fields.push(Field::text("parent", &parent_text(info), Fit::End, context));
+    fields.push(Field::text("parent", &parent_text(info), Fit::End, theme));
     fields
 }
 
 /// Where it ran and what: its folder, program, control group and command.
-fn place_fields(info: Option<&RunInfo>, context: &DisplayContext) -> Vec<Field> {
+fn place_fields(info: Option<&RunInfo>, whole: bool, theme: &ThemePalette) -> Vec<Field> {
     let text = |pick: fn(&RunInfo) -> &str| info.map_or("", pick);
+    let command = if whole { Fit::Wrap } else { Fit::End };
     vec![
-        Field::text("folder", text(|info| &info.cwd), Fit::Middle, context),
+        Field::text("folder", text(|info| &info.cwd), Fit::Middle, theme),
         Field::text(
             "program",
             text(|info| &info.details.executable),
             Fit::Middle,
-            context,
+            theme,
         ),
         Field::text(
             "cgroup",
             text(|info| &info.details.cgroup),
             Fit::Middle,
-            context,
+            theme,
         ),
-        Field::text("command", text(|info| &info.command), Fit::Wrap, context),
+        Field::text("command", text(|info| &info.command), command, theme),
     ]
 }
 
@@ -176,8 +177,7 @@ enum Fit {
     End,
     /// In its middle, so a path keeps its file: `/home/u/…/bin/python3`.
     Middle,
-    /// At its end, or wrapped onto more rows when the whole of it is asked
-    /// for (`e`).
+    /// Not at all: it goes on in the rows under it (`e`).
     Wrap,
 }
 
@@ -192,11 +192,11 @@ struct Field {
 
 impl Field {
     /// `value`, cleaned, in the text color; a dim `n/a` when empty.
-    fn text(key: &'static str, value: &str, fit: Fit, context: &DisplayContext) -> Self {
+    fn text(key: &'static str, value: &str, fit: Fit, theme: &ThemePalette) -> Self {
         let (value, style) = if value.is_empty() {
-            (NOT_AVAILABLE.to_owned(), context.theme.muted_style())
+            (NOT_AVAILABLE.to_owned(), theme.muted_style())
         } else {
-            (clean(value), context.theme.text_style())
+            (clean(value), theme.text_style())
         };
         Self {
             key,
@@ -207,29 +207,25 @@ impl Field {
     }
 
     /// The value's rows in `room` columns.
-    fn value_rows(&self, room: usize, expanded: bool) -> Vec<String> {
+    fn value_rows(&self, room: usize) -> Vec<String> {
         match self.fit {
             Fit::Middle => vec![truncate_middle(&self.value, room)],
-            Fit::Wrap if expanded => wrapped(&self.value, room.max(1)),
-            Fit::End | Fit::Wrap => vec![truncate_to_width(&self.value, room)],
+            Fit::Wrap => wrapped(&self.value, room),
+            Fit::End => vec![truncate_to_width(&self.value, room)],
         }
     }
 
     /// The field's rows in a column whose keys take `keys` columns: the
     /// key, then the value in `room`; a wrapped value's later rows under
     /// it, the key left blank.
-    fn rows(
-        &self,
-        (keys, room): (usize, usize),
-        context: &DisplayContext,
-    ) -> Vec<Vec<Span<'static>>> {
-        self.value_rows(room, context.expanded)
+    fn rows(&self, (keys, room): (usize, usize), theme: &ThemePalette) -> Vec<Vec<Span<'static>>> {
+        self.value_rows(room)
             .into_iter()
             .enumerate()
             .map(|(index, value)| {
                 let key = if index == 0 { self.key } else { "" };
                 vec![
-                    Span::styled(pad_right(key, keys + KEY_GAP), context.theme.label_style()),
+                    Span::styled(pad_right(key, keys + KEY_GAP), theme.label_style()),
                     Span::styled(value, self.style),
                 ]
             })
@@ -237,36 +233,17 @@ impl Field {
     }
 }
 
-/// `text` in pieces of `room` columns, whole characters, on at most
-/// [`MAX_COMMAND_LINES`] rows, the last cut with `…` when more is left.
+/// `text` on at most [`MAX_COMMAND_LINES`] rows of `room` columns, the last
+/// ending in `…` when more is left.
 fn wrapped(text: &str, room: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() && rows.len() < MAX_COMMAND_LINES {
-        if rows.len() + 1 == MAX_COMMAND_LINES {
-            rows.push(truncate_to_width(rest, room));
-            break;
+    let mut rows = wrap_words(text, room);
+    if rows.len() > MAX_COMMAND_LINES {
+        rows.truncate(MAX_COMMAND_LINES);
+        if let Some(last) = rows.last_mut() {
+            *last = truncate_to_width(&format!("{last} …"), room);
         }
-        let taken = take_width(rest, room).max(rest.chars().next().map_or(0, char::len_utf8));
-        // `taken` ends a whole character, so the split is always there.
-        let (row, after) = rest.split_at_checked(taken).unwrap_or((rest, ""));
-        rows.push(row.to_owned());
-        rest = after;
     }
     rows
-}
-
-/// Bytes of `text` that fit `width` columns, whole characters.
-fn take_width(text: &str, width: usize) -> usize {
-    let mut used = 0;
-    for (index, character) in text.char_indices() {
-        let columns = display_width(&character.to_string());
-        if used + columns > width {
-            return index;
-        }
-        used += columns;
-    }
-    text.len()
 }
 
 /// The rows under the identity line: two columns of fields side by side.
@@ -277,7 +254,7 @@ struct Grid {
 
 impl Grid {
     /// The rows in `width` columns (module docs).
-    fn lines(&self, width: usize, context: &DisplayContext) -> Vec<Line<'static>> {
+    fn lines(&self, width: usize, theme: &ThemePalette) -> Vec<Line<'static>> {
         let key_width = |fields: &[Field]| {
             fields
                 .iter()
@@ -302,14 +279,14 @@ impl Grid {
                 .left
                 .iter()
                 .chain(&self.right)
-                .flat_map(|field| field.rows((keys, room), context))
+                .flat_map(|field| field.rows((keys, room), theme))
                 .map(indented)
                 .collect();
         }
         let column = |fields: &[Field], keys: usize, room: usize| -> Vec<Vec<Span<'static>>> {
             fields
                 .iter()
-                .flat_map(|field| field.rows((keys, room), context))
+                .flat_map(|field| field.rows((keys, room), theme))
                 .collect()
         };
         let left = column(&self.left, left_keys, left_values);
@@ -341,8 +318,7 @@ mod tests {
 
     /// The header's rows as text.
     fn rows(width: u16, expanded: bool, live: bool) -> Vec<String> {
-        let mut context = crate::test_fixtures::display_context();
-        context.expanded = expanded;
+        let theme = ThemePalette::dark();
         let mut view = crate::test_fixtures::process_history_view();
         let mut run = view.runs[0].clone();
         let detail = view.opened.as_mut().unwrap();
@@ -353,7 +329,7 @@ mod tests {
             run.live = true;
             run.end = None;
         }
-        header_lines(&run, Some(detail), 8 * 3600, width, &context)
+        header_lines((&run, Some(detail)), 8 * 3600, (width, expanded), theme)
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -462,11 +438,11 @@ mod tests {
     /// (D-138), and is its uid elsewhere.
     #[test]
     fn the_identity_line_names_the_owner_or_its_uid() {
-        let context = crate::test_fixtures::display_context();
+        let theme = ThemePalette::dark();
         let view = crate::test_fixtures::process_history_view();
         let mut detail = view.opened.clone().unwrap();
         let identity = |detail: &RunDetailView| {
-            header_lines(&view.runs[0], Some(detail), 0, 135, &context)[0].to_string()
+            header_lines((&view.runs[0], Some(detail)), 0, (135, false), theme)[0].to_string()
         };
         assert!(identity(&detail).contains("│ uid 1000 │"));
         detail.user = Some("alice".to_owned());
@@ -479,9 +455,9 @@ mod tests {
     /// leaves out the user and niceness it does not know.
     #[test]
     fn unread_values_are_a_dim_not_available() {
-        let context = crate::test_fixtures::display_context();
+        let theme = ThemePalette::dark();
         let view = crate::test_fixtures::process_history_view();
-        let lines = header_lines(&view.runs[1], None, 0, 135, &context);
+        let lines = header_lines((&view.runs[1], None), 0, (135, false), theme);
         let identity = lines[0].to_string();
         assert!(!identity.contains("uid"), "{identity}");
         let folder = lines[1]
@@ -491,6 +467,6 @@ mod tests {
             .nth(1)
             .unwrap();
         assert_eq!(folder.content, NOT_AVAILABLE);
-        assert_eq!(folder.style, context.theme.muted_style());
+        assert_eq!(folder.style, theme.muted_style());
     }
 }

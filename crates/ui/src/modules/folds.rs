@@ -4,27 +4,16 @@
 //! (D-144): the panel stays and names that key beside its own. A key folds
 //! the panel of the place shown (D-148): `t` the whole machine's
 //! temperature on the Overview History and the GPU's on the GPU History.
-//! The keymap binds the same keys (its tests check them).
 
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
-use super::common::Output;
 use crate::color::Rgb;
 use crate::format::clean;
-use crate::registry::{DisplayContext, DisplayModuleManifest, controls};
-use crate::scene::Canvas;
+use crate::scene::{Canvas, Hit};
+use crate::theme::ThemePalette;
+use crate::views::Tab;
 use crate::widgets::draw_rule;
-use dgxtop_core::identity::EntityId;
-use dgxtop_core::view::ViewModel;
-
-/// Where a foldable panel shows, and so where its key folds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FoldPlace {
-    Overview,
-    OverviewHistory,
-    GpuHistory,
-}
 
 /// One foldable panel, or the strips of a panel a key folds away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +24,8 @@ pub(crate) struct Fold {
     /// What the key is named for on the panel's title: `fold` for a
     /// panel, what they show for strips.
     pub(crate) names: &'static str,
-    pub(crate) place: FoldPlace,
+    /// Where it stands, and so where its key folds it.
+    pub(crate) place: Tab,
 }
 
 /// What a key that folds a whole panel is named for.
@@ -44,7 +34,7 @@ const FOLDS_PANEL: &str = "fold";
 pub(crate) const MEMORY_PRESSURE_STRIPS: &str = "history.memory_pressure";
 
 /// A panel of `place` that `key` folds away.
-const fn panel(panel: &'static str, key: char, place: FoldPlace) -> Fold {
+const fn panel(panel: &'static str, key: char, place: Tab) -> Fold {
     Fold {
         panel,
         key,
@@ -55,24 +45,24 @@ const fn panel(panel: &'static str, key: char, place: FoldPlace) -> Fold {
 
 /// Every foldable panel, in the order of `view::FOLDABLE_PANELS`.
 pub(crate) const FOLDS: [Fold; 13] = [
-    panel("disk", 'i', FoldPlace::Overview),
-    panel("network", 'n', FoldPlace::Overview),
-    panel("history.cpu", 'c', FoldPlace::OverviewHistory),
-    panel("history.memory", 'm', FoldPlace::OverviewHistory),
+    panel("disk", 'i', Tab::Overview),
+    panel("network", 'n', Tab::Overview),
+    panel("history.cpu", 'c', Tab::OverviewHistory),
+    panel("history.memory", 'm', Tab::OverviewHistory),
     Fold {
         panel: MEMORY_PRESSURE_STRIPS,
         key: 's',
         names: "pressure",
-        place: FoldPlace::OverviewHistory,
+        place: Tab::OverviewHistory,
     },
-    panel("history.host_temperature", 't', FoldPlace::OverviewHistory),
-    panel("history.host_power", 'p', FoldPlace::OverviewHistory),
-    panel("history.disk", 'i', FoldPlace::OverviewHistory),
-    panel("history.network", 'n', FoldPlace::OverviewHistory),
-    panel("history.gpu_utilization", 'u', FoldPlace::GpuHistory),
-    panel("history.gpu_memory", 'v', FoldPlace::GpuHistory),
-    panel("history.gpu_thermal", 't', FoldPlace::GpuHistory),
-    panel("history.gpu_power", 'p', FoldPlace::GpuHistory),
+    panel("history.host_temperature", 't', Tab::OverviewHistory),
+    panel("history.host_power", 'p', Tab::OverviewHistory),
+    panel("history.disk", 'i', Tab::OverviewHistory),
+    panel("history.network", 'n', Tab::OverviewHistory),
+    panel("history.gpu_utilization", 'u', Tab::GpuHistory),
+    panel("history.gpu_memory", 'v', Tab::GpuHistory),
+    panel("history.gpu_thermal", 't', Tab::GpuHistory),
+    panel("history.gpu_power", 'p', Tab::GpuHistory),
 ];
 
 /// The fold of `panel`.
@@ -81,7 +71,7 @@ pub(crate) fn fold_of(panel: &str) -> Option<Fold> {
 }
 
 /// The panel `key` folds in `place`.
-pub(crate) fn fold_at(place: FoldPlace, key: char) -> Option<Fold> {
+pub(crate) fn fold_at(place: Tab, key: char) -> Option<Fold> {
     FOLDS
         .iter()
         .copied()
@@ -94,21 +84,19 @@ pub(crate) fn fold_keys(panel: &str) -> String {
     fold_of(panel).map_or_else(String::new, |fold| format!("{} {}", fold.key, fold.names))
 }
 
-/// Draws a folded panel's row at the top of `area` (the rest stays blank)
-/// and publishes it as the target a click unfolds.
-pub(crate) fn render_folded(
+/// The one row a folded panel keeps, at the top of `area`; a click on it
+/// unfolds the panel.
+pub(crate) fn draw_folded(
     canvas: &mut Canvas<'_>,
     area: Rect,
-    (title, panel): (&str, &str),
-    (manifest, model): (&DisplayModuleManifest, &ViewModel),
-    context: &DisplayContext,
-    output: &mut Output,
+    title: &str,
+    panel: &'static str,
+    theme: &ThemePalette,
 ) {
     if area.is_empty() {
         return;
     }
-    let row = Rect::new(area.x, area.y, area.width, 1);
-    let theme = context.theme;
+    let row = Rect { height: 1, ..area };
     let style = theme.section_title_style(title);
     let lead = [
         Span::styled("▸ ", theme.muted_style()),
@@ -117,9 +105,7 @@ pub(crate) fn render_folded(
     let hue = style.fg.map_or_else(Rgb::default, Rgb::from);
     let keys = fold_of(panel).map_or_else(String::new, |fold| format!("{} unfold", fold.key));
     draw_rule(canvas, row, (&lead, hue), &[("", &keys)], theme);
-    if let Ok(entity) = EntityId::new(panel) {
-        output.entity_target(model, manifest, controls::PANEL_FOLD, row, entity);
-    }
+    canvas.hit(row, Hit::Unfold(panel));
 }
 
 #[cfg(test)]
@@ -135,13 +121,13 @@ mod tests {
         // A key folds the panel of the place shown (D-148).
         let at = |place, key| fold_at(place, key).map(|fold| fold.panel);
         assert_eq!(
-            at(FoldPlace::OverviewHistory, 't'),
+            at(Tab::OverviewHistory, 't'),
             Some("history.host_temperature")
         );
-        assert_eq!(at(FoldPlace::GpuHistory, 't'), Some("history.gpu_thermal"));
-        assert_eq!(at(FoldPlace::Overview, 'i'), Some("disk"));
-        assert_eq!(at(FoldPlace::OverviewHistory, 'i'), Some("history.disk"));
-        assert_eq!(at(FoldPlace::GpuHistory, 'c'), None);
+        assert_eq!(at(Tab::GpuHistory, 't'), Some("history.gpu_thermal"));
+        assert_eq!(at(Tab::Overview, 'i'), Some("disk"));
+        assert_eq!(at(Tab::OverviewHistory, 'i'), Some("history.disk"));
+        assert_eq!(at(Tab::GpuHistory, 'c'), None);
         for (index, fold) in FOLDS.iter().enumerate() {
             let twice = FOLDS[..index]
                 .iter()

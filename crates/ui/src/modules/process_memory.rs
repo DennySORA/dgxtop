@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 
 use super::common::gap;
 use crate::format::{clean, display_width, format_bytes};
-use crate::registry::DisplayContext;
+use crate::theme::ThemePalette;
 use crate::widgets::{Part, Segment};
 use dgxtop_core::num::ToF64Lossy;
 
@@ -25,7 +25,7 @@ pub(crate) fn share_segments(
     shares: &[ProcessShare],
     scale: f64,
     room: f64,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> (Vec<Segment>, f64) {
     let mut left = room.max(0.0);
     let mut segments = Vec::with_capacity(shares.len());
@@ -34,7 +34,7 @@ pub(crate) fn share_segments(
         left -= bytes;
         segments.push(Segment {
             fraction: bytes / scale,
-            color: context.theme.process_color(share.slot),
+            color: theme.process_color(share.slot),
         });
     }
     (segments, room.max(0.0) - left)
@@ -50,9 +50,8 @@ pub(crate) fn legend_lines(
     other: Option<u64>,
     width: usize,
     max_lines: usize,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
-    let theme = &context.theme;
     let mut entries: Vec<[Span<'static>; 3]> = shares
         .iter()
         .map(|share| {
@@ -60,19 +59,19 @@ pub(crate) fn legend_lines(
                 &clean(&share.name),
                 share.bytes,
                 theme.process_color(share.slot),
-                context,
+                theme,
             )
         })
         .collect();
     if let Some(other) = other.filter(|bytes| *bytes > 0) {
-        entries.push(entry(OTHER, other, theme.other_processes_color(), context));
+        entries.push(entry(OTHER, other, theme.other_processes_color(), theme));
     }
     if entries.is_empty() || max_lines == 0 {
         return Vec::new();
     }
     let lead_width = lead.width();
     let mut lead = Some(lead);
-    let gap_width = display_width(&gap(context).content);
+    let gap_width = display_width(&gap(theme).content);
     let entry_width = |entry: &[Span<'static>; 3]| -> usize { entry.iter().map(Span::width).sum() };
     let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
     let mut index = 0;
@@ -100,7 +99,7 @@ pub(crate) fn legend_lines(
                 break;
             }
             if spacing > 0 {
-                spans.push(gap(context));
+                spans.push(gap(theme));
             }
             used += spacing + entry_width(&entries[index]);
             spans.extend(entries[index].iter().cloned());
@@ -109,7 +108,7 @@ pub(crate) fn legend_lines(
         }
         if last && index < entries.len() {
             if placed > 0 {
-                spans.push(gap(context));
+                spans.push(gap(theme));
             }
             spans.push(Span::styled(
                 format!("+{}", entries.len() - index),
@@ -127,26 +126,23 @@ fn entry(
     name: &str,
     bytes: u64,
     color: ratatui::style::Color,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> [Span<'static>; 3] {
     [
         Span::styled(SWATCH, Style::new().fg(color)),
-        Span::styled(format!("{name} "), context.theme.label_style()),
-        Span::styled(format_bytes(bytes), context.theme.text_style()),
+        Span::styled(format!("{name} "), theme.label_style()),
+        Span::styled(format_bytes(bytes), theme.text_style()),
     ]
 }
 
 /// Chart parts of `trends`, each in its process's color.
-pub(crate) fn trend_parts<'a>(
-    trends: &'a [ProcessTrend],
-    context: &DisplayContext,
-) -> Vec<Part<'a>> {
+pub(crate) fn trend_parts<'a>(trends: &'a [ProcessTrend], theme: &ThemePalette) -> Vec<Part<'a>> {
     trends
         .iter()
         .map(|part| {
             (
                 part.trend.points.as_slice(),
-                context.theme.process_color(part.slot).into(),
+                theme.process_color(part.slot).into(),
             )
         })
         .collect()
@@ -205,19 +201,16 @@ mod tests {
     /// room the bar has for GPU memory.
     #[test]
     fn segments_are_in_slot_colors_and_capped_by_the_room() {
-        let context = crate::test_fixtures::display_context();
+        let theme = ThemePalette::dark();
         let shares = [share(0, "train", 6), share(2, "serve", 4)];
         let scale = bytes_f64(20 * GIB);
-        let (segments, covered) = share_segments(&shares, scale, bytes_f64(8 * GIB), &context);
+        let (segments, covered) = share_segments(&shares, scale, bytes_f64(8 * GIB), theme);
         assert_eq!(
             segments
                 .iter()
                 .map(|segment| segment.color)
                 .collect::<Vec<_>>(),
-            vec![
-                context.theme.process_color(0),
-                context.theme.process_color(2)
-            ]
+            vec![theme.process_color(0), theme.process_color(2)]
         );
         assert!((segments[0].fraction - 0.3).abs() < 1e-12);
         assert!(
@@ -232,16 +225,16 @@ mod tests {
     /// and counts the ones left out (D-69).
     #[test]
     fn the_gpu_legend_wraps_whole_entries_and_counts_the_rest() {
-        let context = crate::test_fixtures::display_context();
+        let theme = ThemePalette::dark();
         let shares = [
             share(0, "train", 6),
             share(1, "serve", 2),
             share(2, "notebook", 1),
         ];
-        let lead_style = Style::new().fg(context.theme.warning);
+        let lead_style = Style::new().fg(theme.warning);
         let lead = || Span::styled("GPU   ", lead_style);
         let lines = |width: usize, max: usize| -> Vec<String> {
-            legend_lines((lead(), &shares), Some(GIB), width, max, &context)
+            legend_lines((lead(), &shares), Some(GIB), width, max, theme)
                 .iter()
                 .map(|line| text(&line.spans))
                 .collect()
@@ -262,18 +255,18 @@ mod tests {
             vec!["GPU   ■ train 6.0 GiB", "      ■ serve 2.0 GiB  +2"]
         );
         assert_eq!(lines(10, 1), vec!["GPU   +4"]);
-        assert_eq!(legend_lines((lead(), &[]), None, 80, 3, &context).len(), 0);
-        let wrapped = legend_lines((lead(), &shares), None, 42, 3, &context);
+        assert_eq!(legend_lines((lead(), &[]), None, 80, 3, theme).len(), 0);
+        let wrapped = legend_lines((lead(), &shares), None, 42, 3, theme);
         assert_eq!(wrapped.len(), 2);
         assert_eq!(wrapped[0].spans[0].style, lead_style);
-        let colors: Vec<_> = legend_lines((lead(), &shares), None, 80, 1, &context)[0]
+        let colors: Vec<_> = legend_lines((lead(), &shares), None, 80, 1, theme)[0]
             .spans
             .iter()
             .filter(|span| span.content == SWATCH)
             .map(|span| span.style.fg)
             .collect();
         assert_eq!(colors.len(), 3);
-        assert_eq!(colors[0], Some(context.theme.process_color(0)));
+        assert_eq!(colors[0], Some(theme.process_color(0)));
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub use cell::{CellDetail, CellTone, cell_tone, describe_cell, state_label_for_w
 pub use clock::{format_local_clock, format_local_date, format_local_datetime, format_local_short};
 pub use text::{
     clean, counted, display_width, gpu_number, gpu_with_model, pad_left, pad_right,
-    truncate_middle, truncate_to_width,
+    truncate_middle, truncate_to_width, wrap_words,
 };
 pub use units::{
     NOT_AVAILABLE, fixed, format_bytes, format_compact_count, format_duration_ms, format_energy,

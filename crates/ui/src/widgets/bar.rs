@@ -196,7 +196,7 @@ mod tests {
         at_rest(Rect::new(0, 0, width, 1), |canvas| {
             Gauge::new(ratio, label, theme).draw(canvas, canvas.area());
         })
-        .0
+        .cells
     }
 
     fn text(buffer: &Buffer) -> String {
@@ -245,9 +245,10 @@ mod tests {
             .iter()
             .map(|&(fraction, color)| Segment { fraction, color })
             .collect();
-        let (buffer, ()) = at_rest(Rect::new(0, 0, width, 1), |canvas| {
+        let buffer = at_rest(Rect::new(0, 0, width, 1), |canvas| {
             draw_shares(canvas, canvas.area(), &segments, theme);
-        });
+        })
+        .cells;
         assert_eq!(text(&buffer), BAR.repeat(usize::from(width)));
         colors(&buffer)
             .chunk_by(|left, right| left == right)

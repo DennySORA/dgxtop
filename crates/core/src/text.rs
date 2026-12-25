@@ -71,6 +71,23 @@ pub fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     input.get(..end).unwrap_or(input)
 }
 
+/// What a filter keeps of a list of processes: those whose name or PID hold
+/// it, in any case. A blank one keeps all.
+#[derive(Debug, Clone)]
+pub struct ProcessFilter(String);
+
+impl ProcessFilter {
+    #[must_use]
+    pub fn new(text: &str) -> Self {
+        Self(text.trim().to_lowercase())
+    }
+
+    #[must_use]
+    pub fn keeps(&self, name: &str, pid: i32) -> bool {
+        name.to_lowercase().contains(&self.0) || pid.to_string().contains(&self.0)
+    }
+}
+
 const fn is_bidi_override(character: char) -> bool {
     matches!(
         character,
@@ -114,6 +131,14 @@ fn skip_escape_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_keeps_names_and_pids_that_hold_it() {
+        let filter = ProcessFilter::new(" PY ");
+        assert!(filter.keeps("Python-train", 7) && !filter.keeps("torchrun", 7));
+        assert!(ProcessFilter::new("24").keeps("torchrun", 1249));
+        assert!(ProcessFilter::new("  ").keeps("", 1));
+    }
 
     #[test]
     fn strips_csi_and_osc_sequences() {

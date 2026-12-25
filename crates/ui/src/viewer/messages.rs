@@ -2,20 +2,20 @@
 //! the header, the outcome of what was just done as messages that slide in
 //! at the right, and a question over the dimmed view.
 
+use crossterm::event::KeyCode;
 use dgxtop_core::action::Signal;
 use dgxtop_core::view::{Banner, BannerLevel, OverloadState, ViewModel};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Offset, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
 
-use super::hidden_banners::HiddenBanners;
-use super::ui_state::{ModeView, Notice, Question, UiState};
 use crate::color::Rgb;
-use crate::format::{clean, counted, display_width, format_interval_ms};
+use crate::format::{clean, counted, display_width, format_interval_ms, wrap_words};
+use crate::modules::Show;
 use crate::num::saturate_u16;
-use crate::scene::{Above, Canvas};
+use crate::scene::{Above, Canvas, Hit};
+use crate::state::{HiddenBanners, Notices, Question, RunSet};
 use crate::theme::ThemePalette;
 use crate::widgets::{Caps, EDGE, paint_card};
 
@@ -33,11 +33,11 @@ const QUESTION_WIDTHS: (u16, u16) = (46, 72);
 
 /// A lasting warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Warning {
-    pub level: BannerLevel,
-    pub text: String,
+struct Warning {
+    level: BannerLevel,
+    text: String,
     /// `Esc` hides it (D-147).
-    pub hides: bool,
+    hides: bool,
 }
 
 impl Warning {
@@ -49,52 +49,54 @@ impl Warning {
         }
     }
 
-    /// The rows it takes on a screen `width` wide.
-    pub(super) fn height(&self, width: u16) -> u16 {
-        saturate_u16(self.lines(width).len())
-    }
-
     fn lines(&self, width: u16) -> Vec<String> {
         let kept = 3 + if self.hides { HIDE_ROOM } else { 0 };
         wrap_words(&self.text, usize::from(width.saturating_sub(kept)))
     }
 
-    pub(super) fn draw(&self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) {
-        if area.is_empty() {
-            return;
-        }
+    /// Draws it at the top of `area`; the rows it takes.
+    fn draw(&self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) -> u16 {
+        let lines = self.lines(area.width);
+        let height = saturate_u16(lines.len()).min(area.height);
+        let area = Rect { height, ..area };
         let color = theme.banner_color(self.level);
         let ground = theme.ground.mix(Rgb::from(color), TINT);
         let buffer = canvas.buffer_mut();
         buffer.set_style(area, Style::new().bg(ground.into()));
-        for (y, line) in (area.top()..area.bottom()).zip(self.lines(area.width)) {
+        for (y, line) in (area.top()..area.bottom()).zip(lines) {
             buffer.set_string(area.x, y, EDGE, Style::new().fg(color));
-            buffer.set_string(area.x + 2, y, &line, theme.text_style());
+            buffer.set_string(area.x + 2, y, line, theme.text_style());
         }
         if self.hides {
             let x = area.right().saturating_sub(HIDE_ROOM);
             Caps::new(canvas, Rect::new(x, area.y, HIDE_ROOM, 1), theme).cap("Esc", "hide");
         }
+        height
     }
 }
 
 /// The columns `Esc hide` takes.
 const HIDE_ROOM: u16 = 12;
 
-/// The lasting warnings of a frame, the most serious first.
-pub(super) fn warnings(
-    model: &ViewModel,
-    hidden: &HiddenBanners,
-    registry_warnings: &[String],
-) -> Vec<Warning> {
+/// Draws the lasting warnings at the top of `body`; what is left of it.
+pub(super) fn draw_warnings(canvas: &mut Canvas<'_>, body: Rect, show: &Show<'_>) -> Rect {
+    let mut left = body;
+    for warning in warnings(show.model, &show.ui.hidden_banners) {
+        if left.is_empty() {
+            break;
+        }
+        let height = warning.draw(canvas, left, show.theme);
+        left.y += height;
+        left.height -= height;
+    }
+    left
+}
+
+/// The most serious first.
+fn warnings(model: &ViewModel, hidden: &HiddenBanners) -> Vec<Warning> {
     let shown = model.banners.iter().filter(|banner| hidden.shows(banner));
     let mut warnings: Vec<Warning> = shown.map(Warning::of).collect();
     warnings.extend(overload(model));
-    warnings.extend(registry_warnings.iter().map(|warning| Warning {
-        level: BannerLevel::Warning,
-        text: format!("display module rejected: {}", clean(warning)),
-        hides: false,
-    }));
     warnings.sort_by_key(|warning| std::cmp::Reverse(warning.level));
     warnings.truncate(MAX_WARNINGS);
     warnings
@@ -124,11 +126,11 @@ fn overload(model: &ViewModel) -> Option<Warning> {
 pub(super) fn draw_notices(
     canvas: &mut Canvas<'_>,
     body: Rect,
-    notices: &[Notice],
+    notices: &Notices,
     theme: &ThemePalette,
 ) {
     let mut floor = body.bottom();
-    for (index, notice) in notices.iter().enumerate().rev() {
+    for notice in notices.iter().rev() {
         let widest = TOAST_WIDTH.min(body.width.saturating_sub(2));
         let room = usize::from(widest.saturating_sub(TOAST_MARGINS)).max(1);
         let lines = wrap_words(&clean(&notice.text), room);
@@ -140,17 +142,15 @@ pub(super) fn draw_notices(
         }
         floor -= height;
         let area = Rect::new(body.right() - width - 1, floor, width, height);
-        let repeats = notices
-            .iter()
-            .take(index)
-            .filter(|other| other.text == notice.text)
-            .count();
         canvas.layer(
-            format!("notice {repeats} {}", notice.text),
+            format!("notice {}", notice.id),
             Above::Toast,
             area,
-            |cells| draw_toast(cells, notice.level, &lines, theme),
+            |cells| {
+                draw_toast(cells, notice.level, &lines, theme);
+            },
         );
+        canvas.hit(area, Hit::Notice(notice.id));
     }
 }
 
@@ -178,16 +178,13 @@ struct Dialog {
     yes: &'static str,
 }
 
-/// Asks what `ui` waits for an answer to, in the middle of `body`.
+/// Asks `question` in the middle of `body`.
 pub(super) fn draw_question(
     canvas: &mut Canvas<'_>,
     body: Rect,
-    ui: &UiState,
+    question: &Question,
     theme: &ThemePalette,
 ) {
-    let ModeView::Question(question) = &ui.mode else {
-        return;
-    };
     let dialog = dialog(question);
     let longest = dialog
         .lines
@@ -221,14 +218,25 @@ pub(super) fn draw_question(
         width,
         height,
     );
+    let mut buttons = [Rect::ZERO; 2];
     canvas.layer("question", Above::Question(theme.ground), area, |cells| {
-        draw_dialog(cells, &dialog, &lines, theme);
+        buttons = draw_dialog(cells, &dialog, &lines, theme);
     });
-    let yes = Rect::new(area.x + 3, area.bottom().saturating_sub(2), 3, 1);
-    canvas.key(yes, "y", theme.danger.into());
+    let lights = [Rgb::from(theme.danger), theme.track];
+    for ((button, key), light) in buttons.into_iter().zip(['y', 'n']).zip(lights) {
+        let place = button.offset(Offset::new(area.x.into(), area.y.into()));
+        canvas.key(Rect { width: 3, ..place }, KeyCode::Char(key), light);
+        canvas.hit(place, Hit::Key(KeyCode::Char(key)));
+    }
 }
 
-fn draw_dialog(cells: &mut Buffer, dialog: &Dialog, lines: &[Line<'_>], theme: &ThemePalette) {
+/// Fills the card; its two buttons, `y` and `n`, from the card's corner.
+fn draw_dialog(
+    cells: &mut Buffer,
+    dialog: &Dialog,
+    lines: &[Line<'_>],
+    theme: &ThemePalette,
+) -> [Rect; 2] {
     let area = cells.area;
     paint_card(cells, theme.danger.into(), theme);
     let title = Style::new().fg(theme.danger).add_modifier(Modifier::BOLD);
@@ -245,10 +253,15 @@ fn draw_dialog(cells: &mut Buffer, dialog: &Dialog, lines: &[Line<'_>], theme: &
         .bg(theme.track.into())
         .add_modifier(Modifier::BOLD);
     let y = area.height.saturating_sub(2);
-    let (x, _) = cells.set_stringn(3, y, " y ", 3, yes);
-    let (x, _) = cells.set_stringn(x + 1, y, dialog.yes, 40, theme.text_style());
-    let (x, _) = cells.set_stringn(x + 3, y, " n ", 3, no);
-    cells.set_stringn(x + 1, y, "cancel", 40, theme.text_style());
+    let mut x = 3;
+    [(" y ", yes, dialog.yes), (" n ", no, "cancel")].map(|(key, style, action)| {
+        let first = x;
+        (x, _) = cells.set_stringn(x, y, key, 3, style);
+        (x, _) = cells.set_stringn(x + 1, y, action, 40, theme.text_style());
+        let button = Rect::new(first, y, x - first, 1);
+        x += 3;
+        button
+    })
 }
 
 fn dialog(question: &Question) -> Dialog {
@@ -258,11 +271,10 @@ fn dialog(question: &Question) -> Dialog {
             name,
             signal,
         } => send_signal(*signal, &clean(name), target.pid.get()),
-        Question::DeleteRuns {
-            runs,
-            running,
-            every,
-        } => delete_runs(*runs, *running, *every),
+        Question::DeleteRuns { runs, running } => {
+            let every = matches!(runs, RunSet::Every { .. });
+            delete_runs(runs.len(), *running, every)
+        }
     }
 }
 
@@ -307,51 +319,17 @@ fn delete_runs(runs: usize, running: usize, every: bool) -> Dialog {
     }
 }
 
-/// `text` in lines of at most `width` columns, broken between words; a word
-/// longer than a line is broken where it ends.
-pub(super) fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut used = 0;
-    for word in text.split(' ') {
-        let wanted = display_width(word);
-        let blank = usize::from(!line.is_empty());
-        if used + blank + wanted <= width {
-            if blank == 1 {
-                line.push(' ');
-            }
-            line.push_str(word);
-            used += blank + wanted;
-            continue;
-        }
-        if !line.is_empty() {
-            lines.push(std::mem::take(&mut line));
-            used = 0;
-        }
-        for character in word.chars() {
-            let columns = character.width().unwrap_or(0);
-            if used + columns > width && !line.is_empty() {
-                lines.push(std::mem::take(&mut line));
-                used = 0;
-            }
-            line.push(character);
-            used += columns;
-        }
-    }
-    if !line.is_empty() || lines.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::stage::at_rest;
     use crate::test_fixtures;
     use dgxtop_core::commands::ViewKind;
     use dgxtop_core::view::BannerTopic;
+
+    const AREA: Rect = Rect::new(0, 0, 136, 40);
 
     fn slowdown() -> Banner {
         Banner {
@@ -362,14 +340,6 @@ mod tests {
                 causes: 0x4,
             }),
         }
-    }
-
-    fn rows(cells: &Buffer) -> Vec<String> {
-        cells
-            .content
-            .chunks(usize::from(cells.area.width))
-            .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
-            .collect()
     }
 
     /// Errors come before warnings, and a banner the user hid (D-147) takes
@@ -383,7 +353,7 @@ mod tests {
         ];
         let mut hidden = HiddenBanners::default();
         let texts = |hidden: &HiddenBanners| {
-            warnings(&model, hidden, &[])
+            warnings(&model, hidden)
                 .into_iter()
                 .map(|warning| warning.text)
                 .collect::<Vec<_>>()
@@ -397,12 +367,22 @@ mod tests {
     /// that the running ones stay.
     #[test]
     fn the_question_about_runs_says_what_goes_and_what_stays() {
-        let one = delete_runs(1, 0, false);
+        let key = |pid| test_fixtures::process_key(pid, 1);
+        let one = dialog(&Question::DeleteRuns {
+            runs: RunSet::Listed(vec![key(7)]),
+            running: 0,
+        });
         assert_eq!(
             one.lines,
             ["1 ended run and their samples", "This cannot be undone."]
         );
-        let every = delete_runs(523, 2, true);
+        let every = dialog(&Question::DeleteRuns {
+            runs: RunSet::Every {
+                filter: String::new(),
+                count: 523,
+            },
+            running: 2,
+        });
         assert_eq!(every.lines[0], "all 523 ended runs and their samples");
         assert_eq!(
             every.lines[2],
@@ -413,53 +393,35 @@ mod tests {
     /// A question stands over the view with its two keys.
     #[test]
     fn a_question_names_the_process_and_its_keys() {
-        let ui = UiState {
-            mode: ModeView::Question(Question::Signal {
-                target: test_fixtures::process_key(4242, 90_100),
-                name: "python3".into(),
-                signal: Signal::Sigterm,
-            }),
-            ..UiState::default()
+        let question = Question::Signal {
+            target: test_fixtures::process_key(4242, 90_100),
+            name: "python3".into(),
+            signal: Signal::Sigterm,
         };
-        let area = Rect::new(0, 0, 136, 40);
-        let (cells, ()) = at_rest(area, |canvas| {
-            draw_question(canvas, area, &ui, ThemePalette::dark());
+        let screen = at_rest(AREA, |canvas| {
+            draw_question(canvas, AREA, &question, ThemePalette::dark());
         });
-        let text = rows(&cells).join("\n");
         for wanted in [
             "End this process?",
             "python3 · pid 4242",
             " y  end it",
             " n  cancel",
         ] {
-            assert!(text.contains(wanted), "{wanted}: {text}");
+            assert!(screen.contains(wanted), "{wanted}: {}", screen.text());
         }
     }
 
     /// Messages stack above each other at the right, the newest lowest.
     #[test]
     fn messages_stack_at_the_bottom_right() {
-        let notice = |level, text: &str| Notice {
-            level,
-            text: text.into(),
-        };
-        let notices = [
-            notice(BannerLevel::Info, "the first"),
-            notice(BannerLevel::Error, "the second"),
-        ];
-        let area = Rect::new(0, 0, 136, 40);
-        let (cells, ()) = at_rest(area, |canvas| {
-            draw_notices(canvas, area, &notices, ThemePalette::dark());
+        let mut notices = Notices::default();
+        notices.push(BannerLevel::Info, "the first", Duration::ZERO);
+        notices.push(BannerLevel::Error, "the second", Duration::ZERO);
+        let screen = at_rest(AREA, |canvas| {
+            draw_notices(canvas, AREA, &notices, ThemePalette::dark());
         });
-        let rows = rows(&cells);
-        assert!(rows[38].trim_end().ends_with("▌ ✕ the second"), "{rows:?}");
-        assert!(rows[35].trim_end().ends_with("▌ ● the first"), "{rows:?}");
-    }
-
-    #[test]
-    fn words_wrap_and_a_long_one_breaks() {
-        assert_eq!(wrap_words("one two three", 7), ["one two", "three"]);
-        assert_eq!(wrap_words("abcdefgh", 3), ["abc", "def", "gh"]);
-        assert_eq!(wrap_words("", 3), [""]);
+        let ends = |y: u16, text: &str| screen.row(y).trim_end().ends_with(text);
+        assert!(ends(38, "▌ ✕ the second"), "{}", screen.text());
+        assert!(ends(35, "▌ ● the first"), "{}", screen.text());
     }
 }

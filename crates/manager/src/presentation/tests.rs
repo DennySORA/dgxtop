@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use dgxtop_core::commands::{SortKey, ViewKind};
+use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::BUILTIN_MODULES;
 use dgxtop_core::metric::{CanonicalUnit, ids};
 use dgxtop_core::naming::attributes;
@@ -14,10 +14,10 @@ use dgxtop_core::view::{
 };
 
 use super::testkit::{
-    Fixture, NOW, candidate, entity_record, explanation_for, gpu_link, history_chart, process_key,
-    process_row, sample,
+    Fixture, NOW, candidate, entity_record, explanation_for, gpu_link, history_chart, process_row,
+    sample,
 };
-use super::{PROCESS_OVERSCAN_ROWS, build_view_model_measured, visible_modules};
+use super::{build_view_model_measured, visible_modules};
 use dgxtop_core::canonical::CandidateDisposition;
 
 const ONE_MIB: usize = 1024 * 1024;
@@ -273,45 +273,7 @@ fn reference_load_projection_stays_under_one_mebibyte() {
     assert_eq!(gpu.cards.len(), 8);
     assert_eq!(gpu.cards[0].label, "GPU 0");
     let processes = model.modules.processes.as_ref().unwrap();
-    assert_eq!(processes.total_rows, 256);
-    // Only the estimated window plus overscan is copied, never all rows.
-    let window = super::processes::visible_process_rows(50);
-    assert!(processes.rows.len() <= window + PROCESS_OVERSCAN_ROWS);
-    assert!(processes.rows.len() < 256);
-}
-
-#[test]
-fn the_process_table_copies_only_the_window() {
-    let mut fixture = reference_fixture(4, 256);
-    fixture.session.view = ViewKind::Overview;
-    fixture.session.sort = SortKey::Pid;
-    fixture.session.ascending = true;
-    fixture.viewport = (120, 30);
-    fixture.session.selected_process = Some(process_key(256, 1000));
-    let model = build_view_model_measured(&fixture.context()).0;
-    let processes = model.modules.processes.as_ref().unwrap();
-    let visible = super::processes::visible_process_rows(30);
-    assert!(processes.rows.len() <= visible + PROCESS_OVERSCAN_ROWS);
-    assert_eq!(processes.selected_index, Some(255));
-    assert_eq!(processes.rows.last().unwrap().key, process_key(256, 1000));
-    assert_eq!(processes.rows[0].gpus[1].gpu_label, "GPU 1");
-    let table_bytes = serde_json::to_vec(processes.as_ref()).unwrap().len();
-    assert!(table_bytes < 64 * 1024, "{table_bytes}");
-}
-
-/// The window holds as many rows as the table standing alone on the
-/// Overview shows (`z`, D-121): at the owner's 213×41 with two GPUs, all
-/// 35 rows under its header, though beside the other panels it shows few.
-#[test]
-fn the_window_fills_the_table_standing_alone() {
-    let mut fixture = reference_fixture(4, 256);
-    fixture.session.view = ViewKind::Overview;
-    fixture.session.sort = SortKey::Pid;
-    fixture.session.ascending = true;
-    fixture.viewport = (213, 41);
-    let model = build_view_model_measured(&fixture.context()).0;
-    let processes = model.modules.processes.as_ref().unwrap();
-    assert!(processes.rows.len() >= 41 - 6, "{}", processes.rows.len());
+    assert_eq!(processes.rows.len(), 256, "the screen has every process");
 }
 
 /// The bound replaces writing the JSON only where that changes nothing: a

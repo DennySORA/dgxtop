@@ -18,9 +18,8 @@ use crate::format::{display_width, format_value, pad_left, value_text};
 use crate::modules::common::{
     BAR_LABEL_WIDTH, BarRow, RowCursor, render_bar_row, render_chart, under_bar,
 };
-use crate::registry::DisplayContext;
 use crate::scene::Canvas;
-use crate::theme::LevelScale;
+use crate::theme::{LevelScale, ThemePalette};
 use crate::widgets::Gauge;
 
 /// Fixed top of the temperature scale, so small changes stay small.
@@ -35,8 +34,8 @@ pub(super) struct GpuReading<'a> {
     current: &'a MetricCell,
     /// `14.0%`, `1.2 GiB / 15.9 GiB`: the value as the bar shows it.
     pub(super) value: String,
-    /// What the chart under the bar draws.
-    trend: &'a Trend,
+    /// What the chart under the bar draws, if it has one.
+    trend: Option<&'a Trend>,
     /// Top of the bar's and the chart's scale.
     max: Option<f64>,
     /// How the value takes the level colors where that is not its share of
@@ -60,17 +59,9 @@ impl GpuReading<'_> {
         }
     }
 
-    /// Whether there is a bar to draw: a scale, and a value the GPU reports
-    /// or its history holds.
-    fn is_known(&self) -> bool {
-        self.max.is_some()
-            && (reported(self.current)
-                || self
-                    .trend
-                    .points
-                    .iter()
-                    .flatten()
-                    .any(|value| value.is_finite()))
+    /// Whether there is a bar to draw: a scale and a value on it.
+    const fn is_known(&self) -> bool {
+        self.max.is_some() && reported(self.current)
     }
 }
 
@@ -79,8 +70,8 @@ pub(super) fn overview_readings(card: &GpuCard) -> [GpuReading<'_>; OVERVIEW_REA
     [utilization(card), memory(card)]
 }
 
-/// The GPU view's status: utilization, memory, temperature and power; a
-/// bar the GPU neither reports nor charted is left out.
+/// The GPU view's status: utilization, memory, temperature and power, as
+/// far as the GPU reports them.
 pub(super) fn status_readings(card: &GpuCard) -> Vec<GpuReading<'_>> {
     [
         utilization(card),
@@ -98,7 +89,7 @@ fn utilization(card: &GpuCard) -> GpuReading<'_> {
         label: "util",
         current: &card.utilization,
         value: value_text(&card.utilization),
-        trend: &card.utilization_trend,
+        trend: Some(&card.utilization_trend),
         max: Some(100.0),
         levels: None,
     }
@@ -112,7 +103,7 @@ fn memory(card: &GpuCard) -> GpuReading<'_> {
             label: "RAM",
             current: &card.process_allocated,
             value: with_total(&card.process_allocated, Some(&card.system_ram_total)),
-            trend: &card.memory_trend,
+            trend: None,
             max: card.system_ram_total.value_f64(),
             levels: None,
         };
@@ -121,7 +112,7 @@ fn memory(card: &GpuCard) -> GpuReading<'_> {
         label: "VRAM",
         current: &card.framebuffer_used,
         value: with_total(&card.framebuffer_used, Some(&card.framebuffer_total)),
-        trend: &card.memory_trend,
+        trend: None,
         max: card.framebuffer_total.value_f64(),
         levels: None,
     }
@@ -132,7 +123,7 @@ fn temperature(card: &GpuCard) -> GpuReading<'_> {
         label: "temp",
         current: &card.temperature,
         value: value_text(&card.temperature),
-        trend: &card.temperature_trend,
+        trend: None,
         max: Some(TEMPERATURE_SCALE_C),
         levels: Some(LevelScale::TEMPERATURE),
     }
@@ -149,7 +140,7 @@ fn power(card: &GpuCard) -> GpuReading<'_> {
             label: "pwr",
             current: &card.power_draw,
             value: with_total(&card.power_draw, Some(&card.power_limit)),
-            trend: &card.power_trend,
+            trend: None,
             max: card.power_limit.value_f64(),
             levels: None,
         };
@@ -178,7 +169,7 @@ fn power(card: &GpuCard) -> GpuReading<'_> {
         label: "pwr",
         current: &card.power_draw,
         value,
-        trend: &card.power_trend,
+        trend: None,
         max: peak,
         levels: None,
     }
@@ -201,7 +192,7 @@ pub(super) fn render_bar(
     area: Rect,
     reading: &GpuReading<'_>,
     (kind_width, column): (u16, u16),
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
     let mut rows = RowCursor::new(area);
     let Some(row) = rows.next_row() else { return };
@@ -213,26 +204,20 @@ pub(super) fn render_bar(
         &BarRow {
             label: reading.label,
             label_width: BAR_LABEL_WIDTH,
-            label_style: context.theme.label_style(),
+            label_style: theme.label_style(),
             ratio: level,
             value: &pad_left(&reading.value, padded),
             value_width: column,
         },
-        context,
+        theme,
     );
     // Every GPU bar, its memory too, is green and turns as it fills (D-73);
     // the temperature only past 50 °C (D-126).
-    Gauge::new(ratio, "", context.theme)
+    Gauge::new(ratio, "", theme)
         .level(level)
         .draw(canvas, gauge);
-    if let Some(chart) = rows.rest() {
-        render_chart(
-            canvas,
-            under_bar(chart),
-            &reading.trend.points,
-            reading.max,
-            context,
-        );
+    if let (Some(trend), Some(chart)) = (reading.trend, rows.rest()) {
+        render_chart(canvas, under_bar(chart), &trend.points, reading.max, theme);
     }
 }
 
@@ -295,8 +280,7 @@ mod tests {
     /// amber at 75 °C (D-126).
     #[test]
     fn the_temperature_bar_turns_only_past_fifty_degrees() {
-        let context = crate::test_fixtures::display_context();
-        let theme = &context.theme;
+        let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(0);
         let width = 5 + 20 + 1 + 6;
         let colors = |card: &GpuCard| {
@@ -305,13 +289,13 @@ mod tests {
                 .iter()
                 .find(|reading| reading.label == "temp")
                 .unwrap();
-            let (buffer, ()) = at_rest(Rect::new(0, 0, width, 1), |canvas| {
+            let buffer = at_rest(Rect::new(0, 0, width, 1), |canvas| {
                 render_bar(
                     canvas,
                     Rect::new(0, 0, width, 1),
                     temperature,
                     (6, 6),
-                    &context,
+                    theme,
                 );
             });
             (buffer[(5, 0)].fg, buffer[(width - 1, 0)].fg)
@@ -329,20 +313,13 @@ mod tests {
     /// (D-104).
     #[test]
     fn the_memory_bar_turns_with_its_level() {
-        let context = crate::test_fixtures::display_context();
-        let theme = &context.theme;
+        let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(1);
         let color_at = |card: &GpuCard| {
             let [_, memory] = overview_readings(card);
             let width = 5 + 64 + 1 + 19;
-            let (buffer, ()) = at_rest(Rect::new(0, 0, width, 1), |canvas| {
-                render_bar(
-                    canvas,
-                    Rect::new(0, 0, width, 1),
-                    &memory,
-                    (19, 19),
-                    &context,
-                );
+            let buffer = at_rest(Rect::new(0, 0, width, 1), |canvas| {
+                render_bar(canvas, Rect::new(0, 0, width, 1), &memory, (19, 19), theme);
             });
             buffer[(5, 0)].fg
         };
@@ -375,10 +352,11 @@ mod tests {
             ]
         );
         assert_eq!(status_readings(&card)[2].ratio(), Some(0.71));
-        // Unsupported now but charted before: the bar stays, empty.
-        card.power_draw = missing(CanonicalUnit::Watts, CellState::Unsupported);
+        // A read that failed keeps its bar, empty: the panel does not jump.
+        card.power_draw = missing(CanonicalUnit::Watts, CellState::ReadFailed);
         assert_eq!(status_readings(&card).len(), 4);
-        card.power_trend.points.clear();
+        assert_eq!(status_readings(&card)[3].ratio(), None);
+        card.power_draw = missing(CanonicalUnit::Watts, CellState::Unsupported);
         let labels: Vec<&str> = status_readings(&card)
             .iter()
             .map(|reading| reading.label)

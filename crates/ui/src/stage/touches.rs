@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 
 use super::frame::Frame;
@@ -16,12 +17,12 @@ const PULSE: Duration = Duration::from_millis(620);
 /// The key pressed last, until its light has gone out.
 #[derive(Debug, Default)]
 pub(super) struct Touches {
-    pressed: Option<(String, Duration)>,
+    pressed: Option<(KeyCode, Duration)>,
     beat: Option<Duration>,
 }
 
 impl Touches {
-    pub(super) fn press(&mut self, key: String, now: Duration) {
+    pub(super) const fn press(&mut self, key: KeyCode, now: Duration) {
         self.pressed = Some((key, now));
     }
 
@@ -31,15 +32,15 @@ impl Touches {
 
     /// Lights the caps of the key pressed; whether one still glows.
     pub(super) fn paint_keys(&mut self, frame: &mut Frame, caps: &[KeyCap], now: Duration) -> bool {
-        let Some((key, at)) = &self.pressed else {
+        let Some((key, at)) = self.pressed else {
             return false;
         };
-        let gone = ease_out(progress(*at, KEY_LIGHT, now));
+        let gone = ease_out(progress(at, KEY_LIGHT, now));
         if gone >= 1.0 {
             self.pressed = None;
             return false;
         }
-        for cap in caps.iter().filter(|cap| cap.name == *key) {
+        for cap in caps.iter().filter(|cap| cap.key == key) {
             for position in cap.area.intersection(frame.area()).positions() {
                 if let Some(cell) = frame.cell_mut(position) {
                     let ground = Rgb::of(cell.bg, Rgb::default());

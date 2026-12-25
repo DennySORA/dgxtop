@@ -6,14 +6,22 @@
 //! row, a key that lights up when it is pressed, a message sliding in. The
 //! stage paints those over the cells, frame by frame. No view knows about
 //! motion.
+//!
+//! The scene also keeps what a click does where it lands; every key named on
+//! the screen is a button. A key is answered from the scene the owner saw
+//! when they pressed it.
 
 mod paint;
 
+use crossterm::event::KeyCode;
+use dgxtop_core::identity::{EntityId, ProcessKey};
+use dgxtop_core::tiers::BarSize;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::widgets::Widget;
+use ratatui::layout::{Position, Rect};
+use ratatui::widgets::{Clear, Widget};
 
 use crate::color::Rgb;
+use crate::views::Tab;
 
 #[cfg(test)]
 pub(crate) use paint::BAR;
@@ -92,10 +100,10 @@ pub(crate) struct Light {
 }
 
 /// A key named on the screen: it lights up when it is pressed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeyCap {
     pub area: Rect,
-    pub name: String,
+    pub key: KeyCode,
     pub light: Rgb,
 }
 
@@ -153,6 +161,42 @@ pub(crate) struct Figure {
     pub color: Rgb,
 }
 
+/// What a click does where it lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Hit {
+    /// What this key does.
+    Key(KeyCode),
+    /// Shows this tab.
+    Tab(Tab),
+    /// Selects this process.
+    Process(ProcessKey),
+    /// Shows this GPU in the GPU view.
+    Gpu(EntityId),
+    /// Charts this GPU on the GPU History.
+    HistoryGpu(EntityId),
+    /// Lets a bar of the history cover so much.
+    Bar(BarSize),
+    /// Selects this run, or opens the selected one.
+    Run(ProcessKey),
+    /// Opens the CPU panel, or closes it.
+    Cpu,
+    /// Nothing, but the wheel scrolls the memory panel's GPU processes.
+    MemoryProcesses,
+    /// Unfolds this panel.
+    Unfold(&'static str),
+    /// Selects this row of the settings, or changes the selected one.
+    Setting(usize),
+    /// Lets this message go.
+    Notice(u64),
+}
+
+/// How many pages lie above and below what a view shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Pages {
+    pub above: usize,
+    pub below: usize,
+}
+
 /// The upper half of a cell; the lower half is its background.
 pub(crate) const HALF: &str = "▀";
 /// A star of the sky.
@@ -161,6 +205,8 @@ pub(crate) const STAR: &str = "·";
 /// Everything on a screen that is not plain cells.
 #[derive(Debug, Default)]
 pub(crate) struct Scene {
+    /// The tab it shows; none for the live view and for a notice alone.
+    pub tab: Option<Tab>,
     pub parts: Vec<Part>,
     pub marks: Vec<Mark>,
     pub lights: Vec<Light>,
@@ -171,11 +217,17 @@ pub(crate) struct Scene {
     pub brand: Option<Brand>,
     /// The cells that flash with every new reading.
     pub pulse: Option<Rect>,
+    /// What can be clicked, the topmost last.
+    pub hits: Vec<(Rect, Hit)>,
+    pub pages: Pages,
+    /// A question stands above the view.
+    pub covered: bool,
 }
 
 impl Scene {
     /// Empties it and keeps its room.
     pub(crate) fn clear(&mut self) {
+        self.tab = None;
         self.parts.clear();
         self.marks.clear();
         self.lights.clear();
@@ -185,7 +237,45 @@ impl Scene {
         self.sky = None;
         self.brand = None;
         self.pulse = None;
+        self.hits.clear();
+        self.pages = Pages::default();
+        self.covered = false;
     }
+
+    /// What a click at this cell does.
+    pub(crate) fn hit(&self, column: u16, row: u16) -> Option<&Hit> {
+        let at = Position::new(column, row);
+        let hit = self.hits.iter().rev().find(|(area, _)| area.contains(at));
+        hit.map(|(_, hit)| hit)
+    }
+
+    /// The processes with a row in sight.
+    pub(crate) fn processes(&self) -> impl Iterator<Item = &ProcessKey> {
+        self.hits.iter().filter_map(|(_, hit)| match hit {
+            Hit::Process(key) => Some(key),
+            _ => None,
+        })
+    }
+
+    /// The runs with a row in sight.
+    pub(crate) fn runs(&self) -> impl Iterator<Item = &ProcessKey> {
+        self.hits.iter().filter_map(|(_, hit)| match hit {
+            Hit::Run(key) => Some(key),
+            _ => None,
+        })
+    }
+}
+
+/// How much a scene held at some moment.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SceneMark {
+    parts: usize,
+    marks: usize,
+    lights: usize,
+    figures: usize,
+    keys: usize,
+    layers: usize,
+    hits: usize,
 }
 
 /// The surface a view draws on.
@@ -243,13 +333,34 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Says that `area` names the key `name`.
-    pub(crate) fn key(&mut self, area: Rect, name: &str, light: Rgb) {
-        self.scene.keys.push(KeyCap {
-            area,
-            name: name.to_owned(),
-            light,
-        });
+    /// Says what a click on `area` does.
+    pub(crate) fn hit(&mut self, area: Rect, hit: Hit) {
+        let area = self.on_screen(area);
+        if !area.is_empty() {
+            self.scene.hits.push((area, hit));
+        }
+    }
+
+    /// Says that this is `tab`, whose keys work now.
+    pub(crate) const fn shows(&mut self, tab: Tab) {
+        self.scene.tab = Some(tab);
+    }
+
+    /// Lets nothing drawn so far take a click: a question stands above it.
+    pub(crate) fn cover(&mut self) {
+        self.scene.hits.clear();
+        self.scene.keys.clear();
+        self.scene.covered = true;
+    }
+
+    /// Says how many pages lie above and below the one shown.
+    pub(crate) const fn pages(&mut self, above: usize, below: usize) {
+        self.scene.pages = Pages { above, below };
+    }
+
+    /// Lets `area` light up when `key` is pressed.
+    pub(crate) fn key(&mut self, area: Rect, key: KeyCode, light: Rgb) {
+        self.scene.keys.push(KeyCap { area, key, light });
     }
 
     /// Puts something above the view: `draw` fills its cells, which begin
@@ -290,6 +401,32 @@ impl<'a> Canvas<'a> {
     /// Lets `area` flash with every new reading.
     pub(crate) const fn pulse(&mut self, area: Rect) {
         self.scene.pulse = Some(area);
+    }
+
+    /// What the scene holds now, to [take back](Self::take_back) what is
+    /// drawn from here on.
+    pub(crate) const fn mark(&self) -> SceneMark {
+        SceneMark {
+            parts: self.scene.parts.len(),
+            marks: self.scene.marks.len(),
+            lights: self.scene.lights.len(),
+            figures: self.scene.figures.len(),
+            keys: self.scene.keys.len(),
+            layers: self.scene.layers.len(),
+            hits: self.scene.hits.len(),
+        }
+    }
+
+    /// Clears `area` and forgets everything that was added since `mark`.
+    pub(crate) fn take_back(&mut self, mark: &SceneMark, area: Rect) {
+        self.scene.parts.truncate(mark.parts);
+        self.scene.marks.truncate(mark.marks);
+        self.scene.lights.truncate(mark.lights);
+        self.scene.figures.truncate(mark.figures);
+        self.scene.keys.truncate(mark.keys);
+        self.scene.layers.truncate(mark.layers);
+        self.scene.hits.truncate(mark.hits);
+        Clear.render(area, self.cells);
     }
 
     fn on_screen(&self, area: Rect) -> Rect {

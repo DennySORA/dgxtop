@@ -268,7 +268,7 @@ mod tests {
         at_rest(Rect::new(0, 0, width, height), |canvas| {
             chart.draw(canvas, canvas.area());
         })
-        .0
+        .cells
     }
 
     fn rows(buffer: &Buffer) -> Vec<String> {

@@ -1,7 +1,8 @@
-//! GPU module: in the overview one panel with, per GPU, a headline, the
-//! utilization bar with its chart under it and the memory bar (D-38, D-43);
-//! the GPU view shows one GPU: four live bars over its live and deep
-//! information in blocks of rows, laid out in columns (D-50, [`view`]).
+//! The GPUs. On the Overview they share one panel: each has a headline, its
+//! utilization with a chart under the bar, and its memory (D-38, D-43), in
+//! as many rows as there are for each. The GPU view shows one of them: four
+//! live bars over all it reports, in blocks laid out in columns (D-50,
+//! [`view`]).
 
 mod blocks;
 mod columns;
@@ -9,35 +10,27 @@ mod facts;
 mod readings;
 mod view;
 
-use dgxtop_core::view::{
-    GpuCard, GpuView, OVERVIEW_GPU_CHART_ROWS, OVERVIEW_GPU_ROWS, ViewModel, overview_gpus_rows,
-};
+use dgxtop_core::view::{GpuCard, GpuView, ViewModel};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use self::facts::{reported, slowdown_spans};
 use self::readings::{OVERVIEW_READINGS, overview_readings, render_bar};
-use super::ModuleBuildError;
+use super::Show;
 use super::common::{
-    ManifestSpec, Output, RowCursor, build_manifest, cell_spans, draw_line, fan_speed_spans,
-    fraction_ratio, gauge_row, labeled_cell, message, no_data, panel, percent_ratio, power_icon,
-    render_chart, separator, split_columns, temperature_spans,
+    NO_DATA_ROWS, RowCursor, cell_spans, draw_line, fan_speed_spans, message, no_data, panel,
+    power_icon, separator, split_columns, temperature_spans,
 };
 use crate::format::{CellDetail, clean, display_width, value_text};
 use crate::num::saturate_u16;
-use crate::registry::{
-    DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
-    controls,
-};
-use crate::scene::Canvas;
+use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
 use crate::widgets::{Gauge, draw_divider};
 
-const MAX_CARD_ROWS: u16 = 3;
-
-/// Module id of the GPU panel and the GPU view.
-pub const GPU_MODULE_ID: &str = "gpu";
+/// The most rows a GPU takes on the Overview: its headline, its two bars and
+/// the chart under the first.
+const MOST_ROWS: u16 = 5;
 
 /// How busy the busiest GPU is, 0 to 1.
 pub(crate) fn busiest_gpu(model: &ViewModel) -> f64 {
@@ -110,251 +103,150 @@ pub(crate) fn live_facts(card: &GpuCard, theme: &ThemePalette, room: usize) -> L
     line
 }
 
-#[derive(Debug)]
-pub struct GpuModule {
-    manifest: DisplayModuleManifest,
+/// How the GPUs share the rows of the Overview's panel: each has as many as
+/// the others, and once they are whole a line stands between two (D-66).
+#[derive(Debug, Clone, Copy)]
+struct Shares {
+    gpus: u16,
+    each: u16,
+    divided: bool,
 }
 
-impl GpuModule {
-    /// # Errors
-    ///
-    /// Returns a `ModuleBuildError` when the module's static manifest is
-    /// invalid, which is a build defect.
-    pub fn new() -> Result<Self, ModuleBuildError> {
-        Ok(Self {
-            manifest: build_manifest(&ManifestSpec {
-                id: GPU_MODULE_ID,
-                title: "GPU devices",
-                min_columns: 36,
-                min_rows: 4,
-                // Above the CPU: the GPU row grows first (D-38).
-                priority: 95,
-                slots: &[Slot::Overview, Slot::Detail],
-            })?,
-        })
-    }
-}
-
-impl DisplayModule for GpuModule {
-    fn manifest(&self) -> &DisplayModuleManifest {
-        &self.manifest
+impl Shares {
+    fn of(gpu: &GpuView, rows: u16) -> Self {
+        let gpus = saturate_u16(gpu.cards.len()).max(1);
+        Self {
+            gpus,
+            each: (rows / gpus).min(MOST_ROWS),
+            divided: rows >= gpus.saturating_mul(MOST_ROWS + 1) - 1,
+        }
     }
 
-    fn overview_cell(&self) -> Option<OverviewCell> {
-        Some(OverviewCell::at(1, 0, 100))
-    }
-
-    fn preferred_rows(&self, model: &ViewModel, _width: u16, slot: Slot) -> Option<u16> {
-        if slot == Slot::Detail {
-            return None;
-        }
-        let Some(gpu) = model.modules.gpu.as_deref() else {
-            return Some(3);
-        };
-        if gpu.cards.is_empty() {
-            return Some(3);
-        }
-        let reason = u16::from(gpu.unavailable_reason.is_some());
-        let count = saturate_u16(gpu.cards.len());
-        Some(2 + reason + overview_gpus_rows(count))
-    }
-
-    fn render(
-        &self,
-        context: &DisplayContext,
-        model: &ViewModel,
-        area: Rect,
-        canvas: &mut Canvas<'_>,
-    ) -> RenderOutput {
-        let mut output = Output::default();
-        let Some(gpu) = model.modules.gpu.as_deref() else {
-            let inner = panel(canvas, area, "GPU", context);
-            message(canvas, inner, &no_data("gpu"), context.theme.muted_style());
-            return output.finish();
-        };
-        if gpu.cards.is_empty() {
-            let inner = panel(canvas, area, "GPU", context);
-            let reason = gpu.unavailable_reason.as_deref().map_or_else(
-                || "no GPUs reported".to_owned(),
-                |reason| format!("GPU unavailable: {}", clean(reason)),
-            );
-            message(canvas, inner, &reason, context.theme.muted_style());
-            return output.finish();
-        }
-        if context.slot == Slot::Detail {
-            self.render_detail(context, model, gpu, area, canvas, &mut output);
-        } else {
-            self.render_overview(context, model, gpu, area, canvas, &mut output);
-        }
-        output.finish()
+    const fn rows(self) -> u16 {
+        let lines = if self.divided { self.gpus - 1 } else { 0 };
+        self.gpus.saturating_mul(self.each).saturating_add(lines)
     }
 }
 
-impl GpuModule {
-    /// The overview GPU panel (module docs): a gray divider between two GPUs
-    /// when the panel has the rows for it (D-66); a panel too short for the
-    /// gauges falls back to one compact row per GPU.
-    fn render_overview(
-        &self,
-        context: &DisplayContext,
-        model: &ViewModel,
-        gpu: &GpuView,
-        area: Rect,
-        canvas: &mut Canvas<'_>,
-        output: &mut Output,
-    ) {
-        let count = gpu.cards.len();
-        let title = format!("GPUs  {count}x");
-        let inner = panel(canvas, area, &title, context);
-        let mut rows = RowCursor::new(inner);
-        Self::render_partial_reason(gpu, &mut rows, canvas, context);
-        if rows.remaining() / saturate_u16(count).max(1) < OVERVIEW_GPU_ROWS {
-            if let Some(list) = rows.rest() {
-                self.render_card_list(context, model, gpu, list, canvas, output);
-            }
-            return;
-        }
-        let widths = ReadingWidths::of(gpu);
-        let dividers = rows.remaining() >= overview_gpus_rows(saturate_u16(count));
-        for (index, card) in gpu.cards.iter().enumerate() {
-            if index > 0
-                && dividers
-                && let Some(row) = rows.next_row()
-            {
-                draw_divider(canvas, row, &[], context.theme);
-            }
-            let Some(block) = rows.take(OVERVIEW_GPU_ROWS) else {
-                break;
-            };
-            render_overview_gpu(canvas, block, card, widths, context);
-            output.entity_target(
-                model,
-                &self.manifest,
-                controls::GPU_CARD,
-                block,
-                card.entity_id.clone(),
-            );
-        }
-    }
+/// The rows the panel of the Overview makes use of, out of `room`.
+pub(crate) fn rows(show: &Show<'_>, room: u16) -> u16 {
+    let gpu = show.model.modules.gpu.as_deref();
+    let Some(gpu) = gpu.filter(|gpu| !gpu.cards.is_empty()) else {
+        return NO_DATA_ROWS;
+    };
+    let around = 2 + u16::from(gpu.unavailable_reason.is_some());
+    around + Shares::of(gpu, room.saturating_sub(around)).rows()
+}
 
-    /// `partial: <reason>` when some GPUs could not be read.
-    fn render_partial_reason(
-        gpu: &GpuView,
-        rows: &mut RowCursor,
-        canvas: &mut Canvas<'_>,
-        context: &DisplayContext,
-    ) {
-        if let Some(reason) = gpu.unavailable_reason.as_deref()
+/// The GPUs, or a panel that says why there are none.
+fn cards<'a>(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'a>) -> Option<&'a GpuView> {
+    let nothing = match show.model.modules.gpu.as_deref() {
+        Some(gpu) if !gpu.cards.is_empty() => return Some(gpu),
+        Some(gpu) => gpu.unavailable_reason.as_deref().map_or_else(
+            || "no GPUs reported".to_owned(),
+            |reason| format!("GPU unavailable: {}", clean(reason)),
+        ),
+        None => no_data("gpu"),
+    };
+    let inner = panel(canvas, area, "GPU", show.theme);
+    message(canvas, inner, &nothing, show.theme.muted_style());
+    None
+}
+
+/// One GPU, as the GPU view shows it ([`view`]).
+pub(crate) fn draw_view(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
+    let Some(gpu) = cards(canvas, area, show) else {
+        return;
+    };
+    let picked = show.ui.gpu.as_ref();
+    let picked = picked.and_then(|id| gpu.cards.iter().find(|card| card.entity_id == *id));
+    if let Some(shown) = picked.or_else(|| gpu.cards.first()) {
+        view::render_gpu_view(canvas, area, (gpu, shown), show);
+    }
+}
+
+/// The Overview's panel (module docs).
+pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
+    let Some(gpu) = cards(canvas, area, show) else {
+        return;
+    };
+    let theme = show.theme;
+    let count = gpu.cards.len();
+    let inner = panel(canvas, area, &format!("GPUs  {count}x"), theme);
+    let mut rows = RowCursor::new(inner);
+    // Some GPUs could not be read.
+    if let Some(reason) = gpu.unavailable_reason.as_deref()
+        && let Some(row) = rows.next_row()
+    {
+        let text = format!("partial: {}", clean(reason));
+        let line = Line::from(Span::styled(text, theme.label_style()));
+        draw_line(canvas.buffer_mut(), row, &line);
+    }
+    let shares = Shares::of(gpu, rows.remaining());
+    // More GPUs than rows: the last row counts the ones without.
+    let shown = if shares.each == 0 {
+        usize::from(rows.remaining()).saturating_sub(1)
+    } else {
+        count
+    };
+    let widths = ReadingWidths::of(gpu);
+    for (index, card) in gpu.cards.iter().take(shown).enumerate() {
+        if index > 0
+            && shares.divided
             && let Some(row) = rows.next_row()
         {
-            let text = format!("partial: {}", clean(reason));
-            draw_line(
-                canvas.buffer_mut(),
-                row,
-                &Line::from(Span::styled(text, context.theme.label_style())),
-            );
+            draw_divider(canvas, row, &[], theme);
         }
-    }
-
-    /// One to three rows per GPU when the panel is too short for frames.
-    fn render_card_list(
-        &self,
-        context: &DisplayContext,
-        model: &ViewModel,
-        gpu: &GpuView,
-        area: Rect,
-        canvas: &mut Canvas<'_>,
-        output: &mut Output,
-    ) {
-        let mut rows = RowCursor::new(area);
-        let count = saturate_u16(gpu.cards.len());
-        let per_card = (rows.remaining() / count.max(1)).clamp(1, MAX_CARD_ROWS);
-        let capacity = usize::from(rows.remaining() / per_card);
-        let overflow = gpu.cards.len() > capacity && capacity > 1;
-        let shown = if overflow {
-            capacity - 1
-        } else {
-            gpu.cards.len().min(capacity)
+        let Some(block) = rows.take(shares.each.max(1)) else {
+            break;
         };
-        for card in gpu.cards.iter().take(shown) {
-            let Some(card_area) = rows.take(per_card) else {
-                break;
-            };
-            render_card(canvas, card_area, card, context);
-            output.entity_target(
-                model,
-                &self.manifest,
-                controls::GPU_CARD,
-                card_area,
-                card.entity_id.clone(),
-            );
-        }
-        if overflow && let Some(row) = rows.next_row() {
-            let text = format!(
-                "+{} more GPUs (press 2 for the GPU view)",
-                gpu.cards.len() - shown
-            );
-            canvas.buffer_mut().set_stringn(
-                row.x,
-                row.y,
-                text,
-                usize::from(row.width),
-                context.theme.muted_style(),
-            );
-        }
+        draw_gpu(canvas, block, card, widths, theme);
+        canvas.hit(block, Hit::Gpu(card.entity_id.clone()));
     }
-
-    /// The GPU view of the selected GPU ([`view`]).
-    fn render_detail(
-        &self,
-        context: &DisplayContext,
-        model: &ViewModel,
-        gpu: &GpuView,
-        area: Rect,
-        canvas: &mut Canvas<'_>,
-        output: &mut Output,
-    ) {
-        if let Some(selected) = selected_card(gpu, model) {
-            view::render_gpu_view(
-                &self.manifest,
-                context,
-                model,
-                (gpu, selected),
-                area,
-                canvas,
-                output,
-            );
-        }
+    if shown < count
+        && let Some(row) = rows.next_row()
+    {
+        let text = format!("+{} more GPUs", count - shown);
+        let line = Line::from(Span::styled(text, theme.muted_style()));
+        draw_line(canvas.buffer_mut(), row, &line);
     }
 }
 
-/// One GPU in the overview (D-43): the headline, the utilization bar with
-/// its chart under it, and the memory bar (VRAM, or the RAM a unified GPU's
-/// processes hold), which has no chart.
-fn render_overview_gpu(
+/// One GPU in the rows of `area`: the headline, then its bars, beside each
+/// other where only one row is left for both, then the chart (D-43). The
+/// memory bar has none.
+fn draw_gpu(
     canvas: &mut Canvas<'_>,
     area: Rect,
     card: &GpuCard,
     widths: ReadingWidths,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
     let mut rows = RowCursor::new(area);
     if let Some(row) = rows.next_row() {
-        draw_line(canvas.buffer_mut(), row, &overview_headline(card, context));
+        draw_line(canvas.buffer_mut(), row, &headline(card, theme));
     }
     let [utilization, memory] = overview_readings(card);
-    let [utilization_width, memory_width] = widths.kinds;
-    if let Some(bar) = rows.take(1 + OVERVIEW_GPU_CHART_ROWS) {
-        render_bar(
-            canvas,
-            bar,
-            &utilization,
-            (utilization_width, widths.column),
-            context,
-        );
+    let [of_utilization, of_memory] = widths.kinds;
+    if rows.remaining() == 1 {
+        let Some(row) = rows.next_row() else { return };
+        let (left, right) = split_columns(row, row.width / 2);
+        let beside = [
+            (left, utilization, of_utilization),
+            (right, memory, of_memory),
+        ];
+        for (half, reading, width) in beside {
+            render_bar(canvas, half, &reading, (width, width), theme);
+        }
+        return;
+    }
+    let bar = rows.take(rows.remaining().saturating_sub(1));
+    if let Some(bar) = bar.filter(|bar| !bar.is_empty()) {
+        let width = (of_utilization, widths.column);
+        render_bar(canvas, bar, &utilization, width, theme);
     }
     if let Some(bar) = rows.next_row() {
-        render_bar(canvas, bar, &memory, (memory_width, widths.column), context);
+        render_bar(canvas, bar, &memory, (of_memory, widths.column), theme);
     }
 }
 
@@ -385,303 +277,178 @@ impl ReadingWidths {
 /// `GPU 0 │ NVIDIA GB10 │ 71°C │ ⚡120 W / 250 W │ 1980 MHz │ fan 45%`
 /// (D-66); `96°C ▼ thermal slowdown` while the driver holds the GPU's
 /// clocks down (D-146).
-fn overview_headline(card: &GpuCard, context: &DisplayContext) -> Line<'static> {
-    let mut spans = Vec::from(identity_spans(card, context));
-    spans.push(separator(context));
+fn headline(card: &GpuCard, theme: &ThemePalette) -> Line<'static> {
+    let mut spans = Vec::from(identity_spans(card, theme));
+    spans.push(separator(theme));
     spans.extend(temperature_spans(
         &card.temperature,
-        CellDetail::GLANCE,
-        context,
+        CellDetail::Glance,
+        theme,
     ));
-    spans.extend(slowdown_spans(card, context.theme));
-    spans.push(separator(context));
-    spans.push(power_icon(context));
-    spans.extend(power_spans(card, context));
+    spans.extend(slowdown_spans(card, theme));
+    spans.push(separator(theme));
+    spans.push(power_icon(theme));
+    spans.extend(power_spans(card, theme));
     if let Some(clock) = card.clocks.first() {
-        spans.push(separator(context));
-        spans.extend(cell_spans(&clock.cell, CellDetail::GLANCE, context));
+        spans.push(separator(theme));
+        spans.extend(cell_spans(&clock.cell, CellDetail::Glance, theme));
     }
-    spans.extend(fan_spans(card, context));
+    spans.extend(fan_spans(card, theme));
     Line::from(spans)
 }
 
 /// `120 W / 250 W`; the draw alone when the GPU reports no limit.
-fn power_spans(card: &GpuCard, context: &DisplayContext) -> Vec<Span<'static>> {
-    let mut spans = cell_spans(&card.power_draw, CellDetail::GLANCE, context);
+fn power_spans(card: &GpuCard, theme: &ThemePalette) -> Vec<Span<'static>> {
+    let mut spans = cell_spans(&card.power_draw, CellDetail::Glance, theme);
     if reported(&card.power_limit) {
-        spans.push(Span::styled(" / ", context.theme.muted_style()));
-        spans.extend(cell_spans(&card.power_limit, CellDetail::GLANCE, context));
+        spans.push(Span::styled(" / ", theme.muted_style()));
+        spans.extend(cell_spans(&card.power_limit, CellDetail::Glance, theme));
     }
     spans
 }
 
 /// ` │ fan 45%`; nothing when the GPU reports no fan.
-fn fan_spans(card: &GpuCard, context: &DisplayContext) -> Vec<Span<'static>> {
+fn fan_spans(card: &GpuCard, theme: &ThemePalette) -> Vec<Span<'static>> {
     if !reported(&card.fan) {
         return Vec::new();
     }
-    let mut spans = vec![
-        separator(context),
-        Span::styled("fan ", context.theme.label_style()),
-    ];
-    spans.extend(fan_speed_spans(&card.fan, CellDetail::GLANCE, context));
+    let mut spans = vec![separator(theme), Span::styled("fan ", theme.label_style())];
+    spans.extend(fan_speed_spans(&card.fan, CellDetail::Glance, theme));
     spans
 }
 
-/// The GPU shown in detail: projection selection, then session, then first.
-fn selected_card<'a>(gpu: &'a GpuView, model: &ViewModel) -> Option<&'a GpuCard> {
-    let wanted = gpu
-        .selected
-        .as_ref()
-        .or(model.session.selected_entity_id.as_ref());
-    wanted
-        .and_then(|id| gpu.cards.iter().find(|card| &card.entity_id == id))
-        .or_else(|| gpu.cards.first())
-}
-
-fn render_card(canvas: &mut Canvas<'_>, area: Rect, card: &GpuCard, context: &DisplayContext) {
-    let mut rows = RowCursor::new(area);
-    if let Some(row) = rows.next_row() {
-        draw_line(canvas.buffer_mut(), row, &card_headline(card, context));
-    }
-    if let Some(row) = rows.next_row() {
-        let (left, right) = split_columns(row, row.width / 2);
-        gauge_row(
-            canvas,
-            left,
-            "util",
-            5,
-            percent_ratio(&card.utilization),
-            &value_text(&card.utilization),
-            context,
-        );
-        if card.unified_memory {
-            let mut spans = vec![Span::styled("mem ", context.theme.label_style())];
-            spans.push(Span::styled("system RAM · ", context.theme.muted_style()));
-            spans.extend(labeled_cell(
-                "GPU processes",
-                &card.process_allocated,
-                CellDetail::COMPACT,
-                context,
-            ));
-            draw_line(canvas.buffer_mut(), right, &Line::from(spans));
-        } else {
-            let memory = format!(
-                "{} / {}",
-                value_text(&card.framebuffer_used),
-                value_text(&card.framebuffer_total)
-            );
-            gauge_row(
-                canvas,
-                right,
-                "mem",
-                4,
-                fraction_ratio(&card.framebuffer_used, &card.framebuffer_total),
-                &memory,
-                context,
-            );
-        }
-    }
-    if let Some(row) = rows.next_row() {
-        render_chart(
-            canvas,
-            row,
-            &card.utilization_trend.points,
-            Some(100.0),
-            context,
-        );
-    }
-}
-
 /// A card's label in its GPU's color (D-123), bold like a title.
-fn gpu_label_style(card: &GpuCard, context: &DisplayContext) -> Style {
-    let theme = &context.theme;
+fn gpu_label_style(card: &GpuCard, theme: &ThemePalette) -> Style {
     theme.gpu_style(&card.label, theme.title_style())
 }
 
 /// `GPU 0 │ NVIDIA GeForce RTX 5080` all in the GPU's color (D-123,
 /// D-125): the label bold, the bar and the model beside it plain. The bars
 /// after it stay gray (D-66).
-fn identity_spans(card: &GpuCard, context: &DisplayContext) -> [Span<'static>; 3] {
-    let theme = &context.theme;
+fn identity_spans(card: &GpuCard, theme: &ThemePalette) -> [Span<'static>; 3] {
     let model = theme.gpu_style(&card.label, theme.text_style());
     [
-        Span::styled(clean(&card.label), gpu_label_style(card, context)),
-        separator(context).style(model),
+        Span::styled(clean(&card.label), gpu_label_style(card, theme)),
+        separator(theme).style(model),
         Span::styled(clean(&card.name), model),
     ]
-}
-
-fn card_headline(card: &GpuCard, context: &DisplayContext) -> Line<'static> {
-    let mut spans = Vec::from(identity_spans(card, context));
-    spans.push(separator(context));
-    spans.extend(temperature_spans(
-        &card.temperature,
-        CellDetail::GLANCE,
-        context,
-    ));
-    spans.extend(slowdown_spans(card, context.theme));
-    spans.push(separator(context));
-    spans.extend(power_spans(card, context));
-    spans.extend(fan_spans(card, context));
-    Line::from(spans)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stage::at_rest;
-    use crate::test_fixtures::{display_context, gpu_view, missing, ok};
+    use crate::state::UiState;
+    use crate::test_fixtures::{drawn, gpu_view, missing, ok, text_of};
     use dgxtop_core::metric::CanonicalUnit;
     use dgxtop_core::view::CellState;
     use ratatui::style::Modifier;
 
-    fn text(line: &Line<'_>) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
-    }
-
-    /// Both headlines name the GPU in its own color (D-123): the label
-    /// bold, the bar and the model beside it too (D-125), the bars after
-    /// them gray; and write the temperature in the level color of its share
-    /// of 100 °C (D-104).
+    /// A headline names the GPU in its own color (D-123): the label bold,
+    /// the bar and the model beside it too (D-125), the bars after them
+    /// gray; and writes the temperature in the level color of its share of
+    /// 100 °C (D-104).
     #[test]
-    fn headlines_color_the_gpu_and_the_temperature() {
-        let context = display_context();
+    fn a_headline_colors_the_gpu_and_the_temperature() {
+        let theme = ThemePalette::dark();
         let cards = gpu_view().cards;
         for (number, card) in (0..).zip(&cards) {
-            for headline in [
-                overview_headline(card, &context),
-                card_headline(card, &context),
-            ] {
-                let color = Some(context.theme.gpu_color(number));
-                let [label, bar, model, next] = &headline.spans[..4] else {
-                    unreachable!("a headline starts with four spans");
-                };
-                assert_eq!(label.content, format!("GPU {number}"));
-                assert_eq!(label.style.fg, color);
-                assert!(label.style.add_modifier.contains(Modifier::BOLD));
-                assert_eq!((bar.content.as_ref(), bar.style.fg), (" │ ", color));
-                assert_eq!(
-                    (model.content.as_ref(), model.style.fg),
-                    (card.name.as_str(), color)
-                );
-                assert!(!model.style.add_modifier.contains(Modifier::BOLD));
-                assert_eq!(next.style, context.theme.muted_style());
-            }
-        }
-        let card = &cards[0];
-        for headline in [
-            overview_headline(card, &context),
-            card_headline(card, &context),
-        ] {
-            let temperature = headline
-                .spans
-                .iter()
-                .find(|span| span.content == "71°C")
-                .unwrap();
+            let headline = headline(card, theme);
+            let color = Some(theme.gpu_color(number));
+            let [label, bar, model, next] = &headline.spans[..4] else {
+                unreachable!("a headline starts with four spans");
+            };
+            assert_eq!(label.content, format!("GPU {number}"));
+            assert_eq!(label.style.fg, color);
+            assert!(label.style.add_modifier.contains(Modifier::BOLD));
+            assert_eq!((bar.content.as_ref(), bar.style.fg), (" │ ", color));
             assert_eq!(
-                temperature.style.fg,
-                Some(crate::test_fixtures::temperature_color(71.0))
+                (model.content.as_ref(), model.style.fg),
+                (card.name.as_str(), color)
             );
+            assert!(!model.style.add_modifier.contains(Modifier::BOLD));
+            assert_eq!(next.style, theme.muted_style());
         }
+        let headline = headline(&cards[0], theme);
+        let mut spans = headline.spans.iter();
+        let temperature = spans.find(|span| span.content == "71°C").unwrap();
+        let color = crate::test_fixtures::temperature_color(71.0);
+        assert_eq!(temperature.style.fg, Some(color));
     }
 
-    /// A GB10 reports neither a power limit nor a fan: the headlines leave
+    /// A GB10 reports neither a power limit nor a fan: the headline leaves
     /// both out instead of naming their state.
     #[test]
-    fn headlines_leave_out_a_limit_and_a_fan_the_gpu_does_not_report() {
-        let context = display_context();
+    fn a_headline_leaves_out_what_the_gpu_does_not_report() {
+        let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(1);
         card.power_limit = missing(CanonicalUnit::Watts, CellState::Unsupported);
         card.fan = missing(CanonicalUnit::Percent, CellState::Unavailable);
-        for headline in [
-            text(&overview_headline(&card, &context)),
-            text(&card_headline(&card, &context)),
-        ] {
-            assert!(headline.contains("120 W"), "{headline}");
-            assert!(!headline.contains(" / "), "{headline}");
-            assert!(!headline.contains("fan"), "{headline}");
-            assert!(!headline.contains("unsupported"), "{headline}");
-            assert!(!headline.contains("unavailable"), "{headline}");
+        let headline = text_of(&headline(&card, theme));
+        assert!(headline.contains("120 W"), "{headline}");
+        for text in [" / ", "fan", "unsupported", "unavailable"] {
+            assert!(!headline.contains(text), "{headline}");
         }
     }
 
     #[test]
-    fn headlines_show_a_reported_limit_and_fan() {
-        let context = display_context();
-        let theme = &context.theme;
+    fn a_headline_shows_a_reported_limit_and_fan() {
+        let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(0);
         // The fan speed in its level color, green up to 50 % (D-126).
         for (speed, color) in [(45.0, theme.success), (75.0, theme.warning)] {
             card.fan = ok(speed, CanonicalUnit::Percent);
-            for headline in [
-                overview_headline(&card, &context),
-                card_headline(&card, &context),
-            ] {
-                let line = text(&headline);
-                assert!(line.contains("120 W / 250 W"), "{line}");
-                assert!(line.contains(&format!("fan {speed:.0}")), "{line}");
-                let label = headline
-                    .spans
-                    .iter()
-                    .position(|span| span.content == "fan ")
-                    .unwrap();
-                assert_eq!(headline.spans[label + 1].style.fg, Some(color), "{line}");
-            }
+            let headline = headline(&card, theme);
+            let line = text_of(&headline);
+            assert!(line.contains("120 W / 250 W"), "{line}");
+            assert!(line.contains(&format!("fan {speed:.0}")), "{line}");
+            let mut spans = headline.spans.iter();
+            let label = spans.position(|span| span.content == "fan ").unwrap();
+            assert_eq!(headline.spans[label + 1].style.fg, Some(color), "{line}");
         }
     }
 
-    /// A gray line sets two GPUs apart when the panel has the row for it
-    /// (D-66); a panel a row short drops the line, never a GPU's rows.
+    /// The panel takes only rows it fills: the GPUs have the same number of
+    /// them, and a gray line sets them apart once they are whole (D-66).
     #[test]
-    fn a_gray_line_sets_two_gpus_apart() {
-        let context = display_context();
+    fn the_gpus_share_the_rows_and_leave_none_empty() {
+        let theme = ThemePalette::dark();
         let model = crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
-        let module = GpuModule::new().unwrap();
-        let rows = module.preferred_rows(&model, 120, Slot::Overview).unwrap();
-        let draw = |height: u16| -> Vec<String> {
-            let (buffer, ()) = at_rest(Rect::new(0, 0, 120, height), |canvas| {
-                module.render(&context, &model, canvas.area(), canvas);
-            });
-            (0..height)
-                .map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect())
-                .collect()
+        let ui = UiState::default();
+        let show = Show {
+            model: &model,
+            ui: &ui,
+            theme,
         };
-        let headline = |lines: &[String], label: &str| {
-            lines
-                .iter()
-                .position(|line| line.contains(&format!("{label} │")))
-                .unwrap_or_else(|| panic!("{label}:\n{}", lines.join("\n")))
-        };
-        let lines = draw(rows);
-        let (first, second) = (headline(&lines, "GPU 0"), headline(&lines, "GPU 1"));
-        let divider = second - 1;
-        assert_eq!(divider, first + usize::from(OVERVIEW_GPU_ROWS));
-        assert!(
-            lines[divider]
-                .trim_matches(['├', '┤'])
-                .chars()
-                .all(|symbol| symbol == '─'),
-            "{}",
-            lines.join("\n")
-        );
-        let x = lines[divider]
-            .chars()
-            .position(|symbol| symbol == '─')
-            .unwrap();
-        let cell = {
-            let (buffer, _) = at_rest(Rect::new(0, 0, 120, rows), |canvas| {
-                module.render(&context, &model, canvas.area(), canvas)
-            });
-            buffer[(u16::try_from(x).unwrap(), u16::try_from(divider).unwrap())].clone()
-        };
-        assert_eq!(Some(cell.fg), context.theme.border_style().fg, "gray");
-        let short = draw(rows - 1);
-        let (first, second) = (headline(&short, "GPU 0"), headline(&short, "GPU 1"));
-        assert_eq!(second, first + usize::from(OVERVIEW_GPU_ROWS), "no line");
+        let taken = [40, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4].map(|room| rows(&show, room));
+        assert_eq!(taken, [13, 13, 12, 10, 10, 8, 8, 6, 6, 4, 4]);
+        for rows in [13, 12, 10, 8, 6, 4] {
+            let screen = drawn(&model, &ui, (120, rows), draw);
+            let text = screen.text();
+            let [first, second] = ["GPU 0 │", "GPU 1 │"].map(|label| screen.row_of(label).unwrap());
+            let line = screen.row(second - 1);
+            let divided = line.trim_matches(['├', '┤', '─']).is_empty();
+            assert_eq!(divided, rows == 13, "{text}");
+            let line = u16::from(divided);
+            assert_eq!(second - first, (rows - 2 - line) / 2 + line);
+            let empty = |y: &u16| screen.row(*y).trim_matches(['│', ' ']).is_empty();
+            assert_eq!((1..rows - 1).filter(empty).count(), 0, "{text}");
+            assert_eq!(text.contains("90.0%"), rows > 4, "{text}");
+            assert_eq!(text.contains("12.3 GiB / 80.0 GiB"), rows > 4, "{text}");
+        }
+        let line = drawn(&model, &ui, (120, 13), draw);
+        assert_eq!(Some(line[(5, 6)].fg), theme.border_style().fg);
+    }
+
+    /// With more GPUs than rows the last row counts the ones left out.
+    #[test]
+    fn more_gpus_than_rows_are_counted() {
+        let mut model =
+            crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
+        let gpu = std::sync::Arc::make_mut(model.modules.gpu.as_mut().unwrap());
+        gpu.cards = std::iter::repeat_n(gpu.cards[0].clone(), 8).collect();
+        let screen = drawn(&model, &UiState::default(), (120, 6), draw);
+        assert_eq!(screen.text().matches("GPU 0 │").count(), 3);
+        assert!(screen.row(4).contains("+5 more GPUs"), "{}", screen.text());
     }
 
     /// While the driver holds the GPU's clocks down, the line read at a
@@ -690,12 +457,11 @@ mod tests {
     /// set clocks, no reason, or a GPU that reports none add nothing.
     #[test]
     fn a_headline_says_when_the_gpu_is_slowed_down() {
-        let context = display_context();
-        let theme = &context.theme;
+        let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(0);
         let bits = |bits: u64| crate::test_fixtures::exact(bits, CanonicalUnit::Count);
         let notice = |card: &GpuCard| -> Option<(String, Style)> {
-            overview_headline(card, &context)
+            headline(card, theme)
                 .spans
                 .iter()
                 .find(|span| span.content.contains('▼'))
@@ -706,12 +472,8 @@ mod tests {
         assert_eq!(words, " ▼ thermal slowdown");
         assert_eq!(style.fg, Some(theme.danger));
         assert!(style.add_modifier.contains(Modifier::BOLD));
-        let headline = text(&overview_headline(&card, &context));
+        let headline = text_of(&headline(&card, theme));
         assert!(headline.contains("°C ▼ thermal slowdown │ "), "{headline}");
-        assert!(
-            text(&card_headline(&card, &context)).contains("▼ thermal slowdown"),
-            "the GPU view's cards say it too"
-        );
         card.throttle_reasons = bits(0x4);
         let (words, style) = notice(&card).unwrap();
         assert_eq!(words, " ▼ power cap");
@@ -735,10 +497,10 @@ mod tests {
     /// the GPU never reports is left out.
     #[test]
     fn headlines_keep_a_limit_that_failed_to_read() {
-        let context = display_context();
+        let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(0);
         card.power_limit = missing(CanonicalUnit::Watts, CellState::ReadFailed);
-        let headline = text(&overview_headline(&card, &context));
+        let headline = text_of(&headline(&card, theme));
         assert!(headline.contains("120 W / "), "{headline}");
     }
 }

@@ -11,29 +11,24 @@
 //! share, and what moves in and out of it (D-135). Last, only while they
 //! have something to say: the memory's stall pressure and the OOM kills.
 
-use dgxtop_core::view::{MemoryView, MetricCell, ViewModel};
+use dgxtop_core::view::{MemoryView, MetricCell};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::ModuleBuildError;
+use super::Show;
 use super::common::{
-    BarRow, ManifestSpec, Output, RowCursor, after_label, build_manifest, draw_line, flow_row,
-    fraction_ratio, has_value, labeled_cell, measuring_context, message, no_data, panel,
-    panel_with_keys, pressure_line, render_bar_row, render_chart_with_parts, reported, separator,
-    short_pressure_line, telling_pressure,
+    BarRow, NO_DATA_ROWS, RowCursor, after_label, draw_line, flow_row, fraction_ratio, has_value,
+    labeled_cell, message, no_data, panel, panel_with_keys, pressure_line, render_bar_row,
+    render_chart_with_parts, reported, separator, short_pressure_line, telling_pressure,
 };
 use super::process_memory::{
     SWATCH, bytes_f64, legend_lines, other_points, share_segments, trend_parts,
 };
 use crate::format::{CellDetail, format_bytes, format_percent, value_text};
 use crate::num::saturate_u16;
-use crate::registry::{
-    DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
-    controls,
-};
-use crate::scene::Canvas;
-use crate::theme::MemoryRow;
+use crate::scene::{Canvas, Hit};
+use crate::theme::{MemoryRow, ThemePalette};
 use crate::widgets::{Gauge, Segment, draw_shares};
 use std::fmt::Write as _;
 
@@ -41,8 +36,6 @@ use std::fmt::Write as _;
 const CHART_ROWS: u16 = 3;
 /// Rows of the RAM line, the used bar and its chart.
 const RAM_ROWS: u16 = 2 + CHART_ROWS;
-/// Module id of the memory panel, whose GPU legend scrolls (D-70).
-pub const MEMORY_MODULE_ID: &str = "memory";
 /// Most lines the GPU legend takes (D-69); the rest scrolls (D-70).
 const MAX_GPU_ROWS: usize = 3;
 /// Columns the legend keeps free for its scroll hint (`  ▲9 ▼9`).
@@ -57,127 +50,85 @@ const LABEL_WIDTH: u16 = 6;
 /// Value column of the used bar (`100.0%`).
 const PERCENT_WIDTH: u16 = 6;
 
-#[derive(Debug)]
-pub struct MemoryModule {
-    manifest: DisplayModuleManifest,
+/// The rows it takes in a panel `width` wide.
+pub(crate) fn rows(show: &Show<'_>, width: u16) -> u16 {
+    let Some(memory) = show.model.modules.memory.as_deref() else {
+        return NO_DATA_ROWS;
+    };
+    let inner = width.saturating_sub(2);
+    let footer_rows = footer_lines(memory, inner, show.theme).len();
+    let gpu_rows = gpu_legend_rows(memory, inner, MAX_GPU_ROWS, show.theme);
+    2 + RAM_ROWS + saturate_u16(gpu_rows + footer_rows)
 }
 
-impl MemoryModule {
-    /// # Errors
-    ///
-    /// Returns a `ModuleBuildError` when the module's static manifest is
-    /// invalid, which is a build defect.
-    pub fn new() -> Result<Self, ModuleBuildError> {
-        Ok(Self {
-            manifest: build_manifest(&ManifestSpec {
-                id: MEMORY_MODULE_ID,
-                title: "Memory and swap",
-                min_columns: 30,
-                min_rows: 3,
-                priority: 80,
-                slots: &[Slot::Overview],
-            })?,
-        })
+pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
+    let theme = show.theme;
+    let Some(memory) = show.model.modules.memory.as_deref() else {
+        let inner = panel(canvas, area, "Memory", theme);
+        message(canvas, inner, &no_data("memory"), theme.muted_style());
+        return;
+    };
+    let width = area.width.saturating_sub(2);
+    let keys = if gpu_legend_rows(memory, width, usize::MAX, theme) > MAX_GPU_ROWS {
+        SCROLL_KEYS
+    } else {
+        ""
+    };
+    let inner = panel_with_keys(canvas, area, title(memory), keys, theme);
+    let mut rows = RowCursor::new(inner);
+    if let Some(row) = rows.next_row() {
+        draw_line(canvas.buffer_mut(), row, &ram_line(memory, theme));
     }
-}
-
-impl DisplayModule for MemoryModule {
-    fn manifest(&self) -> &DisplayModuleManifest {
-        &self.manifest
-    }
-
-    fn overview_cell(&self) -> Option<OverviewCell> {
-        // Wider than the CPU: on unified memory it carries the GPU's RAM (D-40).
-        Some(OverviewCell::at(0, 1, 58))
-    }
-
-    fn preferred_rows(&self, model: &ViewModel, width: u16, slot: Slot) -> Option<u16> {
-        let Some(memory) = model.modules.memory.as_deref() else {
-            return Some(3);
-        };
-        let context = measuring_context(model, slot);
-        let inner = width.saturating_sub(2);
-        let footer_rows = footer_lines(memory, inner, &context).len();
-        let gpu_rows = gpu_legend_rows(memory, inner, MAX_GPU_ROWS, &context);
-        Some(2 + RAM_ROWS + saturate_u16(gpu_rows + footer_rows))
-    }
-
-    fn render(
-        &self,
-        context: &DisplayContext,
-        model: &ViewModel,
-        area: Rect,
-        canvas: &mut Canvas<'_>,
-    ) -> RenderOutput {
-        let mut output = Output::default();
-        let Some(memory) = model.modules.memory.as_deref() else {
-            let inner = panel(canvas, area, "Memory", context);
-            message(
-                canvas,
-                inner,
-                &no_data("memory"),
-                context.theme.muted_style(),
+    // The bar and its chart keep their rows and the GPU legend one; the
+    // footer wraps its rows where that leaves it the room.
+    let legend_row = usize::from(memory.gpu_resident.is_some());
+    let footer_room =
+        usize::from(rows.remaining()).saturating_sub(usize::from(1 + CHART_ROWS) + legend_row);
+    let footer = footer_within(memory, (inner.width, footer_room), theme);
+    // The bar, its chart and the footer rows keep their rows; the GPU legend
+    // takes what is left, up to its most, and scrolls (D-70).
+    let room = usize::from(rows.remaining())
+        .saturating_sub(usize::from(1 + CHART_ROWS) + footer.len())
+        .clamp(1, MAX_GPU_ROWS);
+    let legend = gpu_legend(memory, inner.width, (room, show.ui.memory_scroll), theme);
+    if let Some(area) = rows.take(saturate_u16(legend.lines.len())) {
+        for (y, line) in (area.y..area.bottom()).zip(&legend.lines) {
+            draw_line(
+                canvas.buffer_mut(),
+                Rect {
+                    y,
+                    height: 1,
+                    ..area
+                },
+                line,
             );
-            return output.finish();
-        };
-        let width = area.width.saturating_sub(2);
-        let keys = if gpu_legend_rows(memory, width, usize::MAX, context) > MAX_GPU_ROWS {
-            SCROLL_KEYS
-        } else {
-            ""
-        };
-        let inner = panel_with_keys(canvas, area, &title(memory), keys, context);
-        let mut rows = RowCursor::new(inner);
-        if let Some(row) = rows.next_row() {
-            draw_line(canvas.buffer_mut(), row, &ram_line(memory, context));
         }
-        // The bar and its chart keep their rows and the GPU legend one;
-        // the footer wraps its rows where that leaves it the room.
-        let legend_row = usize::from(memory.gpu_resident.is_some());
-        let footer_room =
-            usize::from(rows.remaining()).saturating_sub(usize::from(1 + CHART_ROWS) + legend_row);
-        let footer = footer_within(memory, (inner.width, footer_room), context);
-        // The bar, its chart and the footer rows keep their rows; the GPU
-        // legend takes what is left, up to its most, and scrolls (D-70).
-        let room = usize::from(rows.remaining())
-            .saturating_sub(usize::from(1 + CHART_ROWS) + footer.len())
-            .clamp(1, MAX_GPU_ROWS);
-        let legend = gpu_legend(memory, inner.width, (room, context.scroll), context);
-        if let Some(area) = rows.take(saturate_u16(legend.lines.len())) {
-            for (row, line) in (area.y..area.bottom()).zip(&legend.lines) {
-                draw_line(
-                    canvas.buffer_mut(),
-                    Rect::new(area.x, row, area.width, 1),
-                    line,
-                );
-            }
-            if legend.scrolls {
-                output.target(model, &self.manifest, controls::MODULE_SCROLL, area);
-            }
+        if let Some((above, below)) = legend.hidden {
+            canvas.hit(area, Hit::MemoryProcesses);
+            canvas.pages(above, below);
         }
-        // The chart takes the rows the panel has beyond its own, so it fills
-        // a row the CPU panel beside it made taller (D-70).
-        let chart_rows = rows
-            .remaining()
-            .saturating_sub(saturate_u16(footer.len()))
-            .max(1 + CHART_ROWS);
-        if let Some(area) = rows.take(chart_rows) {
-            render_used(canvas, area, memory, context);
-        }
-        for line in footer {
-            let Some(row) = rows.next_row() else { break };
-            draw_line(canvas.buffer_mut(), row, &line);
-        }
-        output.finish()
+    }
+    // The chart takes the rows the panel has beyond its own, so it fills a
+    // row the CPU panel beside it made taller (D-70).
+    let chart_rows = rows
+        .remaining()
+        .saturating_sub(saturate_u16(footer.len()))
+        .max(1 + CHART_ROWS);
+    if let Some(area) = rows.take(chart_rows) {
+        render_used(canvas, area, memory, theme);
+    }
+    for line in footer {
+        let Some(row) = rows.next_row() else { break };
+        draw_line(canvas.buffer_mut(), row, &line);
     }
 }
 
 /// `Memory`, noting when a GPU shares the RAM.
-fn title(memory: &MemoryView) -> String {
+const fn title(memory: &MemoryView) -> &'static str {
     if memory.gpu_resident.is_some() {
-        "Memory · shared with GPU".to_owned()
+        "Memory · shared with GPU"
     } else {
-        "Memory".to_owned()
+        "Memory"
     }
 }
 
@@ -217,11 +168,10 @@ impl Shares {
     /// Without a GPU figure the processes' parts stay within the used RAM.
     /// Counted in bytes, so a part the legend leaves out is exactly none
     /// and takes no cell (D-133).
-    fn segments(&self, memory: &MemoryView, context: &DisplayContext) -> Vec<Segment> {
-        let theme = &context.theme;
+    fn segments(&self, memory: &MemoryView, theme: &ThemePalette) -> Vec<Segment> {
         let room = self.gpu.unwrap_or(self.used);
         let (mut segments, tracked) =
-            share_segments(&memory.gpu_processes, self.total, room, context);
+            share_segments(&memory.gpu_processes, self.total, room, theme);
         // In whole bytes, as the legend's `other` is, and within what the
         // bar shows of GPU memory.
         let other = other_bytes(memory)
@@ -247,12 +197,11 @@ impl Shares {
 /// unified memory, what the system itself holds of it (the used RAM less
 /// the GPU share) in its fixed color; the GPU legend follows on its own
 /// lines. The percentage is on the used row below.
-fn ram_line(memory: &MemoryView, context: &DisplayContext) -> Line<'static> {
-    let theme = &context.theme;
-    let mut spans = vec![row_label("RAM", MemoryRow::Ram, context)];
-    spans.extend(of_whole(&memory.used, &memory.total, context));
+fn ram_line(memory: &MemoryView, theme: &ThemePalette) -> Line<'static> {
+    let mut spans = vec![row_label("RAM", MemoryRow::Ram, theme)];
+    spans.extend(of_whole(&memory.used, &memory.total, theme));
     if let Some(host) = host_bytes(memory) {
-        spans.push(separator(context));
+        spans.push(separator(theme));
         spans.push(Span::styled(
             SWATCH,
             Style::new().fg(theme.os_memory_color()),
@@ -264,16 +213,15 @@ fn ram_line(memory: &MemoryView, context: &DisplayContext) -> Line<'static> {
 }
 
 /// A row's label in the panel's label column, in the row's color (D-143).
-fn row_label(label: &str, row: MemoryRow, context: &DisplayContext) -> Span<'static> {
+fn row_label(label: &str, row: MemoryRow, theme: &ThemePalette) -> Span<'static> {
     Span::styled(
         format!("{label:<width$}", width = usize::from(LABEL_WIDTH)),
-        context.theme.memory_row_style(row),
+        theme.memory_row_style(row),
     )
 }
 
 /// `85.1 GiB / 122 GiB`: a part, then the whole it is of, set back.
-fn of_whole(part: &MetricCell, whole: &MetricCell, context: &DisplayContext) -> Vec<Span<'static>> {
-    let theme = &context.theme;
+fn of_whole(part: &MetricCell, whole: &MetricCell, theme: &ThemePalette) -> Vec<Span<'static>> {
     vec![
         Span::styled(value_text(part), theme.text_style()),
         Span::styled(format!(" / {}", value_text(whole)), theme.label_style()),
@@ -287,7 +235,7 @@ fn share_span(
     part: &MetricCell,
     whole: &MetricCell,
     level: impl Fn(f64) -> f64,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Option<Span<'static>> {
     if !has_value(part) || !has_value(whole) {
         return None;
@@ -296,19 +244,20 @@ fn share_span(
     let share = (part.value_f64()? / whole).clamp(0.0, 1.0);
     Some(Span::styled(
         format!(" {}", format_percent(share * 100.0)),
-        Style::new().fg(context.theme.level_color(level(share))),
+        Style::new().fg(theme.level_color(level(share))),
     ))
 }
 
 /// The lead of the GPU legend: the `GPU` row's label.
-fn gpu_label(context: &DisplayContext) -> Span<'static> {
-    row_label("GPU", MemoryRow::Gpu, context)
+fn gpu_label(theme: &ThemePalette) -> Span<'static> {
+    row_label("GPU", MemoryRow::Gpu, theme)
 }
 
-/// The visible lines of the GPU legend and whether more of it scrolls.
+/// The lines of the GPU legend in sight, and how many are hidden above and
+/// below them where it scrolls.
 struct GpuLegend {
     lines: Vec<Line<'static>>,
-    scrolls: bool,
+    hidden: Option<(usize, usize)>,
 }
 
 /// The GPU legend of a RAM shared with a GPU (D-69): the tracked processes
@@ -320,22 +269,22 @@ fn gpu_legend(
     memory: &MemoryView,
     width: u16,
     (shown, scroll): (usize, u16),
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> GpuLegend {
     if memory.gpu_resident.is_none() || shown == 0 {
         return GpuLegend {
             lines: Vec::new(),
-            scrolls: false,
+            hidden: None,
         };
     }
     let hint_width = SCROLL_HINT_WIDTH.min(usize::from(width) / 3);
     let lines_at = |width: usize| {
         legend_lines(
-            (gpu_label(context), &memory.gpu_processes),
+            (gpu_label(theme), &memory.gpu_processes),
             other_bytes(memory),
             width,
             usize::MAX,
-            context,
+            theme,
         )
     };
     let mut all = lines_at(usize::from(width));
@@ -347,7 +296,7 @@ fn gpu_legend(
     if total <= shown {
         return GpuLegend {
             lines: all,
-            scrolls: false,
+            hidden: None,
         };
     }
     let start = usize::from(scroll).min(total - shown);
@@ -363,12 +312,12 @@ fn gpu_legend(
         }
         last.spans.push(Span::styled(
             hint.trim_end().to_owned(),
-            context.theme.muted_style(),
+            theme.muted_style(),
         ));
     }
     GpuLegend {
         lines,
-        scrolls: true,
+        hidden: Some((above, below)),
     }
 }
 
@@ -376,17 +325,17 @@ fn gpu_legend_rows(
     memory: &MemoryView,
     width: u16,
     max_lines: usize,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> usize {
     if memory.gpu_resident.is_none() {
         return 0;
     }
     legend_lines(
-        (gpu_label(context), &memory.gpu_processes),
+        (gpu_label(theme), &memory.gpu_processes),
         other_bytes(memory),
         usize::from(width),
         max_lines,
-        context,
+        theme,
     )
     .len()
 }
@@ -441,8 +390,7 @@ fn share_beyond_tracked(memory: &MemoryView) -> Option<u64> {
 /// same way, a column of GPU processes lower than a row drawn a row high,
 /// split between them and the system (D-134); a plain `n/a` gauge until
 /// total and used are known.
-fn render_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, context: &DisplayContext) {
-    let theme = &context.theme;
+fn render_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, theme: &ThemePalette) {
     let mut rows = RowCursor::new(area);
     let Some(row) = rows.next_row() else { return };
     if let Some(chart) = rows.rest() {
@@ -451,7 +399,7 @@ fn render_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, context
             &memory.gpu_resident_trend.points,
             &memory.gpu_process_trends,
         );
-        let mut parts = trend_parts(&memory.gpu_process_trends, context);
+        let mut parts = trend_parts(&memory.gpu_process_trends, theme);
         if shared {
             parts.push((other.as_slice(), theme.other_processes_color().into()));
         }
@@ -461,7 +409,7 @@ fn render_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, context
             &memory.used_trend.points,
             (parts, shared.then(|| theme.os_memory_color().into())),
             memory.total.value_f64(),
-            context,
+            theme,
         );
     }
     let shares = Shares::of(memory);
@@ -480,13 +428,13 @@ fn render_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, context
             value: &value,
             value_width: PERCENT_WIDTH,
         },
-        context,
+        theme,
     );
     let Some(shares) = shares else {
         Gauge::new(fraction_ratio(&memory.used, &memory.total), "", theme).draw(canvas, gauge);
         return;
     };
-    let segments = shares.segments(memory, context);
+    let segments = shares.segments(memory, theme);
     draw_shares(canvas, gauge, &segments, theme);
 }
 
@@ -495,9 +443,9 @@ fn render_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, context
 /// panel is narrow; last, while they have something to say, the memory's
 /// stall pressure (D-135) and the OOM kills, on one line when both fit
 /// `width`.
-fn footer_lines(memory: &MemoryView, width: u16, context: &DisplayContext) -> Vec<Line<'static>> {
-    let mut lines = figure_rows(memory, width, context);
-    lines.extend(trouble_lines(memory, width, context));
+fn footer_lines(memory: &MemoryView, width: u16, theme: &ThemePalette) -> Vec<Line<'static>> {
+    let mut lines = figure_rows(memory, width, theme);
+    lines.extend(trouble_lines(memory, width, theme));
     lines
 }
 
@@ -507,30 +455,30 @@ fn footer_lines(memory: &MemoryView, width: u16, context: &DisplayContext) -> Ve
 fn footer_within(
     memory: &MemoryView,
     (width, rows): (u16, usize),
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
-    let wrapped = footer_lines(memory, width, context);
+    let wrapped = footer_lines(memory, width, theme);
     if wrapped.len() <= rows {
         return wrapped;
     }
-    let mut lines = figure_rows(memory, u16::MAX, context);
-    lines.extend(trouble_lines(memory, width, context));
+    let mut lines = figure_rows(memory, u16::MAX, theme);
+    lines.extend(trouble_lines(memory, width, theme));
     lines
 }
 
 /// The `avail` and `swap` rows, their items wrapped to `width`.
-fn figure_rows(memory: &MemoryView, width: u16, context: &DisplayContext) -> Vec<Line<'static>> {
+fn figure_rows(memory: &MemoryView, width: u16, theme: &ThemePalette) -> Vec<Line<'static>> {
     let mut lines = flow_row(
-        row_label("avail", MemoryRow::Available, context),
-        available_items(memory, context),
+        row_label("avail", MemoryRow::Available, theme),
+        available_items(memory, theme),
         width,
-        context,
+        theme,
     );
     lines.extend(flow_row(
-        row_label("swap", MemoryRow::Swap, context),
-        swap_items(memory, context),
+        row_label("swap", MemoryRow::Swap, theme),
+        swap_items(memory, theme),
         width,
-        context,
+        theme,
     ));
     lines
 }
@@ -543,18 +491,18 @@ fn figure_rows(memory: &MemoryView, width: u16, context: &DisplayContext) -> Vec
 /// words to keep those of the pressure: `OOM kills 4` against the panel's
 /// edge read as a line cut short. A pressure wider than `width` leaves out
 /// what its averages span instead of losing one of them.
-fn trouble_lines(memory: &MemoryView, width: u16, context: &DisplayContext) -> Vec<Line<'static>> {
+fn trouble_lines(memory: &MemoryView, width: u16, theme: &ThemePalette) -> Vec<Line<'static>> {
     let fits = |line: &Line<'_>| line.width() <= usize::from(width);
     let pressures: Vec<Line<'static>> =
         telling_pressure(memory.pressure.as_ref()).map_or_default(|pressure| {
             vec![
-                pressure_line(pressure, context),
-                short_pressure_line(pressure, context),
+                pressure_line(pressure, theme),
+                short_pressure_line(pressure, theme),
             ]
         });
     let kills: Vec<Line<'static>> = [OomKills::SinceBoot, OomKills::Count]
         .into_iter()
-        .filter_map(|form| oom_line(memory, form, context))
+        .filter_map(|form| oom_line(memory, form, theme))
         .collect();
     // Full and full, short pressure and full kills, short and short.
     let on_one_line =
@@ -562,7 +510,7 @@ fn trouble_lines(memory: &MemoryView, width: u16, context: &DisplayContext) -> V
             .into_iter()
             .find_map(|(pressure_form, kills_form)| {
                 let mut spans = pressures.get(pressure_form)?.spans.clone();
-                spans.push(separator(context));
+                spans.push(separator(theme));
                 spans.extend(kills.get(kills_form)?.spans.iter().cloned());
                 Some(Line::from(spans)).filter(fits)
             });
@@ -584,8 +532,7 @@ fn trouble_lines(memory: &MemoryView, width: u16, context: &DisplayContext) -> V
 /// can still take, its share of the RAM in the level color of how little
 /// is left (the color the used bar has at that moment), then what the
 /// kernel keeps of files and gives back when asked.
-fn available_items(memory: &MemoryView, context: &DisplayContext) -> Vec<Vec<Span<'static>>> {
-    let theme = &context.theme;
+fn available_items(memory: &MemoryView, theme: &ThemePalette) -> Vec<Vec<Span<'static>>> {
     let mut available = vec![Span::styled(
         value_text(&memory.available),
         theme.text_style(),
@@ -594,7 +541,7 @@ fn available_items(memory: &MemoryView, context: &DisplayContext) -> Vec<Vec<Spa
         &memory.available,
         &memory.total,
         |left| 1.0 - left,
-        context,
+        theme,
     ));
     let plain = |label: &str, cell: &MetricCell| {
         vec![
@@ -612,17 +559,17 @@ fn available_items(memory: &MemoryView, context: &DisplayContext) -> Vec<Vec<Spa
 /// `2.0 GiB / 100.0 GiB 2.0%`, `in 0 B/s`, `out 1.2 MiB/s`: the swap in
 /// use says what was moved out once, with its share of the swap in the
 /// level color of how full it is; the rates say whether pages move now.
-fn swap_items(memory: &MemoryView, context: &DisplayContext) -> Vec<Vec<Span<'static>>> {
-    let mut used = of_whole(&memory.swap_used, &memory.swap_total, context);
+fn swap_items(memory: &MemoryView, theme: &ThemePalette) -> Vec<Vec<Span<'static>>> {
+    let mut used = of_whole(&memory.swap_used, &memory.swap_total, theme);
     used.extend(share_span(
         &memory.swap_used,
         &memory.swap_total,
         |full| full,
-        context,
+        theme,
     ));
     let mut items = vec![used];
     for (label, cell) in swap_rates(memory) {
-        items.push(labeled_cell(label, cell, CellDetail::GLANCE, context));
+        items.push(labeled_cell(label, cell, CellDetail::Glance, theme));
     }
     items
 }
@@ -639,12 +586,7 @@ enum OomKills {
 /// `OOM kills 4 since boot`, the count in the warning color: the
 /// processes the kernel's OOM killer killed (D-135). Left out while it
 /// killed none, or where the kernel does not count them.
-fn oom_line(
-    memory: &MemoryView,
-    form: OomKills,
-    context: &DisplayContext,
-) -> Option<Line<'static>> {
-    let theme = &context.theme;
+fn oom_line(memory: &MemoryView, form: OomKills, theme: &ThemePalette) -> Option<Line<'static>> {
     memory.oom_kills.value_f64().filter(|kills| *kills >= 1.0)?;
     let mut spans = vec![
         Span::styled("OOM kills ", theme.label_style()),
@@ -670,7 +612,9 @@ fn swap_rates(memory: &MemoryView) -> impl Iterator<Item = (&'static str, &Metri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stage::at_rest;
+    use crate::stage::{Screen, at_rest};
+    use crate::state::UiState;
+    use crate::test_fixtures::{text_of, texts_of};
     use dgxtop_core::metric::CanonicalUnit;
     use dgxtop_core::num::ToF64Lossy;
     use dgxtop_core::view::{CellState, ProcessShare, ProcessTrend, Trend};
@@ -715,13 +659,11 @@ mod tests {
         assert_eq!((shares.used_fraction(), shares.gpu), (0.5, None));
     }
 
-    fn draw_used(view: &MemoryView, size: (u16, u16)) -> ratatui::buffer::Buffer {
-        let context = crate::test_fixtures::display_context();
-        let area = Rect::new(0, 0, size.0, size.1);
-        let (buffer, ()) = at_rest(Rect::new(0, 0, size.0, size.1), |canvas| {
-            render_used(canvas, area, view, &context);
-        });
-        buffer
+    fn draw_used(view: &MemoryView, size: (u16, u16)) -> Screen {
+        let theme = ThemePalette::dark();
+        at_rest(Rect::new(0, 0, size.0, size.1), |canvas| {
+            render_used(canvas, canvas.area(), view, theme);
+        })
     }
 
     fn share(slot: u8, gib: f64) -> ProcessShare {
@@ -743,12 +685,15 @@ mod tests {
     /// each column: gray while no process is tracked, like the bar above it.
     #[test]
     fn the_used_chart_shows_the_gpu_share_of_untracked_processes_in_gray() {
-        let theme = crate::test_fixtures::display_context().theme;
+        let theme = ThemePalette::dark();
         let mut view = memory(bytes(48.0 * GIB), Some(bytes(32.0 * GIB)));
         view.used_trend.points = vec![Some(48.0 * GIB); 4];
         view.gpu_resident_trend.points = vec![Some(32.0 * GIB); 4];
         let buffer = draw_used(&view, (30, 4));
-        let (right, bottom) = (buffer.area.right() - 1, buffer.area.bottom() - 1);
+        let (right, bottom) = (
+            buffer.cells.area.right() - 1,
+            buffer.cells.area.bottom() - 1,
+        );
         assert_eq!(buffer[(right, bottom)].fg, theme.other_processes_color());
         // Without a share the column is what the system holds, in its fixed
         // color (D-69).
@@ -763,7 +708,7 @@ mod tests {
     /// level color, then the track.
     #[test]
     fn the_bar_and_the_chart_show_each_tracked_process_in_its_color() {
-        let theme = crate::test_fixtures::display_context().theme;
+        let theme = ThemePalette::dark();
         let mut view = memory(bytes(48.0 * GIB), Some(bytes(32.0 * GIB)));
         view.gpu_processes = vec![share(0, 16.0), share(1, 8.0)];
         view.used_trend.points = vec![Some(48.0 * GIB); 2];
@@ -796,7 +741,7 @@ mod tests {
         // The newest column of the chart (four rows, 30 eighths): job0 to
         // 7.5 → 8 eighths, job1 to 11.25 → 11, the others to 15, the rest
         // to 22.5 → 23, three rows high.
-        let x = buffer.area.right() - 1;
+        let x = buffer.cells.area.right() - 1;
         let column: Vec<_> = (2..5).rev().map(|y| buffer[(x, y)].fg).collect();
         assert_eq!(
             column,
@@ -821,7 +766,7 @@ mod tests {
     /// system (D-134).
     #[test]
     fn a_small_job_keeps_its_color_on_the_bar_and_the_chart() {
-        let theme = crate::test_fixtures::display_context().theme;
+        let theme = ThemePalette::dark();
         let (job, small) = (share(3, 12.2), share(5, 0.1));
         let held = (job.bytes + small.bytes).to_f64_lossy();
         let mut view = memory(bytes(19.5 * GIB), Some(bytes(held)));
@@ -852,7 +797,7 @@ mod tests {
         // Three chart rows (22 eighths) against the total: the column to
         // 3.5 → 4, so one row high; the jobs hold 12.3 of the 19.5 GiB in
         // use → 5 of its 8 eighths.
-        let x = buffer.area.right() - 1;
+        let x = buffer.cells.area.right() - 1;
         let cell = |y: u16| {
             let cell = &buffer[(x, y)];
             (cell.symbol().to_owned(), cell.fg, cell.bg)
@@ -872,12 +817,12 @@ mod tests {
     /// take the level colors of their share of it.
     #[test]
     fn a_chart_of_ram_no_gpu_shares_is_scaled_to_the_total() {
-        let theme = crate::test_fixtures::display_context().theme;
+        let theme = ThemePalette::dark();
         let mut view = memory(bytes(16.0 * GIB), None);
         view.used_trend.points = vec![Some(16.0 * GIB); 2];
         // A quarter of 22 eighths: 5.5 → 6, in the bottom row only.
         let buffer = draw_used(&view, (30, 4));
-        let x = buffer.area.right() - 1;
+        let x = buffer.cells.area.right() - 1;
         assert_eq!(buffer[(x, 3)].symbol(), "▆");
         assert_eq!(buffer[(x, 3)].fg, theme.level_color(0.25));
         assert_eq!(buffer[(x, 2)].symbol(), " ");
@@ -887,30 +832,20 @@ mod tests {
     /// processes follow on lines of their own, wrapped (D-69).
     #[test]
     fn the_ram_line_names_the_system_and_the_gpu_legend_wraps_below() {
-        let context = crate::test_fixtures::display_context();
+        let theme = ThemePalette::dark();
         let mut view = memory(bytes(48.0 * GIB), Some(bytes(32.0 * GIB)));
-        let text = |line: &Line<'_>| -> String {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect()
-        };
         let legend = |view: &MemoryView, width: u16| -> Vec<String> {
-            gpu_legend(view, width, (MAX_GPU_ROWS, 0), &context)
-                .lines
-                .iter()
-                .map(text)
-                .collect()
+            texts_of(&gpu_legend(view, width, (MAX_GPU_ROWS, 0), theme).lines)
         };
         view.total = bytes(64.0 * GIB);
-        let ram = ram_line(&view, &context);
-        assert_eq!(text(&ram), "RAM   48.0 GiB / 64.0 GiB │ ■ OS 16.0 GiB");
+        let ram = ram_line(&view, theme);
+        assert_eq!(text_of(&ram), "RAM   48.0 GiB / 64.0 GiB │ ■ OS 16.0 GiB");
         let swatch = ram
             .spans
             .iter()
             .find(|span| span.content == SWATCH)
             .unwrap();
-        assert_eq!(swatch.style.fg, Some(context.theme.os_memory_color()));
+        assert_eq!(swatch.style.fg, Some(theme.os_memory_color()));
         assert_eq!(legend(&view, 120), vec!["GPU   ■ other 32.0 GiB"]);
         view.gpu_processes = vec![share(0, 16.0), share(1, 8.0)];
         assert_eq!(
@@ -924,11 +859,11 @@ mod tests {
                 "      ■ other 8.0 GiB"
             ]
         );
-        assert_eq!(gpu_legend_rows(&view, 40, MAX_GPU_ROWS, &context), 2);
+        assert_eq!(gpu_legend_rows(&view, 40, MAX_GPU_ROWS, theme), 2);
         // A discrete GPU's memory is not in the RAM: no OS part, no legend.
         view.gpu_resident = None;
         assert_eq!(
-            text(&ram_line(&view, &context)),
+            text_of(&ram_line(&view, theme)),
             "RAM   48.0 GiB / 64.0 GiB"
         );
         assert_eq!(legend(&view, 120).len(), 0);
@@ -942,19 +877,9 @@ mod tests {
     /// ahead by is drawn with the system until the next list.
     #[test]
     fn a_share_read_ahead_of_its_processes_is_no_other_process() {
-        let context = crate::test_fixtures::display_context();
-        let theme = &context.theme;
+        let theme = ThemePalette::dark();
         let legend = |view: &MemoryView| -> Vec<String> {
-            gpu_legend(view, 40, (MAX_GPU_ROWS, 0), &context)
-                .lines
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect()
-                })
-                .collect()
+            texts_of(&gpu_legend(view, 40, (MAX_GPU_ROWS, 0), theme).lines)
         };
         let bar = |view: &MemoryView| -> Vec<Color> {
             let buffer = draw_used(view, (BAR_LABEL + 64 + 1 + 6, 5));
@@ -973,7 +898,7 @@ mod tests {
         view.gpu_processes = vec![share(0, 16.0), share(1, 8.0)];
         view.gpu_other_bytes = Some(0);
         assert_eq!(legend(&view), vec!["GPU   ■ job0 16.0 GiB  ■ job1 8.0 GiB"]);
-        assert_eq!(gpu_legend_rows(&view, 40, MAX_GPU_ROWS, &context), 1);
+        assert_eq!(gpu_legend_rows(&view, 40, MAX_GPU_ROWS, theme), 1);
         assert_eq!(
             bar(&view),
             colors(&[
@@ -1029,54 +954,34 @@ mod tests {
     /// offset on, with what is hidden above and below and the keys (D-70).
     #[test]
     fn the_gpu_legend_scrolls_past_its_most_lines() {
-        let context = crate::test_fixtures::display_context();
+        let theme = ThemePalette::dark();
         let mut view = memory(bytes(60.0 * GIB), Some(bytes(56.0 * GIB)));
         view.total = bytes(64.0 * GIB);
         view.gpu_processes = (0..8).map(|slot| share(slot, 7.0)).collect();
-        let shown = |scroll: u16| -> (Vec<String>, bool) {
-            let legend = gpu_legend(&view, 52, (2, scroll), &context);
-            let lines = legend
-                .lines
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect()
-                })
-                .collect();
-            (lines, legend.scrolls)
+        let shown = |rows: usize, scroll: u16| {
+            let legend = gpu_legend(&view, 52, (rows, scroll), theme);
+            (texts_of(&legend.lines), legend.hidden)
         };
-        let (top, scrolls) = shown(0);
-        assert!(scrolls);
+        let (top, hidden) = shown(2, 0);
+        assert_eq!(hidden, Some((0, 2)));
         assert_eq!(top.len(), 2);
         assert!(top[0].starts_with("GPU   ■ job0 7.0 GiB"), "{top:?}");
         assert!(top[1].ends_with("▼2"), "{top:?}");
-        let (middle, _) = shown(1);
+        let (middle, hidden) = shown(2, 1);
+        assert_eq!(hidden, Some((1, 1)));
         assert!(middle[1].ends_with("▲1 ▼1"), "{middle:?}");
         // An offset past the end shows the last lines.
-        let (bottom, _) = shown(40);
+        let (bottom, hidden) = shown(2, 40);
+        assert_eq!(hidden, Some((2, 0)));
         assert!(bottom[1].ends_with("▲2"), "{bottom:?}");
         assert!(bottom[1].contains("job7"), "{bottom:?}");
         // Everything fits: nothing scrolls.
-        let (all, scrolls) = {
-            let legend = gpu_legend(&view, 52, (10, 0), &context);
-            (legend.lines.len(), legend.scrolls)
-        };
-        assert_eq!((all, scrolls), (3, false));
+        let (all, hidden) = shown(10, 0);
+        assert_eq!((all.len(), hidden), (3, None));
     }
 
     fn footer(view: &MemoryView, width: u16) -> Vec<String> {
-        let context = crate::test_fixtures::display_context();
-        footer_lines(view, width, &context)
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect()
-            })
-            .collect()
+        texts_of(&footer_lines(view, width, ThemePalette::dark()))
     }
 
     /// Under the chart (D-143): what is left to use with its share of the
@@ -1086,8 +991,7 @@ mod tests {
     /// never stands for what is available.
     #[test]
     fn the_footer_lists_what_is_left_then_swap_then_the_pressure() {
-        let context = crate::test_fixtures::display_context();
-        let theme = &context.theme;
+        let theme = ThemePalette::dark();
         let rate = |value: f64| crate::test_fixtures::ok(value, CanonicalUnit::BytesPerSecond);
         let mut view = memory(bytes(48.0 * GIB), None);
         view.pressure = Some(crate::test_fixtures::pressure_view(
@@ -1117,7 +1021,7 @@ mod tests {
         );
         // Each row's label has its color; a share takes its level color:
         // what is left by how little it is, the swap by how full it is.
-        let lines = footer_lines(&view, 120, &context);
+        let lines = footer_lines(&view, 120, theme);
         let styled = |line: usize, text: &str| {
             lines[line]
                 .spans
@@ -1138,7 +1042,7 @@ mod tests {
         assert_eq!(styled(0, " 80.8%").fg, Some(theme.level_color(1.0 - left)));
         assert_eq!(styled(1, " 0.0%").fg, Some(theme.success));
         view.available = bytes(1.6 * GIB);
-        let tight = footer_lines(&view, 120, &context);
+        let tight = footer_lines(&view, 120, theme);
         assert_eq!(tight[0].spans[2].content, " 2.5%");
         assert_eq!(
             tight[0].spans[2].style.fg,
@@ -1146,7 +1050,7 @@ mod tests {
             "little left is red"
         );
         // Each average takes its level color: green up to 1 %.
-        let line = pressure_line(view.pressure.as_ref().unwrap(), &context);
+        let line = pressure_line(view.pressure.as_ref().unwrap(), theme);
         let color = |text: &str| {
             line.spans
                 .iter()
@@ -1155,17 +1059,22 @@ mod tests {
         };
         assert_eq!(color("0.9%"), Some(theme.success));
         assert_ne!(color("2.4%"), Some(theme.success));
-        // The module asks for a row more than without the pressure.
-        let module = MemoryModule::new().unwrap();
-        let mut model =
-            crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
-        let rows = |view: &MemoryView, model: &mut ViewModel| {
+        // The panel asks for a row more than without the pressure.
+        let own_rows = |view: &MemoryView| {
+            let mut model =
+                crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::Overview, 1);
             model.modules.memory = Some(std::sync::Arc::new(view.clone()));
-            module.preferred_rows(model, 122, Slot::Overview).unwrap()
+            let ui = UiState::default();
+            let show = Show {
+                model: &model,
+                ui: &ui,
+                theme,
+            };
+            rows(&show, 122)
         };
-        let with_pressure = rows(&view, &mut model);
+        let with_pressure = own_rows(&view);
         view.pressure = None;
-        assert_eq!(rows(&view, &mut model) + 1, with_pressure);
+        assert_eq!(own_rows(&view) + 1, with_pressure);
     }
 
     /// A panel with the rows for them wraps its rows' items; one too short
@@ -1174,7 +1083,7 @@ mod tests {
     /// leaves out what its averages span, never an average.
     #[test]
     fn a_short_panel_keeps_a_line_for_each_row() {
-        let context = crate::test_fixtures::display_context();
+        let theme = ThemePalette::dark();
         let rate = |value: f64| crate::test_fixtures::ok(value, CanonicalUnit::BytesPerSecond);
         let mut view = memory(bytes(48.0 * GIB), None);
         view.swap_in = rate(0.0);
@@ -1184,17 +1093,7 @@ mod tests {
             [2.4, 0.9, 0.2],
             Some([0.8, 0.3, 0.1]),
         ));
-        let within = |rows: usize| -> Vec<String> {
-            footer_within(&view, (56, rows), &context)
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect()
-                })
-                .collect()
-        };
+        let within = |rows: usize| texts_of(&footer_within(&view, (56, rows), theme));
         let trouble = [
             "pressure some 2.4% 0.9% 0.2% │ full 0.8% 0.3% 0.1%",
             "OOM kills 4 since boot",
@@ -1203,17 +1102,7 @@ mod tests {
         assert_eq!(footer(&view, 40).len(), 6);
         assert_eq!(footer(&view, 56).len(), 4);
         assert_eq!(within(4)[2..], trouble);
-        let narrow = |rows: usize| -> Vec<String> {
-            footer_within(&view, (40, rows), &context)
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect()
-                })
-                .collect()
-        };
+        let narrow = |rows: usize| texts_of(&footer_within(&view, (40, rows), theme));
         assert_eq!(narrow(6), footer(&view, 40));
         assert_eq!(
             narrow(5),
@@ -1276,16 +1165,16 @@ mod tests {
     /// kernel that does not count them, adds nothing.
     #[test]
     fn oom_kills_end_the_panel_once_there_are_any() {
-        let context = crate::test_fixtures::display_context();
+        let theme = ThemePalette::dark();
         let count = |kills: f64| crate::test_fixtures::ok(kills, CanonicalUnit::Count);
         let mut view = memory(bytes(48.0 * GIB), None);
         view.oom_kills = count(0.0);
         assert_eq!(footer(&view, 120).len(), 2);
-        assert!(oom_line(&view, OomKills::SinceBoot, &context).is_none());
+        assert!(oom_line(&view, OomKills::SinceBoot, theme).is_none());
         view.oom_kills = count(4.0);
         assert_eq!(footer(&view, 120)[2], "OOM kills 4 since boot");
-        let kills = oom_line(&view, OomKills::SinceBoot, &context).unwrap();
-        assert_eq!(kills.spans[1].style.fg, Some(context.theme.warning));
+        let kills = oom_line(&view, OomKills::SinceBoot, theme).unwrap();
+        assert_eq!(kills.spans[1].style.fg, Some(theme.warning));
         view.pressure = Some(crate::test_fixtures::pressure_view(
             [2.4, 0.9, 0.2],
             Some([0.8, 0.3, 0.1]),

@@ -20,8 +20,6 @@
 //! never turned, GB10's memory activity) is left out: no chart stands
 //! empty.
 
-use std::collections::BTreeSet;
-
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::view::{
@@ -31,6 +29,7 @@ use dgxtop_core::view::{
 use super::nanos_to_seconds;
 use crate::format::{clean, format_value, gpu_with_model};
 use crate::modules::folds::MEMORY_PRESSURE_STRIPS;
+use crate::state::Folds;
 
 /// How a strip colors its columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,15 +61,6 @@ impl Paint {
     }
 }
 
-/// Whether a strip's series has answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SeriesState<'a> {
-    Ready,
-    Pending,
-    /// Its query failed; why.
-    Failed(&'a str),
-}
-
 /// What a strip draws and its legend says: an Overview History chart or a
 /// run's (D-77).
 #[derive(Debug, Clone, Copy)]
@@ -86,17 +76,11 @@ pub(super) struct Series<'a> {
     pub(super) peak: Option<f64>,
     /// Joules over the window, for a power strip.
     pub(super) energy: Option<f64>,
-    pub(super) state: SeriesState<'a>,
 }
 
 impl<'a> Series<'a> {
     /// An Overview History chart.
     fn of_chart(chart: &'a HistoryChartView) -> Self {
-        let state = match (&chart.error, chart.pending) {
-            (Some(error), _) => SeriesState::Failed(error),
-            (None, true) => SeriesState::Pending,
-            (None, false) => SeriesState::Ready,
-        };
         Self {
             points: &chart.points,
             parts: &chart.parts,
@@ -110,14 +94,6 @@ impl<'a> Series<'a> {
                 .is_power()
                 .then(|| Some(chart.mean? * nanos_to_seconds(chart.covered_ns?)))
                 .flatten(),
-            state,
-        }
-    }
-
-    pub(super) const fn error(&self) -> Option<&'a str> {
-        match self.state {
-            SeriesState::Failed(error) => Some(error),
-            SeriesState::Ready | SeriesState::Pending => None,
         }
     }
 }
@@ -173,13 +149,13 @@ pub(super) struct StripsFold<'a> {
 }
 
 impl Panel<'_> {
-    /// The panel as `folded` leaves it: without the strips a key of their
+    /// The panel as `folds` leave it: without the strips a key of their
     /// own folded away (D-144), under the title it has without them.
-    pub(super) fn with_strips_folded(mut self, folded: &BTreeSet<String>) -> Self {
+    pub(super) fn with_strips_folded(mut self, folds: &Folds) -> Self {
         let fold = self
             .strips_fold
             .as_mut()
-            .filter(|fold| folded.contains(fold.id));
+            .filter(|fold| folds.contains(fold.id));
         if let Some(fold) = fold {
             std::mem::swap(&mut self.title, &mut fold.title);
             std::mem::swap(&mut self.strips, &mut fold.strips);
@@ -1102,8 +1078,11 @@ mod tests {
         assert!(!memory.is_rate());
         // A key of their own folds the two away (D-144): what is left is
         // the panel of a kernel without PSI, which still names that key.
-        let folded =
-            |ids: &[&str]| -> BTreeSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+        let folded = |ids: &[&str]| {
+            let mut folds = Folds::default();
+            folds.adopt(&ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>());
+            folds
+        };
         let alone = machine(&history)
             .swap_remove(1)
             .with_strips_folded(&folded(&[MEMORY_PRESSURE_STRIPS]));

@@ -76,10 +76,6 @@ impl<'a> GpuDirectory<'a> {
         &self.gpus
     }
 
-    pub(crate) fn contains(&self, entity_id: &EntityId) -> bool {
-        self.gpus.iter().any(|gpu| &gpu.entity_id == entity_id)
-    }
-
     /// Display label of a GPU; GPUs that vanished keep a UUID-based label.
     pub(crate) fn label_of(&self, entity_id: &EntityId) -> String {
         self.gpus
@@ -100,16 +96,9 @@ impl<'a> GpuDirectory<'a> {
             .map(|gpu| gpu.entity_id.clone())
             .collect()
     }
-
-    pub(crate) fn choices(&self) -> Vec<(EntityId, String)> {
-        self.gpus
-            .iter()
-            .map(|gpu| (gpu.entity_id.clone(), gpu.label.clone()))
-            .collect()
-    }
 }
 
-pub(crate) fn is_gpu_entity(entity_id: &str) -> bool {
+fn is_gpu_entity(entity_id: &str) -> bool {
     entity::parse_gpu(entity_id).is_some_and(|uuid| !uuid.is_empty())
 }
 
@@ -175,11 +164,9 @@ mod tests {
                 ("gpu:GPU-cccc3333-x", "GPU cccc3333"),
             ]
         );
-        assert!(directory.contains(&EntityId::new("gpu:GPU-bbbb2222").unwrap()));
         assert_eq!(
             directory.label_of(&EntityId::new("gpu:GPU-dddd4444").unwrap()),
             "GPU dddd4444"
         );
-        assert_eq!(directory.choices().len(), 3);
     }
 }

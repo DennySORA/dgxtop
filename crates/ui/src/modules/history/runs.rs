@@ -1,18 +1,15 @@
 //! The Process History tab (D-76, D-77): every GPU process run kept (the
-//! latest 512), as the history orders them, the running ones first (D-115,
-//! `tab` 1), and one run's whole record (`tab` 2). The run's page keeps
-//! its top fixed ([`run_header`](super::run_header), D-116): what it ran
-//! and where, its parent, program and control group, when it started and
-//! ended and why, then the bar sizes `w` steps through. A divider joined
-//! to the panel's borders parts it from the charts, laid out like the
-//! Overview History's: panels of strips with their scale and legend, each
-//! column a bar of the chosen size, on the local clock's axis. Charts that
-//! would squeeze their strips past their legends go on pages (D-112), the
-//! context's `offset` the page, which the divider names at its right with
-//! what the next page holds and the keys turning pages. The context's
-//! scroll is the list's cursor; its `expanded` shows the whole command
-//! line; its `marked` runs carry a mark, in the warning color, for the
-//! deletion (D-108).
+//! latest 512), as the history orders them, the running ones first (D-115),
+//! and one run's whole record. The run's page keeps its top fixed
+//! ([`run_header`](super::run_header), D-116): what it ran and where, its
+//! parent, program and control group, when it started and ended and why,
+//! then the bar sizes `w` steps through. A divider joined to the panel's
+//! borders parts it from the charts, laid out like the Overview History's:
+//! panels of strips with their scale and legend, each column a bar of the
+//! chosen size, on the local clock's axis. Charts that would squeeze their
+//! strips past their legends go on pages (D-112), which the divider names at
+//! its right with what the next page holds and the keys turning pages.
+//! Marked runs carry a mark, in the warning color, for the deletion (D-108).
 
 use std::ops::Range;
 
@@ -28,24 +25,25 @@ use ratatui::text::Line;
 
 use super::axis::clock_ticks;
 use super::layout::{AXIS_ROWS, HistoryLayout, paginate, plan};
-use super::panels::{Paint, Panel, Series, SeriesState, Strip};
+use super::panels::{Paint, Panel, Series, Strip};
 use super::run_header::header_lines;
 use super::strip::Window;
-use super::{PICKER_GAP, draw_bar_sizes, draw_note, render_axes, render_bands};
+use super::{draw_bar_sizes, draw_note, render_axes, render_bands};
 use crate::format::{
     NOT_AVAILABLE, clean, counted, display_width, format_local_short, format_span_seconds,
     format_value, gpu_number, gpu_with_model,
 };
+use crate::modules::Show;
 use crate::modules::common::{
-    ColumnSpec, Output, RowCursor, TableCell, draw_line, draw_table_header, draw_table_row,
-    fit_columns, message, page_divider_forms,
+    ColumnSpec, RowCursor, TableCell, draw_line, draw_table_header, draw_table_row, fit_columns,
+    message, page_divider_forms,
 };
 use crate::num::saturate_u16;
-use crate::registry::{DisplayContext, DisplayModuleManifest, controls};
-use crate::scene::Canvas;
+use crate::scene::{Canvas, Hit};
+use crate::theme::ThemePalette;
+use crate::views::HistoryPage;
 use crate::widgets::{Tail, draw_divider, light_row};
 use dgxtop_core::num::ToF64Lossy;
-use dgxtop_core::view::ViewModel;
 
 const SWATCH: &str = "■";
 const MARK: &str = "✓";
@@ -127,57 +125,35 @@ const COLUMNS: [Column; 13] = [
     },
 ];
 
-/// The run under the cursor: the session's selected run where the list
-/// holds it (a run that starts later moves it down the list), else the
-/// `scroll`th, clamped to the list.
-fn cursor_run(view: &ProcessHistoryView, scroll: u16) -> Option<&RunRowView> {
-    view.runs.get(cursor_index(view, scroll)?)
-}
-
-/// The position of [`cursor_run`].
-fn cursor_index(view: &ProcessHistoryView, scroll: u16) -> Option<usize> {
-    let last = view.runs.len().checked_sub(1)?;
-    let selected = view
-        .opened
-        .as_ref()
-        .and_then(|opened| view.runs.iter().position(|run| run.key == opened.info.key));
-    Some(selected.unwrap_or_else(|| usize::from(scroll).min(last)))
-}
-
 /// The list or the opened run, under the tab's title row the caller drew.
 pub(super) fn render_runs(
     canvas: &mut Canvas<'_>,
     area: Rect,
-    (view, frame_of): (&ProcessHistoryView, (&DisplayModuleManifest, &ViewModel)),
-    context: &DisplayContext,
-    output: &mut Output,
+    view: &ProcessHistoryView,
+    show: &Show<'_>,
 ) {
-    let Some(run) = cursor_run(view, context.scroll) else {
-        let filter = clean(frame_of.1.session.filter.trim());
+    let history = &show.ui.history;
+    if history.page == HistoryPage::Run {
+        let opened = history.run.as_ref();
+        if let Some(run) = view.runs.iter().find(|run| Some(&run.key) == opened) {
+            let detail = view.opened.as_ref();
+            let detail = detail.filter(|detail| detail.info.key == run.key);
+            render_detail(canvas, area, (run, detail), view, show);
+        } else {
+            let text = "nothing is recorded of this run yet";
+            message(canvas, area, text, show.theme.muted_style());
+        }
+    } else if let Some(cursor) = history.row_in(&view.runs) {
+        render_list(canvas, area, (view, cursor), show);
+    } else {
+        let filter = clean(history.filter.text().trim());
         let text = if filter.is_empty() {
             "no GPU process was seen yet".to_owned()
         } else {
-            format!("no run's name or PID holds \"{filter}\" · / then Esc clears the filter")
+            format!("no run's name or PID holds \"{filter}\" · Esc clears the filter")
         };
-        message(canvas, area, &text, context.theme.muted_style());
-        return;
-    };
-    if context.tab <= 1 {
-        render_list(canvas, area, view, context);
-        return;
+        message(canvas, area, &text, show.theme.muted_style());
     }
-    let detail = view
-        .opened
-        .as_ref()
-        .filter(|detail| detail.info.key == run.key);
-    render_detail(
-        canvas,
-        area,
-        (run, detail),
-        (view, frame_of),
-        context,
-        output,
-    );
 }
 
 /// The panels of an opened run and the page of them shown (D-112).
@@ -191,18 +167,14 @@ struct RunLayout<'a> {
 impl<'a> RunLayout<'a> {
     /// Pages `detail`'s panels for the charts' rows `body`, under the
     /// divider: its bands, then the time axis.
-    fn new(
-        (run, detail): (&'a RunRowView, &'a RunDetailView),
-        body: Rect,
-        context: &DisplayContext,
-    ) -> Self {
+    fn new((run, detail): (&'a RunRowView, &'a RunDetailView), body: Rect, page: u16) -> Self {
         let panels = run_panels(run, detail);
         let strips: Vec<u16> = panels
             .iter()
             .map(|panel| saturate_u16(panel.strips.len()))
             .collect();
         let pages = paginate(body.width, body.height.saturating_sub(AXIS_ROWS), &strips);
-        let page = usize::from(context.offset).min(pages.len() - 1);
+        let page = usize::from(page).min(pages.len() - 1);
         Self {
             panels,
             pages,
@@ -232,14 +204,13 @@ impl<'a> RunLayout<'a> {
 fn render_list(
     canvas: &mut Canvas<'_>,
     area: Rect,
-    view: &ProcessHistoryView,
-    context: &DisplayContext,
+    (view, cursor): (&ProcessHistoryView, usize),
+    show: &Show<'_>,
 ) {
-    let cursor = cursor_index(view, context.scroll).unwrap_or(0);
     let rows: Vec<Vec<TableCell>> = view
         .runs
         .iter()
-        .map(|run| list_cells(run, view, context))
+        .map(|run| list_cells(run, view, show))
         .collect();
     let specs: Vec<ColumnSpec> = COLUMNS
         .iter()
@@ -269,20 +240,21 @@ fn render_list(
             header,
             &specs,
             &fitted,
-            context.theme.header_style(),
+            show.theme.header_style(),
         );
     }
     let visible = usize::from(cursor_rows.remaining()).max(1);
     let first = (cursor + 1).saturating_sub(visible);
-    for (index, cells) in rows.into_iter().enumerate().skip(first) {
+    for (index, (cells, run)) in rows.iter().zip(&view.runs).enumerate().skip(first) {
         let Some(row) = cursor_rows.next_row() else {
             break;
         };
-        let style = (index == cursor).then(|| cursor_style(&view.runs[index], context));
-        draw_table_row(canvas.buffer_mut(), row, &fitted, &cells, style);
+        let style = (index == cursor).then(|| cursor_style(run, show));
+        draw_table_row(canvas.buffer_mut(), row, &fitted, cells, style);
         if index == cursor {
-            light_row(canvas, row, "run", context.theme);
+            light_row(canvas, row, "run", show.theme);
         }
+        canvas.hit(row, Hit::Run(run.key.clone()));
     }
     if view.more_runs > 0
         && let Some(row) = cursor_rows.next_row()
@@ -292,7 +264,7 @@ fn render_list(
             row,
             &Line::styled(
                 format!("+{} earlier runs", view.more_runs),
-                context.theme.muted_style(),
+                show.theme.muted_style(),
             ),
         );
     }
@@ -300,22 +272,18 @@ fn render_list(
 
 /// The cursor's row in bright letters, a marked run still in the warning
 /// color.
-fn cursor_style(run: &RunRowView, context: &DisplayContext) -> Style {
-    let bright = context.theme.chosen_style();
-    if context.marked.contains(&run.key) {
-        bright.fg(context.theme.warning)
+fn cursor_style(run: &RunRowView, show: &Show<'_>) -> Style {
+    let bright = show.theme.chosen_style();
+    if show.ui.history.marked.contains(&run.key) {
+        bright.fg(show.theme.warning)
     } else {
         bright
     }
 }
 
-fn list_cells(
-    run: &RunRowView,
-    view: &ProcessHistoryView,
-    context: &DisplayContext,
-) -> Vec<TableCell> {
-    let theme = &context.theme;
-    let marked = context.marked.contains(&run.key);
+fn list_cells(run: &RunRowView, view: &ProcessHistoryView, show: &Show<'_>) -> Vec<TableCell> {
+    let theme = show.theme;
+    let marked = show.ui.history.marked.contains(&run.key);
     let (text, label) = if marked {
         let warning = Style::new().fg(theme.warning);
         (warning, warning)
@@ -347,7 +315,7 @@ fn list_cells(
         ),
         TableCell::new(run.key.pid.to_string(), label),
         TableCell::new(clean(&run.name), text),
-        gpu_cell(run, marked, label, context),
+        gpu_cell(run, marked, label, show.theme),
         TableCell::new(runtime_text(run.runtime_ns), text),
         TableCell::new(bytes_text(run.peak_gpu_memory), text),
         TableCell::new(bytes_text(run.peak_memory), text),
@@ -360,19 +328,19 @@ fn list_cells(
             level(run.mean_cpu, view.cpu_scale),
         ),
         TableCell::new(count_text(run.peak_children), text),
-        TableCell::new(status_text(run), status_style(run, context)),
+        TableCell::new(status_text(run), status_style(run, show.theme)),
     ]
 }
 
 /// The GPUs a run used, each in its color (D-123); a marked run keeps the
 /// warning color all along its row.
-fn gpu_cell(run: &RunRowView, marked: bool, style: Style, context: &DisplayContext) -> TableCell {
+fn gpu_cell(run: &RunRowView, marked: bool, style: Style, theme: &ThemePalette) -> TableCell {
     let parts = gpu_parts(&run.gpus, &run.gpu_names)
         .into_iter()
         .map(|(text, gpu)| {
             let color = gpu
                 .filter(|_| !marked)
-                .and_then(|gpu| context.theme.gpu_label_color(gpu));
+                .and_then(|gpu| theme.gpu_label_color(gpu));
             (text, color)
         });
     TableCell::of_parts(parts, style)
@@ -384,11 +352,16 @@ fn render_detail(
     canvas: &mut Canvas<'_>,
     area: Rect,
     (run, detail): (&RunRowView, Option<&RunDetailView>),
-    (view, frame_of): (&ProcessHistoryView, (&DisplayModuleManifest, &ViewModel)),
-    context: &DisplayContext,
-    output: &mut Output,
+    view: &ProcessHistoryView,
+    show: &Show<'_>,
 ) {
-    let header = header_lines(run, detail, view.utc_offset_s, area.width, context);
+    let whole = show.ui.history.whole_command;
+    let header = header_lines(
+        (run, detail),
+        view.utc_offset_s,
+        (area.width, whole),
+        show.theme,
+    );
     let mut rows = RowCursor::new(area);
     for line in &header {
         if let Some(row) = rows.next_row() {
@@ -401,7 +374,7 @@ fn render_detail(
                 canvas,
                 body,
                 "reading this run's history…",
-                context.theme.muted_style(),
+                show.theme.muted_style(),
             );
         }
         return;
@@ -412,7 +385,7 @@ fn render_detail(
     let body = rows
         .rest()
         .unwrap_or_else(|| Rect::new(area.x, area.bottom(), area.width, 0));
-    let pages = RunLayout::new((run, detail), body, context);
+    let pages = RunLayout::new((run, detail), body, show.ui.history.first);
     let shown = pages.shown();
     let strips: Vec<u16> = shown
         .iter()
@@ -427,36 +400,20 @@ fn render_detail(
     render_bar_row(
         canvas,
         bar_row,
-        (detail, view.bar),
+        (detail, show.ui.history.run_bar),
         layout.panels_below,
-        context,
+        show.theme,
     );
-    draw_divider(canvas, divider, &pages.divider_forms(), context.theme);
+    draw_divider(canvas, divider, &pages.divider_forms(), show.theme);
     render_charts(
         canvas,
         body,
         (detail, view.utc_offset_s),
         (&layout, shown),
-        context,
-        output,
+        show,
     );
-    publish_pages(output, frame_of, body, &pages);
-}
-
-/// Tells the controller the pages before and after the one shown, on
-/// the charts' rows (D-112).
-fn publish_pages(
-    output: &mut Output,
-    (manifest, model): (&DisplayModuleManifest, &ViewModel),
-    body: Rect,
-    layout: &RunLayout<'_>,
-) {
-    for _ in 0..layout.page {
-        output.target(model, manifest, controls::PAGE_ABOVE, body);
-    }
-    for _ in layout.page + 1..layout.pages.len() {
-        output.target(model, manifest, controls::PAGE_BELOW, body);
-    }
+    let last = pages.pages.len() - 1;
+    canvas.pages(pages.page, last - pages.page);
 }
 
 /// A page of the run's panels in `layout`, then the time axis, laid out
@@ -466,22 +423,14 @@ fn render_charts(
     area: Rect,
     (detail, offset_s): (&RunDetailView, i32),
     (layout, panels): (&HistoryLayout, &[Panel<'_>]),
-    context: &DisplayContext,
-    output: &mut Output,
+    show: &Show<'_>,
 ) {
     let mut rows = RowCursor::new(area);
     let window = Window {
         start_ns: detail.window_start_utc_ns,
         end_ns: detail.window_end_utc_ns,
     };
-    render_bands(
-        canvas,
-        &mut rows,
-        (layout, panels),
-        (window, None),
-        context,
-        output,
-    );
+    render_bands(canvas, &mut rows, (layout, panels), window, show);
     if let Some(axis) = rows.next_row() {
         let utc = |ns: u64| i64::try_from(ns).unwrap_or(i64::MAX);
         let span = (utc(window.start_ns), utc(window.end_ns));
@@ -490,7 +439,7 @@ fn render_charts(
             axis,
             layout,
             |width| clock_ticks(span, offset_s, width),
-            context,
+            show.theme,
         );
     }
 }
@@ -503,14 +452,9 @@ fn render_bar_row(
     row: Rect,
     (detail, chosen): (&RunDetailView, BarSize),
     below: usize,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
-    let theme = context.theme;
-    let places = draw_bar_sizes(canvas, row, BarSize::ALL, chosen.token(), theme);
-    let start = places
-        .last()
-        .map_or(row.x, |place| place.right())
-        .saturating_add(PICKER_GAP);
+    let rest = draw_bar_sizes(canvas, row, &BarSize::ALL, chosen, theme);
     let bars = bar_note(detail, chosen);
     let notes = match below {
         0 => vec![bars],
@@ -519,7 +463,6 @@ fn render_bar_row(
             vec![format!("{waiting} · {bars}"), bars, waiting]
         }
     };
-    let rest = Rect::new(start, row.y, row.right().saturating_sub(start), 1);
     draw_note(canvas, rest, &notes, theme);
 }
 
@@ -626,7 +569,6 @@ impl<'a> RunCharts<'a> {
             mean: chart.mean,
             peak: chart.peak,
             energy: None,
-            state: SeriesState::Ready,
         }
     }
 
@@ -871,8 +813,7 @@ pub(super) fn status_text(run: &RunRowView) -> String {
 }
 
 /// Running in the text color, a kill as a warning, any other end muted.
-pub(super) const fn status_style(run: &RunRowView, context: &DisplayContext) -> Style {
-    let theme = &context.theme;
+pub(super) const fn status_style(run: &RunRowView, theme: &ThemePalette) -> Style {
     match run.end {
         Some(end) if end.cause.was_killed() => theme.tone_style(crate::format::CellTone::Conflict),
         Some(_) => theme.muted_style(),

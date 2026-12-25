@@ -5,29 +5,24 @@
 
 use dgxtop_core::action::{PersistenceState, PersistenceStatus};
 use dgxtop_core::config::ValueOrigin;
-use dgxtop_core::identity::EntityId;
-use dgxtop_core::view::{SettingField, SettingsView, ViewModel};
+use dgxtop_core::view::{SettingField, SettingsView};
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
-use super::ModuleBuildError;
+use super::Show;
 use super::common::{
-    ColumnSpec, ManifestSpec, Output, RowCursor, TableCell, build_manifest, draw_line,
-    draw_table_header, draw_table_row, fit_columns, message, no_data, panel, panel_with_keys,
-    split_columns,
+    ColumnSpec, RowCursor, TableCell, draw_line, draw_table_header, draw_table_row, fit_columns,
+    message, no_data, panel, panel_with_keys, split_columns,
 };
 use super::host_status::{host_status_rows, render_host_status};
-use crate::format::{clean, format_bytes, truncate_to_width};
+use crate::format::{clean, format_bytes};
 use crate::num::saturate_u16;
-use crate::registry::{
-    DisplayContext, DisplayModule, DisplayModuleManifest, RenderOutput, Slot, controls,
-};
-use crate::scene::Canvas;
+use crate::scene::{Canvas, Hit};
+use crate::theme::ThemePalette;
 use crate::widgets::light_row;
 use std::fmt::Write as _;
 
 const MODULE_LIST_WIDTH: u16 = 26;
-const NANOS_PER_MILLI: u64 = 1_000_000;
 const SIDE_BY_SIDE: u16 = 140;
 
 const FIELD_COLUMNS: [ColumnSpec; 6] = [
@@ -42,99 +37,45 @@ const FIELD_COLUMNS: [ColumnSpec; 6] = [
 /// The keys acting on the view, at the right of its title (D-70).
 const SETTINGS_KEYS: &str = "j/k/↑/↓ select · Space enable / disable";
 
-#[derive(Debug)]
-pub struct SettingsModule {
-    manifest: DisplayModuleManifest,
-}
-
-impl SettingsModule {
-    /// # Errors
-    ///
-    /// Returns a `ModuleBuildError` when the module's static manifest is
-    /// invalid, which is a build defect.
-    pub fn new() -> Result<Self, ModuleBuildError> {
-        Ok(Self {
-            manifest: build_manifest(&ManifestSpec {
-                id: "settings",
-                title: "Settings",
-                min_columns: 40,
-                min_rows: 6,
-                priority: 35,
-                slots: &[Slot::Detail],
-            })?,
-        })
+pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
+    let theme = show.theme;
+    let Some(settings) = show.model.modules.settings.as_deref() else {
+        let inner = panel(canvas, area, "Settings", theme);
+        message(canvas, inner, &no_data("settings"), theme.muted_style());
+        return;
+    };
+    let title = format!("Settings · revision {}", settings.revision);
+    let inner = panel_with_keys(canvas, area, &title, SETTINGS_KEYS, theme);
+    let mut rows = RowCursor::new(inner);
+    for line in status_lines(settings) {
+        let Some(row) = rows.next_row() else { break };
+        let line = Line::styled(line, theme.text_style());
+        draw_line(canvas.buffer_mut(), row, &line);
     }
-}
-
-impl DisplayModule for SettingsModule {
-    fn manifest(&self) -> &DisplayModuleManifest {
-        &self.manifest
+    // The data sources block takes at most a third of what is left, so the
+    // fields keep most of a short terminal.
+    let host_rows = host_status_rows(&settings.hosts).min((rows.remaining() / 3).max(3));
+    if let Some(hosts) = rows.take(host_rows) {
+        let now_boot_ns = show.model.generated_boot_ns;
+        render_host_status(canvas, hosts, (&settings.hosts, now_boot_ns), theme);
     }
-
-    fn render(
-        &self,
-        context: &DisplayContext,
-        model: &ViewModel,
-        area: Rect,
-        canvas: &mut Canvas<'_>,
-    ) -> RenderOutput {
-        let mut output = Output::default();
-        let Some(settings) = model.modules.settings.as_deref() else {
-            let inner = panel(canvas, area, "Settings", context);
-            message(
-                canvas,
-                inner,
-                &no_data("settings"),
-                context.theme.muted_style(),
-            );
-            return output.finish();
-        };
-        let inner = panel_with_keys(
-            canvas,
-            area,
-            &format!("Settings · revision {}", settings.revision),
-            SETTINGS_KEYS,
-            context,
-        );
-        let mut rows = RowCursor::new(inner);
-        for line in status_lines(settings) {
-            let Some(row) = rows.next_row() else { break };
-            draw_line(
-                canvas.buffer_mut(),
-                row,
-                &Line::from(Span::styled(line, context.theme.text_style())),
-            );
+    let Some(body) = rows.rest() else {
+        return;
+    };
+    if body.width >= SIDE_BY_SIDE {
+        let left = body.width.saturating_sub(MODULE_LIST_WIDTH + 1);
+        let (fields, modules) = split_columns(body, left);
+        render_fields(canvas, fields, &settings.fields, theme);
+        render_modules(canvas, modules, settings, show);
+    } else {
+        let module_rows = saturate_u16(settings.modules.len() + 1).min(body.height / 2);
+        let mut stacked = RowCursor::new(body);
+        let field_rows = body.height.saturating_sub(module_rows);
+        let fields = stacked.take(field_rows).unwrap_or_default();
+        render_fields(canvas, fields, &settings.fields, theme);
+        if let Some(modules) = stacked.rest() {
+            render_modules(canvas, modules, settings, show);
         }
-        // The data sources block takes at most a third of what is left, so
-        // the fields keep most of a short terminal.
-        let host_rows = host_status_rows(&settings.hosts).min((rows.remaining() / 3).max(3));
-        if let Some(hosts) = rows.take(host_rows) {
-            // The projection's clock moved on by its age since it was built.
-            let now_boot_ns = model
-                .generated_boot_ns
-                .saturating_add(context.projection_age_ms.saturating_mul(NANOS_PER_MILLI));
-            render_host_status(canvas, hosts, (&settings.hosts, now_boot_ns), context);
-        }
-        let Some(body) = rows.rest() else {
-            return output.finish();
-        };
-        if body.width >= SIDE_BY_SIDE {
-            let (fields, modules) =
-                split_columns(body, body.width.saturating_sub(MODULE_LIST_WIDTH + 1));
-            render_fields(canvas, fields, &settings.fields, context);
-            self.render_modules(canvas, modules, model, settings, context, &mut output);
-        } else {
-            let module_rows = saturate_u16(settings.modules.len() + 1).min(body.height / 2);
-            let mut stacked = RowCursor::new(body);
-            let fields = stacked
-                .take(body.height.saturating_sub(module_rows))
-                .unwrap_or_default();
-            render_fields(canvas, fields, &settings.fields, context);
-            if let Some(modules) = stacked.rest() {
-                self.render_modules(canvas, modules, model, settings, context, &mut output);
-            }
-        }
-        output.finish()
     }
 }
 
@@ -193,12 +134,12 @@ fn render_fields(
     canvas: &mut Canvas<'_>,
     area: Rect,
     fields: &[SettingField],
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
     if area.is_empty() {
         return;
     }
-    let palette = &context.theme;
+    let palette = theme;
     let columns = fit_columns(&FIELD_COLUMNS, area.width);
     let mut rows = RowCursor::new(area);
     if let Some(header) = rows.next_row() {
@@ -241,142 +182,106 @@ fn render_fields(
     }
 }
 
-impl SettingsModule {
-    fn render_modules(
-        &self,
-        canvas: &mut Canvas<'_>,
-        area: Rect,
-        model: &ViewModel,
-        settings: &SettingsView,
-        context: &DisplayContext,
-        output: &mut Output,
-    ) {
-        if area.is_empty() {
-            return;
-        }
-        let selected = model
-            .session
-            .selected_entity_id
-            .as_ref()
-            .map(EntityId::as_str);
-        let mut rows = RowCursor::new(area);
-        if let Some(header) = rows.next_row() {
-            canvas.buffer_mut().set_stringn(
-                header.x,
-                header.y,
-                "modules",
-                usize::from(header.width),
-                context.theme.header_style(),
-            );
-        }
-        for (module_id, enabled) in &settings.modules {
-            let Some(row) = rows.next_row() else { break };
-            let is_selected = selected == Some(module_id.as_str());
-            let marker = if is_selected { "▶" } else { " " };
-            let check = if *enabled { "[x]" } else { "[ ]" };
-            let state = if *enabled { "enabled" } else { "disabled" };
-            let text = format!("{marker} {check} {} · {state}", module_id.as_str());
-            let style = if is_selected {
-                light_row(canvas, row, "setting", context.theme);
-                context.theme.chosen_style()
-            } else {
-                context.theme.text_style()
-            };
-            canvas.buffer_mut().set_stringn(
-                row.x,
-                row.y,
-                truncate_to_width(&text, usize::from(row.width)),
-                usize::from(row.width),
-                style,
-            );
-            if let Ok(entity) = EntityId::new(module_id.as_str()) {
-                output.entity_target(
-                    model,
-                    &self.manifest,
-                    controls::SETTINGS_MODULE,
-                    row,
-                    entity,
-                );
-            }
-        }
+fn render_modules(canvas: &mut Canvas<'_>, area: Rect, settings: &SettingsView, show: &Show<'_>) {
+    let theme = show.theme;
+    let mut rows = RowCursor::new(area);
+    if let Some(header) = rows.next_row() {
+        let title = Line::styled("modules", theme.header_style());
+        draw_line(canvas.buffer_mut(), header, &title);
+    }
+    for (index, (module_id, enabled)) in settings.modules.iter().enumerate() {
+        let Some(row) = rows.next_row() else { break };
+        let is_selected = index == show.ui.setting;
+        let marker = if is_selected { "▶" } else { " " };
+        let check = if *enabled { "[x]" } else { "[ ]" };
+        let state = if *enabled { "enabled" } else { "disabled" };
+        let text = format!("{marker} {check} {} · {state}", module_id.as_str());
+        let style = if is_selected {
+            light_row(canvas, row, "setting", theme);
+            theme.chosen_style()
+        } else {
+            theme.text_style()
+        };
+        draw_line(canvas.buffer_mut(), row, &Line::styled(text, style));
+        canvas.hit(row, Hit::Setting(index));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use dgxtop_core::commands::ViewKind;
+
     use super::*;
+    use crate::stage::Screen;
+    use crate::state::UiState;
+    use crate::test_fixtures::{drawn, settings_view, view_model};
 
     #[test]
     fn status_lines_show_pending_and_result() {
-        let settings = crate::test_fixtures::settings_view();
+        let settings = settings_view();
         let lines = status_lines(&settings);
         assert!(lines[1].starts_with("pending: "));
         assert!(lines.iter().any(|line| line.starts_with("last result:")));
     }
 
-    fn rendered(size: (u16, u16)) -> String {
-        let model = crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::Settings, 1);
-        crate::test_fixtures::render_text(&SettingsModule::new().unwrap(), &model, size)
+    fn shown(settings: SettingsView, size: (u16, u16)) -> Screen {
+        let mut model = view_model(ViewKind::Settings, 1);
+        model.modules.settings = Some(Arc::new(settings));
+        drawn(&model, &UiState::default(), size, draw)
     }
 
-    fn line_of<'a>(text: &'a str, needle: &str) -> &'a str {
-        text.lines()
-            .find(|line| line.contains(needle))
-            .unwrap_or_else(|| panic!("{needle} in {text}"))
+    fn line_with(screen: &Screen, needle: &str) -> String {
+        let row = screen.row_of(needle);
+        screen.row(row.unwrap_or_else(|| panic!("{needle} in {}", screen.text())))
     }
 
     /// The data sources block shows each host's state, last success and
     /// backoff on the projection's clock (D-91).
     #[test]
     fn data_sources_show_host_health_last_success_and_backoff() {
-        let wide = rendered((160, 40));
-        assert!(wide.contains("data sources"), "{wide}");
-        let header = line_of(&wide, "ADAPTER");
+        let wide = shown(settings_view(), (160, 40));
+        assert!(wide.contains("data sources"));
+        let header = line_with(&wide, "ADAPTER");
         for column in ["STATE", "LAST OK", "BACKOFF", "FAILS", "DETAIL"] {
             assert!(header.contains(column), "{column}: {header}");
         }
-        let nvml = line_of(&wide, "nvml");
+        let nvml = line_with(&wide, "nvml");
         assert!(
             nvml.contains("quarantined (requires intervention)"),
             "{nvml}"
         );
         assert!(nvml.contains("never") && nvml.contains("7s"), "{nvml}");
         assert!(nvml.contains("child not reaped"), "{nvml}");
-        let procfs = line_of(&wide, "procfs");
+        let procfs = line_with(&wide, "procfs");
         assert!(
             procfs.contains("healthy") && procfs.contains("3s ago"),
             "{procfs}"
         );
         // The fields and the module list still follow the block.
-        assert!(
-            wide.contains("SETTING") && wide.contains("modules"),
-            "{wide}"
-        );
+        assert!(wide.contains("SETTING") && wide.contains("modules"));
     }
 
     /// A narrow terminal keeps each host and its state and gives up the
     /// low-priority columns; nothing panics at the minimum size.
     #[test]
     fn data_sources_fit_a_narrow_terminal() {
-        let narrow = rendered((40, 24));
-        assert!(narrow.contains("data sources"), "{narrow}");
-        let header = line_of(&narrow, "ADAPTER");
+        let narrow = shown(settings_view(), (40, 24));
+        assert!(narrow.contains("data sources"));
+        let header = line_with(&narrow, "ADAPTER");
         assert!(header.contains("STATE"), "{header}");
         assert!(!header.contains("DETAIL"), "{header}");
-        assert!(line_of(&narrow, "nvml").contains("quarantined"), "{narrow}");
-        let tiny = rendered((40, 10));
-        assert!(tiny.contains("data sources"), "{tiny}");
+        assert!(line_with(&narrow, "nvml").contains("quarantined"));
+        let tiny = shown(settings_view(), (40, 10));
+        assert!(tiny.contains("data sources"));
     }
 
     #[test]
     fn data_sources_say_when_no_host_reported() {
-        let mut model =
-            crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::Settings, 1);
-        let mut settings = crate::test_fixtures::settings_view();
+        let mut settings = settings_view();
         settings.hosts.clear();
-        model.modules.settings = Some(std::sync::Arc::new(settings));
-        let text =
-            crate::test_fixtures::render_text(&SettingsModule::new().unwrap(), &model, (120, 30));
-        assert!(text.contains("no adapter hosts reported"), "{text}");
+        let screen = shown(settings, (120, 30));
+        assert!(screen.contains("no adapter hosts reported"));
     }
 }

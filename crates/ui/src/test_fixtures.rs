@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use dgxtop_core::action::PersistenceStatus;
 use dgxtop_core::canonical::GpuUsageKind;
-use dgxtop_core::commands::{SortKey, ViewKind};
+use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::{Theme, ValueOrigin};
 use dgxtop_core::identity::{ModuleId, ProcessKey};
 use dgxtop_core::metric::{CanonicalUnit, Scalar};
@@ -25,9 +25,13 @@ use dgxtop_core::view::{
 
 use ratatui::layout::Rect;
 use ratatui::style::Color;
+use ratatui::text::Line;
 
 use crate::color::Rgb;
-use crate::stage::at_rest;
+use crate::modules::Show;
+use crate::scene::Canvas;
+use crate::stage::{Screen, at_rest};
+use crate::state::UiState;
 use crate::theme::{LevelScale, ThemePalette};
 
 pub(crate) const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -48,46 +52,34 @@ pub(crate) fn is_shade(cell: Color, color: Color, ground: Rgb) -> bool {
     })
 }
 
-/// Context of a wide overview cell, for module unit tests.
-pub(crate) fn display_context() -> crate::registry::DisplayContext {
-    crate::registry::DisplayContext {
-        theme: ThemePalette::dark(),
-        viewport: Rect::new(0, 0, 160, 50),
-        compact: false,
-        slot: crate::registry::Slot::Overview,
-        projection_age_ms: 0,
-        expanded: false,
-        scroll: 0,
-        tab: 0,
-        offset: 0,
-        marked: Arc::default(),
-        picked: None,
-        folded: Arc::default(),
-    }
+/// The words of a line.
+pub(crate) fn text_of(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
 }
 
-/// The text `module` draws for `model` in a `width` x `height` area, one
-/// line a row.
-pub(crate) fn render_text(
-    module: &dyn crate::registry::DisplayModule,
+/// The words of each line.
+pub(crate) fn texts_of(lines: &[Line<'_>]) -> Vec<String> {
+    lines.iter().map(text_of).collect()
+}
+
+/// What a panel leaves of `model` on `width` x `height` cells.
+pub(crate) fn drawn(
     model: &ViewModel,
+    ui: &UiState,
     (width, height): (u16, u16),
-) -> String {
-    let context = crate::registry::DisplayContext {
-        viewport: Rect::new(0, 0, width, height),
-        ..display_context()
+    draw: fn(&mut Canvas<'_>, Rect, &Show<'_>),
+) -> Screen {
+    let show = Show {
+        model,
+        ui,
+        theme: ThemePalette::dark(),
     };
-    let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
-        module.render(&context, model, canvas.area(), canvas);
-    });
-    (0..height)
-        .map(|y| {
-            (0..width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    at_rest(Rect::new(0, 0, width, height), |canvas| {
+        draw(canvas, canvas.area(), &show);
+    })
 }
 
 /// The core's test process key, started at tick `start`.
@@ -302,9 +294,7 @@ fn gpu_card(index: u32) -> GpuCard {
             ("persistence_mode".into(), "enabled".into()),
         ],
         utilization_trend: trend(vec![Some(80.0), None, Some(90.0)]),
-        temperature_trend: trend(vec![Some(70.0), Some(71.0)]),
         power_trend: trend(vec![Some(120.0), Some(121.0)]),
-        memory_trend: trend(vec![Some(11.0 * GIB), Some(12.3 * GIB)]),
         recorded_power_peak: None,
     }
 }
@@ -399,7 +389,6 @@ fn gpu_details(unified: bool) -> GpuDetails {
 pub(crate) fn gpu_view() -> GpuView {
     GpuView {
         cards: vec![gpu_card(0), gpu_card(1)],
-        selected: None,
         unavailable_reason: None,
     }
 }
@@ -492,14 +481,11 @@ pub(crate) fn network_view() -> NetworkView {
     }
 }
 
-/// `count` projected rows starting at absolute index `window_start`.
-pub(crate) fn processes_view(count: usize, window_start: u32, total_rows: u32) -> ProcessesView {
+/// `count` processes, pid 4242 the first; it alone is on both GPUs.
+pub(crate) fn processes_view(count: usize) -> ProcessesView {
     let rows = (0..count)
         .map(|index| {
-            // Keys follow the absolute position so windows over the same
-            // list share identities, like the real projection.
-            let absolute = u64::from(window_start) + u64::try_from(index).unwrap();
-            let pid = 4242 + i64::try_from(absolute).unwrap();
+            let pid = 4242 + i64::try_from(index).unwrap();
             let gpus = if index == 0 {
                 vec![
                     ProcessGpuView {
@@ -533,7 +519,7 @@ pub(crate) fn processes_view(count: usize, window_start: u32, total_rows: u32) -
                 }]
             };
             ProcessRowView {
-                key: process_key(pid, 90_100 + absolute),
+                key: process_key(pid, 90_100 + u64::try_from(index).unwrap()),
                 name: if index == 0 {
                     "python3".into()
                 } else {
@@ -552,25 +538,10 @@ pub(crate) fn processes_view(count: usize, window_start: u32, total_rows: u32) -
                 color_slot: None,
             }
         })
-        .collect::<Vec<_>>();
-    let selected = rows.first().map(|row| row.key.clone());
+        .collect();
     ProcessesView {
-        selected_missing: None,
-        video_engines_busy: false,
         rows,
-        window_start,
-        total_rows,
         truncated: false,
-        sort: SortKey::GpuMemory,
-        ascending: false,
-        filter: String::new(),
-        gpu_filter: None,
-        gpu_choices: vec![
-            (entity("gpu:GPU-0"), "GPU0".into()),
-            (entity("gpu:GPU-1"), "GPU1".into()),
-        ],
-        selected,
-        selected_index: Some(window_start),
     }
 }
 
@@ -609,8 +580,6 @@ pub(crate) fn history_view() -> HistoryView {
             mean: Some(mean),
             peak: Some(peak),
             covered_ns: Some(60 * MINUTE),
-            pending: false,
-            error: None,
             parts: Vec::new(),
         };
     let mut cpu = chart(
@@ -778,7 +747,6 @@ pub(crate) fn history_view() -> HistoryView {
             ),
         ],
         disk: DiskHistory::On,
-        error: None,
     }
 }
 
@@ -883,7 +851,7 @@ pub(crate) fn full_modules() -> ModuleViews {
         memory: Some(Arc::new(memory_view())),
         disk: Some(Arc::new(disk_view())),
         network: Some(Arc::new(network_view())),
-        processes: Some(Arc::new(processes_view(12, 0, 12))),
+        processes: Some(Arc::new(processes_view(12))),
         history: Some(Arc::new(history_view())),
         process_history: Some(Arc::new(process_history_view())),
         settings: Some(Arc::new(settings_view())),
@@ -898,7 +866,6 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
         header: header(),
         session: SessionState {
             view,
-            selected_process: Some(process_key(4242, 90_100)),
             ..SessionState::default()
         },
         modules: full_modules(),

@@ -17,19 +17,16 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::panels::{Paint, SeriesState, Strip};
-use crate::format::{CellTone, NOT_AVAILABLE, fixed, format_energy, format_value, pad_left};
+use super::panels::{Paint, Strip};
+use crate::format::{NOT_AVAILABLE, fixed, format_energy, format_value, pad_left};
 use crate::modules::common::draw_line;
-use crate::registry::DisplayContext;
 use crate::scene::Canvas;
-use crate::theme::LevelScale;
+use crate::theme::{LevelScale, ThemePalette};
 use crate::widgets::Chart;
 use dgxtop_core::num::ToF64Lossy;
 
 /// Marks a column where nothing was recorded.
 const NO_DATA: &str = "┈";
-/// Text of a legend whose query has not answered yet.
-const LOADING: &str = "loading…";
 
 /// The window a strip draws: its start and end on the boot clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +46,7 @@ pub(super) fn render_strip(
     area: Rect,
     (strip, alone): (&Strip<'_>, bool),
     window: Window,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
     if area.is_empty() {
         return;
@@ -60,8 +57,8 @@ pub(super) fn render_strip(
         plot_width(area.width),
         area.height,
     );
-    render_gutter(canvas, area, strip, alone, context);
-    render_plot(canvas, plot, strip, window, context);
+    render_gutter(canvas, area, strip, alone, theme);
+    render_plot(canvas, plot, strip, window, theme);
     let legend_x = plot.right() + 1;
     let legend = Rect::new(
         legend_x.min(area.right()),
@@ -69,7 +66,7 @@ pub(super) fn render_strip(
         area.right().saturating_sub(legend_x),
         area.height,
     );
-    for (row, line) in legend_lines(strip, area.height, context).iter().enumerate() {
+    for (row, line) in legend_lines(strip, area.height, theme).iter().enumerate() {
         let y = legend.y + u16::try_from(row).unwrap_or(u16::MAX);
         if y < legend.bottom() {
             draw_line(
@@ -87,9 +84,8 @@ fn render_gutter(
     area: Rect,
     strip: &Strip<'_>,
     alone: bool,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
-    let theme = &context.theme;
     let text_width = usize::from(HISTORY_GUTTER_COLUMNS.saturating_sub(1));
     let scale = strip
         .scale
@@ -99,7 +95,7 @@ fn render_gutter(
         let (text, style) = match (alone, row) {
             (true, 0) => (scale.clone(), theme.label_style()),
             (true, row) if row == last => ("0".to_owned(), theme.label_style()),
-            (false, 0) => (strip.label.clone(), strip_label_style(strip, context)),
+            (false, 0) => (strip.label.clone(), strip_label_style(strip, theme)),
             (false, 1) => (scale.clone(), theme.muted_style()),
             _ => (String::new(), theme.muted_style()),
         };
@@ -122,8 +118,7 @@ fn render_gutter(
 }
 
 /// A strip's label: bold, in its GPU's color when it is a GPU's (D-123).
-fn strip_label_style(strip: &Strip<'_>, context: &DisplayContext) -> Style {
-    let theme = &context.theme;
+fn strip_label_style(strip: &Strip<'_>, theme: &ThemePalette) -> Style {
     strip.gpu.as_deref().map_or_else(
         || theme.title_style(),
         |gpu| theme.gpu_style(gpu, theme.title_style()),
@@ -136,7 +131,7 @@ fn render_plot(
     plot: Rect,
     strip: &Strip<'_>,
     window: Window,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
     if plot.is_empty() {
         return;
@@ -146,7 +141,6 @@ fn render_plot(
         (window.start_ns, window.end_ns),
         plot.width,
     );
-    let theme = &context.theme;
     let color = match strip.paint {
         Paint::Levels | Paint::Pressure => theme.text,
         Paint::Read | Paint::Receive => theme.success,
@@ -195,29 +189,15 @@ fn render_plot(
 
 /// The legend's lines for `rows` rows: the value now, the mean and the
 /// peak, and for power the energy, from the first that fit.
-fn legend_lines(strip: &Strip<'_>, rows: u16, context: &DisplayContext) -> Vec<Line<'static>> {
-    let theme = &context.theme;
+fn legend_lines(strip: &Strip<'_>, rows: u16, theme: &ThemePalette) -> Vec<Line<'static>> {
     let series = &strip.series;
-    match series.state {
-        // The panel's title says why.
-        SeriesState::Failed(_) => {
-            return vec![Line::from(Span::styled(
-                "query failed",
-                theme.tone_style(CellTone::Conflict),
-            ))];
-        }
-        SeriesState::Pending => {
-            return vec![Line::from(Span::styled(LOADING, theme.muted_style()))];
-        }
-        SeriesState::Ready => {}
-    }
     let mut entries = vec![series.latest, ("avg", series.mean), ("max", series.peak)];
     if rows < 3 {
         entries.drain(..3 - usize::from(rows.max(1)));
     }
     let mut lines: Vec<Line<'static>> = entries
         .into_iter()
-        .map(|(label, value)| legend_entry(label, value, strip, context))
+        .map(|(label, value)| legend_entry(label, value, strip, theme))
         .collect();
     if rows >= 4
         && let Some(joules) = series.energy
@@ -248,9 +228,8 @@ fn legend_entry(
     label: &'static str,
     value: Option<f64>,
     strip: &Strip<'_>,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Line<'static> {
-    let theme = &context.theme;
     let (text, style) = value.filter(|value| value.is_finite()).map_or_else(
         || (NOT_AVAILABLE.to_owned(), theme.muted_style()),
         |value| {
@@ -409,8 +388,8 @@ fn column_range(
 mod tests {
     use super::*;
     use crate::modules::history::panels::{Page, panels};
-    use crate::stage::at_rest;
-    use crate::test_fixtures::{GIB, HISTORY_END, display_context, history_view, is_shade};
+    use crate::stage::{Screen, at_rest};
+    use crate::test_fixtures::{GIB, HISTORY_END, history_view, is_shade};
     use dgxtop_core::view::{HistoryChartKind, HistoryPart};
     use ratatui::style::Color;
 
@@ -433,19 +412,12 @@ mod tests {
         }
     }
 
-    fn draw(strip: &Strip<'_>, alone: bool, (width, rows): (u16, u16)) -> Vec<String> {
-        let (buffer, ()) = at_rest(Rect::new(0, 0, width, rows), |canvas| {
-            render_strip(
-                canvas,
-                canvas.area(),
-                (strip, alone),
-                hour(),
-                &display_context(),
-            );
-        });
-        (0..rows)
-            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect()
+    /// `strip` on `width` x `rows` cells.
+    fn shown(strip: &Strip<'_>, alone: bool, (width, rows): (u16, u16)) -> Screen {
+        let theme = ThemePalette::dark();
+        at_rest(Rect::new(0, 0, width, rows), |canvas| {
+            render_strip(canvas, canvas.area(), (strip, alone), hour(), theme);
+        })
     }
 
     #[test]
@@ -508,7 +480,7 @@ mod tests {
     /// column in their colors.
     #[test]
     fn a_memory_strip_draws_its_processes_in_their_colors() {
-        let context = display_context();
+        let theme = ThemePalette::dark();
         let mut history = history_view();
         let memory = history
             .charts
@@ -533,17 +505,10 @@ mod tests {
             .find(|panel| panel.title == "GPU memory")
             .and_then(|panel| panel.strips.first())
             .unwrap();
-        let rows = draw(strip, true, (84, 3));
-        let (buffer, ()) = at_rest(Rect::new(0, 0, 84, 3), |canvas| {
-            render_strip(canvas, canvas.area(), (strip, true), hour(), &context);
-        });
+        let buffer = shown(strip, true, (84, 3));
         let x = HISTORY_GUTTER_COLUMNS + 5;
-        assert_eq!(
-            buffer[(x, 2)].fg,
-            context.theme.process_color(2),
-            "{rows:#?}"
-        );
-        assert_ne!(buffer[(x, 0)].fg, context.theme.process_color(2));
+        assert_eq!(buffer[(x, 2)].fg, theme.process_color(2));
+        assert_ne!(buffer[(x, 0)].fg, theme.process_color(2));
     }
 
     /// A temperature strip's columns and legend stay green up to 50 °C and
@@ -551,8 +516,7 @@ mod tests {
     /// GPU 0 idles at 40 °C, then runs a job at 75 °C.
     #[test]
     fn a_temperature_strip_turns_only_past_fifty_degrees() {
-        let context = display_context();
-        let theme = &context.theme;
+        let theme = ThemePalette::dark();
         let history = history_view();
         let panels = panels(&history, Page::Gpu(None));
         let strip = panels
@@ -560,9 +524,7 @@ mod tests {
             .find(|panel| panel.title == "GPU temperature")
             .and_then(|panel| panel.strips.first())
             .unwrap();
-        let (buffer, ()) = at_rest(Rect::new(0, 0, 84, 3), |canvas| {
-            render_strip(canvas, canvas.area(), (strip, true), hour(), &context);
-        });
+        let buffer = shown(strip, true, (84, 3));
         let text_at = |x: u16, y: u16, width: u16| -> String {
             (x..x + width).map(|x| buffer[(x, y)].symbol()).collect()
         };
@@ -585,8 +547,7 @@ mod tests {
     /// strip would take, and 0.4 % stays green.
     #[test]
     fn a_pressure_strip_is_scaled_to_its_peak_and_colored_by_the_time_lost() {
-        let context = display_context();
-        let theme = &context.theme;
+        let theme = ThemePalette::dark();
         let mut history = history_view();
         let mut chart = history.charts[0].clone();
         chart.kind = HistoryChartKind::MemoryPressureSome;
@@ -612,9 +573,7 @@ mod tests {
             .find(|strip| strip.label == "some")
             .unwrap();
         assert_eq!(strip.scale, Some(2.4));
-        let (buffer, ()) = at_rest(Rect::new(0, 0, 84, 3), |canvas| {
-            render_strip(canvas, canvas.area(), (strip, false), hour(), &context);
-        });
+        let buffer = shown(strip, false, (84, 3));
         let text_at = |x: u16, y: u16, width: u16| -> String {
             (x..x + width).map(|x| buffer[(x, y)].symbol()).collect()
         };
@@ -651,20 +610,5 @@ mod tests {
             Some(59.0 * 1024.0)
         );
         assert_eq!(tallest_column(&disk.strips, hour(), 0), None);
-    }
-
-    #[test]
-    fn a_loading_or_failed_query_says_so_in_the_legend() {
-        let mut history = history_view();
-        history.charts[0].pending = true;
-        history.charts[1].error = Some("deadline".into());
-        let panels = panels(&history, Page::Overview);
-        let loading = draw(&panels[0].strips[0], true, (84, 2));
-        assert!(loading[0].trim_end().ends_with(LOADING), "{loading:#?}");
-        let failed = draw(&panels[1].strips[0], true, (84, 2));
-        assert!(
-            failed[0].trim_end().ends_with("query failed"),
-            "{failed:#?}"
-        );
     }
 }

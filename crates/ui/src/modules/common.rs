@@ -3,111 +3,26 @@
 
 use std::ops::Range;
 
-use dgxtop_core::identity::{EntityId, ModuleId, ProcessKey};
 use dgxtop_core::metric::CanonicalUnit;
-use dgxtop_core::view::{CellState, MetricCell, PressureView, ViewModel};
+use dgxtop_core::view::{CellState, MetricCell, PressureView};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::ModuleBuildError;
 use crate::color::Rgb;
 use crate::format::{
     CellDetail, cell_tone, describe_cell, display_width, format_value, pad_left, pad_right,
     state_label_for_width, truncate_to_width, value_text,
 };
 use crate::num::saturate_u16;
-use crate::registry::{
-    DISPLAY_MODULE_API_VERSION, DisplayContext, DisplayModuleManifest, HitTarget, RenderOutput,
-    Slot,
-};
 use crate::scene::Canvas;
 use crate::theme::ThemePalette;
-use crate::widgets::{Chart, Gauge, Part, Tail, draw_panel, keys_fit};
+use crate::widgets::{Chart, Part, Tail, draw_panel, keys_fit};
 
-/// Static manifest description of a built-in module.
-pub(crate) struct ManifestSpec {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub min_columns: u16,
-    pub min_rows: u16,
-    pub priority: u8,
-    pub slots: &'static [Slot],
-}
-
-pub(crate) fn build_manifest(
-    spec: &ManifestSpec,
-) -> Result<DisplayModuleManifest, ModuleBuildError> {
-    let manifest = DisplayModuleManifest {
-        module_id: ModuleId::new(spec.id)?,
-        api_version: DISPLAY_MODULE_API_VERSION,
-        title: spec.title.to_owned(),
-        min_columns: spec.min_columns,
-        min_rows: spec.min_rows,
-        priority: spec.priority,
-        slots: spec.slots.to_vec(),
-        enabled_by_default: true,
-    };
-    manifest.validate()?;
-    Ok(manifest)
-}
-
-/// What of one render can be clicked.
-#[derive(Debug, Default)]
-pub(crate) struct Output {
-    targets: Vec<HitTarget>,
-}
-
-impl Output {
-    pub fn target(
-        &mut self,
-        model: &ViewModel,
-        manifest: &DisplayModuleManifest,
-        control_id: &'static str,
-        rect: Rect,
-    ) -> &mut HitTarget {
-        self.targets.push(HitTarget {
-            frame_revision: model.frame_revision,
-            module_id: manifest.module_id.clone(),
-            control_id,
-            entity_id: None,
-            process_key: None,
-            rect,
-        });
-        let last = self.targets.len() - 1;
-        &mut self.targets[last]
-    }
-
-    pub fn entity_target(
-        &mut self,
-        model: &ViewModel,
-        manifest: &DisplayModuleManifest,
-        control_id: &'static str,
-        rect: Rect,
-        entity_id: EntityId,
-    ) {
-        self.target(model, manifest, control_id, rect).entity_id = Some(entity_id);
-    }
-
-    pub fn process_target(
-        &mut self,
-        model: &ViewModel,
-        manifest: &DisplayModuleManifest,
-        control_id: &'static str,
-        rect: Rect,
-        process_key: ProcessKey,
-    ) {
-        self.target(model, manifest, control_id, rect).process_key = Some(process_key);
-    }
-
-    pub fn finish(self) -> RenderOutput {
-        RenderOutput {
-            hit_targets: self.targets,
-        }
-    }
-}
+/// The rows a panel takes that has nothing to show but a line saying so.
+pub(crate) const NO_DATA_ROWS: u16 = 3;
 
 /// Hands out consecutive one-row (or n-row) slices of an area.
 #[derive(Debug, Clone, Copy)]
@@ -149,9 +64,9 @@ pub(crate) fn panel(
     canvas: &mut Canvas<'_>,
     area: Rect,
     title: &str,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Rect {
-    panel_with_keys(canvas, area, title, "", context)
+    panel_with_keys(canvas, area, title, "", theme)
 }
 
 /// [`panel`] with the keys that act on it at the right of its title row
@@ -161,10 +76,10 @@ pub(crate) fn panel_with_keys(
     area: Rect,
     title: &str,
     keys: &str,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Rect {
-    let style = context.theme.section_title_style(title);
-    draw_panel(canvas, area, (title, style), keys, context.theme)
+    let style = theme.section_title_style(title);
+    draw_panel(canvas, area, (title, style), keys, theme)
 }
 
 /// The first of `choices` (the fullest first) that fits at the right of
@@ -205,16 +120,13 @@ pub(crate) fn draw_line(buffer: &mut Buffer, area: Rect, line: &Line<'_>) {
 pub(crate) fn cell_spans(
     cell: &MetricCell,
     detail: CellDetail,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
-    let text = describe_cell(cell, detail, context.projection_age_ms);
-    let mut spans = vec![Span::styled(
-        text.primary,
-        context.theme.tone_style(text.tone),
-    )];
+    let text = describe_cell(cell, detail);
+    let mut spans = vec![Span::styled(text.primary, theme.tone_style(text.tone))];
     for annotation in text.annotations {
-        spans.push(Span::styled(" · ", context.theme.muted_style()));
-        spans.push(Span::styled(annotation, context.theme.label_style()));
+        spans.push(Span::styled(" · ", theme.muted_style()));
+        spans.push(Span::styled(annotation, theme.label_style()));
     }
     spans
 }
@@ -225,11 +137,11 @@ pub(crate) fn cell_spans(
 pub(crate) fn temperature_spans(
     cell: &MetricCell,
     detail: CellDetail,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
     value_styled(
-        cell_spans(cell, detail, context),
-        context.theme.temperature_style(cell),
+        cell_spans(cell, detail, theme),
+        theme.temperature_style(cell),
     )
 }
 
@@ -238,12 +150,9 @@ pub(crate) fn temperature_spans(
 pub(crate) fn fan_speed_spans(
     cell: &MetricCell,
     detail: CellDetail,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
-    value_styled(
-        cell_spans(cell, detail, context),
-        context.theme.fan_style(cell),
-    )
+    value_styled(cell_spans(cell, detail, theme), theme.fan_style(cell))
 }
 
 /// `spans` with the value, their first, in `style`.
@@ -259,19 +168,16 @@ pub(crate) fn labeled_temperature(
     label: &str,
     cell: &MetricCell,
     detail: CellDetail,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(
-        format!("{label} "),
-        context.theme.label_style(),
-    )];
-    spans.extend(temperature_spans(cell, detail, context));
+    let mut spans = vec![Span::styled(format!("{label} "), theme.label_style())];
+    spans.extend(temperature_spans(cell, detail, theme));
     spans
 }
 
 /// `⚡` before a power, in the theme's amber, as every headline writes it.
-pub(crate) fn power_icon(context: &DisplayContext) -> Span<'static> {
-    Span::styled("⚡", Style::new().fg(context.theme.warning))
+pub(crate) fn power_icon(theme: &ThemePalette) -> Span<'static> {
+    Span::styled("⚡", Style::new().fg(theme.warning))
 }
 
 /// Whether a line lists `cell`: not when the device does not support it or
@@ -290,25 +196,22 @@ pub(crate) fn labeled_cell(
     label: &str,
     cell: &MetricCell,
     detail: CellDetail,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(
-        format!("{label} "),
-        context.theme.label_style(),
-    )];
-    spans.extend(cell_spans(cell, detail, context));
+    let mut spans = vec![Span::styled(format!("{label} "), theme.label_style())];
+    spans.extend(cell_spans(cell, detail, theme));
     spans
 }
 
 /// Separator span between items on one line.
-pub(crate) fn gap(context: &DisplayContext) -> Span<'static> {
-    Span::styled("  ", context.theme.muted_style())
+pub(crate) fn gap(theme: &ThemePalette) -> Span<'static> {
+    Span::styled("  ", theme.muted_style())
 }
 
 /// ` │ ` between the parts of a line that say different things (D-66),
 /// the glyph the footer sets its keys apart with.
-pub(crate) fn separator(context: &DisplayContext) -> Span<'static> {
-    Span::styled(" │ ", context.theme.muted_style())
+pub(crate) fn separator(theme: &ThemePalette) -> Span<'static> {
+    Span::styled(" │ ", theme.muted_style())
 }
 
 /// What the three averages of a pressure line span, written after them.
@@ -342,26 +245,23 @@ pub(crate) fn telling_pressure(pressure: Option<&PressureView>) -> Option<&Press
 /// (D-135): the share of the last 10 s, 60 s and 300 s tasks stalled
 /// waiting for a resource, each in its level color (green up to 1 %). It is
 /// time lost waiting, not how full the resource is. The CPU has no `full`.
-pub(crate) fn pressure_line(pressure: &PressureView, context: &DisplayContext) -> Line<'static> {
-    let mut line = short_pressure_line(pressure, context);
+pub(crate) fn pressure_line(pressure: &PressureView, theme: &ThemePalette) -> Line<'static> {
+    let mut line = short_pressure_line(pressure, theme);
     line.spans.push(Span::styled(
         format!("  {PRESSURE_SPANS}"),
-        context.theme.muted_style(),
+        theme.muted_style(),
     ));
     line
 }
 
 /// [`pressure_line`] without what its averages span, for a line that has
 /// no room for it: `pressure some 2.4% 0.9% 0.2% │ full 0.8% 0.3% 0.1%`.
-pub(crate) fn short_pressure_line(
-    pressure: &PressureView,
-    context: &DisplayContext,
-) -> Line<'static> {
-    let mut spans = vec![Span::styled("pressure ", context.theme.label_style())];
-    spans.extend(pressure_kind_spans("some", &pressure.some, context));
+pub(crate) fn short_pressure_line(pressure: &PressureView, theme: &ThemePalette) -> Line<'static> {
+    let mut spans = vec![Span::styled("pressure ", theme.label_style())];
+    spans.extend(pressure_kind_spans("some", &pressure.some, theme));
     if let Some(full) = &pressure.full {
-        spans.push(separator(context));
-        spans.extend(pressure_kind_spans("full", full, context));
+        spans.push(separator(theme));
+        spans.extend(pressure_kind_spans("full", full, theme));
     }
     Line::from(spans)
 }
@@ -370,13 +270,10 @@ pub(crate) fn short_pressure_line(
 fn pressure_kind_spans(
     kind: &'static str,
     averages: &[MetricCell; 3],
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(
-        format!("{kind} "),
-        context.theme.label_style(),
-    )];
-    spans.extend(pressure_average_spans(averages, context));
+    let mut spans = vec![Span::styled(format!("{kind} "), theme.label_style())];
+    spans.extend(pressure_average_spans(averages, theme));
     spans
 }
 
@@ -384,9 +281,8 @@ fn pressure_kind_spans(
 /// color (D-135).
 pub(crate) fn pressure_average_spans(
     averages: &[MetricCell; 3],
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
-    let theme = &context.theme;
     let mut spans = Vec::new();
     for (index, cell) in averages.iter().enumerate() {
         if index > 0 {
@@ -407,35 +303,6 @@ pub(crate) fn fraction_ratio(part: &MetricCell, whole: &MetricCell) -> Option<f6
     let part = part.value_f64()?;
     let whole = whole.value_f64()?;
     (whole > 0.0).then(|| part / whole)
-}
-
-/// `label  [gauge] value` on one row; the label column has a fixed width.
-pub(crate) fn gauge_row(
-    canvas: &mut Canvas<'_>,
-    row: Rect,
-    label: &str,
-    label_width: u16,
-    ratio: Option<f64>,
-    value: &str,
-    context: &DisplayContext,
-) {
-    if row.is_empty() {
-        return;
-    }
-    let label_width = label_width.min(row.width);
-    canvas.buffer_mut().set_string(
-        row.x,
-        row.y,
-        pad_right(label, usize::from(label_width)),
-        context.theme.label_style(),
-    );
-    let gauge_area = Rect::new(
-        row.x + label_width,
-        row.y,
-        row.width.saturating_sub(label_width),
-        1,
-    );
-    Gauge::new(ratio, value, context.theme).draw(canvas, gauge_area);
 }
 
 /// Narrowest rate history worth drawing beside its `peak` text.
@@ -516,7 +383,7 @@ pub(crate) fn render_bar_row(
     canvas: &mut Canvas<'_>,
     row: Rect,
     bar: &BarRow<'_>,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Rect {
     // A value wider than the shared column (a state label) is never cut.
     let value_width = bar.value_width.max(saturate_u16(display_width(bar.value)));
@@ -529,8 +396,8 @@ pub(crate) fn render_bar_row(
         bar.label_style,
     );
     let value_style = bar.ratio.map_or_else(
-        || context.theme.muted_style(),
-        |ratio| Style::new().fg(context.theme.level_color(ratio)),
+        || theme.muted_style(),
+        |ratio| Style::new().fg(theme.level_color(ratio)),
     );
     canvas.buffer_mut().set_stringn(
         areas.value.x,
@@ -563,9 +430,9 @@ pub(crate) fn render_chart(
     area: Rect,
     points: &[Option<f64>],
     max: Option<f64>,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
-    render_chart_with_parts(canvas, area, points, (Vec::new(), None), max, context);
+    render_chart_with_parts(canvas, area, points, (Vec::new(), None), max, theme);
 }
 
 /// [`render_chart`] with parts of each point (what each GPU process holds
@@ -580,7 +447,7 @@ pub(crate) fn render_chart_with_parts(
     points: &[Option<f64>],
     (parts, whole): (Vec<Part<'_>>, Option<Rgb>),
     max: Option<f64>,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
     if area.is_empty() {
         return;
@@ -591,7 +458,7 @@ pub(crate) fn render_chart_with_parts(
             area.bottom() - 1,
             NO_HISTORY,
             usize::from(area.width),
-            context.theme.muted_style(),
+            theme.muted_style(),
         );
         return;
     }
@@ -599,7 +466,7 @@ pub(crate) fn render_chart_with_parts(
     let divided = !parts.is_empty();
     let chart = whole
         .map_or_else(
-            || Chart::of_levels(points, None, context.theme),
+            || Chart::of_levels(points, None, theme),
             |color| Chart::new(points, color),
         )
         .max(max)
@@ -608,7 +475,7 @@ pub(crate) fn render_chart_with_parts(
     if divided {
         chart.draw(canvas, area);
     } else {
-        chart.fading(context.theme.surface).draw(canvas, area);
+        chart.fading(theme.surface).draw(canvas, area);
     }
 }
 
@@ -649,39 +516,20 @@ pub(crate) fn page_divider_forms(
     forms
 }
 
-/// A context for measuring text in the sizing hooks, which get none: the
-/// projection is taken as fresh.
-pub(crate) fn measuring_context(model: &ViewModel, slot: Slot) -> DisplayContext {
-    DisplayContext {
-        theme: ThemePalette::for_model(model),
-        viewport: Rect::default(),
-        compact: false,
-        slot,
-        projection_age_ms: 0,
-        expanded: false,
-        scroll: 0,
-        tab: 0,
-        offset: 0,
-        marked: std::sync::Arc::default(),
-        picked: None,
-        folded: std::sync::Arc::default(),
-    }
-}
-
 /// `first` and `second` on one line, set apart by a [`separator`], when
 /// both fit `width`; otherwise each on its own line.
 pub(crate) fn join_if_fits(
     first: Line<'static>,
     second: Line<'static>,
     width: u16,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
-    let joined = first.width() + display_width(&separator(context).content) + second.width();
+    let joined = first.width() + display_width(&separator(theme).content) + second.width();
     if joined > usize::from(width) {
         return vec![first, second];
     }
     let mut spans = first.spans;
-    spans.push(separator(context));
+    spans.push(separator(theme));
     spans.extend(second.spans);
     vec![Line::from(spans)]
 }
@@ -694,11 +542,11 @@ pub(crate) fn flow_row(
     label: Span<'static>,
     items: Vec<Vec<Span<'static>>>,
     width: u16,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let indent = label.width();
-    let separator_width = display_width(&separator(context).content);
+    let separator_width = display_width(&separator(theme).content);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut line = vec![label];
     let mut used = indent;
@@ -713,7 +561,7 @@ pub(crate) fn flow_row(
             placed = 0;
         }
         if placed > 0 {
-            line.push(separator(context));
+            line.push(separator(theme));
             used += separator_width;
         }
         line.extend(item);
@@ -755,7 +603,7 @@ pub(crate) fn render_rate_rows(
     canvas: &mut Canvas<'_>,
     area: Rect,
     rates: &[RateHistory<'_>],
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
     let mut rows = RowCursor::new(area);
     for rate in rates {
@@ -778,7 +626,7 @@ pub(crate) fn render_rate_rows(
             canvas.buffer_mut(),
             value,
             &value_text(rate.current),
-            context.theme.tone_style(cell_tone(rate.current)),
+            theme.tone_style(cell_tone(rate.current)),
         );
         let history_x = value.right().saturating_add(2).min(row.right());
         let mut history = Rect::new(history_x, row.y, row.right() - history_x, 1);
@@ -793,7 +641,7 @@ pub(crate) fn render_rate_rows(
                     history.right() + 2,
                     row.y,
                     &text,
-                    context.theme.muted_style(),
+                    theme.muted_style(),
                 );
             }
         }
@@ -803,7 +651,7 @@ pub(crate) fn render_rate_rows(
                 history.y,
                 NO_HISTORY,
                 usize::from(history.width),
-                context.theme.muted_style(),
+                theme.muted_style(),
             );
             continue;
         }
@@ -1141,7 +989,7 @@ impl TableCell {
 /// Table cell for a metric: value text, or a state label that fits `width`.
 pub(crate) fn metric_table_cell(
     cell: &MetricCell,
-    palette: &ThemePalette,
+    theme: &ThemePalette,
     width: usize,
 ) -> TableCell {
     let text = if cell.state.has_value() && cell.value.is_some() {
@@ -1149,7 +997,7 @@ pub(crate) fn metric_table_cell(
     } else {
         state_label_for_width(cell.state, width).to_owned()
     };
-    TableCell::new(text, palette.tone_style(cell_tone(cell)))
+    TableCell::new(text, theme.tone_style(cell_tone(cell)))
 }
 
 /// Header row of a fitted table.
@@ -1248,22 +1096,15 @@ fn draw_aligned(buffer: &mut Buffer, row: Rect, column: &FittedColumn, text: &st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stage::at_rest;
-    use crate::test_fixtures::{display_context, missing, ok};
+    use crate::stage::{Screen, at_rest};
+    use crate::test_fixtures::{missing, ok, texts_of};
     use dgxtop_core::view::CellState;
 
-    /// Cells after `draw` ran on a `width`×`height` terminal.
-    fn render_area(width: u16, height: u16, draw: impl FnOnce(&mut Canvas<'_>, Rect)) -> Buffer {
-        let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
-            draw(canvas, Rect::new(0, 0, width, height));
-        });
-        buffer
-    }
-
-    fn row_text(buffer: &Buffer, y: u16) -> String {
-        (0..buffer.area.width)
-            .map(|x| buffer[(x, y)].symbol())
-            .collect()
+    /// What `draw` leaves on `width` x `height` cells.
+    fn render_area(width: u16, height: u16, draw: impl FnOnce(&mut Canvas<'_>, Rect)) -> Screen {
+        at_rest(Rect::new(0, 0, width, height), |canvas| {
+            draw(canvas, canvas.area());
+        })
     }
 
     /// A temperature read as it should be is written in the level color
@@ -1271,10 +1112,9 @@ mod tests {
     /// tone that says so.
     #[test]
     fn a_temperature_is_written_in_its_level_color() {
-        let context = display_context();
-        let theme = &context.theme;
+        let theme = ThemePalette::dark();
         let hot = ok(83.0, CanonicalUnit::DegC);
-        let spans = temperature_spans(&hot, CellDetail::GLANCE, &context);
+        let spans = temperature_spans(&hot, CellDetail::Glance, theme);
         assert_eq!(spans[0].content, "83°C");
         assert_eq!(
             spans[0].style.fg,
@@ -1282,13 +1122,13 @@ mod tests {
         );
         assert_ne!(spans[0].style.fg, Some(theme.danger), "red only at 100 °C");
         let stale = crate::test_fixtures::stale(CanonicalUnit::DegC, 83.0, 9_000);
-        let spans = temperature_spans(&stale, CellDetail::GLANCE, &context);
+        let spans = temperature_spans(&stale, CellDetail::Glance, theme);
         assert_eq!(
             spans[0].style,
             theme.tone_style(crate::format::CellTone::Stale)
         );
         let gone = missing(CanonicalUnit::DegC, CellState::ReadFailed);
-        let spans = labeled_temperature("temp", &gone, CellDetail::GLANCE, &context);
+        let spans = labeled_temperature("temp", &gone, CellDetail::Glance, theme);
         assert_eq!(
             spans[1].style,
             theme.tone_style(crate::format::CellTone::Missing)
@@ -1323,27 +1163,11 @@ mod tests {
     /// item keeps it on the label's line.
     #[test]
     fn a_row_wraps_whole_items_under_its_first() {
-        let context = display_context();
+        let theme = ThemePalette::dark();
         let item = |text: &str| vec![Span::raw(text.to_owned())];
         let rows = |width: u16| -> Vec<String> {
-            flow_row(
-                Span::raw("swap  "),
-                vec![
-                    item("2.0 GiB / 8.0 GiB"),
-                    item("in 0 B/s"),
-                    item("out 0 B/s"),
-                ],
-                width,
-                &context,
-            )
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect()
-            })
-            .collect()
+            let items = ["2.0 GiB / 8.0 GiB", "in 0 B/s", "out 0 B/s"].map(item);
+            texts_of(&flow_row(Span::raw("swap  "), items.into(), width, theme))
         };
         assert_eq!(
             rows(80),
@@ -1365,13 +1189,13 @@ mod tests {
                 "      out 0 B/s"
             ]
         );
-        let alone = flow_row(Span::raw("RAM   "), Vec::new(), 40, &context);
+        let alone = flow_row(Span::raw("RAM   "), Vec::new(), 40, theme);
         assert_eq!(alone.len(), 1);
     }
 
     #[test]
     fn a_value_wider_than_its_column_is_never_cut() {
-        let context = display_context();
+        let theme = ThemePalette::dark();
         let buffer = render_area(40, 1, |canvas, row| {
             render_bar_row(
                 canvas,
@@ -1379,38 +1203,34 @@ mod tests {
                 &BarRow {
                     label: "used",
                     label_width: BAR_LABEL_WIDTH,
-                    label_style: context.theme.label_style(),
+                    label_style: theme.label_style(),
                     ratio: None,
                     value: "12.3 GiB",
                     value_width: 6,
                 },
-                &context,
+                theme,
             );
         });
-        let text = row_text(&buffer, 0);
+        let text = buffer.row(0);
         assert!(text.ends_with(" 12.3 GiB"), "{text:?}");
         let value_x = saturate_u16(text.find("12.3").unwrap());
-        assert_eq!(
-            buffer[(value_x, 0)].fg,
-            context.theme.muted_style().fg.unwrap()
-        );
+        assert_eq!(buffer[(value_x, 0)].fg, theme.muted_style().fg.unwrap());
     }
 
     #[test]
     fn the_chart_under_a_bar_colors_every_column_by_its_level() {
-        let context = display_context();
-        let palette = &context.theme;
+        let theme = ThemePalette::dark();
         let history = [Some(10.0), None, Some(95.0)];
         let buffer = render_area(10, 2, |canvas, area| {
-            render_chart(canvas, area, &history, Some(100.0), &context);
+            render_chart(canvas, area, &history, Some(100.0), theme);
         });
         // Two rows less the headroom give 14 levels: the newest sample
         // (95 %) at the right edge fills the bottom row and most of the top
         // one; the gap stays blank; 10 % is a low step on the bottom row.
         let symbol = |x: u16, y: u16| buffer[(x, y)].symbol();
         let is = |x: u16, y: u16, level: f64| {
-            let color = palette.level_color(level);
-            crate::test_fixtures::is_shade(buffer[(x, y)].fg, color, palette.surface)
+            let color = theme.level_color(level);
+            crate::test_fixtures::is_shade(buffer[(x, y)].fg, color, theme.surface)
         };
         assert_eq!((symbol(9, 1), symbol(9, 0)), ("█", "▅"));
         assert!(is(9, 1, 0.95) && is(9, 0, 0.95) && !is(9, 0, 0.1));
@@ -1418,15 +1238,14 @@ mod tests {
         assert_eq!((symbol(7, 0), symbol(7, 1)), (" ", "▁"));
         assert!(is(7, 1, 0.1) && !is(7, 1, 0.95));
         let empty = render_area(20, 3, |canvas, area| {
-            render_chart(canvas, area, &[None], Some(100.0), &context);
+            render_chart(canvas, area, &[None], Some(100.0), theme);
         });
-        assert!(row_text(&empty, 2).starts_with("no trend data"));
+        assert!(empty.row(2).starts_with("no trend data"));
     }
 
     #[test]
     fn rate_rows_scale_to_their_own_peak_and_name_it() {
-        let context = display_context();
-        let palette = &context.theme;
+        let theme = ThemePalette::dark();
         let mib = 1024.0 * 1024.0;
         let read = ok(mib, CanonicalUnit::BytesPerSecond);
         let write = missing(CanonicalUnit::BytesPerSecond, CellState::Warmup);
@@ -1434,25 +1253,25 @@ mod tests {
         let rates = [
             RateHistory {
                 label: "R",
-                color: palette.success,
+                color: theme.success,
                 current: &read,
                 points: &read_points,
             },
             RateHistory {
                 label: "W",
-                color: palette.warning,
+                color: theme.warning,
                 current: &write,
                 points: &[],
             },
         ];
         let buffer = render_area(60, 2, |canvas, area| {
-            render_rate_rows(canvas, area, &rates, &context);
+            render_rate_rows(canvas, area, &rates, theme);
         });
-        let read_row = row_text(&buffer, 0);
+        let read_row = buffer.row(0);
         assert!(read_row.starts_with("R    1.0 MiB/s  "), "{read_row:?}");
         assert!(read_row.ends_with("▁▃▆  peak 1.0 MiB/s"), "{read_row:?}");
-        assert_eq!(buffer[(43, 0)].fg, palette.success);
-        let write_row = row_text(&buffer, 1);
+        assert_eq!(buffer[(43, 0)].fg, theme.success);
+        let write_row = buffer.row(1);
         assert!(write_row.contains("no trend data"), "{write_row:?}");
         assert!(!write_row.contains("peak"), "{write_row:?}");
     }
@@ -1483,7 +1302,7 @@ mod tests {
             draw_table_header(canvas.buffer_mut(), area, &specs, &columns, Style::new());
             draw_column_separators(canvas.buffer_mut(), area, &columns, Style::new());
         });
-        assert_eq!(row_text(&buffer, 0), "  ab │ cde │ f      ");
+        assert_eq!(buffer.row(0), "  ab │ cde │ f      ");
     }
 
     /// A withdrawn column is left out however wide the table is, and the
@@ -1521,7 +1340,7 @@ mod tests {
             let columns = fit_separated_columns(&specs, area.width);
             draw_table_row(canvas.buffer_mut(), area, &columns, &cells, None);
         });
-        let row = row_text(&buffer, 0);
+        let row = buffer.row(0);
         assert!(row.contains("one") && row.contains("three"), "{row:?}");
         assert!(!row.contains("two"), "{row:?}");
     }
@@ -1562,7 +1381,7 @@ mod tests {
             draw_table_row(buffer, Rect::new(0, 2, 4, 1), &columns, &cells, None);
             draw_table_row(buffer, Rect::new(6, 3, 9, 1), &columns, &cells, None);
         });
-        assert_eq!(row_text(&buffer, 0), "  0,1 ab…");
+        assert_eq!(buffer.row(0), "  0,1 ab…");
         let colors =
             |y: u16, at: &[u16]| -> Vec<Color> { at.iter().map(|x| buffer[(*x, y)].fg).collect() };
         let (gray, white) = (Color::Gray, Color::White);
@@ -1573,9 +1392,9 @@ mod tests {
             vec![blue, white, pink, blue, blue, white]
         );
         assert_eq!(buffer[(2, 1)].bg, Color::DarkGray);
-        assert_eq!(row_text(&buffer, 2), " 0,1     ");
+        assert_eq!(buffer.row(2), " 0,1     ");
         assert_eq!(colors(2, &[1, 2, 3]), vec![blue, gray, pink]);
-        assert_eq!(row_text(&buffer, 3), "        0");
+        assert_eq!(buffer.row(3), "        0");
         assert_eq!(colors(3, &[8]), vec![blue]);
     }
 

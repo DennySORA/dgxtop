@@ -11,8 +11,8 @@ use super::common::{
 };
 use crate::format::{clean, format_age, format_countdown_ms};
 use crate::num::saturate_u16;
-use crate::registry::DisplayContext;
 use crate::scene::Canvas;
+use crate::theme::ThemePalette;
 
 const HOST_COLUMNS: [ColumnSpec; 6] = [
     ColumnSpec::left("ADAPTER", 9, 100),
@@ -39,12 +39,12 @@ pub(super) fn render_host_status(
     canvas: &mut Canvas<'_>,
     area: Rect,
     (hosts, now_boot_ns): (&[HostStatus], u64),
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
     if area.is_empty() {
         return;
     }
-    let palette = &context.theme;
+    let palette = theme;
     let mut rows = RowCursor::new(area);
     if let Some(title) = rows.next_row() {
         canvas.buffer_mut().set_stringn(

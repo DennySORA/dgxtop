@@ -2,23 +2,14 @@
 //! measurement is over budget, detail is shed in order of least information
 //! loss, and a banner always says so (never silent).
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 
-use dgxtop_core::view::{BannerLevel, ModuleViews, Trend, ViewModel};
+use dgxtop_core::view::{BannerLevel, ModuleViews, ProcessRowView, Trend, ViewModel};
 
 use super::banners::{order_and_bound, push};
 use super::history::downsample;
 use dgxtop_core::num::ToF64Lossy;
-
-/// Facts from the builders that trimming must preserve.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BudgetHints {
-    /// Rows the viewer shows, the table standing alone (`z`, D-121); the
-    /// selected process is always among them.
-    pub(crate) visible_process_rows: usize,
-    /// Rows the table shows beside the Overview's other panels.
-    pub(crate) beside_process_rows: usize,
-}
 
 /// Room kept for the reduction banner itself.
 const NOTICE_RESERVE_BYTES: usize = 1024;
@@ -26,46 +17,41 @@ const MIN_TREND_POINTS: usize = 8;
 const MIN_HISTORY_POINTS: usize = 16;
 const REDUCED_LIST_ROWS: usize = 4;
 const REDUCED_LABELED_ROWS: usize = 8;
+const REDUCED_PROCESSES: usize = 16;
 const REDUCED_CORES: usize = 64;
 const MINIMAL_CORES: usize = 16;
 
-type TrimStep = fn(&mut ModuleViews, &BudgetHints) -> bool;
+type TrimStep = fn(&mut ModuleViews) -> bool;
 
-/// Ordered from least to most information loss: the process rows first,
-/// which only the table standing alone shows (D-121); the per-core rows
-/// last, which only the expanded CPU panel draws.
-const TRIM_STEPS: [TrimStep; 14] = [
-    drop_process_overscan,
-    narrow_process_window,
+/// Ordered from least to most information loss: the per-core rows last,
+/// which only the expanded CPU panel draws.
+const TRIM_STEPS: [TrimStep; 13] = [
+    keep_the_heaviest_processes,
     halve_trends,
     halve_trends,
     halve_history,
     halve_run_charts,
     shorten_lists,
-    |modules, _| limit_cores(modules, REDUCED_CORES),
+    |modules| limit_cores(modules, REDUCED_CORES),
     clear_trends,
     drop_pressure,
     drop_secondary_modules,
-    |modules, _| limit_cores(modules, MINIMAL_CORES),
+    |modules| limit_cores(modules, MINIMAL_CORES),
     strip_gpu_details,
-    |modules, _| limit_cores(modules, 0),
+    |modules| limit_cores(modules, 0),
 ];
 
 /// Returns the size the projection is accounted at ([`ViewModel::accounted_bytes`]):
 /// it fits `max_bytes` exactly when the JSON does, and the JSON is written
 /// only when the bound does not fit.
-pub(crate) fn fit_projection(
-    model: &mut ViewModel,
-    max_bytes: usize,
-    hints: &BudgetHints,
-) -> usize {
+pub(crate) fn fit_projection(model: &mut ViewModel, max_bytes: usize) -> usize {
     let size = model.accounted_bytes(max_bytes);
     if size <= max_bytes {
         return size;
     }
     let target = max_bytes.saturating_sub(NOTICE_RESERVE_BYTES);
     for step in TRIM_STEPS {
-        if step(&mut model.modules, hints) && model.accounted_bytes(target) <= target {
+        if step(&mut model.modules) && model.accounted_bytes(target) <= target {
             break;
         }
     }
@@ -119,9 +105,7 @@ fn for_each_trend(modules: &mut ModuleViews, mut apply: impl FnMut(&mut Trend) -
     if let Some(gpu) = modules.gpu.as_mut() {
         for card in &mut Arc::make_mut(gpu).cards {
             changed |= apply(&mut card.utilization_trend);
-            changed |= apply(&mut card.temperature_trend);
             changed |= apply(&mut card.power_trend);
-            changed |= apply(&mut card.memory_trend);
         }
     }
     if let Some(disk) = modules.disk.as_mut() {
@@ -137,11 +121,11 @@ fn for_each_trend(modules: &mut ModuleViews, mut apply: impl FnMut(&mut Trend) -
     changed
 }
 
-fn halve_trends(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
+fn halve_trends(modules: &mut ModuleViews) -> bool {
     for_each_trend(modules, halve)
 }
 
-fn clear_trends(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
+fn clear_trends(modules: &mut ModuleViews) -> bool {
     for_each_trend(modules, clear)
 }
 
@@ -151,47 +135,25 @@ fn truncate<T>(items: &mut Vec<T>, keep: usize) -> bool {
     longer
 }
 
-/// The window centers the selection inside the visible rows, so dropping
-/// the overscan never drops the selected process.
-fn drop_process_overscan(modules: &mut ModuleViews, hints: &BudgetHints) -> bool {
+/// The processes that hold the most GPU memory stay, and the table says
+/// that it was cut.
+fn keep_the_heaviest_processes(modules: &mut ModuleViews) -> bool {
     let Some(processes) = modules.processes.as_mut() else {
         return false;
     };
-    truncate(
-        &mut Arc::make_mut(processes).rows,
-        hints.visible_process_rows.max(1),
-    )
-}
-
-/// Narrows the window to the rows the table shows beside the Overview's
-/// other panels, around the selected process: only the table standing
-/// alone (`z`, D-121) shows fewer.
-fn narrow_process_window(modules: &mut ModuleViews, hints: &BudgetHints) -> bool {
-    let Some(processes) = modules.processes.as_mut() else {
-        return false;
-    };
-    let keep = hints.beside_process_rows.max(1);
-    if processes.rows.len() <= keep {
+    if processes.rows.len() <= REDUCED_PROCESSES {
         return false;
     }
     let processes = Arc::make_mut(processes);
-    let selected = processes
-        .selected_index
-        .and_then(|index| index.checked_sub(processes.window_start))
-        .map(|offset| usize::try_from(offset).unwrap_or(usize::MAX));
-    let start = selected
-        .map_or(0, |at| at.saturating_sub(keep / 2))
-        .min(processes.rows.len() - keep);
-    processes.rows.drain(..start);
-    processes.rows.truncate(keep);
-    processes.window_start = processes
-        .window_start
-        .saturating_add(u32::try_from(start).unwrap_or(u32::MAX));
+    let heaviest_first = |row: &ProcessRowView| Reverse(row.gpu_memory_bytes());
+    processes.rows.sort_by_key(heaviest_first);
+    processes.rows.truncate(REDUCED_PROCESSES);
+    processes.truncated = true;
     true
 }
 
 /// Halves the points of every history chart above the floor.
-fn halve_history(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
+fn halve_history(modules: &mut ModuleViews) -> bool {
     let Some(history) = modules.history.as_mut() else {
         return false;
     };
@@ -222,7 +184,7 @@ fn halve_history(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
 
 /// Halves the points of the opened run's charts above the floor: a run on
 /// four GPUs draws 26 (D-120).
-fn halve_run_charts(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
+fn halve_run_charts(modules: &mut ModuleViews) -> bool {
     let Some(history) = modules.process_history.as_mut() else {
         return false;
     };
@@ -261,7 +223,7 @@ fn halve_cells(means: &[Option<f64>]) -> Vec<Option<f64>> {
         .collect()
 }
 
-fn shorten_lists(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
+fn shorten_lists(modules: &mut ModuleViews) -> bool {
     let mut changed = false;
     if let Some(disk) = modules.disk.as_mut() {
         let view = Arc::make_mut(disk);
@@ -289,7 +251,7 @@ fn limit_cores(modules: &mut ModuleViews, keep: usize) -> bool {
 
 /// The stall pressures (D-135) go before a whole module does: they add to
 /// what a panel says of its resource, and every other figure of it stays.
-fn drop_pressure(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
+fn drop_pressure(modules: &mut ModuleViews) -> bool {
     // Each module's pressure goes, whether or not another's did.
     let cpu = modules
         .cpu
@@ -309,7 +271,7 @@ fn drop_pressure(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
     cpu.is_some() || memory.is_some() || disk.is_some()
 }
 
-fn drop_secondary_modules(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
+fn drop_secondary_modules(modules: &mut ModuleViews) -> bool {
     let dropped = modules.disk.is_some() || modules.network.is_some();
     modules.disk = None;
     modules.network = None;
@@ -318,7 +280,7 @@ fn drop_secondary_modules(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
 
 /// Clock lists and metadata go last; notes stay because they explain
 /// missing values.
-fn strip_gpu_details(modules: &mut ModuleViews, _: &BudgetHints) -> bool {
+fn strip_gpu_details(modules: &mut ModuleViews) -> bool {
     let Some(gpu) = modules.gpu.as_mut() else {
         return false;
     };
@@ -427,10 +389,6 @@ mod tests {
             })),
             ..ModuleViews::default()
         };
-        let hints = BudgetHints {
-            visible_process_rows: 10,
-            beside_process_rows: 4,
-        };
         let lengths = |modules: &ModuleViews| -> Vec<usize> {
             let opened = modules
                 .process_history
@@ -445,26 +403,33 @@ mod tests {
                 .map(|chart| chart.points.len())
                 .collect()
         };
-        assert!(halve_run_charts(&mut modules, &hints));
+        assert!(halve_run_charts(&mut modules));
         assert!(lengths(&modules).iter().all(|length| *length == 50));
-        assert!(halve_run_charts(&mut modules, &hints));
-        assert!(halve_run_charts(&mut modules, &hints));
+        assert!(halve_run_charts(&mut modules));
+        assert!(halve_run_charts(&mut modules));
         assert!(
             lengths(&modules)
                 .iter()
                 .all(|length| *length <= MIN_HISTORY_POINTS)
         );
-        assert!(!halve_run_charts(&mut modules, &hints), "at the floor");
+        assert!(!halve_run_charts(&mut modules), "at the floor");
     }
 
-    /// Narrowing keeps the rows the table shows beside the Overview's other
-    /// panels around the selected process, and where they start (D-121).
+    /// Too many processes: the heaviest stay, and the table says so.
     #[test]
-    fn a_narrowed_process_window_keeps_the_selection() {
-        use dgxtop_core::commands::SortKey;
+    fn the_heaviest_processes_stay() {
         use dgxtop_core::testing::test_process_key;
-        use dgxtop_core::view::{ProcessRowView, ProcessesView};
-        let row = |pid: i64| ProcessRowView {
+        use dgxtop_core::view::{ProcessGpuView, ProcessesView};
+        let rows = (1..=100).map(|pid| ProcessRowView {
+            gpus: vec![ProcessGpuView {
+                gpu_entity_id: dgxtop_core::identity::EntityId::new("gpu:GPU-a").unwrap(),
+                gpu_label: "GPU 0".to_owned(),
+                usage: dgxtop_core::canonical::GpuUsageKind::Compute,
+                utilization_percent: None,
+                encoder_percent: None,
+                decoder_percent: None,
+                memory_bytes: u64::try_from(pid).ok(),
+            }],
             key: test_process_key(pid),
             name: format!("p{pid}"),
             user: "u".to_owned(),
@@ -472,52 +437,28 @@ mod tests {
             cpu_percent: None,
             rss_bytes: None,
             missing_reason: None,
-            gpus: Vec::new(),
             color_slot: None,
-        };
+        });
         let mut modules = ModuleViews {
             processes: Some(Arc::new(ProcessesView {
-                rows: (100..140).map(row).collect(),
-                window_start: 100,
-                total_rows: 300,
+                rows: rows.collect(),
                 truncated: false,
-                sort: SortKey::Pid,
-                ascending: true,
-                filter: String::new(),
-                gpu_filter: None,
-                gpu_choices: Vec::new(),
-                selected: Some(test_process_key(130)),
-                selected_index: Some(130),
-                selected_missing: None,
-                video_engines_busy: false,
             })),
             ..ModuleViews::default()
         };
-        let hints = BudgetHints {
-            visible_process_rows: 40,
-            beside_process_rows: 6,
-        };
-        assert!(narrow_process_window(&mut modules, &hints));
+        assert!(keep_the_heaviest_processes(&mut modules));
         let processes = modules.processes.as_ref().unwrap();
-        assert_eq!(processes.window_start, 127);
-        let pids: Vec<i64> = processes
-            .rows
-            .iter()
-            .map(|row| i64::from(row.key.pid.get()))
-            .collect();
-        assert_eq!(pids, vec![127, 128, 129, 130, 131, 132]);
-        assert!(!narrow_process_window(&mut modules, &hints), "once");
+        assert!(processes.truncated);
+        assert_eq!(processes.rows.len(), REDUCED_PROCESSES);
+        assert_eq!(processes.rows[0].name, "p100");
+        assert!(!keep_the_heaviest_processes(&mut modules), "once");
     }
 
     #[test]
     fn steps_report_whether_they_changed_anything() {
         let mut modules = ModuleViews::default();
-        let hints = BudgetHints {
-            visible_process_rows: 10,
-            beside_process_rows: 4,
-        };
         for step in TRIM_STEPS {
-            assert!(!step(&mut modules, &hints));
+            assert!(!step(&mut modules));
         }
         let missing = MetricCell::missing(CanonicalUnit::Bytes, CellState::Unavailable);
         modules.memory = Some(Arc::new(MemoryView {
@@ -545,15 +486,15 @@ mod tests {
                 trend: trend(64),
             }],
         }));
-        assert!(halve_trends(&mut modules, &hints));
+        assert!(halve_trends(&mut modules));
         let memory = modules.memory.as_ref().unwrap();
         assert_eq!(memory.used_trend.points.len(), 32);
         assert_eq!(memory.gpu_resident_trend.points.len(), 32);
         assert_eq!(memory.gpu_process_trends[0].trend.points.len(), 32);
-        assert!(clear_trends(&mut modules, &hints));
+        assert!(clear_trends(&mut modules));
         // The stall pressure goes once, and the module's other figures stay.
-        assert!(drop_pressure(&mut modules, &hints));
-        assert!(!drop_pressure(&mut modules, &hints));
+        assert!(drop_pressure(&mut modules));
+        assert!(!drop_pressure(&mut modules));
         let memory = modules.memory.as_ref().unwrap();
         assert!(memory.pressure.is_none());
         assert_eq!(memory.swap_in.state, CellState::Unavailable);

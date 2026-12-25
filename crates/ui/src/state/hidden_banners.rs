@@ -1,21 +1,21 @@
-//! The banners the user hid once they knew them (D-147): for each subject,
+//! The banners the owner hid once they knew them (D-147): for each subject,
 //! the causes hidden. A banner stays hidden while it tells only hidden
 //! causes; a cause not hidden yet (a GPU that was at its power limit and
-//! now runs hot) shows it again. Kept for the Viewer's run only.
+//! now runs hot) shows it again. Forgotten at the end of the program.
 
 use std::collections::BTreeMap;
 
 use dgxtop_core::view::{Banner, BannerTopic};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct HiddenBanners {
+pub(crate) struct HiddenBanners {
     causes_by_subject: BTreeMap<String, u64>,
 }
 
 impl HiddenBanners {
     /// Hides every banner in `shown` that may be hidden; returns whether a
     /// banner was shown that is now hidden.
-    pub fn hide_all(&mut self, shown: &[Banner]) -> bool {
+    pub(crate) fn hide_all(&mut self, shown: &[Banner]) -> bool {
         let mut hid_one = false;
         for topic in shown.iter().filter_map(|banner| banner.topic.as_ref()) {
             if self.hides(topic) {
@@ -31,8 +31,7 @@ impl HiddenBanners {
     }
 
     /// Whether the user hid every cause `topic` tells.
-    #[must_use]
-    pub fn hides(&self, topic: &BannerTopic) -> bool {
+    pub(crate) fn hides(&self, topic: &BannerTopic) -> bool {
         let hidden = self
             .causes_by_subject
             .get(&topic.subject)
@@ -42,8 +41,7 @@ impl HiddenBanners {
     }
 
     /// Whether `banner` is shown.
-    #[must_use]
-    pub fn shows(&self, banner: &Banner) -> bool {
+    pub(crate) fn shows(&self, banner: &Banner) -> bool {
         banner.topic.as_ref().is_none_or(|topic| !self.hides(topic))
     }
 }

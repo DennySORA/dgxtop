@@ -16,8 +16,8 @@ use super::blocks::{Block, BlockRow, Value};
 use crate::format::{display_width, pad_right, truncate_to_width};
 use crate::modules::common::draw_line;
 use crate::num::saturate_u16;
-use crate::registry::DisplayContext;
 use crate::scene::Canvas;
+use crate::theme::ThemePalette;
 
 /// Narrowest column: a key and most values whole.
 const MIN_COLUMN_WIDTH: u16 = 44;
@@ -158,7 +158,7 @@ pub(super) fn render_columns(
     area: Rect,
     blocks: &[Block],
     arrangement: &Arrangement,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) {
     for (index, range) in arrangement.columns.iter().enumerate() {
         let x = area.x + saturate_u16(index) * (arrangement.column_width + COLUMN_GAP);
@@ -176,7 +176,7 @@ pub(super) fn render_columns(
             + 2;
         let mut y = area.y;
         for block in column {
-            for line in block_lines(block, (key_width, width), context) {
+            for line in block_lines(block, (key_width, width), theme) {
                 if y >= area.bottom() {
                     return;
                 }
@@ -192,7 +192,7 @@ pub(super) fn render_columns(
 fn block_lines(
     block: &Block,
     (key_width, width): (usize, u16),
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
     let first_width = block
         .rows
@@ -203,12 +203,12 @@ fn block_lines(
         .max()
         .unwrap_or(0);
     let second_x = key_width + first_width + CELL_GAP;
-    let mut lines = vec![heading(block, (key_width, second_x), width, context)];
+    let mut lines = vec![heading(block, (key_width, second_x), width, theme)];
     lines.extend(
         block
             .rows
             .iter()
-            .map(|row| row_line(row, (key_width, second_x), width, context)),
+            .map(|row| row_line(row, (key_width, second_x), width, theme)),
     );
     lines
 }
@@ -219,7 +219,7 @@ fn heading(
     block: &Block,
     (first_x, second_x): (usize, usize),
     width: u16,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Line<'static> {
     let width = usize::from(width);
     let mut rule: Vec<String> = vec!["─".to_owned(); width];
@@ -238,7 +238,6 @@ fn heading(
         }
     }
     let title_end = (display_width(block.title) + 1).min(width);
-    let theme = &context.theme;
     let mut spans = vec![
         Span::styled(block.title, theme.title_style()),
         Span::raw(" "),
@@ -248,22 +247,22 @@ fn heading(
     for cell in rule.into_iter().skip(title_end) {
         let is_rule = cell == "─";
         if is_rule == in_heading && !run.is_empty() {
-            spans.push(rule_span(std::mem::take(&mut run), in_heading, context));
+            spans.push(rule_span(std::mem::take(&mut run), in_heading, theme));
         }
         in_heading = !is_rule;
         run.push_str(&cell);
     }
     if !run.is_empty() {
-        spans.push(rule_span(run, in_heading, context));
+        spans.push(rule_span(run, in_heading, theme));
     }
     Line::from(spans)
 }
 
-fn rule_span(text: String, heading: bool, context: &DisplayContext) -> Span<'static> {
+fn rule_span(text: String, heading: bool, theme: &ThemePalette) -> Span<'static> {
     let style = if heading {
-        context.theme.label_style()
+        theme.label_style()
     } else {
-        context.theme.border_style()
+        theme.border_style()
     };
     Span::styled(text, style)
 }
@@ -274,12 +273,12 @@ fn row_line(
     row: &BlockRow,
     (key_width, second_x): (usize, usize),
     width: u16,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> Line<'static> {
     let width = usize::from(width);
     let mut spans = vec![Span::styled(
         pad_right(row.key, key_width),
-        context.theme.label_style(),
+        theme.label_style(),
     )];
     let mut used = key_width;
     for (index, cell) in row.cells.iter().enumerate() {

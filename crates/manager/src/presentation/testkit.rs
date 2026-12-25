@@ -306,7 +306,6 @@ pub(crate) fn empty_history() -> HistoryView {
         utc_offset_s: 0,
         charts: Vec::new(),
         disk: DiskHistory::Off,
-        error: None,
     }
 }
 
@@ -322,8 +321,6 @@ pub(crate) fn history_chart(points: Vec<HistoryPointView>) -> HistoryChartView {
         mean: None,
         peak: None,
         covered_ns: None,
-        pending: false,
-        error: None,
         parts: Vec::new(),
     }
 }

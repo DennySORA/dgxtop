@@ -13,10 +13,13 @@ mod glide;
 mod layers;
 mod sky;
 mod sweep;
+#[cfg(test)]
+mod testing;
 mod touches;
 
 use std::time::Duration;
 
+use crossterm::event::KeyCode;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -30,6 +33,8 @@ use glide::Glides;
 use layers::Layers;
 use sky::Drift;
 use sweep::Sweep;
+#[cfg(test)]
+pub(crate) use testing::{Screen, at_rest};
 use touches::Touches;
 
 /// How long a part takes to its new reading.
@@ -114,13 +119,18 @@ impl Stage {
         }
     }
 
+    /// What was drawn last.
+    pub(crate) const fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
     /// Whether somebody watches, so the slow light is worth its frames.
     pub(crate) const fn set_watched(&mut self, watched: bool) {
         self.watched = watched;
     }
 
     /// A key was pressed: where the screen names it, it lights up.
-    pub(crate) fn press(&mut self, key: String, now: Duration) {
+    pub(crate) const fn press(&mut self, key: KeyCode, now: Duration) {
         if self.moves {
             self.touches.press(key, now);
         }
@@ -136,19 +146,19 @@ impl Stage {
     /// Draws what the screen of `area` shows from `now` on: `paint` draws it
     /// and says where that is. What was there before glides to its new
     /// place, and a new view uncovers itself from the side it lies on.
-    pub(crate) fn draw<R>(
+    pub(crate) fn draw(
         &mut self,
         area: Rect,
         now: Duration,
-        paint: impl FnOnce(&mut Canvas<'_>) -> (Option<Place>, R),
-    ) -> R {
+        paint: impl FnOnce(&mut Canvas<'_>) -> Option<Place>,
+    ) {
         self.marks_at(now);
         let shown = std::mem::take(&mut self.marks);
         let before = std::mem::replace(&mut self.scene, std::mem::take(&mut self.spare));
         self.scene.clear();
         self.still.resize(area);
         self.still.reset();
-        let (place, outcome) = paint(&mut Canvas::new(&mut self.still, &mut self.scene));
+        let place = paint(&mut Canvas::new(&mut self.still, &mut self.scene));
         let tab = |place: Option<Place>| place.map(|place| place.tab);
         let entered = place.is_some() && tab(self.place) != tab(place);
         if let Some(place) = place.filter(|_| entered && self.moves) {
@@ -167,7 +177,6 @@ impl Stage {
         self.redrawn = true;
         self.spare = before;
         self.marks = shown;
-        outcome
     }
 
     /// Sends every part of the scene on its way from where `before` stood
@@ -303,16 +312,6 @@ impl Stage {
         }
         need
     }
-}
-
-/// What `paint` leaves on a screen of `area` once everything stands still.
-#[cfg(test)]
-pub(crate) fn at_rest<R>(area: Rect, paint: impl FnOnce(&mut Canvas<'_>) -> R) -> (Buffer, R) {
-    let mut stage = Stage::new(false);
-    let outcome = stage.draw(area, Duration::ZERO, |canvas| (None, paint(canvas)));
-    let (frame, need) = stage.frame(Duration::ZERO);
-    assert_eq!(need, Need::Rest);
-    (frame.cells().clone(), outcome)
 }
 
 #[cfg(test)]

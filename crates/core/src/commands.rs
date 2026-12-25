@@ -14,9 +14,12 @@ use crate::view::{BannerLevel, SessionState};
 pub const MAX_FILTER_BYTES: usize = 256;
 
 /// The views the screen can show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewKind {
+    #[default]
     Overview,
     GpuDetail,
     History,
@@ -42,45 +45,10 @@ impl ViewKind {
     }
 }
 
-/// Process table sort column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SortKey {
-    GpuMemory,
-    GpuUtil,
-    CpuPercent,
-    HostMemory,
-    Pid,
-}
-
-impl SortKey {
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::GpuMemory => Self::GpuUtil,
-            Self::GpuUtil => Self::CpuPercent,
-            Self::CpuPercent => Self::HostMemory,
-            Self::HostMemory => Self::Pid,
-            Self::Pid => Self::GpuMemory,
-        }
-    }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::GpuMemory => "GPU memory",
-            Self::GpuUtil => "GPU util",
-            Self::CpuPercent => "CPU %",
-            Self::HostMemory => "RSS",
-            Self::Pid => "PID",
-        }
-    }
-}
-
 /// What the user wants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Show this view, with its selection, filter, order and bar sizes.
+    /// Read for this view: its run, its filter and its bar sizes.
     Show(SessionState),
     /// End a process: the user answered the question for it.
     StopProcess { target: ProcessKey, signal: Signal },

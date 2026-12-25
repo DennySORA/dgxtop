@@ -116,7 +116,7 @@ pub fn restore_terminal() {
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if crate::viewer::in_isolated_render() {
+        if crate::viewer::is_drawing() {
             return;
         }
         restore_terminal();

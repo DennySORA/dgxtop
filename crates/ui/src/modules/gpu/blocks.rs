@@ -49,7 +49,7 @@ use crate::modules::common::{
     PRESSURE_SPANS, cell_spans, fan_speed_spans, pressure_average_spans, temperature_spans,
 };
 use crate::num::saturate_u16;
-use crate::registry::DisplayContext;
+use crate::theme::ThemePalette;
 
 /// Throttle causes listed even at zero: the common ones.
 const USUAL_THROTTLE_CAUSES: usize = 2;
@@ -96,12 +96,12 @@ impl Block {
 
 /// The blocks of `card`, in reading order; `kernel` is the host's kernel
 /// release from the header, which the driver's kernel module is built for.
-pub(super) fn blocks(card: &GpuCard, kernel: Option<&str>, context: &DisplayContext) -> Vec<Block> {
+pub(super) fn blocks(card: &GpuCard, kernel: Option<&str>, theme: &ThemePalette) -> Vec<Block> {
     let info = CardInfo {
         card,
         details: card.details.as_deref(),
         kernel,
-        context,
+        theme,
     };
     [
         ("State", None, info.state()),
@@ -138,13 +138,13 @@ struct CardInfo<'a> {
     details: Option<&'a GpuDetails>,
     /// The host's kernel release (`HeaderView::kernel`).
     kernel: Option<&'a str>,
-    context: &'a DisplayContext,
+    theme: &'a ThemePalette,
 }
 
 impl CardInfo<'_> {
     /// A reported cell's value with its evidence (`warming up`, `stale`).
     fn value(&self, cell: &MetricCell) -> Option<Value> {
-        reported(cell).then(|| cell_spans(cell, CellDetail::GLANCE, self.context))
+        reported(cell).then(|| cell_spans(cell, CellDetail::Glance, self.theme))
     }
 
     fn metric(&self, key: &'static str, cell: &MetricCell) -> Option<BlockRow> {
@@ -154,17 +154,13 @@ impl CardInfo<'_> {
     /// A row of the GPU's temperature now, in its level color (D-104); its
     /// fixed thresholds stay plain.
     fn temperature(&self, key: &'static str, cell: &MetricCell) -> Option<BlockRow> {
-        reported(cell).then(|| {
-            BlockRow::new(
-                key,
-                temperature_spans(cell, CellDetail::GLANCE, self.context),
-            )
-        })
+        reported(cell)
+            .then(|| BlockRow::new(key, temperature_spans(cell, CellDetail::Glance, self.theme)))
     }
 
     /// A fan's speed in its level color (D-126), when the GPU reports it.
     fn fan_speed(&self, cell: &MetricCell) -> Option<Value> {
-        reported(cell).then(|| fan_speed_spans(cell, CellDetail::GLANCE, self.context))
+        reported(cell).then(|| fan_speed_spans(cell, CellDetail::Glance, self.theme))
     }
 
     /// A row of the card's details.
@@ -185,11 +181,11 @@ impl CardInfo<'_> {
     }
 
     fn text(&self, value: impl Into<String>) -> Span<'static> {
-        Span::styled(value.into(), self.context.theme.text_style())
+        Span::styled(value.into(), self.theme.text_style())
     }
 
     fn muted(&self, value: impl Into<String>) -> Span<'static> {
-        Span::styled(value.into(), self.context.theme.muted_style())
+        Span::styled(value.into(), self.theme.muted_style())
     }
 
     /// Whether the device was removed, the P-state, the throttle reasons,
@@ -207,7 +203,7 @@ impl CardInfo<'_> {
                 "device",
                 vec![Span::styled(
                     "removed · values no longer refresh",
-                    Style::new().fg(self.context.theme.warning),
+                    Style::new().fg(self.theme.warning),
                 )],
             )
         })
@@ -236,7 +232,7 @@ impl CardInfo<'_> {
             "throttle",
             vec![Span::styled(
                 throttle_text(bits),
-                throttle_color(self.card, self.context.theme),
+                throttle_color(self.card, self.theme),
             )],
         ))
     }
@@ -384,13 +380,13 @@ impl CardInfo<'_> {
         else {
             return Vec::new();
         };
-        let mut some = pressure_average_spans(&pressure.some, self.context);
+        let mut some = pressure_average_spans(&pressure.some, self.theme);
         some.push(self.muted(format!("  {PRESSURE_SPANS}")));
         let mut rows = vec![BlockRow::new("pressure some", some)];
         if let Some(full) = &pressure.full {
             rows.push(BlockRow::new(
                 "pressure full",
-                pressure_average_spans(full, self.context),
+                pressure_average_spans(full, self.theme),
             ));
         }
         rows
@@ -760,7 +756,7 @@ impl CardInfo<'_> {
             |link: GpuLink| format!("{} ({})", link.label(), link.code()),
         );
         let access = peer.access.map_or("P2P unknown", PeerAccess::label);
-        let theme = &self.context.theme;
+        let theme = self.theme;
         let style = theme.text_style().fg(theme.gpu_color(peer.index));
         vec![
             Span::styled(format!("GPU {}", peer.index), style),
@@ -802,7 +798,7 @@ fn sm_target(capability: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_fixtures::{display_context, exact, gpu_view, missing, ok};
+    use crate::test_fixtures::{exact, gpu_view, missing, ok};
     use dgxtop_core::metric::CanonicalUnit;
     use dgxtop_core::view::{CellState, LabeledCell};
     use ratatui::text::Line;
@@ -830,7 +826,7 @@ mod tests {
     }
 
     fn texts(card: &GpuCard) -> Vec<String> {
-        blocks(card, None, &display_context())
+        blocks(card, None, ThemePalette::dark())
             .iter()
             .map(block_text)
             .collect()
@@ -847,9 +843,9 @@ mod tests {
     /// (D-104) and the device's fixed thresholds plainly.
     #[test]
     fn the_temperature_now_takes_its_level_color_and_thresholds_stay_plain() {
-        let context = display_context();
+        let theme = ThemePalette::dark();
         let card = gpu_view().cards.remove(0);
-        let shown = blocks(&card, None, &context);
+        let shown = blocks(&card, None, theme);
         let thermal = shown.iter().find(|block| block.title == "Thermal").unwrap();
         let style_of = |key: &str| {
             thermal
@@ -863,7 +859,7 @@ mod tests {
             style_of("temperature").fg,
             Some(crate::test_fixtures::temperature_color(71.0))
         );
-        assert_eq!(style_of("slowdown"), context.theme.text_style());
+        assert_eq!(style_of("slowdown"), theme.text_style());
     }
 
     #[test]
@@ -902,7 +898,7 @@ mod tests {
     /// color. A GPU with a framebuffer shows neither.
     #[test]
     fn a_unified_gpu_shows_the_memory_pressure_of_the_system() {
-        let context = display_context();
+        let theme = ThemePalette::dark();
         let mut card = gpu_view().cards.remove(1);
         let details = card.details.as_mut().unwrap();
         details.unified_memory.as_mut().unwrap().pressure = Some(
@@ -917,7 +913,7 @@ mod tests {
             ),
             "{texts:#?}"
         );
-        let blocks = blocks(&card, None, &context);
+        let blocks = blocks(&card, None, theme);
         let memory = blocks.iter().find(|block| block.title == "Memory").unwrap();
         let some = memory
             .rows
@@ -930,8 +926,8 @@ mod tests {
                 .find(|span| span.content == text)
                 .and_then(|span| span.style.fg)
         };
-        assert_eq!(color("0.4%"), Some(context.theme.success));
-        assert_ne!(color("12.0%"), Some(context.theme.success));
+        assert_eq!(color("0.4%"), Some(theme.success));
+        assert_ne!(color("12.0%"), Some(theme.success));
         let discrete = gpu_view().cards.remove(0);
         let memory = block(&tests::texts(&discrete), "Memory").to_owned();
         assert!(!memory.contains("pressure") && !memory.contains("available"));
@@ -980,15 +976,15 @@ mod tests {
             "Topology: NUMA node 0, CPU affinity 0-31, peers GPU 1 · host bridge (PHB) · no P2P"
         );
         // The peer is in its GPU's color (D-123).
-        let context = display_context();
-        let peer = blocks(&card, None, &context)
+        let theme = ThemePalette::dark();
+        let peer = blocks(&card, None, theme)
             .into_iter()
             .flat_map(|block| block.rows)
             .flat_map(|row| row.cells)
             .flatten()
             .find(|span| span.content == "GPU 1")
             .unwrap();
-        assert_eq!(peer.style.fg, Some(context.theme.gpu_color(1)));
+        assert_eq!(peer.style.fg, Some(theme.gpu_color(1)));
         let details = card.details.as_deref_mut().unwrap();
         // A lower enforced limit shows the requested one beside it.
         details.power_limit_requested = ok(300.0, CanonicalUnit::Watts);
@@ -1014,7 +1010,7 @@ mod tests {
             "{shown:#?}"
         );
         // Each fan in its level color: green up to 50 % (D-126).
-        let speeds: Vec<_> = blocks(&card, None, &context)
+        let speeds: Vec<_> = blocks(&card, None, theme)
             .into_iter()
             .flat_map(|block| block.rows)
             .filter(|row| row.key == "fans")
@@ -1023,7 +1019,7 @@ mod tests {
             .filter(|span| span.content.ends_with('%'))
             .map(|span| span.style.fg)
             .collect();
-        assert_eq!(speeds, vec![Some(context.theme.success); 2]);
+        assert_eq!(speeds, vec![Some(theme.success); 2]);
         // What the driver could not name says so; a cut entry is left out.
         assert!(
             block(&shown, "Topology").ends_with(
@@ -1087,7 +1083,7 @@ mod tests {
     #[test]
     fn the_driver_block_shows_the_host_kernel() {
         let card = gpu_view().cards.remove(0);
-        let with_kernel: Vec<String> = blocks(&card, Some("6.12.0-acme"), &display_context())
+        let with_kernel: Vec<String> = blocks(&card, Some("6.12.0-acme"), ThemePalette::dark())
             .iter()
             .map(block_text)
             .collect();
@@ -1096,7 +1092,7 @@ mod tests {
         let module = driver.find("kernel module").unwrap();
         assert!(module < driver.find("Linux kernel").unwrap(), "{driver}");
         assert!(!block(&texts(&card), "Driver").contains("Linux kernel"));
-        let hostile: Vec<String> = blocks(&card, Some("6.1\u{1b}[31m"), &display_context())
+        let hostile: Vec<String> = blocks(&card, Some("6.1\u{1b}[31m"), ThemePalette::dark())
             .iter()
             .map(block_text)
             .collect();

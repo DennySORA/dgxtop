@@ -1,30 +1,27 @@
 //! The header: the brand, the tabs and, at the right, the machine watched
 //! and what is not as usual about it.
 
-use dgxtop_core::identity::ModuleId;
 use dgxtop_core::view::{MetricCell, OverloadState, ViewModel};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
-use super::hitmap::HitMap;
 use crate::format::{
     cell_tone, clean, format_age, format_interval_ms, format_span_seconds, value_text,
 };
 use crate::modules::gpu::busiest_gpu;
 use crate::num::saturate_u16;
-use crate::registry::HitTarget;
-use crate::scene::{Brand, Canvas, Light};
+use crate::scene::{Brand, Canvas, Hit, Light};
 use crate::theme::ThemePalette;
-use crate::views::{OFFERED_TABS, Tab};
+use crate::views::Tab;
 
 const BRAND: &str = "DGXTOP";
 /// Beats with every new reading, in the color of the busiest GPU.
 const HEART: &str = "●";
 /// Between two facts at the right.
 const GAP: &str = "  ";
-/// A projection older than this many sampling intervals, and at least this
-/// old, says so.
+/// Readings older than this many sampling intervals, and at least this old,
+/// say so.
 const OLD_INTERVALS: u64 = 3;
 const OLD_MS: u64 = 5_000;
 /// Metadata key of the GPU driver version.
@@ -38,24 +35,14 @@ const TOTAL_POWER_RANK: u8 = 90;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Header<'a> {
     pub model: &'a ViewModel,
-    /// The tab shown; `None` for a view without one.
+    /// The tab shown.
     pub tab: Tab,
-    pub projection_age_ms: u64,
-    /// The module id stamped on the tabs' hit targets.
-    pub chrome_id: Option<&'a ModuleId>,
+    /// How long ago the readings came.
+    pub age_ms: u64,
 }
 
 impl Header<'_> {
-    pub(super) fn draw(
-        &self,
-        canvas: &mut Canvas<'_>,
-        area: Rect,
-        theme: &ThemePalette,
-        hits: &mut HitMap,
-    ) {
-        if area.is_empty() {
-            return;
-        }
+    pub(super) fn draw(&self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) {
         let busiest = Style::new().fg(theme.level_color(busiest_gpu(self.model)));
         let after_brand = draw_brand(canvas, area, busiest, theme);
         let facts = self.facts(theme);
@@ -71,25 +58,19 @@ impl Header<'_> {
             left.saturating_sub(saturate_u16(kept)),
             1,
         );
-        let after_tabs = self.draw_tabs(canvas, tabs, theme, hits);
+        let after_tabs = self.draw_tabs(canvas, tabs, theme);
         let room = usize::from(area.right().saturating_sub(after_tabs).saturating_sub(1));
         draw_facts(canvas, area, fitting(facts, room), theme);
     }
 
     /// The tabs from the left of `area`; the column after the last. Where
     /// their names do not all fit, only the one shown keeps its name.
-    fn draw_tabs(
-        &self,
-        canvas: &mut Canvas<'_>,
-        area: Rect,
-        theme: &ThemePalette,
-        hits: &mut HitMap,
-    ) -> u16 {
+    fn draw_tabs(&self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) -> u16 {
         let named = |tab: Tab| format!(" {} {} ", tab.number(), tab.title());
-        let all: usize = OFFERED_TABS.iter().map(|tab| named(*tab).len() + 1).sum();
+        let all: usize = Tab::ALL.iter().map(|tab| named(*tab).len() + 1).sum();
         let numbers_only = all > usize::from(area.width);
         let mut x = area.x;
-        for tab in OFFERED_TABS {
+        for tab in Tab::ALL {
             let shown = tab == self.tab;
             let label = if numbers_only && !shown {
                 format!(" {} ", tab.number())
@@ -107,7 +88,7 @@ impl Header<'_> {
             canvas
                 .buffer_mut()
                 .set_style(number, Style::new().fg(theme.accent));
-            canvas.key(number, &tab.number().to_string(), theme.accent.into());
+            canvas.key(number, tab.key(), theme.accent.into());
             if shown {
                 let [_, middle, last] = theme.brand;
                 canvas.light(Light {
@@ -117,19 +98,7 @@ impl Header<'_> {
                     ink: Some(theme.ground),
                 });
             }
-            if let Some(module_id) = self.chrome_id {
-                hits.push_clipped(
-                    HitTarget {
-                        frame_revision: hits.frame_revision(),
-                        module_id: module_id.clone(),
-                        control_id: tab.control_id(),
-                        entity_id: None,
-                        process_key: None,
-                        rect: place,
-                    },
-                    area,
-                );
-            }
+            canvas.hit(place, Hit::Tab(tab));
             x = place.right() + 1;
         }
         x.min(area.right())
@@ -161,8 +130,8 @@ impl Header<'_> {
             );
             facts.push(Fact::new(text, warning, 96));
         }
-        if is_old(self.projection_age_ms, header.effective_interval_ms) {
-            let text = format!("updated {}", format_age(self.projection_age_ms));
+        if is_old(self.age_ms, header.effective_interval_ms) {
+            let text = format!("updated {}", format_age(self.age_ms));
             facts.push(Fact::new(text, warning, 96));
         }
         facts.push(Fact::new(
@@ -301,7 +270,7 @@ fn total_power(cell: &MetricCell, theme: &ThemePalette) -> Option<Fact> {
     })
 }
 
-/// Whether the projection is older than a few sampling intervals.
+/// Whether the readings are older than a few sampling intervals.
 fn is_old(age_ms: u64, interval_ms: u32) -> bool {
     age_ms > (u64::from(interval_ms) * OLD_INTERVALS).max(OLD_MS)
 }

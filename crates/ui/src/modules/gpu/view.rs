@@ -6,48 +6,46 @@
 //! divider joined to the panel's borders parts them from the blocks when
 //! every block fits under it (D-116). Blocks a short panel cannot show at
 //! once go on further pages under the divider, which `↑`/`↓` turn (D-110):
-//! the page scrolled to is the context's `offset`, and the divider says at
+//! the divider says at
 //! its right which page shows, what the next holds and the keys turning
 //! pages; the view has no notes (D-52).
 
 use std::ops::Range;
 
-use dgxtop_core::view::{GpuCard, GpuView, ViewModel};
+use dgxtop_core::view::{GpuCard, GpuView};
 use ratatui::layout::Rect;
 
 use super::blocks::{Block, blocks};
 use super::columns::{Arrangement, arrange, render_columns};
 use super::readings::{render_bar, status_readings};
 use crate::format::{clean, display_width, gpu_with_model};
-use crate::modules::common::{Output, RowCursor, fitting_keys, page_divider_forms};
+use crate::modules::Show;
+use crate::modules::common::{RowCursor, fitting_keys, page_divider_forms};
 use crate::num::saturate_u16;
-use crate::registry::{DisplayContext, DisplayModuleManifest, controls};
-use crate::scene::Canvas;
+use crate::scene::{Canvas, Hit};
+use crate::theme::ThemePalette;
 use crate::widgets::{Choice, draw_choices, draw_divider, draw_panel};
 
 /// Draws the GPU view of `selected` into `area`.
 pub(super) fn render_gpu_view(
-    manifest: &DisplayModuleManifest,
-    context: &DisplayContext,
-    model: &ViewModel,
-    (gpu, selected): (&GpuView, &GpuCard),
-    area: Rect,
     canvas: &mut Canvas<'_>,
-    output: &mut Output,
+    area: Rect,
+    (gpu, selected): (&GpuView, &GpuCard),
+    show: &Show<'_>,
 ) {
     let readings = status_readings(selected);
-    let blocks = blocks(selected, model.header.kernel.as_deref(), context);
+    let blocks = blocks(selected, show.model.header.kernel.as_deref(), show.theme);
     let inner = ratatui::widgets::Block::bordered().inner(area);
     let body_rows = inner
         .height
         .saturating_sub(1 + saturate_u16(readings.len()));
     let pages = paginate(&blocks, (inner.width, body_rows));
-    let page = usize::from(context.offset).min(pages.count() - 1);
+    let page = usize::from(show.ui.gpu_page).min(pages.count() - 1);
     let title = format!("{} · {}", clean(&selected.label), clean(&selected.name));
     // The keys turning pages are on the divider (D-116).
     let keys = fitting_keys(area.width, &title, SWITCH_KEYS);
     // The GPU's name in its color (D-123).
-    let theme = context.theme;
+    let theme = show.theme;
     let style = theme.gpu_style(&selected.label, theme.section_title_style(&title));
     let inner = draw_panel(canvas, area, (&title, style), keys, theme);
     let mut rows = RowCursor::new(inner);
@@ -61,7 +59,7 @@ pub(super) fn render_gpu_view(
         .unwrap_or(0);
     for reading in &readings {
         if let Some(bar) = rows.next_row() {
-            render_bar(canvas, bar, reading, (0, column), context);
+            render_bar(canvas, bar, reading, (0, column), show.theme);
         }
     }
     let body = rows
@@ -72,41 +70,24 @@ pub(super) fn render_gpu_view(
     render_selector(
         canvas,
         selector,
-        (manifest, model),
         (gpu, selected),
         hidden.as_deref(),
-        context,
-        output,
+        show.theme,
     );
-    publish_pages(output, (manifest, model), body, (page, pages.count()));
+    let last = pages.count() - 1;
+    canvas.pages(page, last - page);
     let mut cursor = RowCursor::new(body);
     if plan.divider
         && let Some(row) = cursor.next_row()
     {
         let next = pages.titles(page + 1, &blocks);
         let forms = page_divider_forms((page, pages.count()), &next, "section");
-        draw_divider(canvas, row, &forms, context.theme);
+        draw_divider(canvas, row, &forms, show.theme);
     }
     let shown = &blocks[plan.range.clone()];
     let block_height = plan.arrangement.height(shown).min(cursor.remaining());
     if let Some(area) = cursor.take(block_height) {
-        render_columns(canvas, area, shown, &plan.arrangement, context);
-    }
-}
-
-/// Tells the controller the pages before and after the one shown, on the
-/// sections' rows, so the keys turn pages from what this frame showed.
-fn publish_pages(
-    output: &mut Output,
-    (manifest, model): (&DisplayModuleManifest, &ViewModel),
-    body: Rect,
-    (page, count): (usize, usize),
-) {
-    for _ in 0..page {
-        output.target(model, manifest, controls::PAGE_ABOVE, body);
-    }
-    for _ in page + 1..count {
-        output.target(model, manifest, controls::PAGE_BELOW, body);
+        render_columns(canvas, area, shown, &plan.arrangement, show.theme);
     }
 }
 
@@ -281,13 +262,10 @@ fn chip(card: &GpuCard) -> String {
 fn render_selector(
     canvas: &mut Canvas<'_>,
     row: Rect,
-    (manifest, model): (&DisplayModuleManifest, &ViewModel),
     (gpu, selected): (&GpuView, &GpuCard),
     hidden: Option<&str>,
-    context: &DisplayContext,
-    output: &mut Output,
+    theme: &ThemePalette,
 ) {
-    let theme = context.theme;
     let choices: Vec<Choice> = gpu
         .cards
         .iter()
@@ -300,8 +278,7 @@ fn render_selector(
     let places = draw_choices(canvas, row, "gpu", &choices, theme);
     let end = places.last().map_or(row.x, |place| place.right());
     for (place, card) in places.into_iter().zip(&gpu.cards) {
-        let entity = card.entity_id.clone();
-        output.entity_target(model, manifest, controls::GPU_CARD, place, entity);
+        canvas.hit(place, Hit::Gpu(card.entity_id.clone()));
     }
     if let Some(hidden) = hidden {
         let x = end + 1;
@@ -315,9 +292,21 @@ fn render_selector(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stage::at_rest;
-
     use crate::modules::gpu::blocks::BlockRow;
+    use crate::modules::gpu::draw_view;
+    use crate::stage::Screen;
+    use crate::state::UiState;
+    use crate::test_fixtures::{drawn, view_model};
+
+    /// The GPU view, its sections turned to page `page`.
+    fn shown(page: u16, size: (u16, u16)) -> Screen {
+        let model = view_model(dgxtop_core::commands::ViewKind::GpuDetail, 1);
+        let ui = UiState {
+            gpu_page: page,
+            ..UiState::default()
+        };
+        drawn(&model, &ui, size, draw_view)
+    }
 
     /// Blocks of `heights` rows each, their titles included.
     fn blocks(heights: &[usize]) -> Vec<Block> {
@@ -415,74 +404,49 @@ mod tests {
     /// GPU. Every section on one page leaves a bare divider.
     #[test]
     fn the_divider_names_the_pages_under_the_fixed_bars() {
-        use crate::registry::DisplayModule;
         // The title, the selector and four bars, then the divider.
         const DIVIDER: usize = 6;
-        let draw = |offset: u16, (width, height): (u16, u16)| -> Vec<String> {
-            let mut context = crate::test_fixtures::display_context();
-            context.slot = crate::registry::Slot::Detail;
-            context.offset = offset;
-            let model =
-                crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::GpuDetail, 1);
-            let module = crate::modules::gpu::GpuModule::new().unwrap();
-            let (buffer, ()) = at_rest(Rect::new(0, 0, width, height), |canvas| {
-                module.render(&context, &model, canvas.area(), canvas);
-            });
-            (0..height)
-                .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
-                .collect()
-        };
-        let first = draw(0, (137, 38));
-        let text = first.join("\n");
+        let screen = shown(0, (137, 38));
+        let (first, text) = (screen.rows(), screen.text());
         assert!(first[0].ends_with(" h/l/←/→ switch GPU ╮"), "{text}");
-        assert!(
-            !first[0].contains("page") && !first[1].contains("page"),
-            "{text}"
-        );
+        assert!(!first[0].contains("page") && !first[1].contains("page"));
         let divider = &first[DIVIDER];
         assert!(divider.starts_with('├'), "{text}");
         assert!(divider.contains("─ page 1 of 2 · next: "), "{text}");
         assert!(divider.ends_with("  j/k/↑/↓ page ┤"), "{text}");
-        let second = draw(1, (137, 38));
+        assert_eq!((screen.scene.pages.above, screen.scene.pages.below), (0, 1));
+        let screen = shown(1, (137, 38));
+        let second = screen.rows();
         assert_eq!(second[..DIVIDER], first[..DIVIDER], "the bars stay put");
         assert!(
             second[DIVIDER].ends_with("─ page 2 of 2  j/k/↑/↓ page ┤"),
             "{}",
-            second.join("\n")
+            screen.text()
         );
-        let roomy = draw(0, (213, 60));
-        assert!(
-            roomy[DIVIDER].starts_with("├─")
-                && roomy[DIVIDER].trim_matches(['├', '─', '┤']).is_empty(),
-            "{}",
-            roomy.join("\n")
-        );
+        assert_eq!((screen.scene.pages.above, screen.scene.pages.below), (1, 0));
+        let roomy = shown(0, (213, 60)).rows();
+        let divider = &roomy[DIVIDER];
+        assert!(divider.starts_with("├─"), "{divider}");
+        assert_eq!(divider.trim_matches(['├', '─', '┤']), "");
     }
 
     /// The title names the GPU in its color, and each GPU's chip is in its
     /// own (D-123), the selected one also highlighted and bold.
     #[test]
     fn the_selector_draws_each_gpu_in_its_color() {
-        use crate::registry::DisplayModule;
-        let mut context = crate::test_fixtures::display_context();
-        context.slot = crate::registry::Slot::Detail;
-        let model = crate::test_fixtures::view_model(dgxtop_core::commands::ViewKind::GpuDetail, 1);
-        let (buffer, ()) = at_rest(Rect::new(0, 0, 137, 38), |canvas| {
-            let module = crate::modules::gpu::GpuModule::new().unwrap();
-            module.render(&context, &model, canvas.area(), canvas);
-        });
-        let theme = &context.theme;
-        let title: String = (0..137).map(|x| buffer[(x, 0)].symbol()).collect();
+        let theme = ThemePalette::dark();
+        let screen = shown(0, (137, 38));
+        let title = screen.row(0);
         assert!(title.starts_with("╭ GPU 0 · NVIDIA GB10 "), "{title}");
-        assert_eq!(buffer[(2, 0)].fg, theme.gpu_color(0));
-        let row: String = (0..137).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert_eq!(screen[(2, 0)].fg, theme.gpu_color(0));
+        let row = screen.row(1);
         for (number, chip) in [(0, " GPU 0 · GB10 "), (1, " GPU 1 · GB10 ")] {
             let at = row.find(chip).unwrap_or_else(|| panic!("{chip} in {row}"));
             let x = u16::try_from(row.get(..at).unwrap().chars().count()).unwrap() + 1;
-            assert_eq!(buffer[(x, 1)].fg, theme.gpu_color(number), "{chip}");
+            assert_eq!(screen[(x, 1)].fg, theme.gpu_color(number), "{chip}");
         }
-        let selected = &buffer[(2, 1)];
-        assert_ne!(selected.bg, buffer[(20, 1)].bg, "a light is behind it");
+        let selected = &screen[(2, 1)];
+        assert_ne!(selected.bg, screen[(20, 1)].bg, "a light is behind it");
         assert!(selected.modifier.contains(ratatui::style::Modifier::BOLD));
     }
 

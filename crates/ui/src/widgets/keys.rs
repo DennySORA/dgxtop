@@ -1,14 +1,15 @@
 //! The keys a view names where they act (D-70): `j/k select · s sort`, each
-//! key bright and its action beside it. A key that is pressed lights up.
+//! key bright and its action beside it. A key that is pressed lights up, and
+//! a click on its name presses it.
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
 use crate::color::Rgb;
 use crate::format::display_width;
 use crate::num::saturate_u16;
-use crate::scene::Canvas;
+use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
 
 /// Between two items of `key action`.
@@ -44,10 +45,11 @@ pub(crate) fn draw_keys(
             pen.write(BETWEEN, theme.muted_style());
         }
         let (names, action) = item.split_once(' ').unwrap_or((item, ""));
-        pen.keys(names);
+        let style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+        pen.names(names, style, None);
         if !action.is_empty() {
             pen.write(" ", theme.label_style());
-            pen.write(action, theme.label_style());
+            pen.action(names, action);
         }
     }
 }
@@ -70,17 +72,30 @@ impl Pen<'_, '_> {
         area
     }
 
-    /// Names of keys that do the same, each lit on its own.
-    fn keys(&mut self, keys: &str) {
-        let style = Style::new()
-            .fg(self.theme.accent)
-            .add_modifier(Modifier::BOLD);
-        for (index, name) in names(keys).into_iter().enumerate() {
+    /// The names in `names`, `h/l/←/→`: each is a button and lights up on
+    /// its own, or with all of `cap`.
+    fn names(&mut self, names: &str, style: Style, cap: Option<Rect>) {
+        let light = Rgb::from(self.theme.accent);
+        let between = style.patch(self.theme.muted_style());
+        for (index, name) in split(names).into_iter().enumerate() {
             if index > 0 {
-                self.write("/", self.theme.muted_style());
+                self.write("/", between);
             }
             let area = self.write(name, style);
-            self.canvas.key(area, name, Rgb::from(self.theme.accent));
+            if let Some(key) = key_named(name) {
+                self.canvas.key(cap.unwrap_or(area), key, light);
+                self.canvas.hit(area, Hit::Key(key));
+            }
+        }
+    }
+
+    /// What the keys do; where one key does it, this is its button too.
+    fn action(&mut self, names: &str, action: &str) {
+        let area = self.write(action, self.theme.label_style());
+        if let [name] = split(names)[..]
+            && let Some(key) = key_named(name)
+        {
+            self.canvas.hit(area, Hit::Key(key));
         }
     }
 }
@@ -112,7 +127,13 @@ impl<'a, 'b> Caps<'a, 'b> {
 
     /// The next key and what it does, if there is room for both.
     pub(crate) fn cap(&mut self, keys: &str, action: &str) {
-        let width = saturate_u16(display_width(keys) + display_width(action)) + 3;
+        let cap = Rect::new(
+            self.pen.x,
+            self.pen.y,
+            saturate_u16(display_width(keys)) + 2,
+            1,
+        );
+        let width = cap.width + 1 + saturate_u16(display_width(action));
         if self.pen.x.saturating_add(width) > self.right {
             return;
         }
@@ -121,11 +142,11 @@ impl<'a, 'b> Caps<'a, 'b> {
             .fg(theme.accent)
             .bg(theme.raised.into())
             .add_modifier(Modifier::BOLD);
-        let cap = self.pen.write(&format!(" {keys} "), style);
-        for name in names(keys) {
-            self.pen.canvas.key(cap, name, Rgb::from(theme.accent));
-        }
-        self.pen.write(&format!(" {action}"), theme.label_style());
+        self.pen.write(" ", style);
+        self.pen.names(keys, style, Some(cap));
+        self.pen.write(" ", style);
+        self.pen.write(" ", theme.label_style());
+        self.pen.action(keys, action);
         self.gap();
     }
 
@@ -143,33 +164,35 @@ impl<'a, 'b> Caps<'a, 'b> {
 }
 
 /// The names in `h/l/←/→`, or a slash that is the key itself.
-fn names(keys: &str) -> Vec<&str> {
-    if keys == "/" {
-        vec![keys]
+fn split(names: &str) -> Vec<&str> {
+    if names == "/" {
+        vec![names]
     } else {
-        keys.split('/').collect()
+        names.split('/').collect()
     }
 }
 
-/// The name a key has on the screen; none for one that is named nowhere.
-pub(crate) fn key_name(key: &KeyEvent) -> Option<String> {
-    let name = match key.code {
-        KeyCode::Char(' ') => "Space",
-        KeyCode::Char(character) => return Some(character.to_string()),
-        KeyCode::F(number) => return Some(format!("F{number}")),
-        KeyCode::Enter => "Enter",
-        KeyCode::Esc => "Esc",
-        KeyCode::Tab | KeyCode::BackTab => "Tab",
-        KeyCode::Up => "↑",
-        KeyCode::Down => "↓",
-        KeyCode::Left => "←",
-        KeyCode::Right => "→",
-        KeyCode::PageUp => "PgUp",
-        KeyCode::PageDown => "PgDn",
-        KeyCode::Home => "Home",
-        KeyCode::End => "End",
-        KeyCode::Delete => "Del",
-        _ => return None,
-    };
-    Some(name.to_owned())
+/// The key a name on the screen stands for; none for `1–6`.
+fn key_named(name: &str) -> Option<KeyCode> {
+    Some(match name {
+        "Space" => KeyCode::Char(' '),
+        "Enter" => KeyCode::Enter,
+        "Esc" => KeyCode::Esc,
+        "Tab" => KeyCode::Tab,
+        "↑" => KeyCode::Up,
+        "↓" => KeyCode::Down,
+        "←" => KeyCode::Left,
+        "→" => KeyCode::Right,
+        "PgUp" | "^U" => KeyCode::PageUp,
+        "PgDn" | "^D" => KeyCode::PageDown,
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
+        "Del" => KeyCode::Delete,
+        "F9" => KeyCode::F(9),
+        _ => {
+            let mut characters = name.chars();
+            let only = characters.next().filter(|_| characters.next().is_none());
+            return only.map(KeyCode::Char);
+        }
+    })
 }

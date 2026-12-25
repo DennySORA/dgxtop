@@ -143,6 +143,45 @@ pub fn counted(count: usize, noun: &str) -> String {
     }
 }
 
+/// `text` in lines of at most `width` columns, broken between words; a word
+/// longer than a line is broken where it ends.
+#[must_use]
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for word in text.split(' ') {
+        let wanted = display_width(word);
+        let blank = usize::from(!line.is_empty());
+        if used + blank + wanted <= width {
+            if blank == 1 {
+                line.push(' ');
+            }
+            line.push_str(word);
+            used += blank + wanted;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        for character in word.chars() {
+            let columns = character.width().unwrap_or(0);
+            if used + columns > width && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push(character);
+            used += columns;
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +191,13 @@ mod tests {
         assert_eq!(counted(0, "run"), "0 runs");
         assert_eq!(counted(1, "ended run"), "1 ended run");
         assert_eq!(counted(256, "panel"), "256 panels");
+    }
+
+    #[test]
+    fn words_wrap_and_a_long_one_breaks() {
+        assert_eq!(wrap_words("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap_words("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(wrap_words("", 3), [""]);
     }
 
     #[test]

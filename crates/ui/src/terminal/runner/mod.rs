@@ -22,11 +22,10 @@ use super::output::Output;
 use super::pace::Pace;
 use super::screen::Screen;
 use super::setup;
-use crate::controller::{Controller, ControllerContext};
+use crate::controller::{Controller, Seen};
 use crate::motion::next_due;
 use crate::stage::{Need, Stage};
-use crate::viewer::{self, HitMap, RenderInput, Viewer};
-use crate::widgets::key_name;
+use crate::viewer;
 
 /// The longest sleep: the Manager's wake ends it earlier.
 const LONGEST_SLEEP: Duration = Duration::from_secs(60);
@@ -79,18 +78,6 @@ struct Drawing {
     second: Option<u64>,
 }
 
-/// Builds the controller's context from single fields, so the controller
-/// itself can be borrowed beside it.
-macro_rules! context {
-    ($tui:ident, $now:expr) => {
-        ControllerContext {
-            model: $tui.model.as_deref(),
-            hit_map: &$tui.hit_map,
-            now: $now,
-        }
-    };
-}
-
 pub(super) struct TuiLoop {
     session: Box<dyn SessionPort>,
     input: Box<dyn InputSource>,
@@ -98,14 +85,12 @@ pub(super) struct TuiLoop {
     output: Output,
     screen: Screen,
     stage: Stage,
-    viewer: Viewer,
     controller: Controller,
     pace: Pace,
     model: Option<Arc<ViewModel>>,
     received_at: Duration,
     /// Until the first view opens: when it does at the latest.
     opens_at: Option<Duration>,
-    hit_map: HitMap,
     viewport: (u16, u16),
     /// Whether the terminal has the focus, and when it last heard from the
     /// owner.
@@ -136,13 +121,11 @@ impl TuiLoop {
             output: Output::new(transport),
             screen: Screen::new(),
             stage: Stage::new(true),
-            viewer: Viewer::builtin(),
-            controller: Controller::new(),
+            controller: Controller::default(),
             pace,
             model: None,
             received_at: Duration::ZERO,
             opens_at: Some(Duration::MAX),
-            hit_map: HitMap::default(),
             viewport,
             focused: true,
             touched_at: Duration::ZERO,
@@ -185,7 +168,7 @@ impl TuiLoop {
             Err(error) => return Err(error),
         }
         let now = self.clock.now();
-        self.controller.finish_input_batch(&*self.session);
+        self.ask();
         if self.controller.quit_requested() {
             self.session.request_shutdown("user");
             return Ok(Some(TuiExitReason::UserQuit));
@@ -234,15 +217,23 @@ impl TuiLoop {
             }
             Event::FocusLost => self.focused = false,
             _ => {
-                if let Event::Key(key) = event
-                    && let Some(name) = key_name(key)
-                {
-                    self.stage.press(name, now);
+                let seen = Seen {
+                    model: self.model.as_deref(),
+                    scene: self.stage.scene(),
+                    now,
+                    send: &|command| self.session.submit(command).is_ok(),
+                };
+                if let Some(key) = self.controller.handle(event, &seen) {
+                    self.stage.press(key, now);
                 }
-                self.controller
-                    .handle_event(event, &context!(self, now), &*self.session);
             }
         }
+    }
+
+    /// Asks for the readings of what the screen shows now.
+    fn ask(&mut self) {
+        self.controller
+            .ask(&|command| self.session.submit(command).is_ok());
     }
 
     /// Brings the terminal up to `now`: what is left of the last frame
@@ -252,12 +243,11 @@ impl TuiLoop {
             return Ok(());
         }
         if let Some(model) = self.session.take_projection() {
-            self.model = Some(model);
             self.received_at = now;
             self.stage.beat(now);
-            if let Some(model) = self.model.as_deref() {
-                self.controller.on_projection(model, now, &*self.session);
-            }
+            self.controller.on_projection(&model);
+            self.model = Some(model);
+            self.ask();
         }
         self.open(now);
         if self.next_frame(now).is_none_or(|due| due > now) {
@@ -300,18 +290,14 @@ impl TuiLoop {
     }
 
     fn draw(&mut self, now: Duration) {
-        let ui = self.controller.ui_state(now);
-        let model = self.model.clone().filter(|_| self.opens_at.is_none());
-        let input = RenderInput {
-            model: model.as_deref(),
-            ui: &ui,
-            projection_age_ms: u64::try_from(self.age(now).as_millis()).unwrap_or(u64::MAX),
+        let input = viewer::Input {
+            model: self.model.as_deref().filter(|_| self.opens_at.is_none()),
+            ui: &self.controller.ui,
+            age_ms: u64::try_from(self.age(now).as_millis()).unwrap_or(u64::MAX),
         };
         let area = Rect::new(0, 0, self.viewport.0, self.viewport.1);
-        let viewer = &self.viewer;
-        self.hit_map = self
-            .stage
-            .draw(area, now, |canvas| viewer.render(canvas, &input));
+        self.stage
+            .draw(area, now, |canvas| viewer::draw(canvas, &input));
     }
 
     /// When the frame after this one is due.

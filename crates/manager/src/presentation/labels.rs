@@ -5,7 +5,6 @@
 //! terminal-safe and projections stay small.
 
 use dgxtop_core::clock::NANOS_PER_MILLI;
-use dgxtop_core::commands::MAX_FILTER_BYTES;
 use dgxtop_core::naming::entity::SCOPE_SOC;
 use dgxtop_core::text::sanitize_display;
 use dgxtop_core::view::HostStatus;
@@ -60,31 +59,6 @@ pub(crate) fn host_state_text(subject: &str, status: &HostStatus) -> String {
         |detail| format!("{subject} {}: {detail}", status.state.label()),
     );
     note_text(&text)
-}
-
-/// The session filter as displayed (sanitized, at most the command limit).
-pub(crate) fn filter_text(raw: &str) -> String {
-    sanitize_display(raw, MAX_FILTER_BYTES)
-}
-
-/// Case-insensitive substring filter; an empty filter matches everything.
-pub(crate) struct TextNeedle {
-    needle: Option<String>,
-}
-
-impl TextNeedle {
-    pub(crate) fn new(raw: &str) -> Self {
-        let trimmed = raw.trim();
-        Self {
-            needle: (!trimmed.is_empty()).then(|| trimmed.to_lowercase()),
-        }
-    }
-
-    pub(crate) fn matches(&self, haystack: &str) -> bool {
-        self.needle
-            .as_deref()
-            .is_none_or(|needle| haystack.to_lowercase().contains(needle))
-    }
 }
 
 #[cfg(test)]

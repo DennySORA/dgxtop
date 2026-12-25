@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::PersistenceStatus;
 use crate::budget::BytePermit;
 use crate::canonical::GpuUsageKind;
-use crate::commands::{SortKey, ViewKind};
+use crate::commands::ViewKind;
 use crate::config::{Theme, ValueOrigin};
 use crate::identity::{EntityId, MetricKey, ModuleId, ProcessKey};
 use crate::metric::{CanonicalUnit, Scalar};
@@ -83,25 +83,6 @@ pub struct LastGoodView {
 /// GPU's temperature bar and History chart, and the color of a temperature
 /// wherever it is written.
 pub const TEMPERATURE_SCALE_C: f64 = 100.0;
-
-/// Rows of each overview GPU's utilization chart (D-43).
-pub const OVERVIEW_GPU_CHART_ROWS: u16 = 2;
-/// Overview GPU panel geometry (D-38, D-43), shared so the Viewer lays the
-/// panel out and the Manager sizes the copied process window from the same
-/// rows.
-///
-/// Per GPU a headline, the utilization bar with its chart under it, and
-/// the memory bar.
-pub const OVERVIEW_GPU_ROWS: u16 = 3 + OVERVIEW_GPU_CHART_ROWS;
-
-/// Rows `count` GPUs take inside the overview GPU panel: each GPU's rows
-/// and a divider between two GPUs (D-66).
-#[must_use]
-pub const fn overview_gpus_rows(count: u16) -> u16 {
-    count
-        .saturating_mul(OVERVIEW_GPU_ROWS)
-        .saturating_add(count.saturating_sub(1))
-}
 
 /// One displayable metric value with its evidence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -306,19 +287,18 @@ pub struct GpuCard {
     pub pcie_width: MetricCell,
     pub pcie_generation_max: MetricCell,
     pub pcie_width_max: MetricCell,
-    /// Deep data of the card the GPU view shows (D-48); `None` elsewhere,
-    /// so the overview carries none of it.
+    /// Deep data for the GPU view (D-48); `None` elsewhere, so the overview
+    /// carries none of it.
     pub details: Option<Box<GpuDetails>>,
     /// The device was removed: its values are the last ones read and no
     /// longer refresh.
     pub removed: bool,
     pub metadata: Vec<(String, String)>,
+    /// The utilization's last minutes, for the overview's chart.
     pub utilization_trend: Trend,
-    pub temperature_trend: Trend,
+    /// The power draw's last minutes on the GPU view, where they may hold a
+    /// higher peak than the record.
     pub power_trend: Trend,
-    /// Used framebuffer bytes, or on a unified-memory GPU the RAM its
-    /// processes hold (the VRAM chart, D-40).
-    pub memory_trend: Trend,
     /// The highest power draw the Overview History recorded over the last
     /// days, for a GPU without a power limit on the GPU view, whose power
     /// bar it scales (D-118); `None` elsewhere and until the history
@@ -392,7 +372,6 @@ pub struct UnifiedMemoryView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuView {
     pub cards: Vec<GpuCard>,
-    pub selected: Option<EntityId>,
     /// Why no GPU data is shown (disabled, NVML unavailable, quarantined ...).
     pub unavailable_reason: Option<String>,
 }
@@ -545,29 +524,21 @@ pub struct ProcessRowView {
     pub color_slot: Option<u8>,
 }
 
+impl ProcessRowView {
+    /// What it holds on all its GPUs; `None` while none says.
+    #[must_use]
+    pub fn gpu_memory_bytes(&self) -> Option<u64> {
+        let held = self.gpus.iter().filter_map(|gpu| gpu.memory_bytes);
+        held.reduce(u64::saturating_add)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessesView {
-    /// Visible window (plus small overscan), not the full table.
+    /// Every process on a GPU; the screen sorts and filters them.
     pub rows: Vec<ProcessRowView>,
-    pub window_start: u32,
-    pub total_rows: u32,
+    /// Processes were left out at the collector's limit.
     pub truncated: bool,
-    pub sort: SortKey,
-    pub ascending: bool,
-    pub filter: String,
-    pub gpu_filter: Option<(EntityId, String)>,
-    pub gpu_choices: Vec<(EntityId, String)>,
-    pub selected: Option<ProcessKey>,
-    pub selected_index: Option<u32>,
-    /// The session's selected process is no longer in the process table (it
-    /// exited): its values are unavailable (AT09). A selection hidden by a
-    /// filter is not missing.
-    pub selected_missing: Option<ProcessKey>,
-    /// A listed process is encoding or decoding video on a GPU it is
-    /// listed for (D-139): the table then shows the encoder and decoder
-    /// shares, which it leaves out while every one of them is 0 or unread.
-    #[serde(default)]
-    pub video_engines_busy: bool,
 }
 
 /// One point of a history chart on the wall clock (D-51): this run's
@@ -680,8 +651,6 @@ pub struct HistoryChartView {
     /// recorded (D-50, D-82), of the view's
     /// [`HistoryView::requested_span_ns`].
     pub covered_ns: Option<u64>,
-    pub pending: bool,
-    pub error: Option<String>,
     /// The tracked processes' parts of a memory chart, in slot order
     /// (D-64); empty for other charts.
     pub parts: Vec<HistoryPart>,
@@ -856,8 +825,6 @@ pub struct HistoryView {
     pub utc_offset_s: i32,
     pub charts: Vec<HistoryChartView>,
     pub disk: DiskHistory,
-    /// Why there is nothing to chart (no history service, no series yet).
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1019,25 +986,16 @@ pub struct HeaderView {
     pub total_power: MetricCell,
 }
 
-/// What the screen shows, as the user last asked for it. The selection
-/// belongs to the view:
-///
-/// * Overview: `selected_process` is the process table's, `selected_entity_id`
-///   the GPU whose processes show (`None`: every GPU's) and `filter` keeps the
-///   processes whose name holds it;
-/// * GPU: `selected_entity_id` is the GPU shown;
-/// * History: `selected_process` is the run under the Process History's
-///   cursor, of any boot, and `filter` keeps the runs whose name or PID hold
-///   it;
-/// * Settings: `selected_entity_id` is the module under the cursor.
+/// What the Manager is to read for the screen. Selections and orders that
+/// need no other readings are the screen's own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
     pub view: ViewKind,
-    pub selected_entity_id: Option<EntityId>,
+    /// The run under the Process History's cursor, of any boot, which is
+    /// read in full.
     pub selected_process: Option<ProcessKey>,
+    /// Keeps the runs whose name or PID hold it.
     pub filter: String,
-    pub sort: SortKey,
-    pub ascending: bool,
     /// The bar sizes of the Overview History (never `Auto`) and of the
     /// Process History (D-78, D-80).
     pub overview_bar: BarSize,
@@ -1049,11 +1007,8 @@ impl Default for SessionState {
     fn default() -> Self {
         Self {
             view: ViewKind::Overview,
-            selected_entity_id: None,
             selected_process: None,
             filter: String::new(),
-            sort: SortKey::GpuMemory,
-            ascending: false,
             overview_bar: BarSize::overview_default(),
             process_bar: BarSize::default(),
         }

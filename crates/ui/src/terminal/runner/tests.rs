@@ -14,7 +14,7 @@ use dgxtop_core::ports::{DispatchError, SessionPort, TerminalTransport, Wake};
 use dgxtop_core::view::{CellState, ViewModel};
 
 use super::*;
-use crate::controller::ModeKind;
+use crate::state::Mode as Input;
 use crate::test_fixtures;
 
 #[derive(Clone, Default)]
@@ -458,7 +458,7 @@ fn input_and_q_still_work_while_output_is_blocked_for_30_seconds() {
     rig.steps_until(10, |rig| rig.tui.output.is_pending());
     assert!(rig.tui.output.is_pending(), "the first frame is stuck");
     rig.script.push(Step::Wait(Duration::from_secs(30)));
-    rig.script.key('j');
+    rig.script.key('2');
     rig.script.key('q');
     let mut published_newer = false;
     let exit = rig.steps_until(10_000, |rig| {
@@ -474,9 +474,9 @@ fn input_and_q_still_work_while_output_is_blocked_for_30_seconds() {
     let session = rig.session.lock().unwrap();
     assert_eq!(session.takes, 1, "nothing is drawn that cannot be shown");
     assert!(session.slot.is_some());
-    let moved = |command: &Command| matches!(command, Command::Show(_));
+    let asked = |command: &Command| matches!(command, Command::Show(shown) if shown.view == ViewKind::GpuDetail);
     assert!(
-        session.submitted.iter().any(moved),
+        session.submitted.iter().any(asked),
         "keys were turned into commands while blocked"
     );
     drop(session);
@@ -492,13 +492,23 @@ fn input_and_q_still_work_while_output_is_blocked_for_30_seconds() {
 #[test]
 fn a_signal_leaves_only_once_its_question_is_answered() {
     let mut rig = Rig::new(Mode::AcceptAll, (160, 50));
+    let asked = |rig: &Rig| matches!(rig.tui.controller.ui.mode, Input::Asking(_));
+    let stops = |rig: &Rig| {
+        let mut sent = rig.submitted();
+        sent.retain(|command| matches!(command, Command::StopProcess { .. }));
+        sent.len()
+    };
     rig.publish_revision(ViewKind::Overview, 1);
     rig.steps_until(20, |rig| rig.frames() == 1);
+    rig.script.key('j');
+    rig.run_for(Duration::from_millis(50));
     rig.script.key('K');
-    rig.steps_until(20, |rig| rig.tui.controller.mode() == ModeKind::Confirm);
-    assert_eq!(rig.tui.controller.mode(), ModeKind::Confirm);
-    assert_eq!(rig.submitted(), []);
+    rig.steps_until(20, asked);
+    assert!(asked(&rig));
+    assert_eq!(stops(&rig), 0);
+    // The question has to stand on the screen before a key answers it.
+    rig.run_for(Duration::from_millis(50));
     rig.script.key('y');
-    rig.steps_until(20, |rig| !rig.submitted().is_empty());
-    assert!(matches!(rig.submitted()[..], [Command::StopProcess { .. }]));
+    rig.steps_until(20, |rig| stops(rig) > 0);
+    assert_eq!(stops(&rig), 1);
 }

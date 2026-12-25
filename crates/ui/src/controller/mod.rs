@@ -1,21 +1,14 @@
-//! Controller: a key or a click becomes what the screen shows next or a
-//! command to the Manager, never a side effect.
+//! What the owner's keys, clicks and wheel do.
 //!
-//! The [`keymap`] names what a key means, this module routes it by mode and
-//! view, and [`wanted`] holds what the user asked to see. What cannot be
-//! undone is asked first, from the rows the user sees. A selection is always
-//! a `ProcessKey` or an entity, never a row's place.
+//! An event is answered from the screen it was meant for: it changes the
+//! [`UiState`] and shows with the next frame. What only the Manager can do
+//! leaves as a command that nothing waits for, and what cannot be undone is
+//! asked first. A process or a GPU is chosen by its identity, never by its
+//! row.
 
-mod filter;
-mod folds;
-mod history;
-pub mod keymap;
-mod navigation;
-mod notices;
-mod paging;
-mod wanted;
+mod runs;
+mod steps;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crossterm::event::{
@@ -23,1307 +16,651 @@ use crossterm::event::{
 };
 use dgxtop_core::action::{Refusal, Signal};
 use dgxtop_core::commands::{About, Command, CommandResult, Setting, ViewKind};
-use dgxtop_core::identity::{EntityId, ModuleId, ProcessKey};
-use dgxtop_core::ports::{DispatchError, SessionPort};
-use dgxtop_core::view::{BannerLevel, SessionState, ViewModel};
-
-use crate::num::saturate_u16;
-
-pub use filter::{FilterEdit, FilterEditError};
-pub use keymap::{KeyAction, ModeKind};
-pub use navigation::{INTERVAL_STEPS_MS, Movement};
-pub use notices::MAX_NOTICES;
-
-use history::RunSet;
-use notices::Notices;
-use paging::PageStep;
-use wanted::Wanted;
-
-use crate::modules::folds::{FoldPlace, fold_at, fold_of};
-use crate::modules::{
-    CPU_MODULE_ID, GPU_MODULE_ID, HISTORY_MODULE_ID, MEMORY_MODULE_ID, PROCESSES_MODULE_ID,
+use dgxtop_core::identity::EntityId;
+use dgxtop_core::tiers::BarSize;
+use dgxtop_core::view::{
+    BannerLevel, ProcessHistoryView, ProcessesView, SessionState, SettingsView, ViewModel,
 };
-use crate::registry::controls;
-pub use crate::viewer::UiState;
-use crate::viewer::{HiddenBanners, HitMap, ModeView, Question};
-use crate::views;
 
-/// Lines a module's scrollable part may be scrolled past its start.
-const MAX_MODULE_SCROLL: u16 = 64;
-/// Page size for list views without a measured table.
-const DEFAULT_PAGE: u32 = 10;
-/// A seek toward an off-window target gives up after this long without
-/// progress (each re-centred projection that advances it refreshes it).
-const SEEK_TTL: Duration = Duration::from_secs(5);
-/// Upper bound of automatic seek steps (one per projection).
-const MAX_SEEK_STEPS: u16 = 512;
-/// An interval asked for is taken to be on its way for this long; the next
+use crate::modules::folds::{fold_at, fold_of};
+use crate::modules::history::history_gpus;
+use crate::scene::{Hit, Scene};
+use crate::state::{FilterText, Live, Mode, Question, RunSet, UiState};
+use crate::views::{HistoryPage, Tab};
+use steps::{Step, next_interval};
+
+/// An interval asked for is taken to be on its way for this long: the next
 /// press goes on from it.
 const INTERVAL_TTL: Duration = Duration::from_secs(2);
 
-/// Where commands go: the Manager's session (it never waits).
-pub trait CommandSink {
-    /// # Errors
-    ///
-    /// Returns a `DispatchError` when the command was not taken; nothing
-    /// happens then.
-    fn submit(&self, command: Command) -> Result<(), DispatchError>;
-}
-
-impl<T: SessionPort + ?Sized> CommandSink for T {
-    fn submit(&self, command: Command) -> Result<(), DispatchError> {
-        SessionPort::submit(self, command)
-    }
-}
-
-/// Facts the router needs about what is on screen.
-#[derive(Debug, Clone, Copy)]
-pub struct ControllerContext<'a> {
-    /// The projection drawn in the last frame (what the user sees).
+/// What was on the screen when an event came, and where commands go.
+#[derive(Clone, Copy)]
+pub(crate) struct Seen<'a> {
     pub model: Option<&'a ViewModel>,
-    /// `HitMap` of the last rendered frame.
-    pub hit_map: &'a HitMap,
-    /// Loop clock.
+    pub scene: &'a Scene,
     pub now: Duration,
+    /// Hands a command to the Manager; `false` while it takes none.
+    pub send: &'a dyn Fn(Command) -> bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InputMode {
-    Normal,
-    Filter(FilterEdit),
-    Asking(Asked),
-}
-
-/// What `y`/`Enter` does while a question is open.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Asked {
-    /// Sends `signal` to the process drawn as `name`.
-    Signal {
-        target: ProcessKey,
-        name: String,
-        signal: Signal,
-    },
-    /// Deletes these ended runs from the Process History (D-108), or every
-    /// one the filter keeps (D-128); `running` runs stay.
-    DeleteRuns { runs: RunSet, running: usize },
-}
-
-impl Asked {
-    fn question(&self) -> Question {
-        match self {
-            Self::Signal {
-                target,
-                name,
-                signal,
-            } => Question::Signal {
-                target: target.clone(),
-                name: name.clone(),
-                signal: *signal,
-            },
-            Self::DeleteRuns { runs, running } => Question::DeleteRuns {
-                runs: runs.len(),
-                running: *running,
-                every: matches!(runs, RunSet::Every { .. }),
-            },
-        }
+impl<'a> Seen<'a> {
+    fn processes(&self) -> Option<&'a ProcessesView> {
+        self.model?.modules.processes.as_deref()
     }
 
-    /// The command that does it, and what a notice calls it.
-    fn command(&self) -> (Command, &'static str) {
-        match self {
-            Self::Signal { target, signal, .. } => {
-                let command = Command::StopProcess {
-                    target: target.clone(),
-                    signal: *signal,
-                };
-                (command, "the signal")
-            }
-            Self::DeleteRuns { runs, .. } => (runs.command(), "the deletion"),
-        }
+    fn runs(&self) -> Option<&'a ProcessHistoryView> {
+        self.model?.modules.process_history.as_deref()
+    }
+
+    fn settings(&self) -> Option<&'a SettingsView> {
+        self.model?.modules.settings.as_deref()
     }
 }
 
-/// A selection move whose target lies outside the projected window.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProcessSeek {
-    requested: ProcessKey,
-    requested_index: u32,
-    goal: Option<u32>,
-    steps: u16,
-    view: ViewKind,
-    started_at: Duration,
-}
-
-/// The Controller.
-#[derive(Debug)]
-pub struct Controller {
-    mode: InputMode,
-    wanted: Wanted,
-    seek: Option<ProcessSeek>,
-    notices: Notices,
-    quit: bool,
-    version: u64,
-    /// The interval asked for last, and when, until a projection shows it.
+/// The state of the interface and everything that changes it.
+#[derive(Debug, Default)]
+pub(crate) struct Controller {
+    pub(crate) ui: UiState,
+    /// What the Manager was asked to read last.
+    asked: SessionState,
+    /// The interval asked for and when, until it shows.
     interval: Option<(u32, Duration)>,
-    /// The tab the live view was opened from, while it covers the screen
-    /// (D-161).
-    live: Option<views::Tab>,
-    /// Collapsible modules the user expanded (presentation only).
-    expanded: BTreeSet<ModuleId>,
-    /// How far the user scrolled each module's scrollable part (D-70).
-    scroll: BTreeMap<ModuleId, u16>,
-    /// Each module's inner tab (D-72).
-    tabs: BTreeMap<ModuleId, u8>,
-    /// How far each module's page is scrolled down (D-107).
-    offsets: BTreeMap<ModuleId, u16>,
-    /// The runs marked in the Process History (D-108).
-    marked: BTreeSet<ProcessKey>,
-    /// The filter under which `a` marked every ended run, listed or not
-    /// (D-128); `None` once the marks change one by one.
-    marked_every: Option<String>,
-    /// The entity picked in each module: the GPU History's GPU (D-107).
-    picks: BTreeMap<ModuleId, EntityId>,
+    /// The filter whose ended runs are all marked, listed or not (D-128).
+    every: Option<String>,
     /// The runs being deleted: their marks stay until they are gone
     /// (D-108).
     deleting: Option<RunSet>,
-    /// The panels folded away (D-114).
-    folds: folds::Folds,
     /// A command line to copy with the next frame (D-76).
     clipboard: Option<String>,
-    /// The banners hidden with `Esc` once known (D-147).
-    hidden_banners: HiddenBanners,
-}
-
-impl Default for Controller {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn current_view(context: &ControllerContext<'_>) -> ViewKind {
-    context
-        .model
-        .map_or(ViewKind::Overview, |model| model.session.view)
+    quit: bool,
+    version: u64,
 }
 
 impl Controller {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            mode: InputMode::Normal,
-            wanted: Wanted::default(),
-            seek: None,
-            notices: Notices::default(),
-            quit: false,
-            version: 0,
-            interval: None,
-            live: None,
-            expanded: BTreeSet::new(),
-            scroll: BTreeMap::new(),
-            clipboard: None,
-            tabs: BTreeMap::new(),
-            offsets: BTreeMap::new(),
-            marked: BTreeSet::new(),
-            marked_every: None,
-            picks: BTreeMap::new(),
-            deleting: None,
-            folds: folds::Folds::default(),
-            hidden_banners: HiddenBanners::default(),
-        }
-    }
-
-    /// The user asked to quit (`q` / `Ctrl-C`).
-    #[must_use]
-    pub const fn quit_requested(&self) -> bool {
+    pub(crate) const fn quit_requested(&self) -> bool {
         self.quit
     }
 
-    /// Increments whenever something the Viewer shows changed.
-    #[must_use]
-    pub const fn version(&self) -> u64 {
+    /// Goes up whenever the screen has to be drawn anew.
+    pub(crate) const fn version(&self) -> u64 {
         self.version
     }
 
-    const fn bump(&mut self) {
-        self.version = self.version.wrapping_add(1);
+    /// Something on the screen goes by itself: a message, which
+    /// [`tick`](Self::tick) takes away in time.
+    pub(crate) fn is_timed(&self) -> bool {
+        !self.ui.notices.is_empty()
     }
 
-    /// Adds a notice (also used by the runner for output problems).
-    pub fn notify(&mut self, level: BannerLevel, text: impl Into<String>, now: Duration) {
-        self.notices.push(level, text, now);
-        self.bump();
-    }
-
-    /// Something on the screen ends or counts by itself: a notice, which
-    /// [`Self::tick`] takes away in time.
-    #[must_use]
-    pub fn is_timed(&self) -> bool {
-        !self.notices.is_empty()
-    }
-
-    /// Current input mode.
-    #[must_use]
-    pub const fn mode(&self) -> ModeKind {
-        match self.mode {
-            InputMode::Normal => ModeKind::Normal,
-            InputMode::Filter(_) => ModeKind::Filter,
-            InputMode::Asking(_) => ModeKind::Confirm,
+    pub(crate) fn tick(&mut self, now: Duration) {
+        if self.ui.notices.expire(now) {
+            self.version += 1;
         }
-    }
-
-    /// What the Viewer draws beside the projection.
-    #[must_use]
-    pub fn ui_state(&self, _now: Duration) -> UiState {
-        let mode = match &self.mode {
-            InputMode::Normal => ModeView::Normal,
-            InputMode::Filter(edit) => ModeView::Filter {
-                buffer: edit.text().to_owned(),
-                cursor: edit.cursor(),
-            },
-            InputMode::Asking(asked) => ModeView::Question(asked.question()),
-        };
-        UiState {
-            mode,
-            notices: self.notices.visible(),
-            live: self.live.is_some(),
-            expanded: self.expanded.clone(),
-            scroll: self.scroll.clone(),
-            tabs: self.tabs.clone(),
-            offsets: self.offsets.clone(),
-            marked: std::sync::Arc::new(self.marked.clone()),
-            picks: self.picks.clone(),
-            folded: std::sync::Arc::new(self.folds.shown().clone()),
-            hidden_banners: std::sync::Arc::new(self.hidden_banners.clone()),
-        }
-    }
-
-    /// Routes one input event.
-    pub fn handle_event<S: CommandSink + ?Sized>(
-        &mut self,
-        event: &Event,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        match event {
-            Event::Key(key) => self.handle_key(key, context, sink),
-            Event::Mouse(mouse) => self.handle_mouse(*mouse, context, sink),
-            Event::Paste(text) => self.paste(text, context.now),
-            Event::FocusGained | Event::FocusLost | Event::Resize(..) => {}
-        }
-    }
-
-    /// End of an input batch: what the keys of the batch made of the view
-    /// leaves as one command.
-    pub fn finish_input_batch<S: CommandSink + ?Sized>(&mut self, sink: &S) {
-        self.wanted.send(sink);
-    }
-
-    /// Housekeeping on the loop clock: old notices go.
-    pub fn tick(&mut self, now: Duration) {
-        if self.notices.expire(now) {
-            self.bump();
-        }
-    }
-
-    fn handle_key<S: CommandSink + ?Sized>(
-        &mut self,
-        key: &KeyEvent,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        if key.kind == KeyEventKind::Release {
-            return;
-        }
-        let mode = self.mode();
-        match keymap::resolve(key, mode, current_view(context)) {
-            Some(action) => self.apply(action, context, sink),
-            None if mode == ModeKind::Filter => self.edit_filter(key, context.now),
-            None => {}
-        }
-    }
-
-    fn apply<S: CommandSink + ?Sized>(
-        &mut self,
-        action: KeyAction,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let view = current_view(context);
-        if self.live.is_some() && !works_on_the_live_view(action) {
-            return;
-        }
-        self.show_panels_for(action, view);
-        match action {
-            KeyAction::Quit => {
-                self.quit = true;
-                self.bump();
-            }
-            KeyAction::DismissNotices => self.dismiss(context),
-            KeyAction::ToggleLive => self.toggle_live(),
-            KeyAction::ZoomProcesses => self.toggle_expanded_named(PROCESSES_MODULE_ID),
-            KeyAction::MoveDown
-            | KeyAction::MoveUp
-            | KeyAction::PageDown
-            | KeyAction::PageUp
-            | KeyAction::First
-            | KeyAction::Last => {
-                self.navigate(movement_for(action, context), context);
-            }
-            KeyAction::ShowTab(target) => self.show_tab(target),
-            KeyAction::NextView | KeyAction::PreviousView => {
-                self.cycle_tab(action == KeyAction::NextView);
-            }
-            KeyAction::NextGpu | KeyAction::PreviousGpu => {
-                self.navigate_gpu(one_row(action == KeyAction::NextGpu), context);
-            }
-            KeyAction::CycleGpuFilter => self.cycle_gpu_filter(context),
-            KeyAction::StartFilter => self.start_filter(context),
-            KeyAction::CycleSort => self.reorder(|wanted| wanted.sort = wanted.sort.next()),
-            KeyAction::ToggleOrder => self.reorder(|wanted| wanted.ascending = !wanted.ascending),
-            KeyAction::FasterInterval => self.change_interval(true, context, sink),
-            KeyAction::SlowerInterval => self.change_interval(false, context, sink),
-            KeyAction::Terminate => self.ask_signal(Signal::Sigterm, context),
-            KeyAction::Kill => self.ask_signal(Signal::Sigkill, context),
-            KeyAction::Confirm => self.answer(true, context, sink),
-            KeyAction::Cancel => self.answer(false, context, sink),
-            KeyAction::NextHistoryBarSize => self.cycle_history_bar_size(true),
-            KeyAction::PreviousHistoryBarSize => self.cycle_history_bar_size(false),
-            KeyAction::ToggleModule => self.toggle_module(context, sink),
-            KeyAction::ToggleCpuDetail => self.toggle_expanded_named(CPU_MODULE_ID),
-            KeyAction::ScrollMemoryUp | KeyAction::ScrollMemoryDown => {
-                if let Ok(memory) = ModuleId::new(MEMORY_MODULE_ID) {
-                    self.scroll_module(memory, action == KeyAction::ScrollMemoryDown);
-                }
-            }
-            // The GPU History: ↑/↓ pick the GPU (D-107, D-148).
-            KeyAction::HistoryDown | KeyAction::HistoryUp
-                if self.history_page() == views::GPU_HISTORY_PAGE =>
-            {
-                self.navigate_history_gpu(one_row(action == KeyAction::HistoryDown), context);
-            }
-            // Every page but the list scrolls: the Overview History has no
-            // GPU to pick, so ↑/↓ scroll its panels as PgUp/PgDn do
-            // (D-148), and g/G go to the first and the last panels of both
-            // chart pages (D-107); an opened run's ↑/↓ and g/G turn its
-            // charts' pages and never switch to another run (D-116).
-            KeyAction::HistoryDown
-            | KeyAction::HistoryUp
-            | KeyAction::HistoryFirst
-            | KeyAction::HistoryLast
-                if self.history_page() != views::PROCESS_LIST_PAGE =>
-            {
-                if let Some(step) = PageStep::of_history_key(action) {
-                    self.scroll_page(HISTORY_MODULE_ID, step, context);
-                }
-            }
-            KeyAction::HistoryDown
-            | KeyAction::HistoryUp
-            | KeyAction::HistoryFirst
-            | KeyAction::HistoryLast
-            | KeyAction::HistoryOpen => {
-                self.navigate_history(action, context);
-            }
-            KeyAction::HistoryMark => self.toggle_mark(context),
-            KeyAction::HistoryMarkAll => self.toggle_mark_all(context),
-            KeyAction::HistoryDelete => self.ask_delete(context),
-            KeyAction::HistoryExpandCommand if self.history_page() == views::RUN_PAGE => {
-                self.toggle_expanded_named(HISTORY_MODULE_ID);
-            }
-            KeyAction::HistoryExpandCommand => {}
-            KeyAction::HistoryCopyCommand => self.copy_command(context),
-            KeyAction::Fold(key) => self.toggle_fold(key, context, sink),
-            KeyAction::UnfoldAll => self.unfold_all(context, sink),
-            KeyAction::FilterApply => self.finish_filter(true, context),
-            KeyAction::FilterClear => self.finish_filter(false, context),
-        }
-    }
-
-    /// A key of one of the Overview's other panels shows them again first,
-    /// so it never acts on a panel out of sight (D-121).
-    fn show_panels_for(&mut self, action: KeyAction, view: ViewKind) {
-        let acts_on_a_panel = matches!(
-            action,
-            KeyAction::ToggleCpuDetail
-                | KeyAction::ScrollMemoryUp
-                | KeyAction::ScrollMemoryDown
-                | KeyAction::Fold(_)
-                | KeyAction::UnfoldAll
-        );
-        if view == ViewKind::Overview && acts_on_a_panel && self.unzoom_processes() {
-            self.bump();
-        }
-    }
-
-    /// `Esc`: the notices, the banners and the marks go; with nothing else
-    /// to dismiss, the Overview's panels come back (D-121).
-    fn dismiss(&mut self, context: &ControllerContext<'_>) {
-        let dismissed = self.notices.clear();
-        if let Some(tab) = self.live {
-            // The banners and marks of the views under it stay.
-            if dismissed {
-                self.bump();
-            } else {
-                self.show_tab(tab);
-            }
-            return;
-        }
-        let hidden = context
-            .model
-            .is_some_and(|model| self.hidden_banners.hide_all(&model.banners));
-        let unmarked = self.clear_marks();
-        if dismissed || hidden || unmarked || self.unzoom_processes() {
-            self.bump();
-        }
-    }
-
-    /// Covers the screen with the live view, which stands on the
-    /// Overview's readings, or shows the tab it was opened from again.
-    fn toggle_live(&mut self) {
-        if let Some(tab) = self.live {
-            self.show_tab(tab);
-        } else {
-            let from = self.wanted_tab();
-            self.show_tab(views::Tab::Overview);
-            self.live = Some(from);
-        }
-    }
-
-    /// The tab asked for last, shown yet or not, so bursts of keys advance.
-    fn wanted_tab(&self) -> views::Tab {
-        views::Tab::of(self.wanted.state().view, self.history_page())
-    }
-
-    fn cycle_tab(&mut self, forward: bool) {
-        let current = self.wanted_tab();
-        self.show_tab(if forward {
-            views::next_tab(current)
-        } else {
-            views::previous_tab(current)
-        });
-    }
-
-    /// Expands the module named `module_id`, or folds it back.
-    fn toggle_expanded_named(&mut self, module_id: &str) {
-        if let Ok(module) = ModuleId::new(module_id) {
-            self.toggle_expanded(module);
-        }
-    }
-
-    fn set_mode(&mut self, mode: InputMode) {
-        if self.mode != mode {
-            self.mode = mode;
-            self.bump();
-        }
-    }
-
-    /// Sort and filter changes reorder the list: any seek toward a place
-    /// in it stops.
-    fn reorder(&mut self, change: impl FnOnce(&mut SessionState)) {
-        if self.wanted.change(change) {
-            self.seek = None;
-        }
-    }
-
-    /// Shows `tab`: its view and, for a history tab, its page (D-75); the
-    /// process history keeps an open process open.
-    fn show_tab(&mut self, tab: views::Tab) {
-        self.live = None;
-        // The processes shown alone are for a moment on the Overview (D-121).
-        if tab.view() != ViewKind::Overview {
-            self.unzoom_processes();
-        }
-        let page = self.history_page();
-        match tab {
-            views::Tab::OverviewHistory => self.set_history_page(views::OVERVIEW_HISTORY_PAGE),
-            views::Tab::GpuHistory => self.set_history_page(views::GPU_HISTORY_PAGE),
-            views::Tab::ProcessHistory if views::is_chart_page(page) => {
-                self.set_history_page(views::PROCESS_LIST_PAGE);
-            }
-            _ => {}
-        }
-        self.bump();
-        self.show_view(tab.view());
-    }
-
-    /// Shows the history module's `page`; another page starts at its top
-    /// (the module's offset scrolls the Overview History and the GPU
-    /// History and turns a run's pages, D-107, D-112).
-    fn set_history_page(&mut self, page: u8) {
-        let Ok(history) = ModuleId::new(HISTORY_MODULE_ID) else {
-            return;
-        };
-        if self.tabs.insert(history.clone(), page) != Some(page) {
-            self.offsets.remove(&history);
-        }
-        self.bump();
-    }
-
-    /// An opened run shows from its first page.
-    fn reset_run_page(&mut self) {
-        if let Ok(history) = ModuleId::new(HISTORY_MODULE_ID)
-            && self.offsets.remove(&history).is_some()
-        {
-            self.bump();
-        }
-    }
-
-    /// The history module's page (`views::OVERVIEW_HISTORY_PAGE` until a
-    /// tab or a key shows another).
-    fn history_page(&self) -> u8 {
-        ModuleId::new(HISTORY_MODULE_ID)
-            .ok()
-            .and_then(|history| self.tabs.get(&history).copied())
-            .unwrap_or(0)
-    }
-
-    fn show_view(&mut self, view: ViewKind) {
-        if self.wanted.switch_view(view) {
-            self.seek = None;
-        }
-    }
-
-    fn navigate(&mut self, movement: Movement, context: &ControllerContext<'_>) {
-        match current_view(context) {
-            ViewKind::Overview => self.navigate_processes(movement, context),
-            // Pages of the GPU's sections; `←`/`→` pick the GPU (D-110).
-            ViewKind::GpuDetail => {
-                self.scroll_page(GPU_MODULE_ID, PageStep::of(movement), context);
-            }
-            ViewKind::Settings => self.navigate_modules(movement, context),
-            // PgUp/PgDn scroll the bands of the Overview History and the
-            // GPU History (D-107) and turn an opened run's pages (D-112,
-            // D-116).
-            ViewKind::History if self.history_page() != views::PROCESS_LIST_PAGE => {
-                self.scroll_page(HISTORY_MODULE_ID, PageStep::of(movement), context);
-            }
-            ViewKind::History => {}
-        }
-    }
-
-    fn navigate_processes(&mut self, movement: Movement, context: &ControllerContext<'_>) {
-        let Some(processes) = context
-            .model
-            .and_then(|model| model.modules.processes.as_deref())
-        else {
-            return;
-        };
-        let view = current_view(context);
-        let base = self
-            .seek
-            .as_ref()
-            .filter(|seek| {
-                seek.view == view && context.now.saturating_sub(seek.started_at) <= SEEK_TTL
-            })
-            .map(|seek| seek.goal.unwrap_or(seek.requested_index));
-        let Some(step) = navigation::process_target(processes, base, movement) else {
-            return;
-        };
-        self.select_process(step.key.clone());
-        self.seek = Some(ProcessSeek {
-            requested: step.key,
-            requested_index: step.index,
-            goal: step.goal,
-            steps: 0,
-            view,
-            started_at: context.now,
-        });
-    }
-
-    fn select_process(&mut self, process: ProcessKey) {
-        self.wanted
-            .change(|wanted| wanted.selected_process = Some(process));
-    }
-
-    fn select_entity(&mut self, entity: EntityId) {
-        self.wanted
-            .change(|wanted| wanted.selected_entity_id = Some(entity));
-    }
-
-    fn navigate_gpu(&mut self, movement: Movement, context: &ControllerContext<'_>) {
-        let Some(gpu) = context.model.and_then(|model| model.modules.gpu.as_deref()) else {
-            return;
-        };
-        let ids: Vec<EntityId> = gpu
-            .cards
-            .iter()
-            .map(|card| card.entity_id.clone())
-            .collect();
-        // Without a selection the detail view shows the first card.
-        let selected = self.wanted.state().selected_entity_id.as_ref();
-        let current = selected
-            .filter(|id| ids.contains(id))
-            .or(gpu.selected.as_ref())
-            .or_else(|| ids.first());
-        if let Some(next) = navigation::step_list(&ids, current, movement) {
-            self.select_entity(next);
-        }
-    }
-
-    fn navigate_modules(&mut self, movement: Movement, context: &ControllerContext<'_>) {
-        let Some(settings) = context
-            .model
-            .and_then(|model| model.modules.settings.as_deref())
-        else {
-            return;
-        };
-        let ids: Vec<EntityId> = settings
-            .modules
-            .iter()
-            .filter_map(|(module_id, _)| EntityId::new(module_id.as_str()).ok())
-            .collect();
-        let selected = self.wanted.state().selected_entity_id.as_ref();
-        let current = selected.filter(|id| ids.contains(id));
-        if let Some(next) = navigation::step_list(&ids, current, movement) {
-            self.select_entity(next);
-        }
-    }
-
-    fn cycle_gpu_filter(&mut self, context: &ControllerContext<'_>) {
-        let Some(processes) = context
-            .model
-            .and_then(|model| model.modules.processes.as_deref())
-        else {
-            return;
-        };
-        let choices = &processes.gpu_choices;
-        self.reorder(|wanted| {
-            wanted.selected_entity_id =
-                navigation::cycle_gpu_filter(choices, wanted.selected_entity_id.as_ref());
-        });
-    }
-
-    /// `w`/`W` on the history view: the Overview History's bar size, or on
-    /// an opened run the Process History's (D-77, D-78), each its own
-    /// (D-80).
-    fn cycle_history_bar_size(&mut self, forward: bool) {
-        let on_run = self.history_page() == views::RUN_PAGE;
-        self.wanted.change(|wanted| {
-            if on_run {
-                wanted.process_bar = wanted.process_bar.step(forward);
-            } else {
-                wanted.overview_bar = wanted.overview_bar.step_overview(forward);
-            }
-        });
-    }
-
-    /// `/`: a filter of the Overview's processes, or of the Process
-    /// History's runs (D-113), which an opened run leaves for the list.
-    fn start_filter(&mut self, context: &ControllerContext<'_>) {
-        match current_view(context) {
-            ViewKind::Overview => {}
-            ViewKind::History if !views::is_chart_page(self.history_page()) => {
-                self.set_history_page(views::PROCESS_LIST_PAGE);
-            }
-            _ => return,
-        }
-        let edit = FilterEdit::new(&self.wanted.state().filter);
-        self.set_mode(InputMode::Filter(edit));
-    }
-
-    fn finish_filter(&mut self, apply: bool, context: &ControllerContext<'_>) {
-        let InputMode::Filter(edit) = std::mem::replace(&mut self.mode, InputMode::Normal) else {
-            return;
-        };
-        self.bump();
-        let text = if apply {
-            edit.text().to_owned()
-        } else {
-            String::new()
-        };
-        let runs = current_view(context) == ViewKind::History;
-        self.reorder(|wanted| {
-            wanted.filter = text;
-            // The run list starts at its first match.
-            if runs {
-                wanted.selected_process = None;
-            }
-        });
-        if runs && let Ok(history) = ModuleId::new(HISTORY_MODULE_ID) {
-            self.scroll.insert(history, 0);
-            // `a` marked every run another filter kept.
-            self.marked_every = None;
-        }
-    }
-
-    fn edit_filter(&mut self, key: &KeyEvent, now: Duration) {
-        let InputMode::Filter(edit) = &mut self.mode else {
-            return;
-        };
-        let control = key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        // Readline's Ctrl keys stand in for the arrows, Home and End on a
-        // keyboard without them.
-        let code = match key.code {
-            KeyCode::Char('b') if control => KeyCode::Left,
-            KeyCode::Char('f') if control => KeyCode::Right,
-            KeyCode::Char('a') if control => KeyCode::Home,
-            KeyCode::Char('e') if control => KeyCode::End,
-            code => code,
-        };
-        let outcome = match code {
-            KeyCode::Char(character) if !control => edit.insert(character).map(|()| true),
-            KeyCode::Backspace => {
-                edit.backspace();
-                Ok(true)
-            }
-            KeyCode::Delete => {
-                edit.delete();
-                Ok(true)
-            }
-            KeyCode::Left => {
-                edit.left();
-                Ok(true)
-            }
-            KeyCode::Right => {
-                edit.right();
-                Ok(true)
-            }
-            KeyCode::Home => {
-                edit.home();
-                Ok(true)
-            }
-            KeyCode::End => {
-                edit.end();
-                Ok(true)
-            }
-            _ => Ok(false),
-        };
-        match outcome {
-            Ok(true) => self.bump(),
-            Ok(false) => {}
-            Err(error) => self.notify(BannerLevel::Warning, error.to_string(), now),
-        }
-    }
-
-    fn paste(&mut self, text: &str, now: Duration) {
-        let InputMode::Filter(edit) = &mut self.mode else {
-            return;
-        };
-        let mut failure = None;
-        for character in text.chars().filter(|character| !character.is_control()) {
-            if let Err(error) = edit.insert(character) {
-                failure = Some(error);
-                break;
-            }
-        }
-        self.bump();
-        if let Some(error) = failure {
-            self.notify(BannerLevel::Warning, error.to_string(), now);
-        }
-    }
-
-    fn handle_mouse<S: CommandSink + ?Sized>(
-        &mut self,
-        mouse: MouseEvent,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        match self.mode() {
-            ModeKind::Normal => {}
-            // Confirmation and text entry ignore the mouse: a click must
-            // never confirm or retarget anything.
-            ModeKind::Confirm | ModeKind::Filter => return,
-        }
-        // The wheel over a module's scrollable part scrolls it; anywhere
-        // else it moves the process selection.
-        let scrollable = context
-            .hit_map
-            .hit(mouse.column, mouse.row)
-            .filter(|target| target.control_id == controls::MODULE_SCROLL)
-            .map(|target| target.module_id.clone());
-        match (mouse.kind, scrollable) {
-            (MouseEventKind::Down(MouseButton::Left), _) => {
-                self.click(mouse.column, mouse.row, context, sink);
-            }
-            (MouseEventKind::ScrollDown, Some(module)) => self.scroll_module(module, true),
-            (MouseEventKind::ScrollUp, Some(module)) => self.scroll_module(module, false),
-            (MouseEventKind::ScrollDown, None) => self.navigate(Movement::Down(1), context),
-            (MouseEventKind::ScrollUp, None) => self.navigate(Movement::Up(1), context),
-            _ => {}
-        }
-    }
-
-    /// The process history (D-72, D-75, D-76): on the list `j`/`k` move the
-    /// cursor over the runs and `g`/`G` to the top and the end (D-108);
-    /// Enter opens or closes the run under it. The run under the cursor is
-    /// the view's selection, so the Manager details it. An opened run's
-    /// `j`/`k` and `g`/`G` turn its pages instead (D-116).
-    fn navigate_history(&mut self, action: KeyAction, context: &ControllerContext<'_>) {
-        let Ok(history) = ModuleId::new(HISTORY_MODULE_ID) else {
-            return;
-        };
-        let tab = self.history_page();
-        if views::is_chart_page(tab) {
-            return;
-        }
-        let Some(runs) = context
-            .model
-            .and_then(|model| model.modules.process_history.as_deref())
-        else {
-            return;
-        };
-        let last = saturate_u16(runs.runs.len().saturating_sub(1));
-        // A run that starts later moves the selected one down the list.
-        let selected = self.wanted.state().selected_process.as_ref();
-        let scroll = self.scroll.get(&history).copied().unwrap_or(0);
-        let cursor = selected
-            .and_then(|key| runs.runs.iter().position(|run| run.key == *key))
-            .map_or_else(|| scroll.min(last), saturate_u16);
-        let moved = match action {
-            KeyAction::HistoryOpen => {
-                self.set_history_page(if tab == views::PROCESS_LIST_PAGE {
-                    views::RUN_PAGE
-                } else {
-                    views::PROCESS_LIST_PAGE
-                });
-                cursor
-            }
-            KeyAction::HistoryDown => cursor.saturating_add(1).min(last),
-            KeyAction::HistoryUp => cursor.saturating_sub(1),
-            KeyAction::HistoryFirst => 0,
-            KeyAction::HistoryLast => last,
-            _ => return,
-        };
-        if moved != cursor {
-            self.reset_run_page();
-        }
-        self.scroll.insert(history, moved);
-        self.bump();
-        if let Some(run) = runs.runs.get(usize::from(moved)) {
-            self.select_process(run.key.clone());
-        }
-    }
-
-    /// Queues the opened run's command line for the clipboard (D-76).
-    fn copy_command(&mut self, context: &ControllerContext<'_>) {
-        if self.history_page() != views::RUN_PAGE {
-            return;
-        }
-        let command = context
-            .model
-            .and_then(|model| model.modules.process_history.as_deref())
-            .and_then(|runs| runs.opened.as_ref())
-            .map(|opened| opened.info.command.clone())
-            .filter(|command| !command.is_empty());
-        let (level, text) = match &command {
-            Some(_) => (BannerLevel::Info, "command line copied to the clipboard"),
-            None => (BannerLevel::Warning, "no command line to copy"),
-        };
-        self.notices.push(level, text, context.now);
-        self.clipboard = command;
-        self.bump();
     }
 
     /// The text to copy with the next frame, once.
-    pub const fn take_clipboard(&mut self) -> Option<String> {
+    pub(crate) const fn take_clipboard(&mut self) -> Option<String> {
         self.clipboard.take()
     }
 
-    /// Scrolls a module's scrollable part one line (presentation only; the
-    /// module clamps the offset to what it has).
-    fn scroll_module(&mut self, module_id: ModuleId, down: bool) {
-        let offset = self.scroll.entry(module_id).or_insert(0);
-        *offset = if down {
-            offset.saturating_add(1).min(MAX_MODULE_SCROLL)
-        } else {
-            offset.saturating_sub(1)
-        };
-        self.bump();
+    /// Asks the Manager for what the screen shows now, unless it was asked.
+    /// While it takes no command the next call asks again.
+    pub(crate) fn ask(&mut self, send: &dyn Fn(Command) -> bool) {
+        let session = self.ui.session();
+        if session != self.asked && send(Command::Show(session.clone())) {
+            self.asked = session;
+        }
     }
 
-    /// Resolves a click through the `HitMap` of the frame the user saw. The
-    /// target carries the identity drawn there, so a click can never reach
-    /// whatever row takes its place meanwhile.
-    fn click<S: CommandSink + ?Sized>(
-        &mut self,
-        column: u16,
-        row: u16,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let Some(target) = context.hit_map.hit(column, row).cloned() else {
-            return;
-        };
-        if let Some(tab) = views::Tab::for_control(target.control_id) {
-            self.show_tab(tab);
-            return;
+    /// New readings came.
+    pub(crate) fn on_projection(&mut self, model: &ViewModel) {
+        self.interval
+            .take_if(|(asked, _)| *asked == model.header.configured_interval_ms);
+        self.ui.folds.adopt(&model.folded);
+        if self.ui.live == Live::Leaving && model.session.view == self.ui.view {
+            self.ui.live = Live::Off;
         }
-        match target.control_id {
-            controls::MODULE_TOGGLE => self.toggle_expanded(target.module_id),
-            controls::PROCESS_ROW | controls::PROCESS_ROW_SELECTED => {
-                if let Some(key) = target.process_key {
-                    self.select_process(key);
-                    self.seek = None;
+        self.settle_run(model);
+    }
+
+    /// What became of a command, in the Manager's words.
+    pub(crate) fn on_result(&mut self, result: &CommandResult, now: Duration) {
+        if result.about == About::Deletion {
+            self.runs_left(result.level == BannerLevel::Info);
+        }
+        self.ui.notices.tell(result, now);
+        self.version += 1;
+    }
+
+    /// Does what `event` asks for; the key pressed, on the keyboard or by a
+    /// click on its name.
+    pub(crate) fn handle(&mut self, event: &Event, seen: &Seen<'_>) -> Option<KeyCode> {
+        match event {
+            Event::Key(event) if event.kind != KeyEventKind::Release => {
+                if is_interrupt(event) {
+                    self.quit = true;
+                } else if self.ui.mode == Mode::Filter && self.edit(|filter| filter.key(event)) {
+                    // It was text.
+                } else if let Some(key) = meaning(event) {
+                    self.press(key, seen);
+                    return Some(key);
                 }
+                None
             }
-            controls::GPU_CARD => {
-                if let Some(entity) = target.entity_id {
-                    self.show_view(ViewKind::GpuDetail);
-                    self.select_entity(entity);
-                }
+            Event::Mouse(mouse) => self.mouse(*mouse, seen),
+            Event::Paste(text) if self.ui.mode == Mode::Filter => {
+                self.edit(|filter| {
+                    filter.paste(text);
+                    true
+                });
+                None
             }
-            controls::SETTINGS_MODULE => {
-                if let Some(entity) = target.entity_id {
-                    self.select_entity(entity);
-                }
-            }
-            controls::HISTORY_GPU => {
-                if let Some(gpu) = target.entity_id {
-                    self.pick_history_gpu(gpu);
-                }
-            }
-            // A folded panel's row unfolds it.
-            controls::PANEL_FOLD => {
-                if let Some(panel) = target.entity_id.as_ref().and_then(|entity| {
-                    dgxtop_core::view::FOLDABLE_PANELS
-                        .iter()
-                        .find(|panel| **panel == entity.as_str())
-                }) {
-                    self.folds.toggle(panel);
-                    self.save_folds(context.now, sink);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Brings the Overview's other panels back; whether the processes were
-    /// shown alone (D-121).
-    fn unzoom_processes(&mut self) -> bool {
-        ModuleId::new(PROCESSES_MODULE_ID).is_ok_and(|processes| self.expanded.remove(&processes))
-    }
-
-    /// Expands a collapsed module or collapses an expanded one. A pure
-    /// presentation toggle: nothing is sent to the Manager.
-    fn toggle_expanded(&mut self, module_id: ModuleId) {
-        if !self.expanded.remove(&module_id) {
-            self.expanded.insert(module_id);
-        }
-        self.bump();
-    }
-
-    /// Hands `command` over at once, or says that `what` was not sent.
-    fn send<S: CommandSink + ?Sized>(
-        &mut self,
-        command: Command,
-        what: &str,
-        now: Duration,
-        sink: &S,
-    ) -> bool {
-        let sent = sink.submit(command).is_ok();
-        if !sent {
-            self.notify(
-                BannerLevel::Warning,
-                format!("command queue busy: {what} was not sent; try again"),
-                now,
-            );
-        }
-        sent
-    }
-
-    /// `+`/`-`: the next step from the interval asked for last, so quick
-    /// presses add up before a projection shows the first.
-    fn change_interval<S: CommandSink + ?Sized>(
-        &mut self,
-        faster: bool,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let Some(model) = context.model else { return };
-        let configured = self
-            .interval
-            .filter(|(_, at)| context.now.saturating_sub(*at) < INTERVAL_TTL)
-            .map_or(model.header.configured_interval_ms, |(asked, _)| asked);
-        let Some(interval_ms) = navigation::next_interval(configured, faster) else {
-            let edge = if faster { "fastest" } else { "slowest" };
-            self.notify(
-                BannerLevel::Info,
-                format!("sampling interval is already the {edge} step"),
-                context.now,
-            );
-            return;
-        };
-        let command = Command::Set(Setting::Interval(interval_ms));
-        if self.send(command, "the interval", context.now, sink) {
-            self.interval = Some((interval_ms, context.now));
-        }
-    }
-
-    fn toggle_module<S: CommandSink + ?Sized>(
-        &mut self,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let Some(settings) = context
-            .model
-            .and_then(|model| model.modules.settings.as_deref())
-        else {
-            return;
-        };
-        let selected = self.wanted.state().selected_entity_id.as_ref();
-        let Some((id, shown)) = selected.and_then(|selected| {
-            settings
-                .modules
-                .iter()
-                .find(|(id, _)| id.as_str() == selected.as_str())
-                .cloned()
-        }) else {
-            self.notify(
-                BannerLevel::Info,
-                "select a module with j/k first",
-                context.now,
-            );
-            return;
-        };
-        let command = Command::Set(Setting::Module { id, shown: !shown });
-        self.send(command, "the module", context.now, sink);
-    }
-
-    /// `K` (SIGTERM) and `F9` (SIGKILL, D-70): asks to send the signal to
-    /// the selected process exactly as drawn in the visible process table.
-    /// A signal the configuration never allows is refused instead of asked.
-    fn ask_signal(&mut self, signal: Signal, context: &ControllerContext<'_>) {
-        if context.model.is_some_and(|model| model.header.read_only) {
-            self.notify(
-                BannerLevel::Error,
-                format!("terminate refused: {}", Refusal::ReadOnly),
-                context.now,
-            );
-            return;
-        }
-        let Some((target, name)) = self.signal_target(context) else {
-            self.notify(
-                BannerLevel::Info,
-                "no visible selected process: select one in the process table first",
-                context.now,
-            );
-            return;
-        };
-        self.set_mode(InputMode::Asking(Asked::Signal {
-            target,
-            name,
-            signal,
-        }));
-    }
-
-    /// Where the panels a key folds show now (D-148): the Overview, the
-    /// Overview History or the GPU History; nowhere else.
-    fn fold_place(&self, context: &ControllerContext<'_>) -> Option<FoldPlace> {
-        match (current_view(context), self.history_page()) {
-            (ViewKind::Overview, _) => Some(FoldPlace::Overview),
-            (ViewKind::History, views::OVERVIEW_HISTORY_PAGE) => Some(FoldPlace::OverviewHistory),
-            (ViewKind::History, views::GPU_HISTORY_PAGE) => Some(FoldPlace::GpuHistory),
             _ => None,
         }
     }
 
-    /// Folds or unfolds the panel `key` names in the place shown (D-114,
-    /// D-148): never a panel of another page.
-    fn toggle_fold<S: CommandSink + ?Sized>(
-        &mut self,
-        key: char,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let Some(fold) = self
-            .fold_place(context)
-            .and_then(|place| fold_at(place, key))
-        else {
-            return;
+    fn press(&mut self, key: KeyCode, seen: &Seen<'_>) {
+        let known = match self.ui.mode {
+            Mode::Normal => self.key_everywhere(key, seen) || self.key_on_tab(key, seen),
+            Mode::Filter => self.key_while_typing(key, seen),
+            Mode::Asking(_) => self.key_on_question(key, seen),
         };
-        self.folds.toggle(fold.panel);
-        self.save_folds(context.now, sink);
+        if known {
+            self.version += 1;
+        }
     }
 
-    /// `o`: unfolds every panel of the place shown (D-114, D-148).
-    fn unfold_all<S: CommandSink + ?Sized>(&mut self, context: &ControllerContext<'_>, sink: &S) {
-        let Some(place) = self.fold_place(context) else {
+    fn key_everywhere(&mut self, key: KeyCode, seen: &Seen<'_>) -> bool {
+        match key {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('0') if self.ui.live == Live::On => self.leave_live(),
+            KeyCode::Char('0') => self.ui.live = Live::On,
+            KeyCode::Char('+' | '=') => self.change_interval(true, seen),
+            KeyCode::Char('-') => self.change_interval(false, seen),
+            KeyCode::Tab => self.show(self.ui.tab().beside(true)),
+            KeyCode::BackTab => self.show(self.ui.tab().beside(false)),
+            KeyCode::F(2) => self.show(Tab::Settings),
+            KeyCode::Esc => return self.dismiss(seen),
+            _ => {
+                let Some(tab) = Tab::of_key(key) else {
+                    return false;
+                };
+                self.show(tab);
+            }
+        }
+        true
+    }
+
+    /// The live view covers what these would act on, and so does a screen
+    /// too small for the tab.
+    fn key_on_tab(&mut self, key: KeyCode, seen: &Seen<'_>) -> bool {
+        if self.ui.live == Live::On || seen.scene.tab.is_none() {
+            return false;
+        }
+        match self.ui.tab() {
+            Tab::Overview => self.key_on_overview(key, seen),
+            Tab::Gpu => match sideways(key) {
+                Some(forward) => self.pick_gpu(forward, seen),
+                None => self.step_or_fold(key, seen),
+            },
+            Tab::OverviewHistory | Tab::GpuHistory => self.key_on_charts(key, seen),
+            Tab::ProcessHistory => self.key_on_runs(key, seen),
+            Tab::Settings => match key {
+                KeyCode::Char(' ') | KeyCode::Enter => self.change_setting(seen),
+                _ => self.step_or_fold(key, seen),
+            },
+        }
+    }
+
+    fn key_on_overview(&mut self, key: KeyCode, seen: &Seen<'_>) -> bool {
+        let processes = &mut self.ui.processes;
+        match key {
+            KeyCode::Char('z') => self.ui.zoomed = !self.ui.zoomed,
+            KeyCode::Char('c') => {
+                self.ui.zoomed = false;
+                self.ui.cpu_open = !self.ui.cpu_open;
+            }
+            KeyCode::Char('[') => self.scroll_memory(Step::Up, seen),
+            KeyCode::Char(']') => self.scroll_memory(Step::Down, seen),
+            KeyCode::Char('s') => processes.sort = processes.sort.next(),
+            KeyCode::Char('r') => processes.ascending = !processes.ascending,
+            KeyCode::Char('g') => match seen.processes() {
+                Some(view) => processes.next_gpu(view),
+                None => return false,
+            },
+            KeyCode::Char('/') => self.start_typing(),
+            KeyCode::Char('K') => self.ask_signal(Signal::Sigterm, seen),
+            KeyCode::F(9) => self.ask_signal(Signal::Sigkill, seen),
+            KeyCode::Enter => return self.open_selected_process(seen),
+            _ => return self.step_or_fold(key, seen),
+        }
+        true
+    }
+
+    /// The bar size, on the GPU History the GPU, then what every tab knows.
+    fn key_on_charts(&mut self, key: KeyCode, seen: &Seen<'_>) -> bool {
+        let picks_gpu = self.ui.tab() == Tab::GpuHistory;
+        match Step::of(key) {
+            Some(step @ (Step::Up | Step::Down)) if picks_gpu => {
+                self.pick_history_gpu(step == Step::Down, seen)
+            }
+            _ => self.change_bar(key) || self.step_or_fold(key, seen),
+        }
+    }
+
+    /// The keys that fold a panel away, then those that move along the tab.
+    fn step_or_fold(&mut self, key: KeyCode, seen: &Seen<'_>) -> bool {
+        let tab = self.ui.tab();
+        if let KeyCode::Char(letter) = key {
+            if let Some(fold) = fold_at(tab, letter) {
+                self.toggle_fold(fold.panel, seen);
+                return true;
+            }
+            let here = |panel: &str| fold_of(panel).is_some_and(|fold| fold.place == tab);
+            if letter == 'o' && self.ui.folds.unfold(here) {
+                self.save_folds(seen);
+                return true;
+            }
+        }
+        Step::of(key).is_some_and(|step| self.go(step, seen))
+    }
+
+    /// Moves along what the tab shows: a list by its rows, the rest by its
+    /// pages.
+    fn go(&mut self, step: Step, seen: &Seen<'_>) -> bool {
+        let pages = seen.scene.pages;
+        let page = match (self.ui.tab(), self.ui.history.page) {
+            (Tab::Overview, _) => return self.go_to_process(step, seen),
+            (Tab::ProcessHistory, HistoryPage::Runs) => return self.go_to_run(step, seen),
+            (Tab::Settings, _) => return self.go_to_setting(step, seen),
+            (Tab::Gpu, _) => &mut self.ui.gpu_page,
+            _ => &mut self.ui.history.first,
+        };
+        *page = step.page(*page, pages);
+        true
+    }
+
+    fn go_to_process(&mut self, step: Step, seen: &Seen<'_>) -> bool {
+        let Some(view) = seen.processes() else {
+            return false;
+        };
+        let rows = self.ui.processes.rows(view);
+        let selected = self.ui.processes.selected.as_ref();
+        let at = selected.and_then(|key| rows.iter().position(|row| row.key == *key));
+        let shown = seen.scene.processes().count();
+        let row = step.row(at, rows.len(), shown);
+        let Some(row) = row.and_then(|row| rows.get(row)) else {
+            return false;
+        };
+        self.ui.processes.selected = Some(row.key.clone());
+        true
+    }
+
+    fn go_to_setting(&mut self, step: Step, seen: &Seen<'_>) -> bool {
+        let count = seen.settings().map_or(0, |view| view.modules.len());
+        let row = step.row(Some(self.ui.setting), count, count);
+        self.ui.setting = row.unwrap_or(0);
+        row.is_some()
+    }
+
+    fn key_while_typing(&mut self, key: KeyCode, seen: &Seen<'_>) -> bool {
+        match key {
+            KeyCode::Enter => self.ui.mode = Mode::Normal,
+            KeyCode::Esc => {
+                self.clear_filter();
+                self.ui.mode = Mode::Normal;
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                return Step::of(key).is_some_and(|step| self.go(step, seen));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn key_on_question(&mut self, key: KeyCode, seen: &Seen<'_>) -> bool {
+        match key {
+            KeyCode::Char('y') | KeyCode::Enter => self.confirm(seen),
+            KeyCode::Char('n') | KeyCode::Esc => self.ui.mode = Mode::Normal,
+            KeyCode::Char('q') => self.quit = true,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Does what was asked. A question whose command was not taken stays
+    /// open, to be answered again.
+    fn confirm(&mut self, seen: &Seen<'_>) {
+        let Mode::Asking(question) = &self.ui.mode else {
             return;
         };
-        if self
-            .folds
-            .unfold(|panel| fold_of(panel).is_some_and(|fold| fold.place == place))
+        let (command, what) = question.command();
+        if self.send(command, what, seen)
+            && let Mode::Asking(Question::DeleteRuns { runs, .. }) =
+                std::mem::take(&mut self.ui.mode)
         {
-            self.save_folds(context.now, sink);
+            self.runs_leave(runs);
         }
     }
 
-    /// The folds show with the next frame and are saved for the next start.
-    fn save_folds<S: CommandSink + ?Sized>(&mut self, now: Duration, sink: &S) {
-        self.bump();
-        let command = Command::Set(Setting::Folded(self.folds.panels()));
-        self.send(command, "the fold", now, sink);
+    fn mouse(&mut self, mouse: MouseEvent, seen: &Seen<'_>) -> Option<KeyCode> {
+        // A click counts for the screen it was made on: none on a question
+        // that is answered already, or behind one that just opened.
+        if matches!(self.ui.mode, Mode::Asking(_)) != seen.scene.covered {
+            return None;
+        }
+        let hit = seen.scene.hit(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => return self.click(hit?, seen),
+            MouseEventKind::ScrollUp => self.wheel(Step::Up, hit, seen),
+            MouseEventKind::ScrollDown => self.wheel(Step::Down, hit, seen),
+            _ => {}
+        }
+        None
     }
 
-    /// y/Enter (`confirmed`) or n/Esc on the open question. One that could
-    /// not be sent stays open, to be answered again.
-    fn answer<S: CommandSink + ?Sized>(
-        &mut self,
-        confirmed: bool,
-        context: &ControllerContext<'_>,
-        sink: &S,
-    ) {
-        let InputMode::Asking(asked) = &self.mode else {
+    fn wheel(&mut self, step: Step, over: Option<&Hit>, seen: &Seen<'_>) {
+        if seen.scene.covered || seen.scene.tab.is_none() {
             return;
-        };
-        let asked = asked.clone();
-        if confirmed {
-            let (command, what) = asked.command();
-            if !self.send(command, what, context.now, sink) {
-                return;
+        }
+        if over == Some(&Hit::MemoryProcesses) {
+            self.scroll_memory(step, seen);
+        } else {
+            self.go(step, seen);
+        }
+        self.version += 1;
+    }
+
+    fn click(&mut self, hit: &Hit, seen: &Seen<'_>) -> Option<KeyCode> {
+        if self.ui.mode == Mode::Filter && !matches!(hit, Hit::Key(KeyCode::Enter | KeyCode::Esc)) {
+            self.ui.mode = Mode::Normal;
+        }
+        match hit {
+            Hit::Key(key) => {
+                self.press(*key, seen);
+                return Some(*key);
             }
-        }
-        self.set_mode(InputMode::Normal);
-        match asked {
-            Asked::DeleteRuns { runs, .. } if confirmed => self.runs_leave(runs),
-            Asked::Signal { .. } if !confirmed => self.notify(
-                BannerLevel::Info,
-                "confirmation cancelled; nothing was sent",
-                context.now,
-            ),
-            Asked::Signal { .. } | Asked::DeleteRuns { .. } => {}
-        }
-    }
-
-    /// The process K and F9 act on, and its name as drawn: the one the
-    /// user selected last when the frame drew its row, though the highlight
-    /// follows a step later (D-109); else the row drawn selected. Never a
-    /// row not drawn.
-    fn signal_target(&self, context: &ControllerContext<'_>) -> Option<(ProcessKey, String)> {
-        let wanted = self.wanted.state().selected_process.as_ref();
-        let target = wanted
-            .filter(|key| context.hit_map.draws_process(key))
-            .or_else(|| context.hit_map.visible_selected_process())?
-            .clone();
-        let row = context
-            .model?
-            .modules
-            .processes
-            .as_deref()?
-            .rows
-            .iter()
-            .find(|row| row.key == target)?;
-        Some((target, row.name.clone()))
-    }
-
-    /// What became of a command, in the Manager's words.
-    pub fn on_result(&mut self, result: &CommandResult, now: Duration) {
-        if result.about == About::Deletion {
-            self.runs_left(result.level == BannerLevel::Info);
-        }
-        self.notices.tell(result, now);
-        self.bump();
-    }
-
-    /// A new projection became active: a selection still on its way to a
-    /// row outside the last window goes on with the best row of this one.
-    pub fn on_projection<S: CommandSink + ?Sized>(
-        &mut self,
-        model: &ViewModel,
-        now: Duration,
-        sink: &S,
-    ) {
-        self.interval
-            .take_if(|(asked, _)| *asked == model.header.configured_interval_ms);
-        // However the view changed, the processes shown alone were the
-        // Overview's moment (D-121).
-        if model.session.view != ViewKind::Overview && self.unzoom_processes() {
-            self.bump();
-        }
-        if self.folds.adopt(&model.folded) {
-            self.bump();
-        }
-        self.seek_on(model, now);
-        self.wanted.send(sink);
-    }
-
-    fn seek_on(&mut self, model: &ViewModel, now: Duration) {
-        let Some(seek) = self.seek.clone() else {
-            return;
-        };
-        let expired = now.saturating_sub(seek.started_at) > SEEK_TTL;
-        let Some(processes) = model.modules.processes.as_deref() else {
-            self.seek = None;
-            return;
-        };
-        if expired || model.session.view != seek.view {
-            self.seek = None;
-            return;
-        }
-        let applied = processes.selected.as_ref() == Some(&seek.requested);
-        let Some(goal) = seek.goal else {
-            if applied {
-                self.seek = None;
+            Hit::Tab(tab) => self.show(*tab),
+            Hit::Process(key) if self.ui.processes.selected.as_ref() == Some(key) => {
+                self.open_selected_process(seen);
             }
+            Hit::Process(key) => self.ui.processes.selected = Some(key.clone()),
+            Hit::Gpu(gpu) => {
+                self.ui.gpu = Some(gpu.clone());
+                self.show(Tab::Gpu);
+            }
+            Hit::HistoryGpu(gpu) => self.ui.history.gpu = Some(gpu.clone()),
+            Hit::Bar(size) => *self.bar_mut() = *size,
+            Hit::Run(key) => self.click_run(key, seen),
+            Hit::Cpu => self.ui.cpu_open = !self.ui.cpu_open,
+            Hit::MemoryProcesses => return None,
+            Hit::Unfold(panel) => self.toggle_fold(panel, seen),
+            Hit::Setting(row) if self.ui.setting == *row => {
+                self.change_setting(seen);
+            }
+            Hit::Setting(row) => self.ui.setting = *row,
+            Hit::Notice(id) => self.ui.notices.dismiss(*id),
+        }
+        self.version += 1;
+        None
+    }
+
+    /// Shows `tab`; the Process History keeps an opened run open.
+    fn show(&mut self, tab: Tab) {
+        let page = tab.history_page(self.ui.history.page);
+        self.ui.history.turn_to(page);
+        self.ui.view = tab.view();
+        // The processes alone are for a moment on the Overview (D-121).
+        self.ui.zoomed &= tab == Tab::Overview;
+        self.leave_live();
+    }
+
+    const fn leave_live(&mut self) {
+        self.ui.live = match (self.ui.live, self.ui.view) {
+            (Live::Off, _) | (_, ViewKind::Overview) => Live::Off,
+            _ => Live::Leaving,
+        };
+    }
+
+    /// `Esc`: the messages, the banners that may be hidden and the marks
+    /// go; without any, what was opened last closes.
+    fn dismiss(&mut self, seen: &Seen<'_>) -> bool {
+        let mut gone = self.ui.notices.clear();
+        if self.ui.live == Live::On {
+            // What lies under the live view stays as it is.
+            if !gone {
+                self.leave_live();
+            }
+            return true;
+        }
+        let banners = seen.model.map_or(&[][..], |model| &model.banners);
+        gone |= self.ui.hidden_banners.hide_all(banners);
+        gone |= self.forget_marks();
+        if gone {
+            return true;
+        }
+        if self.ui.tab() == Tab::ProcessHistory && self.ui.history.page == HistoryPage::Run {
+            self.close_run();
+        } else if self.ui.zoomed {
+            self.ui.zoomed = false;
+        } else if self.has_filter() && !self.ui.filter().is_empty() {
+            self.clear_filter();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Whether the tab shows a list that a filter narrows.
+    const fn has_filter(&self) -> bool {
+        matches!(self.ui.tab(), Tab::Overview | Tab::ProcessHistory)
+    }
+
+    fn start_typing(&mut self) {
+        self.ui.filter_mut().go_to_end();
+        self.ui.mode = Mode::Filter;
+    }
+
+    /// Lets `change` edit the filter of the list shown; whether it did.
+    fn edit(&mut self, change: impl FnOnce(&mut FilterText) -> bool) -> bool {
+        let filter = self.ui.filter_mut();
+        let before = filter.text().len();
+        let known = change(filter);
+        let changed = filter.text().len() != before;
+        if changed {
+            self.filter_changed();
+        }
+        if known {
+            self.version += 1;
+        }
+        known
+    }
+
+    fn clear_filter(&mut self) {
+        *self.ui.filter_mut() = FilterText::default();
+        self.filter_changed();
+    }
+
+    /// The run list begins at the first run the new filter keeps.
+    fn filter_changed(&mut self) {
+        if self.ui.tab() == Tab::ProcessHistory {
+            self.ui.history.stand_on(0, &[]);
+            self.every = None;
+        }
+    }
+
+    fn scroll_memory(&mut self, step: Step, seen: &Seen<'_>) {
+        self.ui.zoomed = false;
+        let first = &mut self.ui.memory_scroll;
+        *first = step.page(*first, seen.scene.pages);
+    }
+
+    fn pick_gpu(&mut self, forward: bool, seen: &Seen<'_>) -> bool {
+        let cards = seen.model.and_then(|model| model.modules.gpu.as_deref());
+        let gpus = cards.map_or(&[][..], |gpu| &gpu.cards);
+        let gpus: Vec<&EntityId> = gpus.iter().map(|card| &card.entity_id).collect();
+        pick(&mut self.ui.gpu, &gpus, forward)
+    }
+
+    fn pick_history_gpu(&mut self, forward: bool, seen: &Seen<'_>) -> bool {
+        let history = seen
+            .model
+            .and_then(|model| model.modules.history.as_deref());
+        let gpus = history.map_or_else(Vec::new, history_gpus);
+        let gpus: Vec<&EntityId> = gpus.iter().map(|gpu| &gpu.entity_id).collect();
+        pick(&mut self.ui.history.gpu, &gpus, forward)
+    }
+
+    /// `→`/`l`/`w` and `←`/`h`/`W`: how much one bar of the page covers
+    /// (D-77, D-78).
+    fn change_bar(&mut self, key: KeyCode) -> bool {
+        let forward = match key {
+            KeyCode::Char('w') => true,
+            KeyCode::Char('W') => false,
+            _ => match sideways(key) {
+                Some(forward) => forward,
+                None => return false,
+            },
+        };
+        let charts = self.ui.history.page.is_charts();
+        let bar = self.bar_mut();
+        *bar = if charts {
+            bar.step_overview(forward)
+        } else {
+            bar.step(forward)
+        };
+        true
+    }
+
+    /// The bar size of the page shown: the chart pages share one, the runs
+    /// have their own (D-80).
+    const fn bar_mut(&mut self) -> &mut BarSize {
+        let history = &mut self.ui.history;
+        if history.page.is_charts() {
+            &mut history.charts_bar
+        } else {
+            &mut history.run_bar
+        }
+    }
+
+    /// Folds `panel` away, or unfolds it (D-114).
+    fn toggle_fold(&mut self, panel: &'static str, seen: &Seen<'_>) {
+        self.ui.folds.toggle(panel);
+        self.save_folds(seen);
+    }
+
+    /// The folds show with the next frame and are kept for the next start.
+    fn save_folds(&mut self, seen: &Seen<'_>) {
+        self.ui.zoomed = false;
+        let command = Command::Set(Setting::Folded(self.ui.folds.panels()));
+        self.send(command, "the fold", seen);
+    }
+
+    /// `+`/`-`: the interval beside the one asked for last, so quick
+    /// presses add up before the first shows.
+    fn change_interval(&mut self, faster: bool, seen: &Seen<'_>) {
+        let Some(model) = seen.model else { return };
+        let coming = self
+            .interval
+            .filter(|(_, at)| seen.now.saturating_sub(*at) < INTERVAL_TTL);
+        let now_ms = coming.map_or(model.header.configured_interval_ms, |(asked, _)| asked);
+        let Some(next) = next_interval(now_ms, faster) else {
+            let end = if faster { "fastest" } else { "slowest" };
+            let text = format!("sampling interval is already the {end} step");
+            self.say(BannerLevel::Info, text, seen);
             return;
         };
-        if processes.selected_index == Some(goal) {
-            self.seek = None;
+        if self.send(Command::Set(Setting::Interval(next)), "the interval", seen) {
+            self.interval = Some((next, seen.now));
+        }
+    }
+
+    fn change_setting(&mut self, seen: &Seen<'_>) -> bool {
+        let module = seen
+            .settings()
+            .and_then(|view| view.modules.get(self.ui.setting));
+        let Some((id, shown)) = module.cloned() else {
+            return false;
+        };
+        let command = Command::Set(Setting::Module { id, shown: !shown });
+        self.send(command, "the module", seen)
+    }
+
+    /// `K` (SIGTERM) and `F9` (SIGKILL, D-70): asks to end the selected
+    /// process, if its row is in sight.
+    fn ask_signal(&mut self, signal: Signal, seen: &Seen<'_>) {
+        if seen.model.is_some_and(|model| model.header.read_only) {
+            let text = format!("terminate refused: {}", Refusal::ReadOnly);
+            self.say(BannerLevel::Error, text, seen);
             return;
         }
-        if !applied {
-            return;
-        }
-        let Some(step) = navigation::process_toward(processes, goal) else {
-            self.seek = None;
+        let selected = self.ui.processes.selected.as_ref();
+        let drawn = selected.filter(|key| seen.scene.processes().any(|drawn| drawn == *key));
+        let row = drawn.and_then(|key| seen.processes()?.rows.iter().find(|row| row.key == *key));
+        let Some(row) = row else {
+            let text = "no visible selected process: select one in the process table first";
+            self.say(BannerLevel::Info, text, seen);
             return;
         };
-        if step.key == seek.requested || seek.steps >= MAX_SEEK_STEPS {
-            self.seek = None;
-            return;
-        }
-        self.select_process(step.key.clone());
-        self.seek = Some(ProcessSeek {
-            requested: step.key,
-            requested_index: step.index,
-            goal: step.goal,
-            steps: seek.steps + 1,
-            view: seek.view,
-            started_at: now,
+        self.ui.mode = Mode::Asking(Question::Signal {
+            target: row.key.clone(),
+            name: row.name.clone(),
+            signal,
         });
     }
-}
 
-/// Whether a key does something while the live view covers the panels it
-/// would act on.
-const fn works_on_the_live_view(action: KeyAction) -> bool {
-    matches!(
-        action,
-        KeyAction::Quit
-            | KeyAction::DismissNotices
-            | KeyAction::ToggleLive
-            | KeyAction::ShowTab(_)
-            | KeyAction::NextView
-            | KeyAction::PreviousView
-            | KeyAction::FasterInterval
-            | KeyAction::SlowerInterval
-    )
-}
+    fn say(&mut self, level: BannerLevel, text: impl Into<String>, seen: &Seen<'_>) {
+        self.ui.notices.push(level, text, seen.now);
+    }
 
-/// Where a movement key goes in the process list: a page is the rows in
-/// sight but one.
-fn movement_for(action: KeyAction, context: &ControllerContext<'_>) -> Movement {
-    let page = match context.hit_map.visible_process_rows() {
-        0 => DEFAULT_PAGE,
-        rows => crate::num::saturate_u32(rows.saturating_sub(1).max(1)),
-    };
-    match action {
-        KeyAction::MoveUp => Movement::Up(1),
-        KeyAction::PageDown => Movement::Down(page),
-        KeyAction::PageUp => Movement::Up(page),
-        KeyAction::First => Movement::First,
-        KeyAction::Last => Movement::Last,
-        _ => Movement::Down(1),
+    /// Hands `command` over, or says that `what` was not sent.
+    fn send(&mut self, command: Command, what: &str, seen: &Seen<'_>) -> bool {
+        let sent = (seen.send)(command);
+        if !sent {
+            let text = format!("command queue busy: {what} was not sent; try again");
+            self.say(BannerLevel::Warning, text, seen);
+        }
+        sent
     }
 }
 
-/// One row down, or one up.
-const fn one_row(down: bool) -> Movement {
-    if down {
-        Movement::Down(1)
-    } else {
-        Movement::Up(1)
+/// Moves `picked` to the GPU beside it, the first beside the last; the
+/// first is picked until another is. Whether there is another.
+fn pick(picked: &mut Option<EntityId>, gpus: &[&EntityId], forward: bool) -> bool {
+    let at = gpus.iter().position(|gpu| Some(*gpu) == picked.as_ref());
+    let step = if forward { 1 } else { gpus.len().max(1) - 1 };
+    let next = (at.unwrap_or(0) + step) % gpus.len().max(1);
+    let next = gpus.get(next).filter(|_| gpus.len() > 1);
+    if let Some(gpu) = next {
+        *picked = Some((*gpu).clone());
+    }
+    next.is_some()
+}
+
+/// `Ctrl-C` ends the program, whatever is typed or asked.
+fn is_interrupt(event: &KeyEvent) -> bool {
+    event.code == KeyCode::Char('c') && event.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// The key an event stands for: `Ctrl-U` and `Ctrl-D` turn pages, a letter
+/// with another modifier is none.
+fn meaning(event: &KeyEvent) -> Option<KeyCode> {
+    let modified = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    match event.code {
+        KeyCode::Char(_) if !event.modifiers.intersects(modified) => Some(event.code),
+        KeyCode::Char('u') if event.modifiers == KeyModifiers::CONTROL => Some(KeyCode::PageUp),
+        KeyCode::Char('d') if event.modifiers == KeyModifiers::CONTROL => Some(KeyCode::PageDown),
+        KeyCode::Char(_) => None,
+        key => Some(key),
+    }
+}
+
+/// Whether `key` goes on to the right, or back to the left.
+const fn sideways(key: KeyCode) -> Option<bool> {
+    match key {
+        KeyCode::Right | KeyCode::Char('l') => Some(true),
+        KeyCode::Left | KeyCode::Char('h') => Some(false),
+        _ => None,
     }
 }
 

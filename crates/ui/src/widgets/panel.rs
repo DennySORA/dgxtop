@@ -63,7 +63,7 @@ pub(crate) fn note_on_border(
     theme: &ThemePalette,
 ) {
     let area = area.intersection(canvas.area());
-    if area.width < 6 || area.height < 2 {
+    if text.is_empty() || area.width < 6 || area.height < 2 {
         return;
     }
     let label = truncate_to_width(&format!(" {text} "), usize::from(area.width - 4));

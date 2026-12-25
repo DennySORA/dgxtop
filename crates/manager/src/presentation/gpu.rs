@@ -2,7 +2,6 @@
 //! GPU metric. Unsupported fields stay "unsupported" (never 0)
 //! and the views leave them out (D-52: no notes).
 
-use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::{CanonicalUnit, Scalar, ids, native};
 use dgxtop_core::naming::{attributes, entity};
 use dgxtop_core::observation::EntityRecord;
@@ -75,23 +74,15 @@ const THROTTLE_CAUSES: [(&str, &str); 5] = [
     (entity::SCOPE_THROTTLE_RELIABILITY, "reliability"),
 ];
 
-/// Trend widths: the selected card gets the detail width, the others the
-/// summary width (0 = no trend copied).
+/// How much of each card a view shows.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct GpuTrendWidths {
-    pub(crate) selected: usize,
-    pub(crate) others: usize,
-    /// The GPU view: its card also gets the memory, temperature and power
-    /// trends and its processes; the overview charts utilization only
-    /// (D-43, D-47).
-    pub(crate) detail: bool,
-}
-
-/// Trend widths of one card (0 = no trend copied).
-#[derive(Debug, Clone, Copy)]
-struct CardTrendWidths {
-    utilization: usize,
-    memory_temperature_and_power: usize,
+pub(crate) struct CardDetail {
+    /// Points of the utilization's trend, which the Overview charts.
+    pub(crate) utilization_points: usize,
+    /// Points of the power's, whose peak the GPU view's bar may need.
+    pub(crate) power_points: usize,
+    /// The GPU view: what it tells beyond the card (D-48).
+    pub(crate) deep: bool,
 }
 
 /// Facts explaining why GPU data may be absent.
@@ -104,30 +95,15 @@ pub(crate) struct GpuEnvironment<'a> {
 pub(crate) fn build_gpu_view(
     reader: &MetricReader<'_>,
     directory: &GpuDirectory<'_>,
-    requested: Option<&EntityId>,
     environment: GpuEnvironment<'_>,
-    widths: GpuTrendWidths,
+    detail: CardDetail,
 ) -> GpuView {
-    let selected = requested
-        .filter(|entity_id| directory.contains(entity_id))
-        .cloned()
-        .or_else(|| directory.gpus().first().map(|gpu| gpu.entity_id.clone()));
     let cards: Vec<GpuCard> = directory
         .gpus()
         .iter()
         .map(|gpu| {
-            let is_selected = selected.as_ref() == Some(&gpu.entity_id);
-            let width = if is_selected {
-                widths.selected
-            } else {
-                widths.others
-            };
-            let card_widths = CardTrendWidths {
-                utilization: width,
-                memory_temperature_and_power: if widths.detail { width } else { 0 },
-            };
-            let mut card = build_card(reader, gpu, card_widths);
-            if widths.detail && is_selected {
+            let mut card = build_card(reader, gpu, detail);
+            if detail.deep {
                 card.details = Some(Box::new(build_details(reader, gpu, &card)));
             }
             card
@@ -136,7 +112,6 @@ pub(crate) fn build_gpu_view(
     let unavailable_reason = unavailable_reason(cards.is_empty(), environment);
     GpuView {
         cards,
-        selected,
         unavailable_reason,
     }
 }
@@ -161,11 +136,7 @@ pub(crate) fn add_recorded_power(view: &mut GpuView, history: &HistoryView) {
     }
 }
 
-fn build_card(
-    reader: &MetricReader<'_>,
-    gpu: &GpuIdentity<'_>,
-    widths: CardTrendWidths,
-) -> GpuCard {
+fn build_card(reader: &MetricReader<'_>, gpu: &GpuIdentity<'_>, detail: CardDetail) -> GpuCard {
     let entity_id = gpu.entity_id.as_str();
     let cell = |metric: &str| reader.cell_preferring(metric, entity_id, entity::SCOPE_GPU);
     let trend = |metric: &str, width: usize| {
@@ -229,19 +200,8 @@ fn build_card(
             .record
             .is_some_and(|record| record.removed_boot_ns.is_some()),
         metadata: attribute_pairs(gpu.record, &METADATA_KEYS),
-        utilization_trend: trend(ids::GPU_UTILIZATION_COMPUTE, widths.utilization),
-        temperature_trend: trend(ids::GPU_TEMPERATURE, widths.memory_temperature_and_power),
-        power_trend: trend(ids::GPU_POWER_DRAW, widths.memory_temperature_and_power),
-        // A unified-memory GPU has no framebuffer: its memory in use is the
-        // RAM its processes hold.
-        memory_trend: trend(
-            if gpu.has_unified_memory() {
-                ids::GPU_MEMORY_PROCESS_ALLOCATED
-            } else {
-                ids::GPU_MEMORY_FB_USED
-            },
-            widths.memory_temperature_and_power,
-        ),
+        utilization_trend: trend(ids::GPU_UTILIZATION_COMPUTE, detail.utilization_points),
+        power_trend: trend(ids::GPU_POWER_DRAW, detail.power_points),
         recorded_power_peak: None,
     }
 }
@@ -451,13 +411,11 @@ mod tests {
     const GPU_A: &str = "gpu:GPU-aaaa1111";
     const GPU_B: &str = "gpu:GPU-bbbb2222";
 
-    fn widths() -> GpuTrendWidths {
-        GpuTrendWidths {
-            selected: 60,
-            others: 0,
-            detail: true,
-        }
-    }
+    const DEEP: CardDetail = CardDetail {
+        utilization_points: 0,
+        power_points: 60,
+        deep: true,
+    };
 
     fn enabled() -> GpuEnvironment<'static> {
         GpuEnvironment {
@@ -466,23 +424,12 @@ mod tests {
         }
     }
 
-    fn build(
-        fixture: &Fixture,
-        requested: Option<&str>,
-        environment: GpuEnvironment<'_>,
-    ) -> GpuView {
+    fn build(fixture: &Fixture, environment: GpuEnvironment<'_>) -> GpuView {
         let reader = MetricReader::new(&fixture.snapshot, &fixture.catalog, NOW)
             .with_trends(&fixture.trends);
         let index = SnapshotLookup::new(&fixture.snapshot);
         let directory = GpuDirectory::new(&fixture.catalog, index);
-        let requested = requested.map(|id| EntityId::new(id).unwrap());
-        build_gpu_view(
-            &reader,
-            &directory,
-            requested.as_ref(),
-            environment,
-            widths(),
-        )
+        build_gpu_view(&reader, &directory, environment, DEEP)
     }
 
     /// The GPU view gives each card whose power the history read the
@@ -493,7 +440,7 @@ mod tests {
     #[test]
     fn cards_carry_the_power_the_history_recorded() {
         const DAY: u64 = 86_400 * 1_000_000_000;
-        let mut view = build(&two_gpus(), None, enabled());
+        let mut view = build(&two_gpus(), enabled());
         let day = |index: u64| HistoryPointView {
             start_utc_ns: index * DAY,
             end_utc_ns: (index + 1) * DAY,
@@ -501,7 +448,7 @@ mod tests {
             min: None,
             max: Some(20.0),
         };
-        let chart = |entity: &str, days: u64, error: Option<&str>| HistoryChartView {
+        let chart = |entity: &str, days: u64| HistoryChartView {
             kind: HistoryChartKind::GpuPower,
             subject: String::new(),
             series: metric_key(entity, ids::GPU_POWER_DRAW, "gpu"),
@@ -511,8 +458,6 @@ mod tests {
             mean: None,
             peak: Some(80.0),
             covered_ns: None,
-            pending: false,
-            error: error.map(str::to_owned),
             parts: Vec::new(),
         };
         let history = |charts: Vec<HistoryChartView>, disk: DiskHistory| HistoryView {
@@ -523,7 +468,6 @@ mod tests {
             utc_offset_s: 0,
             charts,
             disk,
-            error: None,
         };
         let peaks = |view: &GpuView| -> Vec<Option<f64>> {
             view.cards
@@ -531,10 +475,7 @@ mod tests {
                 .map(|card| card.recorded_power_peak)
                 .collect()
         };
-        let read = vec![
-            chart(GPU_A, 3, Some("history read timed out")),
-            chart(GPU_B, 1, None),
-        ];
+        let read = vec![chart(GPU_A, 3), chart(GPU_B, 1)];
         add_recorded_power(&mut view, &history(read.clone(), DiskHistory::On));
         assert_eq!(peaks(&view), vec![Some(80.0), None]);
         add_recorded_power(&mut view, &history(read, DiskHistory::Off));
@@ -588,14 +529,13 @@ mod tests {
     /// GPU, in the order of their colors (D-64).
     #[test]
     fn cards_are_labeled_by_nvml_index_and_identified_by_entity() {
-        let view = build(&two_gpus(), None, enabled());
+        let view = build(&two_gpus(), enabled());
         let labels: Vec<(&str, &str)> = view
             .cards
             .iter()
             .map(|card| (card.entity_id.as_str(), card.label.as_str()))
             .collect();
         assert_eq!(labels, vec![(GPU_A, "GPU 0"), (GPU_B, "GPU 1")]);
-        assert_eq!(view.selected.as_ref().map(EntityId::as_str), Some(GPU_A));
         assert_eq!(view.unavailable_reason, None);
         let first = &view.cards[0];
         assert_eq!(first.utilization.value_f64(), Some(0.0));
@@ -606,7 +546,7 @@ mod tests {
 
     #[test]
     fn unsupported_fields_stay_unsupported_and_cards_carry_no_notes() {
-        let view = build(&two_gpus(), None, enabled());
+        let view = build(&two_gpus(), enabled());
         let unified = &view.cards[0];
         assert!(unified.unified_memory);
         assert_eq!(unified.framebuffer_used.state, CellState::Unsupported);
@@ -636,7 +576,7 @@ mod tests {
             "memory",
             sample("memory.total", "memory", "system").u64(128 << 30),
         );
-        let view = build(&fixture, None, enabled());
+        let view = build(&fixture, enabled());
         let unified = &view.cards[0];
         assert_eq!(
             unified.system_ram_total.value_f64(),
@@ -657,7 +597,7 @@ mod tests {
             "memory",
             sample("memory.available", "memory", "system").u64(44 << 30),
         );
-        let view = build(&fixture, None, enabled());
+        let view = build(&fixture, enabled());
         let unified = |view: &GpuView| {
             view.cards[0]
                 .details
@@ -672,12 +612,11 @@ mod tests {
             "memory",
             sample(ids::MEMORY_PRESSURE_SOME_AVG10, "memory", "system").f64(2.4),
         );
-        let pressure = unified(&build(&fixture, None, enabled())).pressure.unwrap();
+        let pressure = unified(&build(&fixture, enabled())).pressure.unwrap();
         assert_eq!(pressure.some[0].value_f64(), Some(2.4));
         assert_eq!(pressure.some[1].state, CellState::Unavailable);
-        let discrete = build(&fixture, Some(GPU_B), enabled());
-        let details = discrete.cards[1].details.as_ref().unwrap();
-        assert!(details.unified_memory.is_none());
+        let discrete = &build(&fixture, enabled()).cards[1];
+        assert!(discrete.details.as_ref().unwrap().unified_memory.is_none());
     }
 
     #[test]
@@ -694,7 +633,7 @@ mod tests {
         );
         record.removed_boot_ns = Some(NOW);
         fixture.add_entity(record);
-        let view = build(&fixture, None, enabled());
+        let view = build(&fixture, enabled());
         let removed: Vec<bool> = view.cards.iter().map(|card| card.removed).collect();
         assert_eq!(removed, vec![false, true]);
     }
@@ -716,7 +655,7 @@ mod tests {
                 ],
             ),
         );
-        let view = build(&fixture, None, enabled());
+        let view = build(&fixture, enabled());
         assert_eq!(view.cards[1].pcie_tx.value, None);
     }
 
@@ -763,7 +702,7 @@ mod tests {
 
     #[test]
     fn bandwidths_are_derived_from_clock_bus_and_link() {
-        let view = build(&deep_gpu(), Some(GPU_B), enabled());
+        let view = build(&deep_gpu(), enabled());
         let card = view.cards[1].details.as_deref().unwrap();
         let close = |cell: &MetricCell, expected: f64| {
             cell.value_f64()
@@ -783,7 +722,6 @@ mod tests {
             32e9 * 128.0 / 130.0 / 8.0 * 16.0
         ));
         // GPU A reports neither: no bandwidth, never zero.
-        let view = build(&deep_gpu(), Some(GPU_A), enabled());
         let other = view.cards[0].details.as_deref().unwrap();
         assert_eq!(other.memory_bandwidth_max.value, None);
         assert_eq!(other.pcie_bandwidth.value, None);
@@ -813,7 +751,7 @@ mod tests {
                 (attributes::C2C_LINK_BANDWIDTH, "43125000000"),
             ],
         ));
-        let view = build(&fixture, Some(GPU_B), enabled());
+        let view = build(&fixture, enabled());
         let details = view.cards[1].details.as_deref().unwrap();
         let fans: Vec<(&str, Option<f64>)> = details
             .fans
@@ -845,7 +783,6 @@ mod tests {
             );
         }
         // A GPU that reports neither has no fans and no reading, never 0.
-        let view = build(&fixture, Some(GPU_A), enabled());
         let other = view.cards[0].details.as_deref().unwrap();
         assert_eq!(other.fans.len(), 0);
         assert_eq!(other.power_instant.value, None);
@@ -868,7 +805,7 @@ mod tests {
                 ],
             ),
         );
-        let view = build(&fixture, Some(GPU_B), enabled());
+        let view = build(&fixture, enabled());
         let card = &view.cards[1];
         assert_eq!(card.pcie_tx.value, None, "never converted by a guess");
         let details = card.details.as_deref().unwrap();
@@ -877,35 +814,10 @@ mod tests {
     }
 
     #[test]
-    fn the_memory_trend_follows_the_framebuffer_or_the_unified_allocations() {
-        let mut fixture = two_gpus();
-        fixture.add(
-            "gpu",
-            sample("gpu.memory.framebuffer.used", GPU_B, "gpu").u64(5_000_000_000),
-        );
-        let discrete_used = metric_key(GPU_B, "gpu.memory.framebuffer.used", "gpu");
-        let unified_used = metric_key(GPU_A, "gpu.memory.framebuffer.used", "gpu");
-        let unified_held = metric_key(GPU_A, "gpu.memory.process_allocated", "gpu");
-        fixture.trends.push(&discrete_used, Some(4.0e9));
-        fixture.trends.push(&discrete_used, Some(5.0e9));
-        fixture.trends.push(&unified_used, Some(1.0));
-        fixture.trends.push(&unified_held, Some(4.3e10));
-        // The test widths copy trends for the selected card only.
-        // GPU_A (GB10) shares the RAM; GPU_B (H100) has its own framebuffer.
-        let unified = build(&fixture, Some(GPU_A), enabled());
-        assert_eq!(unified.cards[0].memory_trend.points, vec![Some(4.3e10)]);
-        let discrete = build(&fixture, Some(GPU_B), enabled());
-        assert_eq!(
-            discrete.cards[1].memory_trend.points,
-            vec![Some(4.0e9), Some(5.0e9)]
-        );
-    }
-
-    #[test]
     fn reasons_when_gpu_data_is_absent() {
         let empty = Fixture::new();
         assert_eq!(
-            build(&empty, None, enabled()).unavailable_reason.as_deref(),
+            build(&empty, enabled()).unavailable_reason.as_deref(),
             Some(NO_GPU_REASON)
         );
         let disabled = GpuEnvironment {
@@ -913,7 +825,7 @@ mod tests {
             gpu_enabled: false,
         };
         assert_eq!(
-            build(&empty, None, disabled).unavailable_reason.as_deref(),
+            build(&empty, disabled).unavailable_reason.as_deref(),
             Some(GPU_DISABLED_REASON)
         );
         let quarantined = host_status("nvml", HostState::Quarantined, Some("child not reaped"));
@@ -921,7 +833,7 @@ mod tests {
             nvml_status: Some(&quarantined),
             gpu_enabled: true,
         };
-        let view = build(&two_gpus(), None, environment);
+        let view = build(&two_gpus(), environment);
         assert_eq!(view.cards.len(), 2);
         assert_eq!(
             view.unavailable_reason.as_deref(),
@@ -933,9 +845,7 @@ mod tests {
             gpu_enabled: true,
         };
         assert_eq!(
-            build(&empty, None, environment)
-                .unavailable_reason
-                .as_deref(),
+            build(&empty, environment).unavailable_reason.as_deref(),
             Some("GPU discovery in progress")
         );
     }

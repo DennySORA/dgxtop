@@ -3,23 +3,21 @@
 //! packet totals, then the rates of the busiest interface, the one the title
 //! names. A narrow panel gives up the packets, then the drops.
 
-use dgxtop_core::view::{InterfaceView, MetricCell, NetworkView, ViewModel};
+use dgxtop_core::view::{InterfaceView, MetricCell, NetworkView};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
-use super::ModuleBuildError;
+use super::Show;
 use super::common::{
-    ColumnSpec, ManifestSpec, Output, RATE_ROWS, RateHistory, RowCursor, TableCell, build_manifest,
-    draw_colored_header, draw_table_row, fit_columns, message, metric_table_cell, no_data, panel,
-    panel_with_keys, rate_rows, render_rate_rows,
+    ColumnSpec, NO_DATA_ROWS, RATE_ROWS, RateHistory, RowCursor, TableCell, draw_colored_header,
+    draw_table_row, fit_columns, message, metric_table_cell, no_data, panel, panel_with_keys,
+    rate_rows, render_rate_rows,
 };
-use super::folds::{fold_keys, render_folded};
+use super::folds::{draw_folded, fold_keys};
 use crate::format::{clean, format_compact_count, state_label_for_width};
 use crate::num::saturate_u16;
-use crate::registry::{
-    DisplayContext, DisplayModule, DisplayModuleManifest, OverviewCell, RenderOutput, Slot,
-};
 use crate::scene::Canvas;
+use crate::theme::ThemePalette;
 use crate::widgets::note_hidden_rows;
 
 /// Table rows asked for before the rest is only counted on the border.
@@ -41,118 +39,65 @@ const DROPS_WIDTH: usize = 8;
 const RX_COLUMN: usize = 1;
 const TX_COLUMN: usize = 2;
 
-#[derive(Debug)]
-pub struct NetworkModule {
-    manifest: DisplayModuleManifest,
+/// The rows it takes.
+pub(crate) fn rows(show: &Show<'_>) -> u16 {
+    let Some(network) = show.model.modules.network.as_deref() else {
+        return NO_DATA_ROWS;
+    };
+    let rows = saturate_u16(visible_count(network)).clamp(1, PREFERRED_TABLE_ROWS);
+    2 + 1 + rows + RATE_ROWS
 }
 
-impl NetworkModule {
-    /// # Errors
-    ///
-    /// Returns a `ModuleBuildError` when the module's static manifest is
-    /// invalid, which is a build defect.
-    pub fn new() -> Result<Self, ModuleBuildError> {
-        Ok(Self {
-            manifest: build_manifest(&ManifestSpec {
-                id: "network",
-                title: "Network interfaces",
-                min_columns: 36,
-                min_rows: 4,
-                priority: 55,
-                slots: &[Slot::Overview],
-            })?,
-        })
+pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
+    let theme = show.theme;
+    let Some(network) = show.model.modules.network.as_deref() else {
+        let inner = panel(canvas, area, "Network", theme);
+        message(canvas, inner, &no_data("network"), theme.muted_style());
+        return;
+    };
+    let title = network.interfaces.first().map_or_else(
+        || "Network".to_owned(),
+        |busiest| format!("Network [{}]", clean(&busiest.name)),
+    );
+    if show.ui.folds.contains("network") {
+        draw_folded(canvas, area, &title, "network", theme);
+        return;
     }
-}
-
-impl DisplayModule for NetworkModule {
-    fn manifest(&self) -> &DisplayModuleManifest {
-        &self.manifest
-    }
-
-    fn overview_cell(&self) -> Option<OverviewCell> {
-        Some(OverviewCell::at(2, 1, 50))
-    }
-
-    fn preferred_rows(&self, model: &ViewModel, _width: u16, _slot: Slot) -> Option<u16> {
-        let Some(network) = model.modules.network.as_deref() else {
-            return Some(3);
-        };
-        let rows = saturate_u16(visible_count(network)).clamp(1, PREFERRED_TABLE_ROWS);
-        Some(2 + 1 + rows + RATE_ROWS)
-    }
-
-    fn render(
-        &self,
-        context: &DisplayContext,
-        model: &ViewModel,
-        area: Rect,
-        canvas: &mut Canvas<'_>,
-    ) -> RenderOutput {
-        let mut output = Output::default();
-        let Some(network) = model.modules.network.as_deref() else {
-            let inner = panel(canvas, area, "Network", context);
-            message(
-                canvas,
-                inner,
-                &no_data("network"),
-                context.theme.muted_style(),
-            );
-            return output.finish();
-        };
-        let title = network.interfaces.first().map_or_else(
-            || "Network".to_owned(),
-            |busiest| format!("Network [{}]", clean(&busiest.name)),
+    // Its fold key, where it acts (D-114).
+    let inner = panel_with_keys(canvas, area, &title, &fold_keys("network"), theme);
+    if network.interfaces.is_empty() {
+        message(
+            canvas,
+            inner,
+            "no network interfaces reported",
+            theme.muted_style(),
         );
-        if context.folded.contains("network") {
-            render_folded(
-                canvas,
-                area,
-                (&title, "network"),
-                (&self.manifest, model),
-                context,
-                &mut output,
-            );
-            return output.finish();
-        }
-        // Its fold key, where it acts (D-114).
-        let inner = panel_with_keys(canvas, area, &title, &fold_keys("network"), context);
-        if network.interfaces.is_empty() {
-            message(
-                canvas,
-                inner,
-                "no network interfaces reported",
-                context.theme.muted_style(),
-            );
-            return output.finish();
-        }
-        // Receive and transmit histories of the busiest interface (D-41)
-        // below the table, which keeps every other row.
-        let history_rows = rate_rows(inner.height);
-        let mut cursor = RowCursor::new(inner);
-        if let Some(table) = cursor.take(inner.height - history_rows) {
-            let hidden = render_table(canvas, table, network, context);
-            note_hidden_rows(canvas, area, hidden, context.theme);
-        }
-        if let (Some(history), Some(busiest)) = (cursor.rest(), network.interfaces.first()) {
-            let theme = &context.theme;
-            let rates = [
-                RateHistory {
-                    label: "↓",
-                    color: theme.success,
-                    current: &busiest.rx_bps,
-                    points: &network.rx_trend.points,
-                },
-                RateHistory {
-                    label: "↑",
-                    color: theme.accent,
-                    current: &busiest.tx_bps,
-                    points: &network.tx_trend.points,
-                },
-            ];
-            render_rate_rows(canvas, history, &rates, context);
-        }
-        output.finish()
+        return;
+    }
+    // Receive and transmit histories of the busiest interface (D-41)
+    // below the table, which keeps every other row.
+    let history_rows = rate_rows(inner.height);
+    let mut cursor = RowCursor::new(inner);
+    if let Some(table) = cursor.take(inner.height - history_rows) {
+        let hidden = render_table(canvas, table, network, theme);
+        note_hidden_rows(canvas, area, hidden, theme);
+    }
+    if let (Some(history), Some(busiest)) = (cursor.rest(), network.interfaces.first()) {
+        let rates = [
+            RateHistory {
+                label: "↓",
+                color: theme.success,
+                current: &busiest.rx_bps,
+                points: &network.rx_trend.points,
+            },
+            RateHistory {
+                label: "↑",
+                color: theme.accent,
+                current: &busiest.tx_bps,
+                points: &network.tx_trend.points,
+            },
+        ];
+        render_rate_rows(canvas, history, &rates, theme);
     }
 }
 
@@ -167,9 +112,9 @@ fn render_table(
     canvas: &mut Canvas<'_>,
     area: Rect,
     network: &NetworkView,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> usize {
-    let palette = &context.theme;
+    let palette = theme;
     let columns = fit_columns(&COLUMNS, area.width);
     let mut cursor = RowCursor::new(area);
     if let Some(header) = cursor.next_row() {
@@ -194,15 +139,15 @@ fn render_table(
             canvas.buffer_mut(),
             row,
             &columns,
-            &interface_cells(interface, context),
+            &interface_cells(interface, theme),
             highlight,
         );
     }
     network.interfaces.len() - shown
 }
 
-fn interface_cells(interface: &InterfaceView, context: &DisplayContext) -> [TableCell; 6] {
-    let palette = &context.theme;
+fn interface_cells(interface: &InterfaceView, theme: &ThemePalette) -> [TableCell; 6] {
+    let palette = theme;
     let up = interface.state.as_deref() == Some(UP);
     let (dot, dot_style) = if up {
         ("●", Style::new().fg(palette.success))
@@ -214,22 +159,22 @@ fn interface_cells(interface: &InterfaceView, context: &DisplayContext) -> [Tabl
         name,
         metric_table_cell(&interface.rx_bps, palette, 11),
         metric_table_cell(&interface.tx_bps, palette, 11),
-        errors_cell(&interface.rx_errors, &interface.tx_errors, context),
-        drops_cell(&interface.rx_drops, &interface.tx_drops, context),
-        packets_cell(&interface.rx_packets, &interface.tx_packets, context),
+        errors_cell(&interface.rx_errors, &interface.tx_errors, theme),
+        drops_cell(&interface.rx_drops, &interface.tx_drops, theme),
+        packets_cell(&interface.rx_packets, &interface.tx_packets, theme),
     ]
 }
 
 /// Receive plus transmit errors, red when any.
-fn errors_cell(rx: &MetricCell, tx: &MetricCell, context: &DisplayContext) -> TableCell {
-    let alarm = context.theme.danger;
-    counter_sum_cell((rx, tx), alarm, ERRORS_WIDTH, context)
+fn errors_cell(rx: &MetricCell, tx: &MetricCell, theme: &ThemePalette) -> TableCell {
+    let alarm = theme.danger;
+    counter_sum_cell((rx, tx), alarm, ERRORS_WIDTH, theme)
 }
 
 /// Receive plus transmit drops, amber when any: a full queue, not a fault.
-fn drops_cell(rx: &MetricCell, tx: &MetricCell, context: &DisplayContext) -> TableCell {
-    let alarm = context.theme.warning;
-    counter_sum_cell((rx, tx), alarm, DROPS_WIDTH, context)
+fn drops_cell(rx: &MetricCell, tx: &MetricCell, theme: &ThemePalette) -> TableCell {
+    let alarm = theme.warning;
+    counter_sum_cell((rx, tx), alarm, DROPS_WIDTH, theme)
 }
 
 /// The sum of both directions' totals, in `alarm` when any; a side without
@@ -238,9 +183,9 @@ fn counter_sum_cell(
     (rx, tx): (&MetricCell, &MetricCell),
     alarm: Color,
     width: usize,
-    context: &DisplayContext,
+    theme: &ThemePalette,
 ) -> TableCell {
-    let palette = &context.theme;
+    let palette = theme;
     match (counter_value(rx), counter_value(tx)) {
         (Some(rx), Some(tx)) => {
             let total = rx + tx;
@@ -264,17 +209,14 @@ fn counter_sum_cell(
 
 /// Packets received and sent since the interface came up (`123k/654k`);
 /// each side without a value shows its state.
-fn packets_cell(rx: &MetricCell, tx: &MetricCell, context: &DisplayContext) -> TableCell {
+fn packets_cell(rx: &MetricCell, tx: &MetricCell, theme: &ThemePalette) -> TableCell {
     let side = |cell: &MetricCell| {
         counter_value(cell).map_or_else(
             || state_label_for_width(cell.state, 4).to_owned(),
             format_compact_count,
         )
     };
-    TableCell::new(
-        format!("{}/{}", side(rx), side(tx)),
-        context.theme.label_style(),
-    )
+    TableCell::new(format!("{}/{}", side(rx), side(tx)), theme.label_style())
 }
 
 fn counter_value(cell: &MetricCell) -> Option<f64> {
@@ -284,16 +226,16 @@ fn counter_value(cell: &MetricCell) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_fixtures::{self, display_context, exact, missing};
+    use crate::state::UiState;
+    use crate::test_fixtures::{drawn, exact, missing, view_model};
     use dgxtop_core::commands::ViewKind;
     use dgxtop_core::metric::CanonicalUnit;
     use dgxtop_core::view::CellState;
 
     fn header_and_first_row(width: u16) -> (String, String) {
-        let model = test_fixtures::view_model(ViewKind::Overview, 1);
-        let text = test_fixtures::render_text(&NetworkModule::new().unwrap(), &model, (width, 10));
-        let lines: Vec<&str> = text.lines().collect();
-        (lines[1].to_owned(), lines[2].to_owned())
+        let model = view_model(ViewKind::Overview, 1);
+        let screen = drawn(&model, &UiState::default(), (width, 10), draw);
+        (screen.row(1), screen.row(2))
     }
 
     /// A wide panel shows the drops and the packet totals beside the
@@ -327,38 +269,35 @@ mod tests {
 
     #[test]
     fn drops_add_both_directions_in_amber() {
-        let context = display_context();
+        let theme = ThemePalette::dark();
         let count = |value: u64| exact(value, CanonicalUnit::Count);
-        let none = drops_cell(&count(0), &count(0), &context);
+        let none = drops_cell(&count(0), &count(0), theme);
         assert_eq!(none.text, "0");
-        let some = drops_cell(&count(1), &count(2), &context);
+        let some = drops_cell(&count(1), &count(2), theme);
         assert_eq!(some.text, "3");
-        assert_eq!(some.style.fg, Some(context.theme.warning));
+        assert_eq!(some.style.fg, Some(theme.warning));
     }
 
     #[test]
     fn packets_show_each_direction_or_its_state() {
-        let context = display_context();
+        let theme = ThemePalette::dark();
         let count = |value: u64| exact(value, CanonicalUnit::Count);
         assert_eq!(
-            packets_cell(&count(412), &count(12_345), &context).text,
+            packets_cell(&count(412), &count(12_345), theme).text,
             "412/12.3k"
         );
         let unknown = missing(CanonicalUnit::Count, CellState::Unavailable);
-        assert_eq!(
-            packets_cell(&unknown, &count(0), &context).text,
-            "unavail./0"
-        );
+        assert_eq!(packets_cell(&unknown, &count(0), theme).text, "unavail./0");
     }
 
     #[test]
     fn errors_add_both_directions_and_never_hide_a_missing_side() {
-        let context = display_context();
+        let theme = ThemePalette::dark();
         let count = |value: u64| exact(value, CanonicalUnit::Count);
-        assert_eq!(errors_cell(&count(0), &count(0), &context).text, "0");
-        assert_eq!(errors_cell(&count(2), &count(3), &context).text, "5");
+        assert_eq!(errors_cell(&count(0), &count(0), theme).text, "0");
+        assert_eq!(errors_cell(&count(2), &count(3), theme).text, "5");
         let unknown = missing(CanonicalUnit::Count, CellState::Unavailable);
-        assert_eq!(errors_cell(&count(2), &unknown, &context).text, "unavail.");
-        assert_eq!(errors_cell(&unknown, &count(2), &context).text, "unavail.");
+        assert_eq!(errors_cell(&count(2), &unknown, theme).text, "unavail.");
+        assert_eq!(errors_cell(&unknown, &count(2), theme).text, "unavail.");
     }
 }

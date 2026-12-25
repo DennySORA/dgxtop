@@ -1,6 +1,7 @@
 //! Motion driven by a clock of its own: what stands where, and when nothing
 //! moves any more.
 
+use crossterm::event::KeyCode;
 use ratatui::style::{Color, Style};
 
 use super::*;
@@ -59,7 +60,10 @@ fn stage() -> Stage {
 #[test]
 fn a_new_value_glides_to_its_place_and_then_nothing_moves() {
     let mut stage = stage();
-    stage.draw(AREA, ms(0), |canvas| (None, bar(canvas, 4.0)));
+    stage.draw(AREA, ms(0), |canvas| {
+        bar(canvas, 4.0);
+        None
+    });
     let (frame, need) = stage.frame(ms(0));
     assert!(
         (filled(frame.cells()) - 4.0).abs() < 0.05,
@@ -68,7 +72,10 @@ fn a_new_value_glides_to_its_place_and_then_nothing_moves() {
     );
     assert_eq!(need, Need::Rest);
 
-    stage.draw(AREA, ms(1000), |canvas| (None, bar(canvas, 12.0)));
+    stage.draw(AREA, ms(1000), |canvas| {
+        bar(canvas, 12.0);
+        None
+    });
     let (frame, need) = stage.frame(ms(1000));
     assert!(
         (filled(frame.cells()) - 4.0).abs() < 0.05,
@@ -80,7 +87,10 @@ fn a_new_value_glides_to_its_place_and_then_nothing_moves() {
     assert!((5.0..11.9).contains(&on_the_way), "{on_the_way}");
 
     // A newer value on the way: no jump back and none forward.
-    stage.draw(AREA, ms(1150), |canvas| (None, bar(canvas, 2.0)));
+    stage.draw(AREA, ms(1150), |canvas| {
+        bar(canvas, 2.0);
+        None
+    });
     let (frame, _) = stage.frame(ms(1150));
     assert!((filled(frame.cells()) - on_the_way).abs() < 0.1);
     let (frame, need) = stage.frame(ms(1150) + SETTLE);
@@ -91,17 +101,23 @@ fn a_new_value_glides_to_its_place_and_then_nothing_moves() {
 #[test]
 fn the_parts_of_a_new_view_rise_from_nothing() {
     let mut stage = stage();
-    stage.draw(AREA, ms(0), |canvas| (Some(place(1)), bar(canvas, 4.0)));
+    stage.draw(AREA, ms(0), |canvas| {
+        bar(canvas, 4.0);
+        Some(place(1))
+    });
     stage.frame(ms(0));
     stage.frame(ms(5000));
-    stage.draw(AREA, ms(5000), |canvas| (Some(place(2)), bar(canvas, 4.0)));
+    stage.draw(AREA, ms(5000), |canvas| {
+        bar(canvas, 4.0);
+        Some(place(2))
+    });
     let (_, need) = stage.frame(ms(5000));
     assert_eq!(need, Need::Answer, "the new view uncovers itself");
     let (frame, need) = stage.frame(ms(6000));
     assert!((filled(frame.cells()) - 4.0).abs() < 0.05);
     assert_eq!(need, Need::Rest);
     // Without motion it stands at once.
-    let (frame, ()) = at_rest(AREA, |canvas| bar(canvas, 4.0));
+    let frame = at_rest(AREA, |canvas| bar(canvas, 4.0)).cells;
     assert!((filled(&frame) - 4.0).abs() < 0.05);
 }
 
@@ -121,12 +137,18 @@ fn a_light_glides_to_the_row_that_is_chosen() {
             .map(|y| Rgb::of(frame[(3, y)].bg, GROUND).1 > 10)
             .collect()
     };
-    stage.draw(AREA, ms(0), |canvas| (None, light(canvas, 0)));
+    stage.draw(AREA, ms(0), |canvas| {
+        light(canvas, 0);
+        None
+    });
     assert_eq!(
         lit(stage.frame(ms(0)).0.cells()),
         [true, false, false, false]
     );
-    stage.draw(AREA, ms(100), |canvas| (None, light(canvas, 3)));
+    stage.draw(AREA, ms(100), |canvas| {
+        light(canvas, 3);
+        None
+    });
     let (frame, need) = stage.frame(ms(150));
     assert!(
         lit(frame.cells())[1..3].contains(&true),
@@ -149,7 +171,10 @@ fn a_message_slides_in_and_out_again() {
     };
     let row =
         |frame: &Buffer| -> String { (0..AREA.width).map(|x| frame[(x, 1)].symbol()).collect() };
-    stage.draw(AREA, ms(0), |canvas| (None, toast(canvas)));
+    stage.draw(AREA, ms(0), |canvas| {
+        toast(canvas);
+        None
+    });
     assert_eq!(
         row(stage.frame(ms(0)).0.cells()).trim(),
         "",
@@ -157,7 +182,7 @@ fn a_message_slides_in_and_out_again() {
     );
     assert_eq!(row(stage.frame(ms(600)).0.cells()), "          a message ");
     assert_eq!(stage.frame(ms(700)).1, Need::Rest);
-    stage.draw(AREA, ms(1000), |_| (None, ()));
+    stage.draw(AREA, ms(1000), |_| None);
     assert_eq!(stage.frame(ms(1050)).1, Need::Answer);
     let (frame, need) = stage.frame(ms(1600));
     assert_eq!(row(frame.cells()).trim(), "");
@@ -168,10 +193,13 @@ fn a_message_slides_in_and_out_again() {
 fn a_pressed_key_lights_up_where_it_is_named() {
     let mut stage = stage();
     let cap = Rect::new(2, 2, 3, 1);
-    stage.draw(AREA, ms(0), |canvas| (None, canvas.key(cap, "q", FILL)));
-    stage.press("x".into(), ms(0));
+    stage.draw(AREA, ms(0), |canvas| {
+        canvas.key(cap, KeyCode::Char('q'), FILL);
+        None
+    });
+    stage.press(KeyCode::Char('x'), ms(0));
     assert_eq!(stage.frame(ms(0)).0.cells()[(3, 2)].bg, Color::Reset);
-    stage.press("q".into(), ms(10));
+    stage.press(KeyCode::Char('q'), ms(10));
     let (frame, need) = stage.frame(ms(10));
     assert_eq!(frame.cells()[(3, 2)].bg, Color::from(FILL));
     assert_eq!(need, Need::Answer);
@@ -207,7 +235,7 @@ fn a_frame_from_some_rows_shows_what_a_whole_one_shows() {
         let now = ms(u64::from(tick) * 17);
         for stage in [&mut some, &mut whole] {
             if tick % 30 == 0 {
-                stage.draw(AREA, now, |canvas| (draw(canvas, tick / 30), ()));
+                stage.draw(AREA, now, |canvas| draw(canvas, tick / 30));
             }
         }
         whole.redrawn = true;

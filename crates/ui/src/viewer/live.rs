@@ -12,10 +12,12 @@ use ratatui::text::{Line, Span};
 
 use super::header::draw_brand;
 use crate::format::{clean, format_bytes, gpu_with_model, truncate_to_width, value_text};
+use crate::modules::Show;
 use crate::modules::gpu::{busiest_gpu, live_facts, memory_gauge};
 use crate::num::{mark, saturate_u16};
 use crate::scene::{Canvas, Figure, Sky};
 use crate::stage::{Place, rows_for_percent};
+use crate::state::Live;
 use crate::theme::ThemePalette;
 use crate::widgets::{Caps, Chart};
 
@@ -38,13 +40,14 @@ const AWAKE: f64 = 0.15;
 /// The share of the screen the lights rise over.
 const SKY_SHARE: u16 = 80;
 
-pub(super) fn draw(canvas: &mut Canvas<'_>, model: &ViewModel, theme: &ThemePalette) -> Place {
+pub(super) fn draw(canvas: &mut Canvas<'_>, show: &Show<'_>) -> Place {
+    let (model, theme) = (show.model, show.theme);
     let screen = canvas.area();
     let busiest = busiest_gpu(model);
     let heart = Style::new().fg(theme.level_color(busiest));
     draw_brand(canvas, screen, heart, theme);
     draw_machine(canvas, screen, model, theme);
-    draw_keys(canvas, screen, theme);
+    draw_keys(canvas, screen, show);
     let body = Rect::new(
         screen.x,
         screen.y + 1,
@@ -232,12 +235,15 @@ fn draw_machine(canvas: &mut Canvas<'_>, screen: Rect, model: &ViewModel, theme:
     canvas.buffer_mut().set_line(x, screen.y, &line, room);
 }
 
-fn draw_keys(canvas: &mut Canvas<'_>, screen: Rect, theme: &ThemePalette) {
+/// Where the screen has no room for the panels, there is none to go back to.
+fn draw_keys(canvas: &mut Canvas<'_>, screen: Rect, show: &Show<'_>) {
     let row = Rect::new(screen.x, screen.bottom() - 1, screen.width, 1);
-    let mut caps = Caps::new(canvas, row, theme);
-    for (key, hint) in [("0", "back"), ("1–6", "views"), ("q", "quit")] {
-        caps.cap(key, hint);
+    let mut caps = Caps::new(canvas, row, show.theme);
+    if show.ui.live == Live::On {
+        caps.cap("0", "back");
     }
+    caps.cap("1–6", "views");
+    caps.cap("q", "quit");
 }
 
 /// The rows of a GPU from the top, as far as there are any.
@@ -276,10 +282,10 @@ fn center(canvas: &mut Canvas<'_>, row: Rect, line: &Line<'_>) {
 mod tests {
     use super::*;
     use crate::scene::HALF;
-    use crate::stage::at_rest;
+    use crate::stage::{Screen, at_rest};
+    use crate::state::{Live, UiState};
     use crate::test_fixtures::view_model;
     use dgxtop_core::commands::ViewKind;
-    use ratatui::buffer::Buffer;
 
     #[test]
     fn every_gpu_has_a_place_of_its_own() {
@@ -298,29 +304,30 @@ mod tests {
         }
     }
 
-    fn drawn(columns: u16, rows: u16, percent: f64) -> Buffer {
+    fn drawn(columns: u16, rows: u16, percent: f64) -> Screen {
         let mut model = view_model(ViewKind::Overview, 1);
         let gpu = std::sync::Arc::make_mut(model.modules.gpu.as_mut().unwrap());
         for card in &mut gpu.cards {
             card.utilization =
                 crate::test_fixtures::ok(percent, dgxtop_core::metric::CanonicalUnit::Percent);
         }
-        let theme = ThemePalette::dark();
+        let ui = UiState {
+            live: Live::On,
+            ..UiState::default()
+        };
+        let show = Show {
+            model: &model,
+            ui: &ui,
+            theme: ThemePalette::dark(),
+        };
         at_rest(Rect::new(0, 0, columns, rows), |canvas| {
-            draw(canvas, &model, theme);
+            draw(canvas, &show);
         })
-        .0
     }
 
     /// The words on the screen; a blank stays one in the light of a digit.
-    fn text(screen: &Buffer) -> String {
-        screen
-            .content
-            .chunks(usize::from(screen.area.width))
-            .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
-            .collect::<Vec<String>>()
-            .join("\n")
-            .replace(HALF, " ")
+    fn text(screen: &Screen) -> String {
+        screen.text().replace(HALF, " ")
     }
 
     /// The digits stand beside the names and readings, never over them.
@@ -352,6 +359,7 @@ mod tests {
         let inked = |percent: f64| {
             let screen = drawn(136, 40, percent);
             screen
+                .cells
                 .content
                 .iter()
                 .filter(|cell| cell.symbol() == HALF)

@@ -9,11 +9,6 @@ pub(crate) fn saturate_u16(value: usize) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
 
-/// Saturating `usize` → `u32`.
-pub(crate) fn saturate_u32(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
 /// Floors a ratio-scaled value into `0..=max`. Non-finite and negative inputs
 /// map to 0 so a corrupt ratio can never paint a full bar.
 pub(crate) fn scaled_floor(value: f64, max: u16) -> u16 {
@@ -63,7 +58,6 @@ mod tests {
     fn saturating_conversions() {
         assert_eq!(saturate_u16(5), 5);
         assert_eq!(saturate_u16(usize::MAX), u16::MAX);
-        assert_eq!(saturate_u32(usize::MAX), u32::MAX);
     }
 
     #[test]

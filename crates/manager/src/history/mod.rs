@@ -183,7 +183,6 @@ impl HistoryService {
                 .map(|spec| self.chart(spec, grid, window))
                 .collect(),
             disk: self.disk(),
-            error: None,
         }
     }
 
@@ -223,8 +222,6 @@ impl HistoryService {
             mean: whole.mean(),
             peak: whole.peak(),
             covered_ns: Some(whole.covered_ns),
-            pending: false,
-            error: None,
             parts: self.parts(&spec.parts_of, grid, window),
         }
     }

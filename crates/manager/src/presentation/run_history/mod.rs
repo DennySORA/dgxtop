@@ -11,6 +11,7 @@ use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::process_history::{RunBucket, RunInfo, RunMetric};
 use dgxtop_core::process_model::{ProcessHistoryModel, RunBars, RunDetail, RunRequest, RunRow};
+use dgxtop_core::text::ProcessFilter;
 use dgxtop_core::tiers::BarSize;
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::{
@@ -21,7 +22,7 @@ use dgxtop_core::view::{
 use super::cpu::logical_cpu_count;
 use super::gpu_directory::GpuDirectory;
 use super::history_charts::{gpu_memory_scale, ram_total};
-use super::labels::{TextNeedle, label_text};
+use super::labels::label_text;
 use super::plan::ViewportLayout;
 use super::reader::MetricReader;
 use dgxtop_core::num::ToF64Lossy;
@@ -147,11 +148,11 @@ impl RunScales {
 
 pub(crate) fn build_process_history_view(inputs: &RunHistoryInputs<'_>) -> ProcessHistoryView {
     let model = inputs.model;
-    let needle = TextNeedle::new(inputs.filter);
+    let filter = ProcessFilter::new(inputs.filter);
     let kept: Vec<&RunRow> = model
         .runs
         .iter()
-        .filter(|row| is_kept(&needle, row))
+        .filter(|row| filter.keeps(&row.name, row.key.pid.get()))
         .collect();
     let more = kept.len().saturating_sub(MAX_RUN_ROWS);
     ProcessHistoryView {
@@ -175,19 +176,13 @@ pub(crate) fn build_process_history_view(inputs: &RunHistoryInputs<'_>) -> Proce
 /// Every ended run `filter` keeps in the whole run list (D-128), not only
 /// the newest a projection carries: what deleting every run deletes.
 pub(crate) fn ended_runs_kept(model: &ProcessHistoryModel, filter: &str) -> Vec<ProcessKey> {
-    let needle = TextNeedle::new(filter);
+    let filter = ProcessFilter::new(filter);
     model
         .runs
         .iter()
-        .filter(|row| row.end.is_some() && is_kept(&needle, row))
+        .filter(|row| row.end.is_some() && filter.keeps(&row.name, row.key.pid.get()))
         .map(|row| row.key.clone())
         .collect()
-}
-
-/// Whether the session's filter keeps a run (D-113): its name or PID
-/// holds it.
-fn is_kept(needle: &TextNeedle, row: &RunRow) -> bool {
-    needle.matches(&row.name) || needle.matches(&row.key.pid.to_string())
 }
 
 fn row_view(
