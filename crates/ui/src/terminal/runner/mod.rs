@@ -1,7 +1,7 @@
 //! The terminal main-thread loop.
 //!
-//! Each step: poll input (until the next draw could happen, at most
-//! [`LONGEST_IDLE_POLL`], never a 0 ms busy loop),
+//! Each step: wait for input until the next draw is due (never a 0 ms busy
+//! loop; the Manager ends the wait when it has something),
 //! route events through the Controller (non-blocking submits), drain
 //! command results, honour shutdown, write at most 8 KiB / 2 ms of the
 //! pending frame, and — only once the previous frame is completely written —
@@ -29,23 +29,6 @@ use super::stats::{FrameStats, FrameStatsSummary};
 use crate::controller::{Controller, ControllerContext};
 use crate::viewer::{HitMap, RenderInput, Viewer};
 
-/// Input poll while a command result is awaited: results are looked for
-/// at the input cadence.
-pub const RESULT_POLL: Duration = Duration::from_millis(50);
-/// Input poll while a signal is on its way (D-109): its token and outcome
-/// are taken within a few milliseconds, as a kill is never something to
-/// wait for.
-///
-/// Results do not wake the loop, so this bounds the delay.
-pub const SIGNAL_POLL: Duration = Duration::from_millis(5);
-/// Longest input poll once a new projection could be drawn. Projections
-/// and the Manager's shutdown request arrive without waking the loop, so
-/// this bounds how late they are seen.
-pub const MAX_IDLE_POLL: Duration = Duration::from_millis(100);
-/// Longest input poll of all: right after a draw, nothing that arrives can
-/// be drawn before the data interval, so the loop sleeps until then, up to
-/// this.
-pub const LONGEST_IDLE_POLL: Duration = Duration::from_millis(250);
 /// Shortest first poll of a step (never a 0 ms busy loop).
 pub const MIN_POLL: Duration = Duration::from_millis(1);
 /// Poll timeout while a frame is being written and the terminal accepts.
@@ -514,19 +497,10 @@ impl TuiLoop {
             };
         }
         let pressured = self.pressured();
-        let until_due = match self.scheduler.decide(self.render_key(), now, pressured) {
+        match self.scheduler.decide(self.render_key(), now, pressured) {
             Decision::Draw => MIN_POLL,
-            Decision::WaitUntil(due) => due.saturating_sub(now),
-        };
-        let idle = if self.controller.awaits_signal() {
-            SIGNAL_POLL
-        } else if self.controller.awaits_results() {
-            RESULT_POLL
-        } else {
-            let until_data = self.scheduler.next_data_draw(pressured).saturating_sub(now);
-            until_data.clamp(MAX_IDLE_POLL, LONGEST_IDLE_POLL)
-        };
-        until_due.min(idle).max(MIN_POLL)
+            Decision::WaitUntil(due) => due.saturating_sub(now).max(MIN_POLL),
+        }
     }
 
     /// Bounded terminal restore (≤ 250 ms), then the transport's flags.

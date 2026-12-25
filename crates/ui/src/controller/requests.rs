@@ -96,24 +96,9 @@ impl PendingRequests {
         self.entries.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// Whether request `id` still waits for its result.
     pub fn tracks(&self, id: u128) -> bool {
         self.entries.iter().any(|entry| entry.id == id)
-    }
-
-    /// Whether a signal's prepare or confirmation still waits for its
-    /// result.
-    pub fn has_signal_pending(&self) -> bool {
-        self.entries.iter().any(|entry| {
-            matches!(
-                entry.kind,
-                RequestKind::Prepare { .. } | RequestKind::Confirm { .. }
-            )
-        })
     }
 }
 
@@ -344,7 +329,7 @@ mod tests {
         assert_eq!(pending.resolve(10, true), Some(RequestKind::ViewSession));
         assert!(pending.resolve(10, true).is_none());
         pending.expire(Duration::from_secs(61));
-        assert!(pending.is_empty());
+        assert_eq!(pending.len(), 0);
     }
 
     #[test]

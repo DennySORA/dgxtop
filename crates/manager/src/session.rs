@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use crossbeam_channel::{Sender, TrySendError};
 use dgxtop_core::budget::{ByteLedger, BytePermit, Partition};
@@ -23,7 +23,7 @@ use dgxtop_core::commands::{
 };
 use dgxtop_core::errors::ErrorCode;
 use dgxtop_core::identity::SessionId;
-use dgxtop_core::ports::SessionPort;
+use dgxtop_core::ports::{SessionPort, Wake};
 use dgxtop_core::text::sanitize_message;
 use dgxtop_core::view::{ProjectionSlot, ViewModel};
 use uuid::Uuid;
@@ -95,6 +95,29 @@ pub(crate) struct SessionShared {
     projection: ProjectionSlot,
     viewport: AtomicU32,
     shutdown_requested: AtomicBool,
+    frontend: Frontend,
+}
+
+/// How the session's frontend is told that something arrived; nothing until
+/// it says how (a headless one never does).
+#[derive(Default)]
+struct Frontend(OnceLock<Arc<dyn Wake>>);
+
+impl Frontend {
+    fn wake(&self) {
+        if let Some(wake) = self.0.get() {
+            wake.wake();
+        }
+    }
+}
+
+impl fmt::Debug for Frontend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("Frontend")
+            .field(&self.0.get().is_some())
+            .finish()
+    }
 }
 
 impl SessionShared {
@@ -106,6 +129,7 @@ impl SessionShared {
             projection: ProjectionSlot::new(),
             viewport: AtomicU32::new(pack_viewport(DEFAULT_VIEWPORT.0, DEFAULT_VIEWPORT.1)),
             shutdown_requested: AtomicBool::new(false),
+            frontend: Frontend::default(),
         }
     }
 
@@ -122,10 +146,13 @@ impl SessionShared {
             return;
         }
         mailbox.entries.push_back(result);
+        drop(mailbox);
+        self.frontend.wake();
     }
 
     pub(crate) fn publish(&self, projection: Arc<ViewModel>) {
         self.projection.publish(projection);
+        self.frontend.wake();
     }
 
     pub(crate) fn viewport(&self) -> (u16, u16) {
@@ -150,6 +177,7 @@ impl SessionShared {
 
     pub(crate) fn mark_shutdown_requested(&self) {
         self.shutdown_requested.store(true, Ordering::Release);
+        self.frontend.wake();
     }
 
     /// True once every handle of the session has been dropped.
@@ -348,6 +376,12 @@ impl fmt::Debug for SessionHandle {
 impl SessionPort for SessionHandle {
     fn session_id(&self) -> &SessionId {
         &self.shared.id
+    }
+
+    fn wake_with(&self, wake: Arc<dyn Wake>) {
+        // A session has one frontend; what arrived before it said how to
+        // wake it is found by its first look.
+        self.shared.frontend.0.get_or_init(|| wake);
     }
 
     fn submit(&self, command: CommandEnvelope) -> Result<(), CommandRejection> {

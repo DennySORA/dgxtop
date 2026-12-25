@@ -12,7 +12,7 @@ use dgxtop_core::commands::{
     CommandBody, CommandEnvelope, CommandRejection, CommandResult, ViewKind,
 };
 use dgxtop_core::identity::SessionId;
-use dgxtop_core::ports::{SessionPort, TerminalTransport};
+use dgxtop_core::ports::{SessionPort, TerminalTransport, Wake};
 use dgxtop_core::view::ViewModel;
 
 use super::*;
@@ -45,6 +45,8 @@ impl LoopClock for FakeClock {
 enum Step {
     Event(Event),
     Wait(Duration),
+    /// The Manager woke the loop: the poll ends at once without an event.
+    Wake,
     HangUp,
 }
 
@@ -83,7 +85,7 @@ impl InputSource for ScriptedInput {
         let event = match script.front_mut() {
             // A hung-up terminal stays hung up.
             Some(Step::HangUp) => return Err(TuiError::InputClosed),
-            Some(Step::Event(_)) => match script.pop_front() {
+            Some(Step::Event(_) | Step::Wake) => match script.pop_front() {
                 Some(Step::Event(event)) => Some(event),
                 _ => None,
             },
@@ -180,6 +182,8 @@ impl SessionPort for FakeSession {
         &self.id
     }
 
+    fn wake_with(&self, _wake: Arc<dyn Wake>) {}
+
     fn submit(&self, command: CommandEnvelope) -> Result<(), CommandRejection> {
         self.state.lock().unwrap().submitted.push(command);
         Ok(())
@@ -273,6 +277,7 @@ impl Rig {
 
     fn publish(&self, model: ViewModel) {
         self.session.lock().unwrap().slot = Some(Arc::new(model));
+        self.script.push(Step::Wake);
     }
 
     fn publish_revision(&self, view: ViewKind, revision: u64) {
@@ -330,9 +335,7 @@ fn rendering_is_dirty_only() {
     // Same revision again, same viewport, nothing typed: no frame until the
     // one-second age tick.
     rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(1000, |rig| {
-        rig.time.now() >= drawn_at + Duration::from_millis(900)
-    });
+    rig.steps_until(1, |_| false);
     assert_eq!(rig.frames(), 1, "same revision and viewport: no draw");
     rig.steps_until(1000, |rig| rig.frames() == 2);
     assert!(
@@ -357,6 +360,7 @@ fn data_frames_are_capped_by_fps() {
         revision += 1;
         rig.publish_revision(ViewKind::Overview, revision);
         assert!(rig.tui.step().unwrap().is_none());
+        rig.time.advance(Duration::from_millis(10));
     }
     assert!(
         rig.frames() <= 9,
@@ -612,66 +616,10 @@ fn confirmation_tokens_come_from_drained_results() {
     );
 }
 
-/// While a signal is on its way the loop looks for its results within
-/// [`SIGNAL_POLL`] (D-109): for the token, then for the outcome.
+/// The Manager wakes the loop when it has something (`Wake`), so an idle
+/// one waits for the next age text and never spins.
 #[test]
-fn a_signal_on_its_way_is_polled_within_milliseconds() {
-    let mut rig = Rig::new(Mode::AcceptAll, (160, 50));
-    rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(20, |rig| rig.frames() == 1);
-    rig.script.push(Step::Event(Event::Key(KeyEvent::new(
-        KeyCode::F(9),
-        KeyModifiers::NONE,
-    ))));
-    rig.steps_until(20, |rig| !rig.submitted_bodies().is_empty());
-    let prepare = rig.session.lock().unwrap().submitted.pop().unwrap();
-    assert!(matches!(prepare.body, CommandBody::PrepareSignal { .. }));
-    assert!(rig.tui.controller().awaits_signal());
-    rig.polls.lock().unwrap().clear();
-    rig.steps_until(20, |_| false);
-    let polls = rig.polls.lock().unwrap().clone();
-    assert!(
-        polls.iter().all(|(timeout, _)| *timeout <= SIGNAL_POLL),
-        "{polls:?}"
-    );
-    let mut result = CommandResult::completed(prepare.request_id, "prepared");
-    result.confirmation_token = Some(test_fixtures::token());
-    rig.session.lock().unwrap().results.push_back(result);
-    rig.steps_until(20, |rig| !rig.tui.controller().awaits_signal());
-    assert!(
-        !rig.tui.controller().awaits_signal(),
-        "the user decides now"
-    );
-    assert_eq!(rig.tui.controller().mode(), ModeKind::Confirm);
-    rig.script.key('y');
-    rig.steps_until(20, |rig| !rig.submitted_bodies().is_empty());
-    assert!(
-        rig.tui.controller().awaits_signal(),
-        "the outcome is awaited"
-    );
-}
-
-#[test]
-fn idle_polls_are_bounded_and_never_zero() {
-    let mut rig = Rig::new(Mode::AcceptAll, (80, 24));
-    rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(300, |_| false);
-    let polls = rig.polls.lock().unwrap();
-    assert!(polls.len() >= 300);
-    for (timeout, _) in polls.iter() {
-        assert!(
-            *timeout >= MIN_POLL,
-            "never a 0 ms poll without a pending event"
-        );
-        assert!(*timeout <= LONGEST_IDLE_POLL);
-    }
-}
-
-/// An idle loop wakes a few times a second, not every 50 ms: right after a
-/// draw it sleeps until a new projection could be drawn, then looks for one
-/// every [`MAX_IDLE_POLL`].
-#[test]
-fn an_idle_loop_sleeps_until_a_new_projection_could_be_drawn() {
+fn an_idle_loop_waits_for_the_next_age_text() {
     let mut rig = Rig::new(Mode::AcceptAll, (80, 24));
     rig.publish_revision(ViewKind::Overview, 1);
     rig.steps_until(20, |rig| rig.frames() == 1);
@@ -680,34 +628,7 @@ fn an_idle_loop_sleeps_until_a_new_projection_could_be_drawn() {
     rig.steps_until(1000, |rig| {
         rig.time.now() >= start + Duration::from_secs(10)
     });
-    let wakes = rig.polls.lock().unwrap().len();
-    assert!(
-        wakes <= 100,
-        "{wakes} wakes in 10 s, 200 at the old 50 ms poll"
-    );
-    // A projection published while the loop sleeps is still drawn promptly.
-    rig.publish_revision(ViewKind::Overview, 2);
-    let published = rig.time.now();
-    let frames = rig.frames();
-    rig.steps_until(100, |rig| rig.frames() > frames);
-    assert!(rig.time.now().checked_sub(published).unwrap() <= LONGEST_IDLE_POLL);
-}
-
-/// While a command's result is awaited the loop looks for it at the input
-/// cadence, so a reply is never seen later than before.
-#[test]
-fn an_awaited_result_is_polled_at_the_input_cadence() {
-    let mut rig = Rig::new(Mode::AcceptAll, (80, 24));
-    rig.publish_revision(ViewKind::Overview, 1);
-    rig.steps_until(20, |rig| rig.frames() == 1);
-    rig.script.key('2');
-    rig.steps_until(20, |rig| !rig.submitted_bodies().is_empty());
-    assert!(rig.tui.controller().awaits_results());
-    rig.polls.lock().unwrap().clear();
-    rig.steps_until(20, |_| false);
     let polls = rig.polls.lock().unwrap().clone();
-    assert!(
-        polls.iter().all(|(timeout, _)| *timeout <= RESULT_POLL),
-        "{polls:?}"
-    );
+    assert!(polls.len() <= 20, "{} wakes in 10 s", polls.len());
+    assert!(polls.iter().all(|(timeout, _)| *timeout >= MIN_POLL));
 }

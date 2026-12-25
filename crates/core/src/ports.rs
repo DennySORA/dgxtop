@@ -940,9 +940,18 @@ pub enum ControlCompletion {
     },
 }
 
+/// Ends a frontend's wait for input: something for it arrived.
+pub trait Wake: Send + Sync {
+    /// Never blocks; several wakes before the frontend looks are one.
+    fn wake(&self);
+}
+
 /// UI-facing session handle implemented by the Manager.
 pub trait SessionPort: Send {
     fn session_id(&self) -> &SessionId;
+    /// `wake` is called whenever a projection, a result or the Manager's
+    /// stop is there to be taken, so the frontend waits instead of asking.
+    fn wake_with(&self, wake: Arc<dyn Wake>);
     /// Non-blocking: `Ok` means accepted (a result slot is reserved), never
     /// "completed"; a full queue is rejected immediately with `Busy`.
     ///
@@ -990,6 +999,8 @@ pub trait TerminalTransport: Send {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputReadiness {
     Readable,
+    /// Something arrived for the frontend ([`Wake`]).
+    Woken,
     TimedOut,
     /// The terminal hung up (or errored); no further input will arrive.
     HungUp,
@@ -999,17 +1010,17 @@ pub enum InputReadiness {
 /// poll loop (which may spin on a hung-up terminal). Implemented in the
 /// runtime with poll(2) on the controlling terminal.
 pub trait InputGate: Send {
-    /// Waits until input is pending, the terminal hangs up, or `timeout`
-    /// passes.
+    /// Waits until input is pending, the gate is woken, the terminal hangs
+    /// up, or `timeout` passes; the wake ends with the call that reports it.
     ///
     /// # Errors
     ///
     /// Returns the operating system's error when the call fails.
     fn wait(&mut self, timeout: Duration) -> std::io::Result<InputReadiness>;
 
-    /// Waits until the terminal hangs up (`Ok(true)`) or `timeout` passes,
-    /// ignoring pending input: bytes the input library left unread must not
-    /// turn its wait into a busy loop.
+    /// Waits until the terminal hangs up (`Ok(true)`), the gate is woken or
+    /// `timeout` passes, ignoring pending input: bytes the input library
+    /// left unread must not turn its wait into a busy loop.
     ///
     /// # Errors
     ///

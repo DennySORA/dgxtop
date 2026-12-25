@@ -15,12 +15,14 @@
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
 use std::time::Duration;
 
-use dgxtop_core::ports::{InputGate, InputReadiness, TerminalTransport};
+use dgxtop_core::ports::{InputGate, InputReadiness, TerminalTransport, Wake};
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::eventfd::{EfdFlags, EventFd};
 use nix::sys::stat::Mode;
 
 /// Non-blocking writer over a duplicate of the terminal descriptor.
@@ -128,11 +130,37 @@ fn poll_timeout(timeout: Duration) -> PollTimeout {
     PollTimeout::from(u16::try_from(millis).unwrap_or(u16::MAX))
 }
 
+/// Ends the wait of the [`TtyInputGate`] it came from.
+#[derive(Debug)]
+struct GateWake(EventFd);
+
+impl GateWake {
+    fn new() -> io::Result<Self> {
+        let flags = EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK;
+        Ok(Self(EventFd::from_flags(flags).map_err(io::Error::from)?))
+    }
+
+    /// Ends the wake, so the next wait waits again.
+    fn clear(&self) {
+        // Nothing to read means it was cleared already.
+        self.0.read().unwrap_or_default();
+    }
+}
+
+impl Wake for GateWake {
+    fn wake(&self) {
+        // The counter is full only while it is unread, when the gate is
+        // awake anyway.
+        self.0.write(1).unwrap_or_default();
+    }
+}
+
 /// Hang-up-aware input readiness over a duplicate of the terminal
 /// descriptor; reading stays with the input library.
 #[derive(Debug)]
 pub struct TtyInputGate {
     fd: OwnedFd,
+    wake: Arc<GateWake>,
 }
 
 impl TtyInputGate {
@@ -153,7 +181,7 @@ impl TtyInputGate {
             Mode::empty(),
         )
         .map_err(io::Error::from)?;
-        Ok(Self { fd })
+        Self::over(fd)
     }
 
     /// Gate over any readable descriptor (a PTY, a pipe); the duplicate is
@@ -163,36 +191,69 @@ impl TtyInputGate {
     ///
     /// Returns the operating system's error when the call fails.
     pub fn from_borrowed(fd: impl AsFd) -> io::Result<Self> {
+        Self::over(fd.as_fd().try_clone_to_owned()?)
+    }
+
+    fn over(fd: OwnedFd) -> io::Result<Self> {
         Ok(Self {
-            fd: fd.as_fd().try_clone_to_owned()?,
+            fd,
+            wake: Arc::new(GateWake::new()?),
         })
+    }
+
+    /// What ends this gate's waits from another thread.
+    #[must_use]
+    pub fn waker(&self) -> Arc<dyn Wake> {
+        Arc::clone(&self.wake) as Arc<dyn Wake>
+    }
+
+    /// Polls the terminal for `interest` and for a wake; no events on a
+    /// timeout or an interrupting signal.
+    fn poll_events(&self, interest: PollFlags, timeout: Duration) -> io::Result<GateEvents> {
+        let mut descriptors = [
+            PollFd::new(self.fd.as_fd(), interest),
+            PollFd::new(self.wake.0.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut descriptors, poll_timeout(timeout)) {
+            Ok(0) | Err(Errno::EINTR) => return Ok(GateEvents::NONE),
+            Ok(_) => {}
+            Err(errno) => return Err(io::Error::from(errno)),
+        }
+        let [terminal, wake] = descriptors.map(|at| at.revents().unwrap_or(PollFlags::empty()));
+        let woken = wake.contains(PollFlags::POLLIN);
+        if woken {
+            self.wake.clear();
+        }
+        Ok(GateEvents { terminal, woken })
     }
 }
 
-impl TtyInputGate {
-    /// Polls for `interest`; `None` on timeout or an interrupting signal.
-    fn poll_events(&self, interest: PollFlags, timeout: Duration) -> io::Result<Option<PollFlags>> {
-        let mut descriptors = [PollFd::new(self.fd.as_fd(), interest)];
-        match poll(&mut descriptors, poll_timeout(timeout)) {
-            Ok(0) | Err(Errno::EINTR) => Ok(None),
-            Ok(_) => Ok(Some(descriptors[0].revents().unwrap_or(PollFlags::empty()))),
-            Err(errno) => Err(io::Error::from(errno)),
-        }
-    }
+/// What a poll of the gate found.
+struct GateEvents {
+    terminal: PollFlags,
+    woken: bool,
+}
+
+impl GateEvents {
+    const NONE: Self = Self {
+        terminal: PollFlags::empty(),
+        woken: false,
+    };
 }
 
 impl InputGate for TtyInputGate {
     fn wait(&mut self, timeout: Duration) -> io::Result<InputReadiness> {
-        Ok(self
-            .poll_events(PollFlags::POLLIN, timeout)?
-            .map_or(InputReadiness::TimedOut, input_readiness))
+        let events = self.poll_events(PollFlags::POLLIN, timeout)?;
+        Ok(match input_readiness(events.terminal) {
+            InputReadiness::TimedOut if events.woken => InputReadiness::Woken,
+            readiness => readiness,
+        })
     }
 
     fn wait_for_hang_up(&mut self, timeout: Duration) -> io::Result<bool> {
         // poll(2) reports the hang-up bits even when no event is requested.
-        Ok(self
-            .poll_events(PollFlags::empty(), timeout)?
-            .is_some_and(|events| events.intersects(HANG_UP_EVENTS)))
+        let events = self.poll_events(PollFlags::empty(), timeout)?;
+        Ok(events.terminal.intersects(HANG_UP_EVENTS))
     }
 }
 
@@ -341,6 +402,35 @@ mod tests {
         let mut buffer = [0u8; 4];
         assert_eq!(nix::unistd::read(&reader, &mut buffer).unwrap(), 1);
         assert_eq!(buffer[0], b'q');
+    }
+
+    #[test]
+    fn a_wake_ends_the_wait_once_and_input_comes_first() {
+        let (reader, writer) = pipe();
+        let mut gate = TtyInputGate::from_borrowed(&reader).unwrap();
+        let waker = gate.waker();
+        let other = std::thread::spawn(move || {
+            waker.wake();
+            waker.wake();
+            waker
+        });
+        let long = Duration::from_secs(5);
+        assert_eq!(gate.wait(long).unwrap(), InputReadiness::Woken);
+        let waker = other.join().unwrap();
+        gate.wait(Duration::ZERO).unwrap();
+        assert_eq!(
+            gate.wait(Duration::from_millis(20)).unwrap(),
+            InputReadiness::TimedOut,
+            "several wakes are one"
+        );
+        waker.wake();
+        assert_eq!(nix::unistd::write(&writer, b"q").unwrap(), 1);
+        assert_eq!(gate.wait(long).unwrap(), InputReadiness::Readable);
+        // Unread input does not keep a woken frontend waiting either.
+        waker.wake();
+        let begin = Instant::now();
+        assert!(!gate.wait_for_hang_up(long).unwrap());
+        assert!(begin.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

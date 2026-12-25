@@ -229,20 +229,6 @@ impl Controller {
         self.quit
     }
 
-    /// Whether a command's result is still expected: the loop then looks
-    /// for it at the input cadence instead of its idle one.
-    #[must_use]
-    pub fn awaits_results(&self) -> bool {
-        !self.requests.is_empty()
-    }
-
-    /// Whether a signal is on its way: its token or its outcome is looked
-    /// for at once (D-109), since a kill is never something to wait for.
-    #[must_use]
-    pub fn awaits_signal(&self) -> bool {
-        self.confirmation.is_awaiting() || self.requests.has_signal_pending()
-    }
-
     /// Increments whenever something the Viewer shows changed.
     #[must_use]
     pub const fn version(&self) -> u64 {

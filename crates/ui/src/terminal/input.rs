@@ -12,7 +12,8 @@ use super::error::TuiError;
 
 /// Source of terminal input events.
 pub trait InputSource {
-    /// Waits up to `timeout` for one event (`Ok(None)` on timeout).
+    /// Waits up to `timeout` for one event; `Ok(None)` when it passes or
+    /// something else arrived for the frontend.
     ///
     /// # Errors
     ///
@@ -74,11 +75,11 @@ impl GatedInput {
         Self::new(gate, Box::new(CrosstermEvents))
     }
 
-    fn readable(&mut self, timeout: Duration) -> Result<bool, TuiError> {
+    /// Waits at the gate; a terminal that hung up is an error.
+    fn wait(&mut self, timeout: Duration) -> Result<InputReadiness, TuiError> {
         match self.gate.wait(timeout).map_err(TuiError::Input)? {
-            InputReadiness::Readable => Ok(true),
-            InputReadiness::TimedOut => Ok(false),
             InputReadiness::HungUp => Err(TuiError::InputClosed),
+            readiness => Ok(readiness),
         }
     }
 
@@ -91,14 +92,14 @@ impl InputSource for GatedInput {
     fn poll_event(&mut self, timeout: Duration) -> Result<Option<Event>, TuiError> {
         // Parsed events and resize signals do not make the terminal readable,
         // so they are taken before waiting (after the hang-up check).
-        let readable_now = self.readable(Duration::ZERO)?;
+        let now = self.wait(Duration::ZERO)?;
         if let Some(event) = self.next_ready()? {
             return Ok(Some(event));
         }
-        if timeout.is_zero() {
+        if timeout.is_zero() || now == InputReadiness::Woken {
             return Ok(None);
         }
-        if readable_now {
+        if now == InputReadiness::Readable {
             // Bytes crossterm left unread do not wake its edge-triggered
             // poll, and the gate would report them at once: wait out the
             // timeout watching only for a hang-up.
@@ -111,10 +112,10 @@ impl InputSource for GatedInput {
             }
             return Ok(None);
         }
-        if self.readable(timeout)? {
-            return self.next_ready();
+        match self.wait(timeout)? {
+            InputReadiness::Readable => self.next_ready(),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 }
 
@@ -259,6 +260,20 @@ mod tests {
         let mut rig = rig(vec![Ok(InputReadiness::Readable)], vec![true], vec![]);
         let result = rig.input.poll_event(TIMEOUT);
         assert!(matches!(result, Err(TuiError::InputClosed)), "{result:?}");
+    }
+
+    /// A wake ends the wait at once, also one that came before it.
+    #[test]
+    fn a_wake_ends_the_wait_without_an_event() {
+        let mut before = rig(vec![Ok(InputReadiness::Woken)], vec![], vec![]);
+        assert_eq!(before.input.poll_event(TIMEOUT).unwrap(), None);
+        assert_eq!(before.waits(), vec![Wait::Input(Duration::ZERO)]);
+        let mut during = rig(
+            vec![Ok(InputReadiness::TimedOut), Ok(InputReadiness::Woken)],
+            vec![],
+            vec![],
+        );
+        assert_eq!(during.input.poll_event(TIMEOUT).unwrap(), None);
     }
 
     #[test]

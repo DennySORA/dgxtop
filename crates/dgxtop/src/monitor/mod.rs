@@ -288,6 +288,7 @@ impl Application {
                 return fail(EXIT_FAILURE, &format!("terminal unavailable: {error}"));
             }
         };
+        self.session.wake_with(input_gate.waker());
         let options = dgxtop_ui::TuiOptions {
             fps: self.fps,
             ..dgxtop_ui::TuiOptions::default()
