@@ -2,7 +2,7 @@
 //!
 //! `store.memory_limit_mib` is ONE budget for all managed dynamic data, split
 //! into fixed partitions. Every buffer, queue
-//! entry, retained snapshot and IPC payload holds a [`BytePermit`] taken
+//! entry, retained snapshot and payload holds a [`BytePermit`] taken
 //! *before* allocation; dropping the permit returns the bytes. Moving a permit
 //! transfers ownership, so a payload is never counted twice or forgotten.
 

@@ -1,7 +1,7 @@
 //! Shared error vocabulary.
 //!
 //! Domain errors (validation, policy, state machine) and infrastructure errors
-//! (I/O, IPC, SQLite, driver) are distinct types. Both convert into the wire
+//! (I/O, SQLite, driver) are distinct types. Both convert into the wire
 //! level [`ErrorDetail`] at the boundary, which is what commands, events and
 //! views carry. Messages are sanitized; secrets and control characters never
 //! leave through an error.
@@ -170,7 +170,7 @@ impl ErrorDetail {
     }
 }
 
-/// Infrastructure-layer failures: filesystem, IPC, database, driver.
+/// Infrastructure-layer failures: filesystem, database, driver.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum InfraError {
     #[error("io error during {operation}: {message}")]
@@ -180,8 +180,6 @@ pub enum InfraError {
     },
     #[error("disk full during {operation}")]
     DiskFull { operation: &'static str },
-    #[error("ipc protocol error: {0}")]
-    Protocol(String),
     #[error("database error: {0}")]
     Database(String),
     #[error("timed out after {elapsed_ms} ms during {operation}")]
@@ -202,7 +200,7 @@ impl InfraError {
     #[must_use]
     pub const fn code(&self) -> ErrorCode {
         match self {
-            Self::Protocol(_) | Self::Unavailable(_) => ErrorCode::Unavailable,
+            Self::Unavailable(_) => ErrorCode::Unavailable,
             Self::Timeout { .. } => ErrorCode::TimedOut,
             Self::Io { .. }
             | Self::DiskFull { .. }
