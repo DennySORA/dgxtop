@@ -11,7 +11,6 @@ publish = false
 [dependencies]
 dgxtop-compression.workspace = true
 dgxtop-core.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 dgxtop-core = { workspace = true, features = ["testing"] }

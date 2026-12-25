@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use dgxtop_core::identity::{EntityId, ProcessKey};
-use dgxtop_core::process_history::RunDetails;
+use dgxtop_core::process_history::{EndCause, RunDetails, RunEnd};
 use dgxtop_core::process_model::TrackedProcess;
 use dgxtop_core::testing::test_process_key;
 
@@ -53,53 +54,34 @@ fn bucket(start: i64, cpu: f64, samples: u32) -> RunBucket {
 }
 
 fn row(pid: i64, whole: &RunBucket) -> RunRow {
-    let info = info(pid);
     RunRow {
-        key: info.key.clone(),
-        name: info.name.clone(),
-        started_utc_ns: info.started_utc_ns,
-        runtime_ns: info.runtime_ns(),
-        live: true,
-        end: None,
-        gpus: info.gpus,
+        info: info(pid),
         whole: *whole,
     }
 }
 
-fn request(pid: i64, bar: BarSize) -> RunRequest {
-    RunRequest {
-        key: key(pid),
-        bar,
-        columns: 80,
-    }
-}
-
 /// Run 1 at 1 m bars: two minutes, the second at 100 %.
-fn detail(pid: i64, bar: BarSize) -> RunDetail {
+fn detail() -> RunDetail {
     let mut whole = bucket(0, 50.0, 30);
     whole.merge(&bucket(0, 100.0, 30));
     RunDetail {
-        request: request(pid, bar),
-        info: info(pid),
-        live: true,
-        bars: Some(RunBars {
+        run: Arc::new(row(1, &whole)),
+        bars: Some(Bars {
             bar: BarSize::OneMinute,
             step_ns: MINUTE,
             window: (START - 78 * MINUTE, START + 2 * MINUTE),
             bars: vec![bucket(START, 50.0, 30), bucket(START + MINUTE, 100.0, 30)],
         }),
-        whole,
-        loading: false,
     }
 }
 
 fn model() -> ProcessHistoryModel {
     ProcessHistoryModel {
-        revision: 3,
-        runs: vec![row(2, &bucket(0, 20.0, 4)), row(1, &bucket(0, 50.0, 4))],
-        more_runs: 5,
+        runs: vec![
+            Arc::new(row(2, &bucket(0, 20.0, 4))),
+            Arc::new(row(1, &bucket(0, 50.0, 4))),
+        ],
         kept_on_disk: true,
-        details: vec![detail(1, BarSize::Auto)],
         tracked: vec![TrackedProcess {
             slot: 2,
             key: key(1),
@@ -111,16 +93,8 @@ fn model() -> ProcessHistoryModel {
     }
 }
 
-fn view(model: &ProcessHistoryModel, opened: Option<&RunRequest>) -> ProcessHistoryView {
-    filtered(model, opened, "")
-}
-
-fn filtered(
-    model: &ProcessHistoryModel,
-    opened: Option<&RunRequest>,
-    filter: &str,
-) -> ProcessHistoryView {
-    named(model, opened, (filter, &UserNames::from_passwd(PASSWD)))
+fn filtered(model: &ProcessHistoryModel, filter: &str) -> ProcessHistoryView {
+    named(model, None, (filter, &UserNames::from_passwd(PASSWD)))
 }
 
 /// The host's passwd file: it names the uid of the tests' runs.
@@ -128,7 +102,7 @@ const PASSWD: &str = "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:
 
 fn named(
     model: &ProcessHistoryModel,
-    opened: Option<&RunRequest>,
+    opened: Option<&RunDetail>,
     (filter, users): (&str, &UserNames),
 ) -> ProcessHistoryView {
     build_process_history_view(&RunHistoryInputs {
@@ -148,18 +122,17 @@ fn named(
 /// whose owner was never read, names none and keeps the uid.
 #[test]
 fn an_opened_run_names_its_owner_from_the_hosts_passwd() {
-    let request = request(1, BarSize::Auto);
-    let opened = |model: &ProcessHistoryModel, users: &UserNames| {
-        named(model, Some(&request), ("", users)).opened.unwrap()
+    let opened = |detail: &RunDetail, users: &UserNames| {
+        named(&model(), Some(detail), ("", users)).opened.unwrap()
     };
     let users = UserNames::from_passwd(PASSWD);
-    let detail = opened(&model(), &users);
-    assert_eq!(detail.user.as_deref(), Some("alice"));
-    assert_eq!(detail.info.uid, Some(1000), "the run keeps the uid");
-    assert_eq!(opened(&model(), &UserNames::default()).user, None);
-    let mut unread = model();
-    unread.details[0].info.uid = None;
-    assert_eq!(opened(&unread, &users).user, None);
+    let mut run = detail();
+    let alices = opened(&run, &users);
+    assert_eq!(alices.user.as_deref(), Some("alice"));
+    assert_eq!(alices.info.uid, Some(1000), "the run keeps the uid");
+    assert_eq!(opened(&run, &UserNames::default()).user, None);
+    Arc::make_mut(&mut run.run).info.uid = None;
+    assert_eq!(opened(&run, &users).user, None);
 }
 
 /// The session's filter keeps the runs whose name or PID hold it, any
@@ -168,31 +141,27 @@ fn an_opened_run_names_its_owner_from_the_hosts_passwd() {
 #[test]
 fn the_filter_keeps_the_runs_whose_name_or_pid_hold_it() {
     let mut model = model();
-    model.more_runs = 0;
-    let mut runs: Vec<RunRow> = (1..=250)
+    model.runs = (1..=250)
+        .rev()
         .map(|pid| {
             let mut run = row(pid, &bucket(0, 10.0, 4));
-            run.name = if pid == 7 {
-                "ComfyUI/main".to_owned()
-            } else {
-                "acme_llm.train".to_owned()
-            };
-            run
+            if pid == 7 {
+                run.info.name = "ComfyUI/main".to_owned();
+            }
+            Arc::new(run)
         })
         .collect();
-    runs.reverse();
-    model.runs = runs;
     let pids = |view: &ProcessHistoryView| -> Vec<i32> {
         view.runs.iter().map(|run| run.key.pid.get()).collect()
     };
-    let all = filtered(&model, None, "");
+    let all = filtered(&model, "");
     assert_eq!(all.runs.len(), MAX_RUN_ROWS);
     assert_eq!(all.more_runs, 50);
-    let comfy = filtered(&model, None, "  comfyui ");
+    let comfy = filtered(&model, "  comfyui ");
     assert_eq!(pids(&comfy), vec![7], "the oldest rows are searched too");
     assert_eq!(comfy.more_runs, 0);
-    assert_eq!(pids(&filtered(&model, None, "249")), vec![249]);
-    let none = filtered(&model, None, "nothing");
+    assert_eq!(pids(&filtered(&model, "249")), vec![249]);
+    let none = filtered(&model, "nothing");
     assert!(none.runs.is_empty() && none.more_runs == 0);
 }
 
@@ -205,15 +174,14 @@ fn deleting_every_run_finds_each_ended_run_the_filter_keeps() {
     model.runs = (1..=300)
         .map(|pid| {
             let mut run = row(pid, &bucket(0, 10.0, 4));
-            run.live = pid == 300;
-            run.end = (!run.live).then_some(dgxtop_core::process_history::RunEnd {
+            run.info.end = (pid != 300).then_some(RunEnd {
                 utc_ns: START + MINUTE,
-                cause: dgxtop_core::process_history::EndCause::Exit(0),
+                cause: EndCause::Exit(0),
             });
             if pid % 3 == 0 {
-                run.name = "ComfyUI/main".to_owned();
+                run.info.name = "ComfyUI/main".to_owned();
             }
-            run
+            Arc::new(run)
         })
         .collect();
     let every = ended_runs_kept(&model, "");
@@ -229,11 +197,36 @@ fn deleting_every_run_finds_each_ended_run_the_filter_keeps() {
     assert_eq!(ended_runs_kept(&model, "nothing"), Vec::new());
 }
 
+/// A run that finished says what it was, where and how long it ran, the
+/// most GPU memory it held and how it ended.
+#[test]
+fn a_finished_run_tells_what_it_was_and_how_it_ended() {
+    let end = RunEnd {
+        utc_ns: START + 6 * MINUTE,
+        cause: EndCause::OutOfMemory,
+    };
+    let mut run = row(1, &bucket(0, 50.0, 4));
+    run.info.end = Some(end);
+    let model = ProcessHistoryModel {
+        finished: vec![Arc::new(run)],
+        ..model()
+    };
+    let expected = FinishedRun {
+        key: key(1),
+        name: "acme_llm.train".to_owned(),
+        gpus: vec!["GPU 0".to_owned()],
+        runtime_ns: 360_000_000_000,
+        peak_gpu_memory: Some(4.0 * GIB),
+        end,
+    };
+    assert_eq!(finished_runs(&model), vec![expected]);
+}
+
 /// The rows come in the model's order with the figures of their whole
 /// life and their colors.
 #[test]
 fn rows_take_the_published_order_figures_and_colors() {
-    let view = view(&model(), None);
+    let view = filtered(&model(), "");
     let pids: Vec<i32> = view.runs.iter().map(|run| run.key.pid.get()).collect();
     assert_eq!(pids, vec![2, 1]);
     let first = &view.runs[1];
@@ -247,7 +240,7 @@ fn rows_take_the_published_order_figures_and_colors() {
     assert_eq!(first.mean_cpu, Some(50.0));
     assert_eq!(first.runtime_ns, 30_000_000_000);
     assert_eq!((first.slot, view.runs[0].slot), (Some(2), None));
-    assert_eq!(view.more_runs, 5);
+    assert_eq!(view.more_runs, 0);
     assert!(view.opened.is_none());
     assert!(view.kept_on_disk);
     assert_eq!(view.utc_offset_s, 3_600);
@@ -259,8 +252,9 @@ fn rows_take_the_published_order_figures_and_colors() {
 #[test]
 fn a_gpu_without_a_model_now_gives_an_empty_name() {
     let mut model = model();
-    model.runs[0].gpus = vec!["GPU 0".to_owned(), "GPU 7".to_owned()];
-    let view = view(&model, None);
+    let run = Arc::make_mut(&mut model.runs[0]);
+    run.info.gpus = vec!["GPU 0".to_owned(), "GPU 7".to_owned()];
+    let view = filtered(&model, "");
     assert_eq!(
         view.runs[0].gpu_names,
         vec!["NVIDIA GeForce RTX 5080".to_owned(), String::new()]
@@ -270,9 +264,9 @@ fn a_gpu_without_a_model_now_gives_an_empty_name() {
 /// An opened run charts every metric as bars against the host's scales.
 #[test]
 fn an_opened_run_charts_each_metric_as_bars() {
-    let opened = view(&model(), Some(&request(1, BarSize::Auto)))
-        .opened
-        .unwrap();
+    let users = UserNames::default();
+    let view = named(&model(), Some(&detail()), ("", &users));
+    let opened = view.opened.unwrap();
     assert_eq!(opened.bar, BarSize::OneMinute, "the size Auto chose");
     assert_eq!(
         opened.window_end_utc_ns - opened.window_start_utc_ns,
@@ -311,34 +305,17 @@ fn an_opened_run_charts_each_metric_as_bars() {
     let threads = &opened.charts[RunMetric::Threads.index()];
     assert_eq!(threads.unit, CanonicalUnit::Count);
     assert!(threads.points.is_empty(), "no probe, no threads");
-    assert!(!opened.loading);
 }
 
-/// Until the model answers the size the session switched to, the run
-/// stays open with the bars it has; a run the model has no detail of is
-/// not opened.
 #[test]
-fn a_run_stays_open_while_its_new_size_is_on_its_way() {
-    let model = model();
-    let switched = view(&model, Some(&request(1, BarSize::OneDay)));
-    assert_eq!(switched.opened.unwrap().bar, BarSize::OneMinute);
-    assert!(
-        view(&model, Some(&request(7, BarSize::Auto)))
-            .opened
-            .is_none()
-    );
-}
-
-/// A run whose buckets are being read has no bars yet.
-#[test]
-fn a_run_being_read_is_loading_without_bars() {
-    let mut model = model();
-    model.details[0].bars = None;
-    model.details[0].loading = true;
-    let opened = view(&model, Some(&request(1, BarSize::Auto)))
-        .opened
-        .unwrap();
-    assert!(opened.loading);
+fn a_run_without_a_sample_has_no_bars() {
+    let unsampled = RunDetail {
+        run: Arc::new(row(1, &RunBucket::new(0))),
+        bars: None,
+    };
+    let users = UserNames::default();
+    let view = named(&model(), Some(&unsampled), ("", &users));
+    let opened = view.opened.unwrap();
     assert_eq!(opened.bar, BarSize::Auto, "the session's size");
     assert_eq!(
         (opened.window_start_utc_ns, opened.window_end_utc_ns),

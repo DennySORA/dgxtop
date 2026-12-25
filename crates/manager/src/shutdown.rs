@@ -1,4 +1,4 @@
-//! Out-of-band shutdown request and the bounded shutdown summary.
+//! The out-of-band shutdown request.
 //!
 //! The request is an atomic flag plus a one-slot wake channel: it never
 //! queues behind normal commands, so a command flood cannot starve it.
@@ -78,16 +78,6 @@ impl ShutdownTrigger {
     pub fn is_triggered(&self) -> bool {
         self.signal.is_requested()
     }
-}
-
-/// Result of [`crate::Manager::run`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShutdownSummary {
-    pub reason: String,
-    pub started_boot_ns: u64,
-    pub finished_boot_ns: u64,
-    /// The bounded wait ended before the process history was written.
-    pub timed_out: bool,
 }
 
 #[cfg(test)]

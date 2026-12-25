@@ -1,28 +1,34 @@
 //! The workers beside the Manager: the live state's actor, which records
-//! the Overview History too, the thread that keeps that history in its
-//! file and the collector pool. Each is spawned through [`Workers`], which
-//! keeps it for the bounded stop at shutdown.
+//! the Overview History too, the probe of the followed GPU processes, the
+//! threads that keep the histories in their files and the collector pool.
+//! Each is spawned through [`Workers`], which keeps it for the bounded stop
+//! at shutdown.
 
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
+use dgxtop_adapters::common::RootedFiles;
+use dgxtop_adapters::procfs::ProcfsProcessProbe;
+use dgxtop_collectors::process::derive_probed;
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::ports::{
-    Collector, IngestionCompletion, LogLevel, Logger, SnapshotReader, StateJob,
+    Collector, Dispatch, IngestionCompletion, LogLevel, Logger, SnapshotReader, StateJob,
 };
-use dgxtop_history::{OverviewHistory, OverviewKeeper};
+use dgxtop_core::quality::Namespace;
+use dgxtop_history::{OverviewHistory, ProcessHistory};
 use dgxtop_runtime::queues::{PoolHandle, spawn_actor, spawn_pool};
 use dgxtop_state::{SharedSnapshot, StateWriter};
 use dgxtop_store::overview_history::OverviewDatabase;
 use dgxtop_store::paths::StatePaths;
+use dgxtop_store::process_history::ProcessDatabase;
 
 use super::StartError;
 use super::assemble::Wiring;
 use crate::collection_ops::run_collection;
 use crate::state_actor::run_state_job;
-use crate::worker_queues::{COLLECTOR_QUEUE, COLLECTOR_THREADS, STATE_QUEUE};
+use crate::worker_queues::{COLLECTOR_QUEUE, COLLECTOR_THREADS, PROCESS_PROBE_QUEUE, STATE_QUEUE};
 
 /// Bounded wait for a worker to hand a completion to the Manager.
 pub(super) const COMPLETION_SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -206,7 +212,47 @@ impl Wiring {
         let database =
             OverviewDatabase::new(paths.history_tiers_database.clone(), Arc::clone(&logger));
         workers.looping("history", move |stop| {
-            OverviewKeeper::new(history, Box::new(database), logger).run(stop);
+            history.keep(Box::new(database), logger, stop);
+        })
+    }
+
+    /// The probe of the processes `history` follows (D-76): of live ones
+    /// only, so none in a replay.
+    pub(super) fn spawn_process_probe(
+        &self,
+        history: ProcessHistory,
+        workers: &mut Workers,
+    ) -> Result<Option<Box<dyn Dispatch<()>>>, StartError> {
+        if self.namespace != Namespace::Live {
+            return Ok(None);
+        }
+        let probe = ProcfsProcessProbe::new(Arc::new(RootedFiles::host()), Arc::clone(&self.clock));
+        let handle = workers.actor(
+            "process-probe",
+            PROCESS_PROBE_QUEUE,
+            probe,
+            move |probe: &mut ProcfsProcessProbe, (): ()| {
+                let report = probe.probe(&history.probe_targets());
+                history.take_probe(&report, derive_probed);
+            },
+        )?;
+        Ok(Some(Box::new(handle)))
+    }
+
+    /// Keeps the processes' runs in their file (D-76). The Manager, which
+    /// records them, has ended before any worker is stopped, and the probe
+    /// is spawned first, so the last write holds everything.
+    pub(super) fn keep_processes(
+        &self,
+        history: ProcessHistory,
+        paths: &StatePaths,
+        workers: &mut Workers,
+    ) -> Result<(), StartError> {
+        let logger = Arc::clone(&self.logger);
+        let path = paths.process_history_database.clone();
+        let database = ProcessDatabase::new(path, Arc::clone(&logger));
+        workers.looping("process-history", move |stop| {
+            history.keep(Box::new(database), logger, stop);
         })
     }
 

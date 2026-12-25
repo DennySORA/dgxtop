@@ -6,16 +6,15 @@
 //! Shutdown is bounded: frontend, readers, Manager, workers.
 //!
 //! * [`assemble`]: the shared pieces and the order everything is built in.
-//! * [`workers`]: the state's actor, the overview's keeper and the
-//!   collectors, tracked for the bounded stop.
-//! * [`process`]: the history's process actor with its probe and stores.
+//! * [`workers`]: the state's actor, the probe of the followed processes,
+//!   the histories' keepers and the collectors, tracked for the bounded
+//!   stop.
 //! * [`settings`]: the thread that writes the settings' file.
 //! * [`signals`]: termination signals and the bounded frontend wait.
 //! * [`snapshot`]: the headless frontend of `--snapshot-json`.
 //! * [`stops`]: the threads that end processes.
 
 mod assemble;
-mod process;
 mod settings;
 mod signals;
 mod snapshot;
@@ -161,7 +160,7 @@ struct Application {
     frontend_finished: Arc<AtomicBool>,
     fail_stop: FailStop,
     /// `None` result: the control thread panicked (fail-stop).
-    manager_thread: Option<std::thread::JoinHandle<Option<dgxtop_manager::ShutdownSummary>>>,
+    manager_thread: Option<std::thread::JoinHandle<Option<()>>>,
     adapters: Readers,
     workers: Workers,
     unsent_signals: UnsentSignals,
@@ -293,14 +292,7 @@ impl Application {
         self.adapters.stop();
         if let Some(thread) = self.manager_thread.take() {
             match join_within(thread, control.remaining(SHUTDOWN_BUDGET)) {
-                Some(Some(summary)) => {
-                    if summary.timed_out {
-                        warnings.push(
-                            "the last minutes of the Process History were not saved in time"
-                                .to_owned(),
-                        );
-                    }
-                }
+                Some(Some(())) => {}
                 Some(None) => warnings.push("manager stopped by a fail-stop".to_owned()),
                 None => {
                     warnings.push("manager did not stop within the 3 s shutdown budget".to_owned());

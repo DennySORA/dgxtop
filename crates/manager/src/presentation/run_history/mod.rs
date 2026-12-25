@@ -1,8 +1,8 @@
 //! Process History projection (D-76, D-77): the runs, newest start first,
 //! and the run the session opened with a chart of each thing it used, as
 //! bars of the session's size against the scales of the host they ran on.
-//! The history's process actor publishes the runs, their figures and the
-//! opened run's bars (D-79); this only shapes them into the view.
+//! The history keeps the runs, their figures and the opened run's bars
+//! (D-79); this only shapes them into the view.
 
 use std::collections::BTreeMap;
 
@@ -10,13 +10,13 @@ use dgxtop_core::commands::ViewKind;
 use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::metric::CanonicalUnit;
 use dgxtop_core::process_history::{RunBucket, RunInfo, RunMetric};
-use dgxtop_core::process_model::{ProcessHistoryModel, RunBars, RunDetail, RunRequest, RunRow};
+use dgxtop_core::process_model::{ProcessHistoryModel, RunDetail, RunRequest, RunRow};
 use dgxtop_core::text::ProcessFilter;
-use dgxtop_core::tiers::BarSize;
+use dgxtop_core::tiers::{BarSize, Bars};
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::{
-    HistoryPointView, MAX_RUN_ROWS, ProcessHistoryView, RunChartView, RunDetailView, RunRowView,
-    SessionState,
+    FinishedRun, HistoryPointView, MAX_RUN_ROWS, ProcessHistoryView, RunChartView, RunDetailView,
+    RunRowView, SessionState,
 };
 
 use super::cpu::logical_cpu_count;
@@ -31,10 +31,10 @@ const PERCENT_SCALE: f64 = 100.0;
 
 /// What the projection needs.
 pub(crate) struct RunHistoryInputs<'a> {
-    /// The runs and colors the process actor published.
+    /// The runs and colors.
     pub(crate) model: &'a ProcessHistoryModel,
-    /// The run the session opened, at its bar size and plot width.
-    pub(crate) opened: Option<&'a RunRequest>,
+    /// The run the session opened ([`run_request`]).
+    pub(crate) opened: Option<&'a RunDetail>,
     pub(crate) utc_offset_s: i32,
     pub(crate) bar: BarSize,
     pub(crate) scales: &'a RunScales,
@@ -149,23 +149,15 @@ impl RunScales {
 pub(crate) fn build_process_history_view(inputs: &RunHistoryInputs<'_>) -> ProcessHistoryView {
     let model = inputs.model;
     let filter = ProcessFilter::new(inputs.filter);
-    let kept: Vec<&RunRow> = model
-        .runs
-        .iter()
-        .filter(|row| filter.keeps(&row.name, row.key.pid.get()))
-        .collect();
-    let more = kept.len().saturating_sub(MAX_RUN_ROWS);
+    let mut kept = model.runs.iter().filter(|row| is_kept(&filter, row));
     ProcessHistoryView {
         runs: kept
-            .into_iter()
+            .by_ref()
             .take(MAX_RUN_ROWS)
             .map(|row| row_view(row, model, inputs.gpu_names))
             .collect(),
-        more_runs: more + model.more_runs,
-        opened: inputs
-            .opened
-            .and_then(|request| model.detail_for(request))
-            .map(|detail| detail_view(detail, inputs)),
+        more_runs: kept.count(),
+        opened: inputs.opened.map(|detail| detail_view(detail, inputs)),
         kept_on_disk: model.kept_on_disk,
         utc_offset_s: inputs.utc_offset_s,
         bar: inputs.bar,
@@ -180,8 +172,33 @@ pub(crate) fn ended_runs_kept(model: &ProcessHistoryModel, filter: &str) -> Vec<
     model
         .runs
         .iter()
-        .filter(|row| row.end.is_some() && filter.keeps(&row.name, row.key.pid.get()))
-        .map(|row| row.key.clone())
+        .filter(|row| !row.info.is_live() && is_kept(&filter, row))
+        .map(|row| row.info.key.clone())
+        .collect()
+}
+
+/// Whether the session's filter keeps a run (D-113): its name or PID
+/// holds it.
+fn is_kept(filter: &ProcessFilter, row: &RunRow) -> bool {
+    filter.keeps(&row.info.name, row.info.key.pid.get())
+}
+
+/// The long runs that ended since dgxtop started, for a word on any view.
+pub(crate) fn finished_runs(model: &ProcessHistoryModel) -> Vec<FinishedRun> {
+    let finished = |RunRow { info, whole }: &RunRow| {
+        Some(FinishedRun {
+            key: info.key.clone(),
+            name: info.name.clone(),
+            gpus: info.gpus.clone(),
+            runtime_ns: info.runtime_ns(),
+            peak_gpu_memory: whole.value(RunMetric::GpuMemory).peak(),
+            end: info.end?,
+        })
+    };
+    model
+        .finished
+        .iter()
+        .filter_map(|run| finished(run))
         .collect()
 }
 
@@ -190,16 +207,16 @@ fn row_view(
     model: &ProcessHistoryModel,
     names: &BTreeMap<String, String>,
 ) -> RunRowView {
-    let whole = &row.whole;
+    let RunRow { info, whole } = row;
     RunRowView {
-        key: row.key.clone(),
-        name: row.name.clone(),
-        started_utc_ns: row.started_utc_ns,
-        runtime_ns: row.runtime_ns,
-        live: row.live,
-        end: row.end,
-        gpus: row.gpus.clone(),
-        gpu_names: row
+        key: info.key.clone(),
+        name: info.name.clone(),
+        started_utc_ns: info.started_utc_ns,
+        runtime_ns: info.runtime_ns(),
+        live: info.is_live(),
+        end: info.end,
+        gpus: info.gpus.clone(),
+        gpu_names: info
             .gpus
             .iter()
             .map(|label| names.get(label).cloned().unwrap_or_default())
@@ -209,12 +226,12 @@ fn row_view(
         mean_cpu: whole.value(RunMetric::Cpu).mean(),
         peak_memory: whole.value(RunMetric::Memory).peak(),
         peak_children: whole.value(RunMetric::Children).peak(),
-        slot: model.slot_of(&row.key),
+        slot: model.slot_of(&info.key),
     }
 }
 
 fn detail_view(detail: &RunDetail, inputs: &RunHistoryInputs<'_>) -> RunDetailView {
-    let info = &detail.info;
+    let RunRow { info, whole } = &*detail.run;
     let bars = detail.bars.as_ref();
     let window = bars.map_or((0, 0), |bars| bars.window);
     RunDetailView {
@@ -223,7 +240,7 @@ fn detail_view(detail: &RunDetail, inputs: &RunHistoryInputs<'_>) -> RunDetailVi
             .uid
             .and_then(|uid| inputs.users.name_of(uid))
             .map(str::to_owned),
-        live: detail.live,
+        live: info.is_live(),
         slot: inputs.model.slot_of(&info.key),
         bar: bars.map_or(inputs.bar, |bars| bars.bar),
         window_start_utc_ns: utc(window.0),
@@ -238,21 +255,21 @@ fn detail_view(detail: &RunDetail, inputs: &RunHistoryInputs<'_>) -> RunDetailVi
                     scale_max: inputs.scales.of(*metric, info),
                     latest: points.last().and_then(|point| point.mean),
                     points,
-                    mean: detail.whole.value(*metric).mean(),
-                    peak: detail.whole.value(*metric).peak(),
+                    mean: whole.value(*metric).mean(),
+                    peak: whole.value(*metric).peak(),
                 }
             })
             .collect(),
-        loading: detail.loading,
+        loading: false,
     }
 }
 
 /// The bars with a sample of `metric`: each its mean and peak.
-fn points_of(bars: &RunBars, metric: RunMetric) -> Vec<HistoryPointView> {
+fn points_of(bars: &Bars<RunBucket>, metric: RunMetric) -> Vec<HistoryPointView> {
     bars.bars
         .iter()
         .filter(|bar| bar.value(metric).count > 0)
-        .map(|bar: &RunBucket| HistoryPointView {
+        .map(|bar| HistoryPointView {
             start_utc_ns: utc(bar.start_utc_ns),
             end_utc_ns: utc(bar.start_utc_ns.saturating_add(bars.step_ns)),
             mean: bar.value(metric).mean(),

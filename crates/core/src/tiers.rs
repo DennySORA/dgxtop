@@ -1,24 +1,21 @@
 //! The bar sizes every history shares (D-77, D-79).
 //!
 //! The Process and the Overview History keep each series in buckets of
-//! these sizes, 1, 5, 10 and 30 minutes, 1, 2, 4, 6, 8, 12, 18 and 24 hours
-//! (and 5 s buckets for the last 10 minutes), each bucket the merge of the
-//! finer ones it covers, aligned to the local clock. Each size keeps its
-//! latest [`TIER_BUCKETS`], as many as the widest chart draws: older time
-//! is in the coarser sizes already.
+//! these sizes, 1, 5, 10 and 30 minutes, 1, 2, 4, 6, 8, 12, 18 and 24
+//! hours, aligned to the local clock. Each size keeps its latest
+//! [`TIER_BUCKETS`], as many as the widest chart draws: older time is in the
+//! coarser sizes already.
 
 use serde::{Deserialize, Serialize};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-/// Buckets each size but the 5 s one keeps: bars of the widest chart.
+/// Buckets each size keeps: bars of the widest chart.
 pub const TIER_BUCKETS: usize = 300;
 
-/// The size of a bucket: the 5 s buckets of the last minutes, and one size
-/// for each bar size of the charts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// The size of a bucket, one for each bar size of the charts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tier {
-    Recent,
     OneMinute,
     FiveMinutes,
     TenMinutes,
@@ -35,8 +32,7 @@ pub enum Tier {
 
 impl Tier {
     /// The sizes, finest first: a size's source comes before it.
-    pub const ALL: [Self; 13] = [
-        Self::Recent,
+    pub const ALL: [Self; 12] = [
         Self::OneMinute,
         Self::FiveMinutes,
         Self::TenMinutes,
@@ -50,42 +46,10 @@ impl Tier {
         Self::EighteenHours,
         Self::OneDay,
     ];
-
-    /// The bar sizes, finest first.
-    pub const BARS: [Self; 12] = [
-        Self::OneMinute,
-        Self::FiveMinutes,
-        Self::TenMinutes,
-        Self::ThirtyMinutes,
-        Self::OneHour,
-        Self::TwoHours,
-        Self::FourHours,
-        Self::SixHours,
-        Self::EightHours,
-        Self::TwelveHours,
-        Self::EighteenHours,
-        Self::OneDay,
-    ];
-
-    /// Its position in [`Tier::BARS`].
-    #[must_use]
-    pub const fn bar_level(self) -> usize {
-        self.level().saturating_sub(1)
-    }
-
-    /// The coarsest finer bar size its step is a multiple of.
-    #[must_use]
-    pub const fn finer_bar(self) -> Option<Self> {
-        match self {
-            Self::Recent | Self::OneMinute => None,
-            _ => self.source(),
-        }
-    }
 
     #[must_use]
     pub const fn step_ns(self) -> u64 {
         let minutes = match self {
-            Self::Recent => return 5 * NANOS_PER_SECOND,
             Self::OneMinute => 1,
             Self::FiveMinutes => 5,
             Self::TenMinutes => 10,
@@ -102,13 +66,12 @@ impl Tier {
         minutes * 60 * NANOS_PER_SECOND
     }
 
-    /// The size whose closed buckets this one merges: the coarsest finer
-    /// size its step is a multiple of (18 hours take 6, 24 take 12).
+    /// The size this one can be made of: the coarsest finer one its step is
+    /// a multiple of (18 hours of 6, 24 of 12).
     #[must_use]
     pub const fn source(self) -> Option<Self> {
         Some(match self {
-            Self::Recent => return None,
-            Self::OneMinute => Self::Recent,
+            Self::OneMinute => return None,
             Self::FiveMinutes => Self::OneMinute,
             Self::TenMinutes => Self::FiveMinutes,
             Self::ThirtyMinutes => Self::TenMinutes,
@@ -127,22 +90,12 @@ impl Tier {
         self as usize
     }
 
-    /// Buckets of this size a series keeps at most: 10 minutes of 5 s
-    /// buckets, else [`TIER_BUCKETS`].
-    #[must_use]
-    pub const fn capacity(self) -> usize {
-        match self {
-            Self::Recent => 120,
-            _ => TIER_BUCKETS,
-        }
-    }
-
     /// The code stored in the databases. A stored code never changes
-    /// meaning: renumbering needs a new format version (D-85).
+    /// meaning: renumbering needs a new format version (D-85). 0 stays
+    /// free: retired files keep their 5-second buckets under it.
     #[must_use]
     pub const fn code(self) -> i64 {
         match self {
-            Self::Recent => 0,
             Self::OneMinute => 1,
             Self::TenMinutes => 2,
             Self::FiveMinutes => 3,
@@ -190,6 +143,22 @@ impl Tier {
         let end = self.align(utc_ns, shift_ns).saturating_add(step);
         (end.saturating_sub(columns.saturating_mul(step)), end)
     }
+}
+
+/// A series laid out as the bars of a chart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bars<B> {
+    /// The size drawn: the one asked for, or the one `Auto` chose.
+    pub bar: BarSize,
+    pub step_ns: i64,
+    /// `[start, end)` of the window, UTC.
+    pub window: (i64, i64),
+    /// The bars holding a sample, oldest first.
+    #[expect(
+        clippy::struct_field_names,
+        reason = "the bars are what the struct is about; the other fields say what they span"
+    )]
+    pub bars: Vec<B>,
 }
 
 /// How much time one bar of a chart covers (D-77, D-78): its mean of every
@@ -355,10 +324,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tiers_align_nest_and_keep_their_buckets() {
+    fn tiers_align_nest_and_keep_their_codes() {
         const HOUR: i64 = 3_600 * 1_000_000_000;
-        assert_eq!(Tier::Recent.capacity(), 120);
-        assert_eq!(Tier::OneDay.capacity(), TIER_BUCKETS);
         assert_eq!(Tier::OneMinute.align(119_000_000_000, 0), 60_000_000_000);
         assert_eq!(Tier::OneMinute.align(-1, 0), -60_000_000_000);
         // UTC+8: a day starts at 16:00 UTC.
@@ -371,7 +338,8 @@ mod tests {
                 assert_eq!(tier.step_ns() % source.step_ns(), 0, "{tier:?} nests");
             }
         }
-        assert_eq!(Tier::Recent.source(), None);
+        assert_eq!(Tier::OneMinute.source(), None);
+        assert_eq!(Tier::from_code(0), None, "the 5 s buckets of old files");
         assert_eq!(Tier::from_code(13), None);
         assert_eq!(Tier::from_code(1), Some(Tier::OneMinute));
         assert_eq!(Tier::from_code(2), Some(Tier::TenMinutes));

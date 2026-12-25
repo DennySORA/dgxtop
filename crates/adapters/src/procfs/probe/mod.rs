@@ -13,7 +13,6 @@ use std::sync::{Arc, OnceLock};
 
 use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider};
 use dgxtop_core::identity::{PidNamespace, ProcessKey};
-use dgxtop_core::ports::ProcessProbe;
 use dgxtop_core::process_history::RunDetails;
 use dgxtop_core::process_probe::{
     ExitStatus, IoCounters, MAX_PROBE_TEXT_BYTES, MAX_PROBED_PROCESSES, ProbeLiveness,
@@ -166,10 +165,10 @@ impl ProcfsProcessProbe {
             .ok()?;
         path_text(&path)
     }
-}
 
-impl ProcessProbe for ProcfsProcessProbe {
-    fn probe(&mut self, targets: &[ProbeTarget]) -> ProbeReport {
+    /// Reads each target; one that is gone, or that this process's PID
+    /// namespace does not show, is reported gone.
+    pub fn probe(&mut self, targets: &[ProbeTarget]) -> ProbeReport {
         let own = self.own_namespace().cloned();
         let targets = &targets[..targets.len().min(MAX_PROBED_PROCESSES)];
         let visible = |target: &ProbeTarget| own.as_ref() == Some(&target.key.pid_namespace);

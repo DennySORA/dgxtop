@@ -14,7 +14,6 @@ mod timers;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use dgxtop_core::action::{Actor, StopRequest};
 use dgxtop_core::budget::{ByteLedger, QueueGate};
@@ -23,7 +22,10 @@ use dgxtop_core::clock::{TimeProvider, ms_to_ns};
 use dgxtop_core::commands::About;
 use dgxtop_core::identity::AdapterId;
 use dgxtop_core::naming::{self, adapters, groups};
-use dgxtop_core::ports::{CatalogReader, Dispatch, LogLevel, Logger, TrendReader};
+use dgxtop_core::ports::{
+    CatalogReader, Dispatch, LogLevel, Logger, ProcessHistoryPort, TrendReader,
+};
+use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::view::{BannerLevel, OverloadState};
 
 use crate::catalog::DeviceCatalog;
@@ -35,7 +37,6 @@ use crate::overload::OverloadController;
 use crate::pacing::FramePacing;
 use crate::policy::QualityPolicyService;
 use crate::presentation::HostFacts;
-use crate::process_link::ProcessHistoryLink;
 use crate::projection::{
     MAX_FPS, MAX_PROJECTION_BYTES, PresentationService, frame_interval_ns, projection_interval_ns,
 };
@@ -47,10 +48,6 @@ use crate::setup::{ManagerPorts, ManagerSetup};
 use crate::shutdown::{ShutdownSignal, ShutdownTrigger};
 use crate::slowdown::GpuSlowdowns;
 
-/// Total time the shutdown waits for the histories.
-const SHUTDOWN_WAIT_NS: u64 = 3_000_000_000;
-/// How often the shutdown looks whether the last writes are done.
-const DRAIN_LOOK_NS: u64 = 2_000_000;
 /// Cadence of state maintenance requests (retention, minute rollover).
 const MAINTAIN_NS: u64 = 1_000_000_000;
 /// Safety timeout of a collector job: this many fast periods (≥ 10 s).
@@ -60,21 +57,6 @@ const JOB_TIMEOUT_PERIODS: u64 = 4;
 struct Timers {
     next_overload_ns: u64,
     next_maintain_ns: u64,
-}
-
-#[derive(Debug)]
-struct Draining {
-    reason: String,
-    started_ns: u64,
-    deadline_ns: u64,
-    real_deadline: Instant,
-}
-
-#[derive(Debug)]
-enum Phase {
-    Running,
-    Draining(Draining),
-    Finished,
 }
 
 /// Fill ratios of the Manager's own queues, measured by the loop owner.
@@ -98,7 +80,10 @@ pub(crate) struct ControlCore {
     /// How often the process table is read (its memory values hold a few
     /// such periods, D-64).
     process_period_ms: u64,
-    process_history: ProcessHistoryLink,
+    process_history: Arc<dyn ProcessHistoryPort>,
+    process_probe: Option<Box<dyn Dispatch<()>>>,
+    /// The runs as the screen shows them; empty until the first look.
+    runs: Arc<ProcessHistoryModel>,
     /// The processes the process table is about.
     followed: FollowedProcesses,
     history: HistoryService,
@@ -114,7 +99,8 @@ pub(crate) struct ControlCore {
     ingress: QueueGate,
     ledger: ByteLedger,
     timers: Timers,
-    phase: Phase,
+    /// Until the shutdown is asked for.
+    running: bool,
 }
 
 /// What the ingestion keeps to: this host's identity and how long a job
@@ -161,10 +147,9 @@ impl ControlCore {
             },
             ingestion_settings(&setup, fast_ms),
         );
-        let process_history = ProcessHistoryLink::new(ports.process_history);
         let history = HistoryService::new(
             ports.overview,
-            process_history.reader(),
+            Arc::clone(&ports.process_history),
             Arc::clone(&ports.clock),
             setup.facts.utc_offset_s,
         );
@@ -177,7 +162,9 @@ impl ControlCore {
             hosts: HostTable::new(&setup.adapters),
             trends: ports.trends,
             process_period_ms: process_ms,
-            process_history,
+            runs: Arc::default(),
+            process_history: ports.process_history,
+            process_probe: ports.process_probe,
             followed: FollowedProcesses::default(),
             screen: Screen::new(session),
             presentation: PresentationService::new(ports.ledger.clone(), MAX_PROJECTION_BYTES),
@@ -201,7 +188,7 @@ impl ControlCore {
                 next_overload_ns: now,
                 next_maintain_ns: now,
             },
-            phase: Phase::Running,
+            running: true,
         };
         if let Some(trouble) = core.settings.trouble() {
             core.tell(About::Setting, BannerLevel::Warning, trouble.to_owned());
@@ -214,11 +201,7 @@ impl ControlCore {
     }
 
     pub(crate) const fn is_running(&self) -> bool {
-        matches!(self.phase, Phase::Running)
-    }
-
-    pub(crate) const fn is_finished(&self) -> bool {
-        matches!(self.phase, Phase::Finished)
+        self.running
     }
 
     pub(crate) fn shutdown_trigger(&self) -> ShutdownTrigger {
@@ -252,18 +235,12 @@ impl ControlCore {
 
     /// Earliest instant at which some timer or deadline needs the loop.
     pub(crate) fn next_deadline(&self) -> Option<u64> {
-        let frame = self.screen.next_frame_ns(&self.frame_pacing());
-        // What the stores have written reaches no channel this loop waits on.
-        let draining = matches!(self.phase, Phase::Draining(_))
-            .then(|| self.now_boot_ns().saturating_add(DRAIN_LOOK_NS));
-        let running = self.is_running();
         [
-            running.then(|| self.scheduler.next_deadline()).flatten(),
-            running.then(|| self.ingestion.next_deadline()).flatten(),
-            running.then_some(self.timers.next_overload_ns),
-            running.then_some(self.timers.next_maintain_ns),
-            running.then_some(frame),
-            draining,
+            self.scheduler.next_deadline(),
+            self.ingestion.next_deadline(),
+            Some(self.timers.next_overload_ns),
+            Some(self.timers.next_maintain_ns),
+            Some(self.screen.next_frame_ns(&self.frame_pacing())),
         ]
         .into_iter()
         .flatten()

@@ -14,7 +14,7 @@ use dgxtop_core::ports::Logger;
 use dgxtop_core::quality::Namespace;
 use dgxtop_core::sampling::SLOW_INTERVAL_MS;
 use dgxtop_core::users::UserNames;
-use dgxtop_history::OverviewHistory;
+use dgxtop_history::{OverviewHistory, ProcessHistory};
 use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::{Manager, ManagerChannels, ManagerPorts, ManagerSetup, StartSettings};
 use dgxtop_runtime::clock::{
@@ -155,11 +155,12 @@ impl Wiring {
             .transpose()?;
         let (stops, unsent_signals) = Stops::new(inboxes.control);
         let facts = host_facts(self.namespace);
-        let process_history = self.spawn_process_history_parts(
-            disk,
-            (boot_id.clone(), facts.utc_offset_s),
-            &mut workers,
-        )?;
+        let processes =
+            ProcessHistory::new(Arc::clone(&self.clock), facts.utc_offset_s, disk.is_some());
+        let process_probe = self.spawn_process_probe(processes.clone(), &mut workers)?;
+        if let Some(paths) = disk {
+            self.keep_processes(processes.clone(), paths, &mut workers)?;
+        }
 
         let setup = ManagerSetup {
             settings,
@@ -193,7 +194,8 @@ impl Wiring {
             overview: Arc::new(overview),
             settings: changed_settings,
             stops: Box::new(stops),
-            process_history: Some(process_history),
+            process_history: Arc::new(processes),
+            process_probe,
             logger: Arc::clone(&self.logger),
             ledger: self.ledger.clone(),
             ingress: self.ingress.clone(),

@@ -1,394 +1,262 @@
-//! What each GPU process holds over time (D-64), fed from the committed
-//! process tables the Manager hands the process actor (D-79).
+//! What each GPU process holds over time (D-64), from the process tables.
 //!
 //! The processes that hold the most GPU memory get a color each, the one
 //! their display name hashes to when they can, so a job keeps its color
 //! ([`tracking`], D-65); the views draw their parts of the memory bars and
-//! charts in it, and the process table names it. For every tracked process the
-//! book records what it held on each GPU ([`buckets`]): a table's values
-//! hold until the next table, at most [`HOLD_PERIODS`] sampling periods, so
-//! a stalled read never stretches a value. The time process lists were
-//! recorded is kept beside them: it is the time base of a process's part
-//! of a chart, in which a time it was not listed counts as 0.
-//!
-//! Each series is a tiered series of the shared compression on the wall
-//! clock, aligned to the local clock like every chart (D-97): a part's
-//! cells are the chart's bars, merged from the same bucket sizes, so they
-//! line up with the bars they stack on. A table's read time is placed on
-//! the wall clock by the offset the actor read with it.
+//! charts in it, and the process table names it. For every tracked process
+//! the record holds what it held on each GPU: a table's values hold until
+//! the next table, at most [`HOLD_PERIODS`] sampling periods, so a stalled
+//! read never stretches a value. The time process lists were known is kept
+//! beside them: it is the time base of a process's part of a chart, in which
+//! a time it was not listed counts as 0.
 //!
 //! What the processes without a color hold now is counted from the same
-//! table: what its GPU lists hold in all less the tracked processes' part
-//! ([`ProcessMemoryBook::other`]), so it never is the time between the
-//! read of a GPU's total and the read of its processes.
+//! table: what its GPU lists hold in all less the tracked processes' part,
+//! so it never is the time between the read of a GPU's total and the read of
+//! its processes.
 //!
-//! Bounded: [`tracking::MAX_TRACKED_PROCESSES`] processes, each series at
-//! most the compression's buckets of every size, recorded while dgxtop
-//! runs (process memory never becomes a store series). An
-//! exited process keeps its record until it has not been listed for a day
-//! or the oldest exited record gives way to a new process; a process that
-//! loses its place takes its record with it, and its memory then counts
-//! among the other processes.
+//! It is recorded while dgxtop runs, for at most
+//! [`tracking::MAX_TRACKED_PROCESSES`] processes. An exited process keeps its
+//! record until it has not been listed for a day or its place goes to a new
+//! process; a process that loses its place takes its record with it, and its
+//! memory then counts among the other processes.
 
-mod buckets;
 mod tracking;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dgxtop_compression::cells_between;
+use dgxtop_compression::BarSeries;
 use dgxtop_core::canonical::{ProcessRow, ProcessTable};
 use dgxtop_core::clock::{NANOS_PER_SECOND, ms_to_ns};
 use dgxtop_core::identity::{EntityId, ProcessKey};
-use dgxtop_core::process_model::MemoryPart;
-
-use self::buckets::{Held, HeldSeries, add_held};
-use self::tracking::{Listed as TrackedListed, Tracking};
 use dgxtop_core::num::ToF64Lossy;
+use dgxtop_core::process_model::TrackedProcess;
+use dgxtop_core::tiers::Tier;
+use dgxtop_core::view::HistoryPart;
+
+use self::tracking::{Listed, Tracking};
+use crate::clock::Now;
+use crate::held::HeldSeries;
 
 /// A table's values hold for at most this many sampling periods.
 const HOLD_PERIODS: u64 = 3;
-/// A process not listed for this long has no time left in any history
-/// window; it gives its place and record up.
+/// A process not listed for this long gives its place and record up.
 const RETENTION_NS: u64 = 86_400 * NANOS_PER_SECOND;
 
-/// A tracked process as the views show it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TrackedProcess<'a> {
-    /// Its color (`0..PROCESS_COLOR_SLOTS`); an exited process's may be a
-    /// listed one's too.
-    pub(crate) slot: u8,
-    pub(crate) key: &'a ProcessKey,
-    pub(crate) pid: i32,
-    pub(crate) name: &'a str,
-    /// Bytes on each GPU in the newest table; empty when it is not listed.
-    pub(crate) current: &'a [(EntityId, u64)],
-}
-
-impl TrackedProcess<'_> {
-    pub(crate) const fn is_listed(&self) -> bool {
-        !self.current.is_empty()
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ProcessRecord {
-    pid: i32,
-    name: String,
-    gpus: BTreeMap<EntityId, HeldSeries>,
-}
-
-/// The newest table's values of the tracked processes: what each holds
-/// now ([`TrackedProcess::current`]), recorded once the next table says
-/// how long they held.
-#[derive(Debug, Clone)]
-struct NewestTable {
-    read_boot_ns: u64,
-    /// The read time on the wall clock.
-    read_utc_ns: i64,
-    held: BTreeMap<ProcessKey, Vec<(EntityId, u64)>>,
-    /// What the table's GPU lists hold beyond `held`, per GPU.
+/// See the module documentation.
+#[derive(Debug)]
+pub(super) struct MemoryRecord {
+    /// Local time's offset from UTC: the bars follow the local clock.
+    shift_ns: i64,
+    tracking: Tracking,
+    held: BTreeMap<ProcessKey, Held>,
+    /// Holds a value while the process lists are known.
+    listing: HeldSeries,
+    /// What the newest table's lists hold beyond the tracked processes.
     other: Vec<(EntityId, u64)>,
 }
 
-/// The process memory record (module docs).
-#[derive(Debug, Clone)]
-pub(crate) struct ProcessMemoryBook {
-    tracking: Tracking,
-    processes: BTreeMap<ProcessKey, ProcessRecord>,
-    /// When process lists were recorded.
-    listing: HeldSeries,
-    newest: Option<NewestTable>,
-    hold_ns: u64,
-    /// Local time's offset from UTC: the buckets follow the local clock.
-    shift_ns: i64,
-    /// Moves with every table recorded.
-    revision: u64,
+/// What a tracked process held.
+#[derive(Debug, Default)]
+struct Held {
+    name: String,
+    on: BTreeMap<EntityId, HeldSeries>,
+    /// In the newest table; empty when it is not listed there.
+    current: Vec<(EntityId, u64)>,
 }
 
-impl ProcessMemoryBook {
-    /// An empty book for tables read every `interval_ms`, its buckets on
-    /// the local clock `utc_offset_s` east of UTC.
-    pub(crate) fn new(interval_ms: u64, utc_offset_s: i32) -> Self {
-        let shift_ns = i64::from(utc_offset_s).saturating_mul(1_000_000_000);
+impl MemoryRecord {
+    pub(super) fn new(shift_ns: i64) -> Self {
         Self {
-            tracking: Tracking::default(),
-            processes: BTreeMap::new(),
-            listing: HeldSeries::new(shift_ns),
-            newest: None,
-            hold_ns: hold_ns(interval_ms),
             shift_ns,
-            revision: 0,
+            tracking: Tracking::default(),
+            held: BTreeMap::new(),
+            listing: HeldSeries::new(BarSeries::new(shift_ns)),
+            other: Vec::new(),
         }
     }
 
-    /// A new sampling interval changes how long a table's values hold.
-    pub(crate) fn set_interval(&mut self, interval_ms: u64) {
-        self.hold_ns = hold_ns(interval_ms);
-    }
-
-    /// Moves with every table recorded.
-    pub(crate) const fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// Records a committed process table (the actor hands each one once),
-    /// read when the wall clock was `boot_to_utc_ns` ahead of the boot
-    /// clock; one without a read time is none.
-    pub(crate) fn record(&mut self, table: &ProcessTable, boot_to_utc_ns: i128) {
-        let now = table.read_finished_boot_ns;
-        if now == 0 {
-            return;
-        }
-        self.revision += 1;
-        self.close_newest(now);
-        let listed: Vec<Listed<'_>> = table.rows.iter().filter_map(Listed::of).collect();
-        let sizes: Vec<TrackedListed<'_>> = listed
+    /// Takes a new `table`, read every `period_ms`.
+    pub(super) fn record(&mut self, table: &ProcessTable, period_ms: u64, now: Now) {
+        let read = table.read_finished_boot_ns;
+        let valid_for = ms_to_ns(period_ms.max(1)).saturating_mul(HOLD_PERIODS);
+        let at = now.utc_of(read);
+        let until = now.utc_of(read.saturating_add(valid_for));
+        let holders: Vec<(&ProcessRow, Vec<(EntityId, u64)>)> = table
+            .rows
             .iter()
-            .map(|process| TrackedListed {
-                key: &process.row.key,
-                name: &process.row.name,
-                bytes: total(&process.gpus),
+            .map(|row| (row, held_bytes(row)))
+            .filter(|(_, bytes)| !bytes.is_empty())
+            .collect();
+        self.track(&holders, read);
+        for held in self.held.values_mut() {
+            held.current.clear();
+        }
+        for (row, bytes) in holders {
+            if self.tracking.color_of(&row.key).is_some() {
+                let held = self.held.entry(row.key.clone()).or_default();
+                held.name.clone_from(&row.name);
+                held.current = bytes;
+            }
+        }
+        for held in self.held.values_mut() {
+            held.read(at, until, self.shift_ns);
+        }
+        self.listing.read(at, Some((1.0, until)));
+        self.other = self.beyond_the_tracked(&table.gpu_listed_bytes);
+    }
+
+    /// Gives the holders their places; the records of the processes that
+    /// lost theirs go.
+    fn track(&mut self, holders: &[(&ProcessRow, Vec<(EntityId, u64)>)], read_boot_ns: u64) {
+        let listed: Vec<Listed<'_>> = holders
+            .iter()
+            .map(|(row, bytes)| Listed {
+                key: &row.key,
+                name: &row.name,
+                bytes: total(bytes),
             })
             .collect();
-        let mut lost = self.tracking.update(&sizes, now);
-        lost.extend(self.tracking.expire(now.saturating_sub(RETENTION_NS)));
+        let mut lost = self.tracking.update(&listed, read_boot_ns);
+        let day_ago = read_boot_ns.saturating_sub(RETENTION_NS);
+        lost.extend(self.tracking.expire(day_ago));
         for key in lost {
-            self.processes.remove(&key);
-        }
-        let read_utc_ns = i128::from(now).saturating_add(boot_to_utc_ns);
-        self.update_records(listed, &table.gpu_listed_bytes, (now, utc_i64(read_utc_ns)));
-    }
-
-    /// Records the newest table's values over the time until `now` (boot
-    /// clock), placed on the wall clock from that table's read time.
-    fn close_newest(&mut self, now: u64) {
-        let Some(newest) = self.newest.take() else {
-            return;
-        };
-        let end = now.min(newest.read_boot_ns.saturating_add(self.hold_ns));
-        let held_ns = i64::try_from(end.saturating_sub(newest.read_boot_ns)).unwrap_or(i64::MAX);
-        if held_ns == 0 {
-            return;
-        }
-        let span = (
-            newest.read_utc_ns,
-            newest.read_utc_ns.saturating_add(held_ns),
-        );
-        add_held(&mut self.listing, span, 1);
-        for (key, gpus) in newest.held {
-            let Some(record) = self.processes.get_mut(&key) else {
-                continue;
-            };
-            for (gpu, bytes) in gpus {
-                let series = record
-                    .gpus
-                    .entry(gpu)
-                    .or_insert_with(|| HeldSeries::new(self.shift_ns));
-                add_held(series, span, bytes);
-            }
+            self.held.remove(&key);
         }
     }
 
-    /// The tracked processes' values in `listed`, read at `read` (boot and
-    /// wall clock), held until the next table, and what the table's GPU
-    /// lists (`gpu_listed_bytes`) hold beyond them.
-    fn update_records(
-        &mut self,
-        listed: Vec<Listed<'_>>,
-        gpu_listed_bytes: &[(EntityId, u64)],
-        (read_boot_ns, read_utc_ns): (u64, i64),
-    ) {
-        let mut held = BTreeMap::new();
-        for Listed { row, gpus } in listed {
-            if self.tracking.color_of(&row.key).is_none() {
-                continue;
-            }
-            let record = self
-                .processes
-                .entry(row.key.clone())
-                .or_insert_with(|| ProcessRecord {
-                    pid: row.key.pid.get(),
-                    name: row.name.clone(),
-                    gpus: BTreeMap::new(),
-                });
-            record.name.clone_from(&row.name);
-            held.insert(row.key.clone(), gpus);
+    /// What each GPU's list holds less what the tracked processes hold of
+    /// it.
+    fn beyond_the_tracked(&self, listed: &[(EntityId, u64)]) -> Vec<(EntityId, u64)> {
+        listed
+            .iter()
+            .map(|(gpu, bytes)| {
+                let tracked = self
+                    .held
+                    .values()
+                    .flat_map(|held| &held.current)
+                    .filter(|(on, _)| on == gpu)
+                    .fold(0_u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+                (gpu.clone(), bytes.saturating_sub(tracked))
+            })
+            .collect()
+    }
+
+    /// Lets go what lies after `utc_ns`: the clock was set back to it.
+    pub(super) fn forget_after(&mut self, utc_ns: i64) {
+        self.listing.forget_after(utc_ns);
+        for series in self.held.values_mut().flat_map(|held| held.on.values_mut()) {
+            series.forget_after(utc_ns);
         }
-        let other = other_bytes(gpu_listed_bytes, &held);
-        self.newest = Some(NewestTable {
-            read_boot_ns,
-            read_utc_ns,
-            held,
-            other,
-        });
     }
 
     /// What the GPU processes without a color hold on each GPU whose list
-    /// the newest table carries (module docs), in GPU order.
-    pub(crate) fn other(&self) -> &[(EntityId, u64)] {
-        self.newest
-            .as_ref()
-            .map_or(&[], |newest| newest.other.as_slice())
+    /// the newest table carries, in GPU order.
+    pub(super) fn other(&self) -> &[(EntityId, u64)] {
+        &self.other
     }
 
-    /// What `key` holds on each GPU in the newest table; empty when it is
-    /// not listed there.
-    fn current_of(&self, key: &ProcessKey) -> &[(EntityId, u64)] {
-        self.newest
-            .as_ref()
-            .and_then(|newest| newest.held.get(key))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// Every tracked process, in color order.
-    pub(crate) fn tracked(&self) -> Vec<TrackedProcess<'_>> {
-        let mut tracked: Vec<TrackedProcess<'_>> = self
-            .tracking
-            .holders()
-            .filter_map(|(slot, key, _)| {
-                let record = self.processes.get(key)?;
-                Some(TrackedProcess {
-                    slot,
-                    key,
-                    pid: record.pid,
-                    name: &record.name,
-                    current: self.current_of(key),
-                })
+    /// Every tracked process, in color order; of one color the listed one
+    /// first.
+    pub(super) fn tracked(&self) -> Vec<TrackedProcess> {
+        self.by_color()
+            .into_iter()
+            .map(|(slot, key, held)| TrackedProcess {
+                slot,
+                key: key.clone(),
+                pid: key.pid.get(),
+                name: held.name.clone(),
+                current: held.current.clone(),
             })
+            .collect()
+    }
+
+    fn by_color(&self) -> Vec<(u8, &ProcessKey, &Held)> {
+        let mut tracked: Vec<(u8, &ProcessKey, &Held)> = self
+            .tracking
+            .colors()
+            .filter_map(|(color, key)| Some((color, key, self.held.get(key)?)))
             .collect();
-        tracked.sort_by(|left, right| {
-            left.slot
-                .cmp(&right.slot)
-                .then(right.is_listed().cmp(&left.is_listed()))
-                .then_with(|| left.key.cmp(right.key))
-        });
+        tracked.sort_by_key(|(color, key, held)| (*color, held.current.is_empty(), *key));
         tracked
     }
 
-    /// `key`'s part of a chart of the GPUs `include` accepts, in each cell
-    /// of `window` (wall clock) whose time lists were recorded in is
-    /// `listing`: what it held there over that time, so the parts of all
-    /// processes add up to what they held together; `None` where no list
-    /// was recorded.
-    fn means_over(
-        &self,
-        key: &ProcessKey,
-        include: impl Fn(&EntityId) -> bool,
-        window: (i64, i64),
-        listing: &[Held],
-    ) -> Vec<Option<f64>> {
-        let Some(record) = self.processes.get(key) else {
-            return vec![None; listing.len()];
-        };
-        let mut integrals = vec![0.0; listing.len()];
-        for series in record
-            .gpus
-            .iter()
-            .filter(|(gpu, _)| include(gpu))
-            .map(|(_, series)| series)
-        {
-            let cells = cells_between(series, window, listing.len());
-            for (sum, cell) in integrals.iter_mut().zip(cells) {
-                *sum += cell.integral;
-            }
-        }
-        listing
-            .iter()
-            .zip(integrals)
-            .map(|(listed, integral)| {
-                let listed_ns = listed.covered_ns.to_f64_lossy();
-                (listed.covered_ns > 0).then(|| integral / listed_ns)
-            })
-            .collect()
-    }
-
-    /// Each tracked process's part of a chart of the GPUs in `gpus` over
-    /// `window` (wall clock) in `cells` cells (`means_over`), in
-    /// color order; a process that held nothing there is left out.
-    pub(crate) fn parts(
+    /// Each tracked process's part of a chart of `gpus` in each bar of
+    /// `tier` in `window`: what it held over the time process lists were
+    /// known in it, so the parts of all processes add up to what they held
+    /// together; `None` where none was known. In color order, without the
+    /// processes that held nothing there.
+    pub(super) fn parts(
         &self,
         gpus: &BTreeSet<EntityId>,
-        window: (u64, u64),
-        cells: usize,
-    ) -> Vec<MemoryPart> {
-        let window = utc_window(window);
-        let listing = cells_between(&self.listing, window, cells);
-        self.tracked()
-            .into_iter()
-            .filter_map(|process| {
-                let means =
-                    self.means_over(process.key, |gpu| gpus.contains(gpu), window, &listing);
-                means
+        tier: Tier,
+        window: (i64, i64),
+        now: Now,
+    ) -> Vec<HistoryPart> {
+        let column = |start: i64| {
+            let bars = start.saturating_sub(window.0) / tier.step_i64();
+            usize::try_from(bars).unwrap_or(usize::MAX)
+        };
+        let mut listed_ns = vec![0; column(window.1)];
+        for bar in self.listing.window(tier, window, now.utc_ns) {
+            if let Some(ns) = listed_ns.get_mut(column(bar.start_utc_ns)) {
+                *ns = bar.covered_ns;
+            }
+        }
+        let part_of = |(slot, _, held): (u8, &ProcessKey, &Held)| {
+            let mut integrals = vec![0.0; listed_ns.len()];
+            for (_, series) in held.on.iter().filter(|(gpu, _)| gpus.contains(gpu)) {
+                for bar in series.window(tier, window, now.utc_ns) {
+                    if let Some(sum) = integrals.get_mut(column(bar.start_utc_ns)) {
+                        *sum += bar.weighted_sum;
+                    }
+                }
+            }
+            let is_drawn = integrals.iter().any(|integral| *integral > 0.0);
+            is_drawn.then(|| HistoryPart {
+                slot,
+                means: listed_ns
                     .iter()
-                    .flatten()
-                    .any(|mean| *mean > 0.0)
-                    .then_some(MemoryPart {
-                        slot: process.slot,
-                        means,
-                    })
+                    .zip(integrals)
+                    .map(|(ns, integral)| (*ns > 0).then(|| integral / ns.to_f64_lossy()))
+                    .collect(),
             })
-            .collect()
+        };
+        self.by_color().into_iter().filter_map(part_of).collect()
     }
 }
 
-/// A window of the views (unsigned wall clock) on the series' clock.
-fn utc_window((start, end): (u64, u64)) -> (i64, i64) {
-    let signed = |utc: u64| i64::try_from(utc).unwrap_or(i64::MAX);
-    (signed(start), signed(end))
-}
-
-/// `utc_ns` as the series' signed wall-clock time, saturating.
-fn utc_i64(utc_ns: i128) -> i64 {
-    i64::try_from(utc_ns.clamp(i128::from(i64::MIN), i128::from(i64::MAX))).unwrap_or(i64::MAX)
-}
-
-/// How long a table's values hold at `interval_ms`.
-fn hold_ns(interval_ms: u64) -> u64 {
-    ms_to_ns(interval_ms.max(1)).saturating_mul(HOLD_PERIODS)
-}
-
-/// A row that holds GPU memory, with its known bytes per GPU.
-struct Listed<'a> {
-    row: &'a ProcessRow,
-    gpus: Vec<(EntityId, u64)>,
-}
-
-impl<'a> Listed<'a> {
-    /// `row` when it holds known GPU memory above zero.
-    fn of(row: &'a ProcessRow) -> Option<Self> {
-        let gpus: Vec<(EntityId, u64)> = row
-            .gpu
-            .iter()
-            .filter_map(|link| {
-                let bytes = link.memory_bytes.filter(|bytes| *bytes > 0)?;
-                Some((link.gpu_entity_id.clone(), bytes))
-            })
-            .collect();
-        (!gpus.is_empty()).then_some(Self { row, gpus })
+impl Held {
+    /// Records what the newest table, read at `at`, says it holds until
+    /// `until`: nothing where it is not listed.
+    fn read(&mut self, at: i64, until: i64, shift_ns: i64) {
+        for (gpu, _) in &self.current {
+            if !self.on.contains_key(gpu) {
+                let series = HeldSeries::new(BarSeries::new(shift_ns));
+                self.on.insert(gpu.clone(), series);
+            }
+        }
+        for (gpu, series) in &mut self.on {
+            let bytes = self.current.iter().find(|(on, _)| on == gpu);
+            series.read(at, bytes.map(|(_, bytes)| (bytes.to_f64_lossy(), until)));
+        }
     }
 }
 
-/// What each GPU's list holds (`gpu_listed_bytes`) less what the tracked
-/// processes hold of it (`held`).
-fn other_bytes(
-    gpu_listed_bytes: &[(EntityId, u64)],
-    held: &BTreeMap<ProcessKey, Vec<(EntityId, u64)>>,
-) -> Vec<(EntityId, u64)> {
-    gpu_listed_bytes
+/// The GPU memory above zero `row` is known to hold, per GPU.
+fn held_bytes(row: &ProcessRow) -> Vec<(EntityId, u64)> {
+    row.gpu
         .iter()
-        .map(|(gpu, listed)| {
-            let tracked = held
-                .values()
-                .flatten()
-                .filter(|(held_on, _)| held_on == gpu)
-                .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
-            (gpu.clone(), listed.saturating_sub(tracked))
+        .filter_map(|link| {
+            let bytes = link.memory_bytes.filter(|bytes| *bytes > 0)?;
+            Some((link.gpu_entity_id.clone(), bytes))
         })
         .collect()
 }
 
-fn total(gpus: &[(EntityId, u64)]) -> u64 {
-    gpus.iter()
+fn total(bytes: &[(EntityId, u64)]) -> u64 {
+    bytes
+        .iter()
         .fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
 }
 

@@ -1,4 +1,5 @@
-//! Integers as `f64` for statistics and display.
+//! Integers as `f64` for statistics and display, and sums of values some of
+//! which may be missing.
 //!
 //! An integer above 2^53 does not fit the mantissa of an `f64`. Every
 //! conversion through [`ToF64Lossy`] is of a quantity that is charted,
@@ -29,9 +30,27 @@ macro_rules! lossy {
 
 lossy!(u64, usize, u128, i64, isize, i128);
 
+/// The sum of the finite values present; `None` when none is, since a
+/// missing one never counts as 0.
+#[must_use]
+pub fn sum_present(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
+    values
+        .into_iter()
+        .flatten()
+        .filter(|value| value.is_finite())
+        .reduce(|sum, value| sum + value)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ToF64Lossy;
+    use super::*;
+
+    #[test]
+    fn a_missing_value_is_never_counted_as_zero() {
+        assert_eq!(sum_present([None, None, Some(f64::NAN)]), None);
+        assert_eq!(sum_present([Some(0.0), None]), Some(0.0));
+        assert_eq!(sum_present([Some(2.0), None, Some(3.0)]), Some(5.0));
+    }
 
     #[test]
     fn integers_convert_to_the_nearest_f64() {

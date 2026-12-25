@@ -3,12 +3,9 @@
 //!
 //! The full command line, working folder, parent, program and control
 //! group, the bytes a process read and wrote, its threads, swap and open
-//! files, and how it ended. Read by a [`crate::ports::ProcessProbe`] for a
-//! few processes at a time, never for every process on the host. Its
-//! descendants come with the process table
+//! files, and how it ended. Read of a few processes at a time, never of
+//! every process on the host. Its descendants come with the process table
 //! ([`crate::canonical::ProcessDescendants`], D-79).
-
-use serde::{Deserialize, Serialize};
 
 use crate::identity::ProcessKey;
 use crate::process_history::RunDetails;
@@ -22,7 +19,7 @@ pub const MAX_PROBE_TEXT_BYTES: usize = 4096;
 
 /// One process to probe; `with_text` asks for its command line, working
 /// folder and [`RunDetails`] too, which the history reads once per process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeTarget {
     pub key: ProcessKey,
     pub with_text: bool,
@@ -30,7 +27,7 @@ pub struct ProbeTarget {
 
 /// How a process the kernel still lists as a zombie ended, from the wait
 /// status in its `stat` (only readable for one's own processes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitStatus {
     /// It returned or called `exit` with this code.
     Exited(u8),
@@ -54,7 +51,7 @@ impl ExitStatus {
 }
 
 /// Whether the probed process still runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeLiveness {
     Running,
     /// Ended, not yet reaped by its parent; the status when readable.
@@ -65,14 +62,14 @@ pub enum ProbeLiveness {
 
 /// Bytes a process made the storage layer read and write since it started
 /// (`/proc/<pid>/io` `read_bytes` / `write_bytes`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IoCounters {
     pub read_bytes: u64,
     pub write_bytes: u64,
 }
 
 /// What was read of one process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeReading {
     pub key: ProcessKey,
     pub liveness: ProbeLiveness,
@@ -112,7 +109,7 @@ impl ProbeReading {
 }
 
 /// One probe of a set of processes.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProbeReport {
     pub readings: Vec<ProbeReading>,
     /// The kernel's count of OOM kills since boot (`/proc/vmstat`

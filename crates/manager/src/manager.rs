@@ -30,7 +30,7 @@ use crate::setup::{
     CONTROL_INBOX_CAPACITY, INGESTION_INBOX_CAPACITY, ManagerInboxes, ManagerPorts, ManagerSetup,
     validate,
 };
-use crate::shutdown::{ShutdownSignal, ShutdownSummary, ShutdownTrigger};
+use crate::shutdown::{ShutdownSignal, ShutdownTrigger};
 use dgxtop_core::num::ToF64Lossy;
 
 /// Time one iteration takes at most, when each step takes its share.
@@ -102,7 +102,6 @@ impl ManagerChannels {
 pub struct Manager {
     core: ControlCore,
     receivers: Receivers,
-    summary: Option<ShutdownSummary>,
     // Held with the senders below so the inboxes never disconnect (a
     // disconnected receiver would always be "ready" and spin the select).
     session: SessionHandle,
@@ -161,7 +160,6 @@ impl Manager {
                 commands,
                 wake,
             },
-            summary: None,
             session,
             _ingestion_sender: ingestion_sender,
             _control_sender: control_sender,
@@ -189,14 +187,13 @@ impl Manager {
         self.core.catalog_reader()
     }
 
-    /// Runs the control loop on the calling thread until the bounded
-    /// shutdown completes.
-    #[must_use]
-    pub fn run(mut self) -> ShutdownSummary {
+    /// Runs the control loop on the calling thread until the shutdown is
+    /// asked for.
+    pub fn run(mut self) {
         loop {
             let iteration = self.iterate();
-            if let Some(summary) = self.summary.take() {
-                return summary;
+            if !self.core.is_running() {
+                return;
             }
             if !iteration.more_ready {
                 self.wait(iteration.next_deadline_ns);
@@ -206,21 +203,21 @@ impl Manager {
 
     /// One fair iteration (also driven directly by deterministic tests).
     pub(crate) fn iterate(&mut self) -> Iteration {
-        if self.core.is_finished() {
+        if self.core.must_shut_down() {
+            // What was asked before the quit still happens: `F9`, `y`, `q`
+            // pressed at once ends the process.
+            while let Ok(command) = self.receivers.commands.try_recv() {
+                self.core.on_command(command);
+            }
+            self.core.shut_down();
+        }
+        if !self.core.is_running() {
             return Iteration {
                 more_ready: false,
                 next_deadline_ns: None,
             };
         }
         let budget = Slice::start(CONTROL_SLICE);
-        if self.core.must_begin_shutdown() {
-            // What was asked before the quit still happens: `F9`, `y`, `q`
-            // pressed at once ends the process.
-            while let Ok(command) = self.receivers.commands.try_recv() {
-                self.core.on_command(command);
-            }
-            self.core.begin_shutdown();
-        }
         let core = &mut self.core;
         let mut more = drain(
             &self.receivers.control,
@@ -251,11 +248,8 @@ impl Manager {
             ingestion: fill(&self.receivers.ingestion),
         };
         self.core.run_timers(levels);
-        if let Some(summary) = self.core.progress_shutdown() {
-            self.summary = Some(summary);
-        }
         Iteration {
-            more_ready: more && !self.core.is_finished(),
+            more_ready: more,
             next_deadline_ns: self.core.next_deadline(),
         }
     }
@@ -271,11 +265,6 @@ impl Manager {
         // Readiness only: the next iteration takes items in fairness order.
         select.ready_timeout(timeout).unwrap_or_default();
         while self.receivers.wake.try_recv().is_ok() {}
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn summary(&mut self) -> Option<ShutdownSummary> {
-        self.summary.take()
     }
 
     #[cfg(test)]

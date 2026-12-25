@@ -514,6 +514,13 @@ impl CatalogSnapshot {
             .unwrap_or(interface.as_str())
     }
 
+    /// Whether an interface is the loopback, whose traffic never leaves the
+    /// host.
+    #[must_use]
+    pub fn is_loopback(&self, interface: &EntityId) -> bool {
+        self.interface_name(interface) == "lo"
+    }
+
     /// Rebuilds the `by_metric` grouping.
     pub fn regroup(&mut self) {
         let mut grouped: BTreeMap<MetricKey, Vec<SourceId>> = BTreeMap::new();

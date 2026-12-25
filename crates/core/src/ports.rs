@@ -4,20 +4,16 @@
 //! also on the pure `dgxtop-compression`); only the composition root
 //! (`dgxtop`) wires the concrete types behind these traits.
 //!
-//! * Adapters: `TelemetryPort` (read-only, in its reader's thread) and
-//!   `ProcessProbe` (the followed GPU processes, D-76).
-//! * Collectors: pure `Collector::collect` (state in, state out) and
-//!   `ProbeDeriver` (the probe readings' rates, D-79).
+//! * Adapters: `TelemetryPort` (read-only, in its reader's thread).
+//! * Collectors: pure `Collector::collect` (state in, state out).
 //! * State: `StoreWriter` (the state actor only), `SnapshotReader` and
 //!   `TrendReader` (the short trends it fills at commit, D-99); the
 //!   Manager reaches the actor with `StateJob`s.
-//! * History: `OverviewReader` (the charts' bars, D-82),
-//!   `ProcessHistoryReader` (the GPU process runs) and
-//!   `ProcessMemoryReader` (their parts of the memory charts), all read by
-//!   the Manager; its process actor takes `ProcessHistoryInput`s.
+//! * History: `OverviewReader` (the charts' bars, D-82) and
+//!   `ProcessHistoryPort` (the GPU process runs and their parts of the
+//!   memory charts), both answered from memory.
 //! * Store (SQLite and files only): `OverviewStore` (D-82) and
-//!   `ProcessHistoryStore` (D-76); each executes what its owner decided
-//!   (D-94, D-95).
+//!   `ProcessHistoryStore` (D-76).
 //! * Runtime: `Dispatch<J>` submits jobs to fixed workers without blocking;
 //!   results come back as `IngestionCompletion` / `ControlCompletion`;
 //!   `Logger` is the bounded file log.
@@ -44,14 +40,10 @@ use crate::errors::InfraError;
 use crate::identity::{AdapterId, CollectorId, EntityId, MetricKey, ProcessKey};
 use crate::observation::{CatalogDelta, DiscoverRequest, ObservationBatch, ReadPlan};
 use crate::overview_history::{OverviewBucket, SeriesInEveryBoot, StoredSeries};
-use crate::process_history::{
-    BucketRequest, ProcessHistoryJournal, ProcessHistoryLoad, ProcessHistoryLoadRequest,
-    RecentHistory, RunBucketRow, StoreUsage,
-};
-use crate::process_model::{MemoryPart, ProcessHistoryModel, ProcessTableSample, RunRequest};
-use crate::process_probe::{ProbeReading, ProbeReport, ProbeState, ProbeTarget};
+use crate::process_history::StoredRun;
+use crate::process_model::{ProcessHistoryModel, RunDetail, RunRequest};
 use crate::tiers::Tier;
-use crate::view::{DiskHistory, HostStatus, Trend, ViewModel};
+use crate::view::{DiskHistory, HistoryPart, HostStatus, Trend, ViewModel};
 
 /// Read-only telemetry adapter. Owns its driver handles; returns native values
 /// with provenance; never writes stores, never renders, never signals.
@@ -169,149 +161,63 @@ pub trait OverviewStore: Send {
     fn prune(&mut self) -> Result<(), InfraError>;
 }
 
-/// Reads what the process history follows of a few GPU processes (D-76):
-/// liveness, how a zombie ended, IO counters and, when asked, the command
-/// line and working folder. Read-only: it never signals.
-pub trait ProcessProbe: Send {
-    fn probe(&mut self, targets: &[ProbeTarget]) -> ProbeReport;
-}
-
-/// Turns a probe reading of a running process into the values its run's
-/// samples take (D-79: the process collector's transformation, kept apart
-/// from the process history that follows the runs).
-///
-/// Pure: `previous` is what the last reading of the same process left;
-/// the result is the state the next reading starts from.
-pub trait ProbeDeriver: Send + Sync {
-    /// `read_boot_ns` is when the probe read `reading`.
-    fn derive(
+/// The history of the GPU processes (D-76): it follows each as a run and
+/// records what each holds, and answers from memory.
+pub trait ProcessHistoryPort: Send + Sync {
+    /// Takes the process table of a committed `snapshot`, read every
+    /// `period_ms`, with what a sample needs of the rest of the snapshot and
+    /// of the `catalog`. Whether the table is a new one: every commit of a
+    /// cycle carries the same.
+    fn record(
         &self,
-        previous: &ProbeState,
-        reading: &ProbeReading,
-        read_boot_ns: u64,
-    ) -> ProbeState;
-}
-
-/// The stores of the process history (D-76): a long-term database of runs
-/// and their buckets of a minute and more, and a short-term file of the
-/// live runs' recent buckets.
-///
-/// They keep what they are told and read what they are asked; what stays
-/// is the history's decision (D-94).
-pub trait ProcessHistoryStore: Send {
-    /// What both stores kept, read at startup, as `request` asks.
-    ///
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when the system underneath fails: the
-    /// filesystem, a pipe, the database or a driver, or when it does not answer
-    /// in time.
-    fn load(
-        &mut self,
-        request: &ProcessHistoryLoadRequest,
-    ) -> Result<ProcessHistoryLoad, InfraError>;
-    /// Writes the journal and says what the store holds then.
-    ///
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when the system underneath fails: the
-    /// filesystem, a pipe, the database or a driver, or when it does not answer
-    /// in time.
-    fn append(&mut self, journal: &ProcessHistoryJournal) -> Result<StoreUsage, InfraError>;
-    /// Replaces the short-term file.
-    ///
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when the system underneath fails: the
-    /// filesystem, a pipe, the database or a driver, or when it does not answer
-    /// in time.
-    fn save_recent(&mut self, recent: &RecentHistory) -> Result<(), InfraError>;
-    /// One run's buckets, for a run whose buckets are not in memory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when the system underneath fails: the
-    /// filesystem, a pipe, the database or a driver, or when it does not answer
-    /// in time.
-    fn read_run(
-        &mut self,
-        key: &ProcessKey,
-        buckets: &BucketRequest,
-    ) -> Result<Vec<RunBucketRow>, InfraError>;
-}
-
-/// Process probe work (D-76).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessProbeJob {
-    pub targets: Vec<ProbeTarget>,
-}
-
-/// Process history store work (D-76).
-#[derive(Debug, Clone, PartialEq)]
-pub enum ProcessHistoryJob {
-    Load(ProcessHistoryLoadRequest),
-    Append(ProcessHistoryJournal),
-    SaveRecent(RecentHistory),
-    ReadRun {
-        key: ProcessKey,
-        buckets: BucketRequest,
-    },
-}
-
-/// What became of a [`ProcessHistoryJob`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum ProcessHistoryCompletion {
-    Loaded(Result<ProcessHistoryLoad, InfraError>),
-    Appended(Result<StoreUsage, InfraError>),
-    Saved(Result<(), InfraError>),
-    RunRead {
-        key: ProcessKey,
-        result: Result<Vec<RunBucketRow>, InfraError>,
-    },
-}
-
-/// What the history's process actor takes (D-79).
-///
-/// From the Manager the committed tables, the commits between them, the
-/// signals dgxtop sent and the runs the screen shows; from the probe and the
-/// stores what they did.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ProcessHistoryInput {
-    /// A committed process table new since the last one handed over.
-    Table(Box<ProcessTableSample>),
-    /// A commit without a new table: a finished probe is followed by the
-    /// next one, and the writes leave when due.
-    Tick,
-    Probe(ProbeReport),
-    Store(ProcessHistoryCompletion),
-    /// dgxtop sent `signal` to `key` (D-71).
-    Signal {
-        key: ProcessKey,
-        signal: Signal,
-    },
-    /// The screen shows this run.
-    Show(RunRequest),
+        snapshot: &ImmutableSnapshot,
+        catalog: &CatalogSnapshot,
+        period_ms: u64,
+    ) -> bool;
+    /// dgxtop sent `signal` to `key` (D-71): why it ends, if it soon does.
+    fn note_signal(&self, key: &ProcessKey, signal: Signal);
     /// The user deleted these runs (D-108): the ended ones leave the list
-    /// and the stores; a run still running stays.
-    Delete(Vec<ProcessKey>),
-    /// At shutdown: whatever is left goes to the stores.
-    Flush,
-}
-
-/// What the history's process actor publishes: the GPU process runs with
-/// their colors, and what each of them held over time.
-pub trait ProcessHistoryReader: Send + Sync {
+    /// now and the file with its next write; a run still running stays.
+    fn delete(&self, runs: &[ProcessKey]);
+    /// The runs and colors; the same `Arc` until something changed.
     fn latest(&self) -> Arc<ProcessHistoryModel>;
+    /// The run `request` names, with its bars; `None` when it is not listed.
+    fn run(&self, request: &RunRequest) -> Option<RunDetail>;
     /// Each tracked process's part of a memory chart of the GPUs in `gpus`,
-    /// in each of `cells` even cells of `window` (wall clock; a chart asks
-    /// for its bars, D-97), in color order; a process that held nothing
-    /// there is left out.
+    /// a mean for each bar of `tier` in `window` (`[start, end)`, UTC), in
+    /// color order; a process that held nothing there is left out.
     fn memory_parts(
         &self,
         gpus: &BTreeSet<EntityId>,
-        window: (u64, u64),
-        cells: usize,
-    ) -> Vec<MemoryPart>;
+        tier: Tier,
+        window: (i64, i64),
+    ) -> Vec<HistoryPart>;
+}
+
+/// The file the runs are kept in (D-76).
+pub trait ProcessHistoryStore: Send {
+    /// Opens the file and reads every run it keeps, its buckets of each size
+    /// oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` when the file cannot be opened or read;
+    /// nothing in it changed then.
+    fn load(&mut self) -> Result<Vec<StoredRun>, InfraError>;
+    /// Writes the runs and their buckets over what it holds of them, and
+    /// deletes the runs in `gone`, in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` when nothing was written.
+    fn save(&mut self, runs: &[StoredRun], gone: &[ProcessKey]) -> Result<(), InfraError>;
+    /// Deletes what the history no longer shows: the buckets of a size past
+    /// its latest [`TIER_BUCKETS`](crate::tiers::TIER_BUCKETS).
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` when nothing was deleted.
+    fn prune(&mut self) -> Result<(), InfraError>;
 }
 
 /// Non-blocking job submission to a fixed worker.

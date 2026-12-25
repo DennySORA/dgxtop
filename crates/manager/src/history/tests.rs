@@ -1,6 +1,7 @@
 use super::*;
-use dgxtop_core::process_model::{MemoryPart, ProcessHistoryModel};
-use dgxtop_core::testing::{FakeClock, StaticOverview, StaticProcessHistory, metric_key};
+use dgxtop_core::testing::{
+    FakeClock, HistoryCall, StaticOverview, StaticProcessHistory, metric_key,
+};
 
 const SECOND: u64 = 1_000_000_000;
 const NOW: u64 = 100_000 * SECOND;
@@ -20,7 +21,7 @@ struct Bench {
 /// A service whose local clock is `utc_offset_s` east of UTC.
 fn bench(utc_offset_s: i32) -> Bench {
     let overview = Arc::new(StaticOverview::default());
-    let processes = StaticProcessHistory::new(ProcessHistoryModel::default());
+    let processes = Arc::new(StaticProcessHistory::default());
     let clock = FakeClock::new(NOW);
     let service = HistoryService::new(
         overview.clone(),
@@ -162,16 +163,18 @@ fn a_memory_chart_stacks_the_parts_of_its_gpus() {
     let kind = HistoryChartKind::GpuMemory;
     let mut memory = spec(kind, "gpu:GPU-a", "gpu.memory.process_allocated", "gpu");
     memory.parts_of = gpus.clone();
-    let means = vec![Some(6.0), None];
-    bench.processes.set_parts(vec![MemoryPart {
+    let parts = vec![HistoryPart {
         slot: 2,
-        means: means.clone(),
-    }]);
+        means: vec![Some(6.0), None],
+    }];
+    bench.processes.set_parts(parts.clone());
     let view = bench.history(BarSize::OneMinute, &[cpu(), memory]);
-    let window = (view.start_utc_ns, view.end_utc_ns);
-    assert_eq!(bench.processes.asked(), vec![(gpus, window, 60)]);
+    let utc = |utc_ns: u64| i64::try_from(utc_ns).unwrap();
+    let window = (utc(view.start_utc_ns), utc(view.end_utc_ns));
+    let asked = HistoryCall::Parts(gpus, Tier::OneMinute, window);
+    assert_eq!(bench.processes.take_asked(), vec![asked]);
     assert_eq!(view.charts[0].parts.len(), 0);
-    assert_eq!(view.charts[1].parts, vec![HistoryPart { slot: 2, means }]);
+    assert_eq!(view.charts[1].parts, parts);
 }
 
 /// The GPU view reads a day a bar over 30 days, and a view that draws

@@ -62,12 +62,11 @@ impl Tracking {
         self.holder(key).map(|holder| holder.color)
     }
 
-    /// Every tracked process with its color and whether the newest table
-    /// lists it.
-    pub(super) fn holders(&self) -> impl Iterator<Item = (u8, &ProcessKey, bool)> {
+    /// Every tracked process with its color.
+    pub(super) fn colors(&self) -> impl Iterator<Item = (u8, &ProcessKey)> {
         self.holders
             .iter()
-            .map(|holder| (holder.color, &holder.key, holder.listed))
+            .map(|holder| (holder.color, &holder.key))
     }
 
     /// Applies one table's listed processes; returns the processes whose
@@ -284,20 +283,10 @@ const fn displaces(size: u64, smallest: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dgxtop_core::identity::{BootId, HostId, Pid, PidNamespace};
+    use dgxtop_core::testing::test_process_key as key;
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
-
-    fn key(pid: i64) -> ProcessKey {
-        ProcessKey {
-            host_id: HostId::new("host-test").unwrap(),
-            boot_id: BootId::new("boot-test").unwrap(),
-            pid_namespace: PidNamespace::new("pid:[4026531836]").unwrap(),
-            pid: Pid::new(pid).unwrap(),
-            start_time_ticks: u64::try_from(pid).unwrap() * 10,
-        }
-    }
 
     struct Table {
         keys: Vec<ProcessKey>,
@@ -429,12 +418,12 @@ mod tests {
             update(&mut tracking, &[], now);
             now += 1;
         }
-        assert_eq!(tracking.holders().count(), 16);
-        assert!(tracking.holders().all(|(_, _, listed)| !listed));
+        assert_eq!(tracking.colors().count(), 16);
+        assert!(tracking.holders.iter().all(|holder| !holder.listed));
         // The seventeenth takes the place of the first.
         let lost = update(&mut tracking, &[(17, names[16].as_str(), GIB)], now);
         assert_eq!(lost, vec![key(1)]);
-        assert_eq!(tracking.holders().count(), 16);
+        assert_eq!(tracking.colors().count(), 16);
         // A new process whose color a listed process holds goes on to a
         // free color before an exited process's of another name.
         let name_with = |color: u8, prefix: &str| -> String {

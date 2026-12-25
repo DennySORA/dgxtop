@@ -9,16 +9,10 @@ use std::path::Path;
 use crate::PRIVATE_FILE_MODE;
 use crate::aside::with_ending;
 
-/// Puts `contents` in the place of the file at `path`. When that fails, the
-/// file is as it was.
-pub(crate) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
-    replace_after(path, contents, || Ok(()))
-}
-
-/// Like [`replace`], after `set_aside` gave the file at `path` another name.
-/// It is asked once the new file is complete, so a full disk leaves the old
-/// one where it is.
-pub(crate) fn replace_after(
+/// Puts `contents` in the place of the file at `path`, to which `set_aside`
+/// may give another name before. It is asked once the new file is complete,
+/// so a full disk leaves the old one where it is.
+pub(crate) fn replace(
     path: &Path,
     contents: &[u8],
     set_aside: impl FnOnce() -> io::Result<()>,
@@ -58,7 +52,7 @@ mod tests {
         // What a crash before the rename left.
         fs::write(folder.path("kept.json.new"), "half of a longer fi").unwrap();
         for contents in ["first", "2nd"] {
-            replace(&path, contents.as_bytes()).unwrap();
+            replace(&path, contents.as_bytes(), || Ok(())).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), contents);
         }
         assert_eq!(folder.names(), ["kept.json"]);
@@ -69,8 +63,9 @@ mod tests {
     fn a_failure_leaves_everything_as_it_was() {
         let folder = Scratch::new();
         fs::create_dir(folder.path("directory")).unwrap();
-        assert!(replace(&folder.path("directory"), b"text").is_err());
-        assert!(replace(&folder.path("no/such/folder"), b"text").is_err());
+        for path in ["directory", "no/such/folder"] {
+            assert!(replace(&folder.path(path), b"text", || Ok(())).is_err());
+        }
         assert_eq!(folder.names(), ["directory"]);
     }
 }

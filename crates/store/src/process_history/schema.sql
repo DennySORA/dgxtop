@@ -32,8 +32,9 @@ CREATE TABLE IF NOT EXISTS process_runs (
 
 -- One closed bucket of a size (Tier::code): 1 a minute, 2 ten minutes,
 -- 3 to 12 five minutes, 30 minutes, 1, 2, 4, 6, 8, 12, 18 and 24 hours.
--- `aggregates` packs, per metric in RunMetric order, count (u32), mean (f32)
--- and peak (f32), little-endian: 12 bytes a metric, every metric.
+-- `aggregates` packs count (u32), mean (f32) and peak (f32) of each metric in
+-- RunMetric order, through the last one with a sample: 12 bytes a metric,
+-- little-endian.
 CREATE TABLE IF NOT EXISTS process_buckets (
     run_id INTEGER NOT NULL REFERENCES process_runs (run_id) ON DELETE CASCADE,
     tier INTEGER NOT NULL CHECK (tier BETWEEN 1 AND 12),

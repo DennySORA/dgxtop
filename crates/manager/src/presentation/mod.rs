@@ -45,7 +45,7 @@ use dgxtop_core::config::{HeldByCommandLine, OverviewPanel, Settings};
 use dgxtop_core::metric::ids;
 use dgxtop_core::naming::{adapters, entity};
 use dgxtop_core::ports::TrendReader;
-use dgxtop_core::process_model::ProcessHistoryModel;
+use dgxtop_core::process_model::{ProcessHistoryModel, RunDetail};
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::{
     DiskHistory, GpuView, HeaderView, HistoryView, HostStatus, IntervalView, ModuleViews,
@@ -110,9 +110,10 @@ pub struct PresentationContext<'a> {
     pub disk_history: &'a DiskHistory,
     /// The state's short trends (D-99).
     pub trends: &'a dyn TrendReader,
-    /// The GPU process runs and colors the history's process actor
-    /// published (D-64, D-76, D-79).
+    /// The GPU process runs and colors (D-64, D-76, D-79).
     pub processes: &'a ProcessHistoryModel,
+    /// The run the history view shows the page of.
+    pub opened_run: Option<&'a RunDetail>,
     pub facts: &'a HostFacts,
     /// The GPUs their driver slows down now or did a moment ago (D-146).
     pub slowdowns: &'a [GpuSlowdown],
@@ -181,6 +182,7 @@ pub fn build_view_model_measured(context: &PresentationContext<'_>) -> (ViewMode
         settings: context.settings.current.clone(),
         held: context.settings.held,
         settings_trouble: context.settings.trouble.map(note_text),
+        finished: run_history::finished_runs(context.processes),
         permit: None,
     };
     let max_bytes = usize::try_from(context.max_bytes).unwrap_or(usize::MAX);
@@ -269,10 +271,9 @@ fn build_overview(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) 
 }
 
 fn build_runs(context: &PresentationContext<'_>, inputs: &ModuleInputs<'_>) -> ProcessHistoryView {
-    let opened = run_request(context.session, context.viewport);
     run_history::build_process_history_view(&run_history::RunHistoryInputs {
         model: inputs.processes,
-        opened: opened.as_ref(),
+        opened: context.opened_run,
         utc_offset_s: context.facts.utc_offset_s,
         bar: context.session.process_bar,
         scales: &run_history::RunScales::read(inputs.reader, inputs.directory),

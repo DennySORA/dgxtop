@@ -136,7 +136,7 @@ mod tests {
         idle.gpu = vec![gpu_link(GPU_B, None, None)];
         let key = train.key.clone();
         fixture.set_processes(vec![train, idle]);
-        // The color the history's process actor gave `train`.
+        // The color the history gave `train`.
         fixture.processes.tracked = vec![dgxtop_core::process_model::TrackedProcess {
             slot: 3,
             key,

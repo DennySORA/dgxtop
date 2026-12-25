@@ -20,15 +20,6 @@ pub(crate) fn busier(left: Option<f64>, right: Option<f64>) -> Ordering {
     descending_present(left.map(magnitude), right.map(magnitude))
 }
 
-/// Sum of the present values; `None` when every value is missing (a missing
-/// rate is never counted as 0).
-pub(crate) fn sum_present(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
-    values
-        .into_iter()
-        .filter_map(finite)
-        .fold(None, |total, value| Some(total.unwrap_or(0.0) + value))
-}
-
 /// Mean of the points that hold a value.
 pub(crate) fn mean(points: &[Option<f64>]) -> Option<f64> {
     let (count, sum) = points
@@ -73,12 +64,5 @@ mod tests {
     fn a_mean_leaves_gaps_out() {
         assert_eq!(mean(&[Some(1.0), None, Some(3.0)]), Some(2.0));
         assert_eq!(mean(&[None, Some(f64::NAN)]), None);
-    }
-
-    #[test]
-    fn sum_keeps_missing_distinct_from_zero() {
-        assert_eq!(sum_present([None, None]), None);
-        assert_eq!(sum_present([Some(0.0), None]), Some(0.0));
-        assert_eq!(sum_present([Some(2.0), Some(3.0)]), Some(5.0));
     }
 }

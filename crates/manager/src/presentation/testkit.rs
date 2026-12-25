@@ -335,7 +335,6 @@ pub(crate) struct Fixture {
     pub(crate) slowdowns: Vec<crate::slowdown::GpuSlowdown>,
     pub(crate) history: Arc<HistoryView>,
     pub(crate) trends: TrendBook,
-    /// What the history's process actor published.
     pub(crate) processes: ProcessHistoryModel,
     pub(crate) facts: HostFacts,
     pub(crate) now_boot_ns: u64,
@@ -400,6 +399,7 @@ impl Fixture {
             disk_history: &self.disk_history,
             trends: &self.trends,
             processes: &self.processes,
+            opened_run: None,
             facts: &self.facts,
             slowdowns: &self.slowdowns,
         }

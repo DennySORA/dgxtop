@@ -1,174 +1,102 @@
+//! The file across restarts, its bounds, and the short-term file it takes
+//! over.
+
 use dgxtop_core::action::Signal;
-use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::identity::{Pid, PidNamespace};
 use dgxtop_core::process_history::{
-    EndCause, KeepLatest, MAX_LISTED_RUNS, ProcessHistoryJournal, RUN_METRICS, RecentHistory,
-    RecentRun, RunBucket, RunBucketRow, RunDetails, RunEnd, RunInfo, RunMetric,
+    EndCause, RUN_METRICS, RunBucket, RunDetails, RunEnd, RunInfo, RunMetric,
 };
-use dgxtop_core::testing::{FakeClock, MemoryLogger, boot_id, host_id};
-use dgxtop_core::tiers::Tier;
+use dgxtop_core::testing::{MemoryLogger, test_process_key};
+use dgxtop_core::tiers::{TIER_BUCKETS, Tier};
 
 use super::*;
 use crate::scratch::Scratch;
 
 const MINUTE: i64 = 60 * 1_000_000_000;
+/// 2026-11-07T11:50:00Z.
+const START: i64 = 1_794_052_200 * 1_000_000_000;
 
-fn open(folder: &Scratch) -> ProcessHistoryFiles {
+fn open(folder: &Scratch) -> (ProcessDatabase, Arc<MemoryLogger>) {
+    let logger = Arc::new(MemoryLogger::default());
     let path = folder.path("process_history.sqlite3");
-    ProcessHistoryFiles::new(path, Arc::new(MemoryLogger::default()))
+    (ProcessDatabase::new(path, logger.clone()), logger)
 }
 
-fn clock() -> Arc<FakeClock> {
-    FakeClock::new(1_000_000_000)
-}
-
-/// Of every stored size, coarsest first, as many as a size keeps.
-fn every_size() -> BucketRequest {
-    BucketRequest {
-        latest: Tier::ALL
-            .into_iter()
-            .skip(1)
-            .rev()
-            .map(|tier| (tier, tier.capacity()))
-            .collect(),
-    }
-}
-
-/// What the history asks for at startup.
-fn startup() -> ProcessHistoryLoadRequest {
-    ProcessHistoryLoadRequest {
-        runs: MAX_LISTED_RUNS,
-        ended_runs_with_buckets: 32,
-        buckets: every_size(),
-    }
-}
-
-fn now_utc(clock: &FakeClock) -> i64 {
-    i64::try_from(clock.now_utc_ns()).unwrap()
-}
-
-fn key(pid: i64) -> ProcessKey {
-    ProcessKey {
-        host_id: host_id("host-a"),
-        boot_id: boot_id("boot-a"),
-        pid_namespace: PidNamespace::new("pid:[4026531836]").unwrap(),
-        pid: Pid::new(pid).unwrap(),
-        start_time_ticks: 700,
-    }
-}
-
-fn run(pid: i64, last_seen_utc_ns: i64, end: Option<RunEnd>) -> RunInfo {
-    RunInfo {
-        key: key(pid),
-        name: "acme_llm.train".to_owned(),
-        command: "python -m acme_llm.train --epochs 3".to_owned(),
-        cwd: "/home/u/code/acme-llm".to_owned(),
-        uid: Some(1000),
-        gpus: vec!["GPU 0".to_owned(), "GPU 1".to_owned()],
-        started_utc_ns: last_seen_utc_ns - 30 * MINUTE,
-        last_seen_utc_ns,
-        end,
-        details: RunDetails {
-            parent_pid: Some(7),
-            parent_name: "torchrun".to_owned(),
-            executable: "/venv/bin/python3.12".to_owned(),
-            cgroup: "/user.slice/user-1000.slice/session-3.scope".to_owned(),
-            nice: Some(-5),
+fn run(pid: i64, buckets: Vec<(Tier, RunBucket)>) -> StoredRun {
+    StoredRun {
+        info: RunInfo {
+            key: test_process_key(pid),
+            name: "acme_llm.train".to_owned(),
+            command: "python -m acme_llm.train --epochs 3".to_owned(),
+            cwd: "/home/u/code/acme-llm".to_owned(),
+            uid: Some(1000),
+            gpus: vec!["GPU 0".to_owned(), "GPU 1".to_owned()],
+            started_utc_ns: START - 30 * MINUTE,
+            last_seen_utc_ns: START,
+            end: None,
+            details: RunDetails {
+                parent_pid: Some(7),
+                parent_name: "torchrun".to_owned(),
+                executable: "/venv/bin/python3.12".to_owned(),
+                cgroup: "/user.slice/user-1000.slice/session-3.scope".to_owned(),
+                nice: Some(-5),
+            },
         },
+        buckets,
     }
 }
 
-fn bucket(start_utc_ns: i64, cpu: f64) -> RunBucket {
-    let mut bucket = RunBucket::new(start_utc_ns);
-    bucket.add(RunMetric::Cpu, Some(cpu));
-    bucket.add(RunMetric::Cpu, Some(cpu * 3.0));
-    bucket.add(RunMetric::GpuMemory, Some(64.0 * 1024.0 * 1024.0 * 1024.0));
-    bucket
+fn ended(pid: i64, cause: EndCause) -> StoredRun {
+    let mut run = run(pid, Vec::new());
+    run.info.end = Some(RunEnd {
+        utc_ns: START + 1,
+        cause,
+    });
+    run
 }
 
-fn row(pid: i64, tier: Tier, bucket: &RunBucket) -> RunBucketRow {
-    RunBucketRow {
-        key: key(pid),
-        tier,
-        bucket: *bucket,
-    }
+fn bar(start: i64, cpu: f64) -> RunBucket {
+    let mut bar = RunBucket::new(start);
+    bar.add(RunMetric::Cpu, Some(cpu));
+    bar.add(RunMetric::Cpu, Some(cpu * 3.0));
+    bar.add(RunMetric::GpuMemory, Some(64.0 * 1024.0 * 1024.0 * 1024.0));
+    bar
 }
 
-/// Runs and buckets written come back at the next start, ends with their
-/// causes, and a run written again is updated in place.
+/// Runs and their bars come back at the next start, each size oldest first;
+/// a run or a bar written again replaces the earlier one.
 #[test]
-fn runs_and_buckets_survive_a_restart() {
-    let scratch = Scratch::new();
-    let clock = clock();
-    let now = now_utc(&clock);
-    let mut store = open(&scratch);
-    let killed = RunEnd {
-        utc_ns: now - MINUTE,
-        cause: EndCause::SignaledByDgxtop(Signal::Sigkill),
-    };
-    store
-        .append(&ProcessHistoryJournal {
-            runs: vec![run(1, now - 2 * MINUTE, None), run(2, now - MINUTE, None)],
-            buckets: vec![
-                row(1, Tier::OneMinute, &bucket(now - 3 * MINUTE, 10.0)),
-                row(1, Tier::OneMinute, &bucket(now - 2 * MINUTE, 20.0)),
-                row(1, Tier::TenMinutes, &bucket(now - 10 * MINUTE, 15.0)),
-                row(9, Tier::OneMinute, &bucket(now, 1.0)),
-            ],
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    store
-        .append(&ProcessHistoryJournal {
-            runs: vec![run(2, now - MINUTE, Some(killed))],
-            buckets: Vec::new(),
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    drop(store);
-    let mut store = open(&scratch);
-    let load = store.load(&startup()).unwrap();
-    assert_eq!(load.runs.len(), 2);
-    assert_eq!(load.runs[0].key, key(2), "the last seen first");
-    assert_eq!(load.runs[0].end, Some(killed));
-    let first = &load.runs[1];
-    assert_eq!(first.gpus, vec!["GPU 0".to_owned(), "GPU 1".to_owned()]);
-    assert_eq!(first.command, "python -m acme_llm.train --epochs 3");
-    assert_eq!(first.cwd, "/home/u/code/acme-llm");
-    assert_eq!(first.uid, Some(1000));
-    assert_eq!(first.details, run(1, 0, None).details);
-    let tiers: Vec<(Tier, i64)> = load
-        .buckets
-        .iter()
-        .map(|row| (row.tier, (row.bucket.start_utc_ns - now) / MINUTE))
-        .collect();
-    assert_eq!(
-        tiers,
+fn runs_survive_a_restart() {
+    let folder = Scratch::new();
+    let (mut database, _) = open(&folder);
+    assert_eq!(database.load().unwrap(), vec![]);
+    let minutes = [bar(START, 10.0), bar(START + MINUTE, 20.0)];
+    let first = run(
+        1,
         vec![
-            (Tier::TenMinutes, -10),
-            (Tier::OneMinute, -3),
-            (Tier::OneMinute, -2)
+            (Tier::OneMinute, minutes[1]),
+            (Tier::OneMinute, bar(START, 1.0)),
+            (Tier::OneDay, bar(START, 15.0)),
         ],
-        "ten minutes, then minutes oldest first; no unknown run"
     );
-    let cpu = load.buckets[1].bucket.value(RunMetric::Cpu);
-    assert_eq!(
-        (cpu.count, cpu.mean(), cpu.peak()),
-        (2, Some(20.0), Some(30.0))
-    );
-    assert_eq!(store.read_run(&key(1), &every_size()).unwrap().len(), 3);
-    assert_eq!(
-        store.read_run(&key(8), &every_size()).unwrap(),
-        [] as [dgxtop_core::process_history::RunBucketRow; 0]
-    );
+    database.save(&[first, run(2, Vec::new())], &[]).unwrap();
+    let mut again = run(1, vec![(Tier::OneMinute, minutes[0])]);
+    again.info.command = "python -m acme_llm.train".to_owned();
+    let killed = ended(2, EndCause::SignaledByDgxtop(Signal::Sigkill));
+    database
+        .save(&[again.clone(), killed.clone()], &[])
+        .unwrap();
+    drop(database);
+    again.buckets = vec![
+        (Tier::OneMinute, minutes[0]),
+        (Tier::OneMinute, minutes[1]),
+        (Tier::OneDay, bar(START, 15.0)),
+    ];
+    assert_eq!(open(&folder).0.load().unwrap(), vec![again, killed]);
 }
 
-/// Every end cause round-trips through its columns.
 #[test]
-fn every_end_cause_is_stored() {
-    let scratch = Scratch::new();
-    let clock = clock();
-    let now = now_utc(&clock);
+fn every_end_cause_is_kept() {
+    let folder = Scratch::new();
     let causes = [
         EndCause::SignaledByDgxtop(Signal::Sigterm),
         EndCause::SignaledByDgxtop(Signal::Sigkill),
@@ -179,340 +107,130 @@ fn every_end_cause_is_stored() {
         EndCause::WhileAway,
         EndCause::HostRestarted,
     ];
-    let mut store = open(&scratch);
-    let runs: Vec<RunInfo> = causes
-        .iter()
+    let runs: Vec<StoredRun> = causes
+        .into_iter()
         .zip(1..)
-        .map(|(cause, pid)| {
-            run(
-                pid,
-                now - pid * MINUTE,
-                Some(RunEnd {
-                    utc_ns: now,
-                    cause: *cause,
-                }),
-            )
-        })
+        .map(|(cause, pid)| ended(pid, cause))
         .collect();
-    store
-        .append(&ProcessHistoryJournal {
-            runs,
-            buckets: Vec::new(),
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    let loaded: Vec<EndCause> = store
-        .load(&startup())
-        .unwrap()
-        .runs
-        .iter()
-        .filter_map(|run| run.end.map(|end| end.cause))
-        .collect();
-    assert_eq!(loaded, causes);
+    let (mut database, _) = open(&folder);
+    database.save(&runs, &[]).unwrap();
+    assert_eq!(database.load().unwrap(), runs);
 }
 
-/// The store deletes nothing on its own (D-94): runs of any age and every
-/// bucket written stay until a journal names them.
+/// A run that goes takes its bars along; of the others the latest 300 bars
+/// of each size stay.
 #[test]
-fn nothing_is_deleted_unless_a_journal_says_so() {
-    let scratch = Scratch::new();
-    let clock = clock();
-    let now = now_utc(&clock);
-    let day = 24 * 60 * MINUTE;
-    let mut store = open(&scratch);
-    let minutes = i64::try_from(Tier::OneMinute.capacity()).unwrap() + 5;
-    let buckets: Vec<RunBucketRow> = (0..minutes)
-        .map(|minute| {
-            row(
-                1,
-                Tier::OneMinute,
-                &bucket(now - (minutes - minute) * MINUTE, 1.0),
-            )
-        })
-        .collect();
-    let ended = |pid: i64| {
-        run(
-            pid,
-            now - 400 * day + pid * MINUTE,
-            Some(RunEnd {
-                utc_ns: now - 400 * day,
-                cause: EndCause::Exit(0),
-            }),
-        )
-    };
-    let mut runs = vec![run(1, now, None)];
-    runs.extend((2..=60).map(ended));
-    let usage = store
-        .append(&ProcessHistoryJournal {
-            runs,
-            buckets,
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    assert_eq!(usage.runs, 60);
-    assert!(usage.used_bytes > 0);
-    let everything = BucketRequest {
-        latest: vec![(Tier::OneMinute, usize::MAX)],
-    };
-    let held = store.read_run(&key(1), &everything).unwrap();
-    assert_eq!(held.len(), usize::try_from(minutes).unwrap(), "all kept");
-    drop(store);
-    let mut store = open(&scratch);
-    assert_eq!(store.load(&startup()).unwrap().runs.len(), 60);
-}
-
-/// A journal's deletions apply after its writes: each size it names keeps
-/// its latest buckets, the runs it forgets go with their buckets, and past
-/// the runs it keeps the ones last seen longest ago go. The usage it
-/// returns counts what is left.
-#[test]
-fn a_journal_deletes_what_it_names() {
-    let scratch = Scratch::new();
-    let clock = clock();
-    let now = now_utc(&clock);
-    let mut store = open(&scratch);
-    let runs: Vec<RunInfo> = (1..=5)
-        .map(|pid| run(pid, now - pid * MINUTE, None))
-        .collect();
-    let buckets: Vec<RunBucketRow> = (0..10)
-        .map(|minute| {
-            row(
-                1,
-                Tier::OneMinute,
-                &bucket(now - (10 - minute) * MINUTE, 1.0),
-            )
-        })
-        .chain([row(2, Tier::OneMinute, &bucket(now - MINUTE, 2.0))])
-        .collect();
-    let before = store
-        .append(&ProcessHistoryJournal {
-            runs,
-            buckets,
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    assert_eq!(before.runs, 5);
-    let after = store
-        .append(&ProcessHistoryJournal {
-            keep_latest: vec![KeepLatest {
-                key: key(1),
-                tier: Tier::OneMinute,
-                buckets: 3,
-            }],
-            forget: vec![key(2), key(77)],
-            keep_runs: Some(2),
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    assert_eq!(
-        after.runs, 2,
-        "run 2 forgotten, then the two last seen kept"
-    );
-    let load = store.load(&startup()).unwrap();
-    let kept: Vec<i32> = load.runs.iter().map(|run| run.key.pid.get()).collect();
-    assert_eq!(kept, vec![1, 3]);
-    let minutes: Vec<i64> = load
-        .buckets
-        .iter()
-        .map(|row| (row.bucket.start_utc_ns - now) / MINUTE)
-        .collect();
-    assert_eq!(minutes, vec![-3, -2, -1], "run 1 keeps its latest three");
-    assert_eq!(
-        store.read_run(&key(2), &every_size()).unwrap(),
-        [] as [dgxtop_core::process_history::RunBucketRow; 0]
-    );
-}
-
-/// The load reads what its request asks: the runs last seen up to its
-/// count, buckets of the unfinished runs and of the ended ones it asks
-/// for, of the sizes it names and as many of each.
-#[test]
-fn the_load_reads_what_its_request_asks() {
-    let scratch = Scratch::new();
-    let clock = clock();
-    let now = now_utc(&clock);
-    let mut store = open(&scratch);
-    let ended = |pid: i64| {
-        run(
-            pid,
-            now - pid * MINUTE,
-            Some(RunEnd {
-                utc_ns: now - pid * MINUTE,
-                cause: EndCause::Exit(0),
-            }),
-        )
-    };
-    let mut buckets = Vec::new();
-    for pid in 1..=4 {
-        for minute in 1..=3 {
-            buckets.push(row(
-                pid,
-                Tier::OneMinute,
-                &bucket(now - minute * MINUTE, 1.0),
-            ));
-        }
-        buckets.push(row(pid, Tier::OneHour, &bucket(now - 60 * MINUTE, 1.0)));
-    }
-    store
-        .append(&ProcessHistoryJournal {
-            runs: vec![run(4, now - 4 * MINUTE, None), ended(1), ended(2), ended(3)],
-            buckets,
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    let load = store
-        .load(&ProcessHistoryLoadRequest {
-            runs: 3,
-            ended_runs_with_buckets: 1,
-            buckets: BucketRequest {
-                latest: vec![(Tier::OneMinute, 2)],
-            },
-        })
-        .unwrap();
-    let listed: Vec<i32> = load.runs.iter().map(|run| run.key.pid.get()).collect();
-    assert_eq!(listed, vec![1, 2, 3], "the three last seen");
-    let with_buckets: Vec<(i32, Tier)> = load
-        .buckets
-        .iter()
-        .map(|row| (row.key.pid.get(), row.tier))
-        .collect();
-    assert_eq!(
-        with_buckets,
-        vec![(1, Tier::OneMinute), (1, Tier::OneMinute)],
-        "only the latest ended run, two minutes, no hour"
-    );
-}
-
-/// The short-term file comes back as it was saved, and a missing or broken
-/// one is no load failure.
-#[test]
-fn the_short_term_file_is_read_back() {
-    let scratch = Scratch::new();
-    let clock = clock();
-    let mut store = open(&scratch);
-    assert!(
-        store.load(&startup()).unwrap().recent.is_none(),
-        "no file yet"
-    );
-    let recent = RecentHistory {
-        boot_id: boot_id("boot-a"),
-        saved_utc_ns: now_utc(&clock),
-        runs: vec![RecentRun {
-            key: key(1),
-            recent: vec![bucket(0, 5.0)],
-            filling: vec![(Tier::OneMinute, bucket(0, 5.0))],
-        }],
-    };
-    store.save_recent(&recent).unwrap();
-    store.save_recent(&recent).unwrap();
-    let path = scratch.path("process_recent.json");
-    assert_eq!(store.load(&startup()).unwrap().recent, Some(recent));
-    std::fs::write(&path, b"{not json").unwrap();
-    assert!(store.load(&startup()).unwrap().recent.is_none());
-}
-
-/// A bucket packs 12 bytes a metric, through its last metric with a
-/// sample, so a run on one GPU leaves the other GPUs' figures out (D-120).
-/// A bucket packed before metrics were added reads with them empty; one of
-/// more metrics than this version knows does not read (its load fails, and
-/// nothing is deleted).
-#[test]
-fn buckets_pack_twelve_bytes_a_metric_and_back() {
-    let mut full = bucket(MINUTE, 10.0);
-    full.add(RunMetric::OpenFiles, Some(12.0));
-    let packed = database::pack(&full);
-    assert_eq!(packed.len(), 12 * (RunMetric::OpenFiles.index() + 1));
-    let back = database::unpack(MINUTE, &packed).unwrap();
-    assert_eq!(back.value(RunMetric::Cpu).mean(), Some(20.0));
-    assert_eq!(back.value(RunMetric::Cpu).peak(), Some(30.0));
-    assert_eq!(back.value(RunMetric::Memory).count, 0);
-    assert_eq!(back.value(RunMetric::OpenFiles).peak(), Some(12.0));
-    assert_eq!(back.value(RunMetric::Gpu0Memory).count, 0, "read empty");
-    full.add(RunMetric::Gpu1Device, Some(40.0));
-    let with_gpus = database::pack(&full);
-    assert_eq!(with_gpus.len(), 12 * (RunMetric::Gpu1Device.index() + 1));
-    let back = database::unpack(MINUTE, &with_gpus).unwrap();
-    assert_eq!(back.value(RunMetric::Gpu1Device).mean(), Some(40.0));
-    assert!(database::unpack(0, &packed[..95]).is_none());
-    assert!(database::unpack(0, &[]).is_none());
-    let mut longer = with_gpus;
-    longer.resize(12 * (RUN_METRICS + 1), 0);
-    assert!(database::unpack(MINUTE, &longer).is_none());
-}
-
-/// A short-term file of another format is ignored at load and simply
-/// replaced by the next save (D-85): no migration, nothing kept aside.
-#[test]
-fn a_short_term_file_of_another_format_is_replaced() {
-    let scratch = Scratch::new();
-    let clock = clock();
-    let path = scratch.path("process_recent.json");
-    std::fs::write(&path, br#"{"version":1,"runs":[["an","older","layout"]]}"#).unwrap();
-    let mut store = open(&scratch);
-    assert!(store.load(&startup()).unwrap().recent.is_none());
-    let recent = RecentHistory {
-        boot_id: boot_id("boot-a"),
-        saved_utc_ns: now_utc(&clock),
-        runs: Vec::new(),
-    };
-    store.save_recent(&recent).unwrap();
-    assert_eq!(store.load(&startup()).unwrap().recent, Some(recent));
-    let mut names = scratch.names();
-    names.retain(|name| name.contains("process_recent"));
-    assert_eq!(
-        names,
-        vec!["process_recent.json".to_owned()],
-        "nothing kept aside"
-    );
-}
-
-/// A stored bucket this format never writes is reported, not dropped: the
-/// load fails with what is wrong, and the database keeps working.
-#[test]
-fn an_undecodable_bucket_fails_the_load() {
-    let scratch = Scratch::new();
-    let clock = clock();
-    let now = now_utc(&clock);
-    let mut store = open(&scratch);
-    store
-        .append(&ProcessHistoryJournal {
-            runs: vec![run(1, now, None)],
-            buckets: vec![row(1, Tier::OneMinute, &bucket(now - MINUTE, 10.0))],
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
-    // One metric more than this version knows: a newer version's bucket.
-    let newer = 12 * (RUN_METRICS + 1);
-    store
-        .database
+fn deleted_runs_and_old_bars_leave_the_file() {
+    let folder = Scratch::new();
+    let (mut database, _) = open(&folder);
+    let bars = i64::try_from(TIER_BUCKETS).unwrap() + 5;
+    let minute = |index| (Tier::OneMinute, bar(START + index * MINUTE, 1.0));
+    let mut buckets: Vec<(Tier, RunBucket)> = (0..bars).map(minute).collect();
+    buckets.push((Tier::OneHour, bar(START, 1.0)));
+    let others = run(2, vec![minute(0)]);
+    database.save(&[run(1, buckets), others], &[]).unwrap();
+    let unknown = test_process_key(77);
+    database.save(&[], &[test_process_key(2), unknown]).unwrap();
+    database.prune().unwrap();
+    let count: i64 = database
+        .0
         .connection()
         .unwrap()
-        .execute(
-            &format!("UPDATE process_buckets SET aggregates = zeroblob({newer})"),
-            [],
-        )
+        .query_row("SELECT count(*) FROM process_buckets", [], |row| row.get(0))
         .unwrap();
-    let error = store.load(&startup()).unwrap_err();
-    assert!(matches!(error, InfraError::Database(_)), "{error:?}");
-    assert!(
-        error.to_string().contains(&format!("{newer} bytes")),
-        "{error}"
+    assert_eq!(count, 300 + 1);
+    let runs = database.load().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].buckets[0], minute(5));
+}
+
+/// A bar is 12 bytes a metric through the last one with a sample, and those
+/// left out read empty. One of a version that knows more metrics fails the
+/// load with its size, and nothing is deleted (D-120).
+#[test]
+fn a_bar_this_build_cannot_read_fails_the_load() {
+    let folder = Scratch::new();
+    let (mut database, _) = open(&folder);
+    let stored = run(1, vec![(Tier::OneMinute, bar(START, 10.0))]);
+    database.save(std::slice::from_ref(&stored), &[]).unwrap();
+    let query = |database: &mut ProcessDatabase, sql: &str| -> i64 {
+        let connection = database.0.connection().unwrap();
+        connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    };
+    let size = query(
+        &mut database,
+        "SELECT length(aggregates) FROM process_buckets",
     );
-    let error = store.read_run(&key(1), &every_size()).unwrap_err();
-    assert!(
-        error.to_string().contains(&format!("{newer} bytes")),
-        "{error}"
-    );
-    store
-        .append(&ProcessHistoryJournal {
-            runs: vec![run(1, now, None)],
-            buckets: vec![row(1, Tier::OneMinute, &bucket(now - MINUTE, 10.0))],
-            ..ProcessHistoryJournal::default()
-        })
-        .unwrap();
+    let used = RunMetric::GpuMemory.index() + 1;
+    assert_eq!(size, i64::try_from(12 * used).unwrap());
+    let newer = 12 * (RUN_METRICS + 1);
+    let update =
+        format!("UPDATE process_buckets SET aggregates = zeroblob({newer}) RETURNING tier");
+    query(&mut database, &update);
+    let error = database.load().unwrap_err().to_string();
+    assert!(error.contains(&format!("{newer} bytes")), "{error}");
     assert_eq!(
-        store.load(&startup()).unwrap().buckets.len(),
-        1,
-        "rewritten, read again"
+        query(&mut database, "SELECT count(*) FROM process_buckets"),
+        1
     );
+    database.save(std::slice::from_ref(&stored), &[]).unwrap();
+    assert_eq!(database.load().unwrap(), vec![stored]);
+}
+
+/// Dgxtop 2.7 kept the minute a run was in beside the database, in a file:
+/// that minute, of a run the database holds and unless it holds the minute
+/// itself, goes into the bars and the file is set aside, once.
+#[test]
+fn the_unfinished_minutes_are_taken_over() {
+    let folder = Scratch::new();
+    let (mut database, logger) = open(&folder);
+    let held = run(1, vec![(Tier::OneMinute, bar(START, 1.0))]);
+    database.save(std::slice::from_ref(&held), &[]).unwrap();
+    let figures = |count: u32, sum: f64, max: f64| serde_json::json!([{ "count": count, "sum": sum, "max": max }]);
+    let filling = serde_json::json!([
+        ["Recent", { "start_utc_ns": START + 85_000_000_000_i64, "values": figures(2, 30.0, 20.0) }],
+        ["OneMinute", { "start_utc_ns": START + MINUTE, "values": figures(8, 120.0, 40.0) }],
+        ["FiveMinutes", { "start_utc_ns": START, "values": figures(68, 900.0, 40.0) }],
+    ]);
+    let complete = serde_json::json!([
+        ["OneMinute", { "start_utc_ns": START, "values": figures(1, 5.0, 5.0) }],
+    ]);
+    let of = |pid: i64, filling: &serde_json::Value| serde_json::json!({ "key": test_process_key(pid), "recent": [], "filling": filling });
+    let recent = serde_json::json!({
+        "boot_id": "boot-test",
+        "saved_utc_ns": START + 90_000_000_000_i64,
+        "runs": [of(1, &filling), of(1, &complete), of(3, &filling)],
+    });
+    std::fs::write(folder.path("process_recent.json"), recent.to_string()).unwrap();
+
+    let runs = database.load().unwrap();
+    let mut taken = RunBucket::new(START + MINUTE);
+    taken.values[0] = dgxtop_core::process_history::Aggregate {
+        count: 10,
+        max: 40.0,
+        sum: 150.0,
+    };
+    let expected = StoredRun {
+        buckets: vec![(Tier::OneMinute, bar(START, 1.0)), (Tier::OneMinute, taken)],
+        ..held
+    };
+    assert_eq!(runs, vec![expected.clone()]);
+    assert!(!folder.path("process_recent.json").exists());
+    let aside = std::fs::read_to_string(folder.path("process_recent.json.before-3")).unwrap();
+    assert_eq!(aside, recent.to_string());
+    let records = logger.records();
+    assert!(records[0].2.contains("1 minutes went"), "{records:?}");
+    assert_eq!(database.load().unwrap(), vec![expected]);
+    assert_eq!(logger.records().len(), records.len(), "once");
+}
+
+#[test]
+fn a_broken_short_term_file_is_set_aside() {
+    let folder = Scratch::new();
+    let (mut database, logger) = open(&folder);
+    std::fs::write(folder.path("process_recent.json"), b"{not json").unwrap();
+    assert_eq!(database.load().unwrap(), vec![]);
+    assert!(folder.path("process_recent.json.before-3").exists());
+    let records = logger.records();
+    assert!(records[0].2.contains("cannot be read"), "{records:?}");
 }

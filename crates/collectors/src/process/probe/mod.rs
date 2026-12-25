@@ -9,31 +9,25 @@
 //! [`dgxtop_core::process_probe::ProbedValues`] and the bases the next
 //! rates count from.
 
-use dgxtop_core::ports::ProbeDeriver;
 use dgxtop_core::process_probe::{IoCounters, ProbeReading, ProbeState};
 
 use crate::shared::counter;
 use dgxtop_core::num::ToF64Lossy;
 
-/// Derives the probed values of a running process's reading from the
-/// previous reading's state.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ProcessProbeDeriver;
-
-impl ProbeDeriver for ProcessProbeDeriver {
-    fn derive(
-        &self,
-        previous: &ProbeState,
-        reading: &ProbeReading,
-        read_boot_ns: u64,
-    ) -> ProbeState {
-        let mut next = *previous;
-        take_io(&mut next, reading.io, read_boot_ns);
-        next.values.threads = reading.threads.map(as_count);
-        next.values.swap = reading.swap_bytes.map(as_count);
-        next.values.open_files = reading.open_files.map(as_count);
-        next
-    }
+/// The probed values of a running process's `reading`, read at
+/// `read_boot_ns`, and what the next one's rates count from.
+#[must_use]
+pub fn derive_probed(
+    previous: &ProbeState,
+    reading: &ProbeReading,
+    read_boot_ns: u64,
+) -> ProbeState {
+    let mut next = *previous;
+    take_io(&mut next, reading.io, read_boot_ns);
+    next.values.threads = reading.threads.map(as_count);
+    next.values.swap = reading.swap_bytes.map(as_count);
+    next.values.open_files = reading.open_files.map(as_count);
+    next
 }
 
 fn as_count(value: u64) -> f64 {

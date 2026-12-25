@@ -241,11 +241,11 @@ sudo -H ./target/release/dgxtop   # 從原始碼建置；在專案目錄執行
 | 用途 | 位置 |
 |---|---|
 | 設定與折疊的面板 | `$XDG_CONFIG_HOME/dgxtop/v2/config.json`（`~/.config/dgxtop/v2/config.json`） |
-| 總覽歷史：各種長條（約 40 MiB） | `$XDG_STATE_HOME/dgxtop/v2/history_tiers.sqlite3`（`~/.local/state/...`） |
-| 程序歷史（約 40 MiB） | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` 與 `process_recent.json` |
+| 總覽歷史：各種長條（最多 64 MiB） | `$XDG_STATE_HOME/dgxtop/v2/history_tiers.sqlite3`（`~/.local/state/...`） |
+| 程序歷史（最多 64 MiB） | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` |
 | 日誌與執行個體鎖 | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`、`instance.lock` |
 
-目錄以 `0700`、檔案以 `0600` 建立。資料庫滿了時，最舊的資料先讓出空間：程序歷史中是最久沒出現的已結束執行。dgxtop 不會刪除這些檔案：損壞或格式不同而不能用的資料庫會改名為 `<檔名>.unusable`（只留最近一個），再建立新的。`history.sqlite3` 是 2.7 以前版本的每分鐘資料，會併入長條一次，之後改名為 `history.sqlite3.before-3`；`audit.sqlite3` 是 2.7.0 以前的程序操作紀錄，已不再使用，會留在原處。
+目錄以 `0700`、檔案以 `0600` 建立。歷史滿了時，最舊的資料先讓出空間：程序歷史中是最久沒出現的已結束執行。dgxtop 不會刪除這些檔案：損壞或格式不同而不能用的資料庫會改名為 `<檔名>.unusable`（只留最近一個），再建立新的。`history.sqlite3` 與 `process_recent.json` 是 2.7 以前版本最近幾分鐘的資料，會併入長條一次，之後檔名加上 `.before-3`；`audit.sqlite3` 是 2.7.0 以前的程序操作紀錄，已不再使用，會留在原處。
 
 `config.json` 只需要寫出與預設不同的項目；`dgxtop --check-config` 會列出每一項設定。dgxtop 不認得的名稱會略過；不合的值會指出來，並說明改用哪個預設值。舊版保存的設定仍然有效；第一次儲存變更時，舊檔會留存為 `config.json.before-3`，無法讀取的檔案則留存為 `config.json.unusable`。從 v1 升級不會修改 `~/.config/dgxtop/config.json`：先用 `--import-legacy <path> --dry-run` 檢查對應，再用 `--apply` 寫入 v2 設定檔。
 

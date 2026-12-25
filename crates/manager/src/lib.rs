@@ -23,7 +23,6 @@ mod overload;
 mod pacing;
 mod policy;
 pub mod presentation;
-mod process_link;
 mod projection;
 mod scheduler;
 mod screen;
@@ -43,6 +42,5 @@ pub use session::SessionHandle;
 pub use settings::StartSettings;
 pub use setup::{
     CONTROL_INBOX_CAPACITY, INGESTION_INBOX_CAPACITY, ManagerInboxes, ManagerPorts, ManagerSetup,
-    ProcessHistoryHandles,
 };
-pub use shutdown::{ShutdownSummary, ShutdownTrigger};
+pub use shutdown::ShutdownTrigger;

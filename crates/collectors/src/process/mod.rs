@@ -7,5 +7,5 @@
 pub mod probe;
 pub mod table;
 
-pub use probe::ProcessProbeDeriver;
+pub use probe::derive_probed;
 pub use table::ProcessCollector;

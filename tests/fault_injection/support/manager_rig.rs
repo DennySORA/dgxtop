@@ -20,8 +20,8 @@ use dgxtop_core::sampling::SLOW_INTERVAL_MS;
 use dgxtop_core::view::{SessionState, ViewModel};
 use dgxtop_manager::presentation::HostFacts;
 use dgxtop_manager::{
-    Manager, ManagerChannels, ManagerPorts, ManagerSetup, SessionHandle, ShutdownSummary,
-    ShutdownTrigger, StartSettings,
+    Manager, ManagerChannels, ManagerPorts, ManagerSetup, SessionHandle, ShutdownTrigger,
+    StartSettings,
 };
 
 use super::probes::wait_until;
@@ -108,7 +108,7 @@ pub use dgxtop_manager::testing::inert_ports;
 pub struct RunningManager {
     pub session: SessionHandle,
     pub trigger: ShutdownTrigger,
-    thread: Option<JoinHandle<ShutdownSummary>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl RunningManager {
@@ -177,7 +177,7 @@ impl RunningManager {
 
     /// Waits (bounded) for the control thread and returns its outcome
     /// (`Err` when it panicked).
-    pub fn join_within(&mut self, bound: Duration) -> std::thread::Result<ShutdownSummary> {
+    pub fn join_within(&mut self, bound: Duration) -> std::thread::Result<()> {
         let thread = self
             .thread
             .take()
@@ -186,15 +186,12 @@ impl RunningManager {
         thread.join()
     }
 
-    /// Requests shutdown out of band and returns the summary plus how long
-    /// the bounded shutdown took.
-    pub fn shut_down(&mut self, reason: &str, bound: Duration) -> (ShutdownSummary, Duration) {
-        let started = Instant::now();
+    /// Requests shutdown out of band and waits (bounded) until the control
+    /// thread has ended.
+    pub fn shut_down(&mut self, reason: &str, bound: Duration) {
         self.trigger.trigger(reason);
-        let summary = self
-            .join_within(bound)
+        self.join_within(bound)
             .unwrap_or_else(|_| panic!("the manager thread panicked during shutdown"));
-        (summary, started.elapsed())
     }
 }
 

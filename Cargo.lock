@@ -661,7 +661,6 @@ version = "2.7.0"
 dependencies = [
  "dgxtop-compression",
  "dgxtop-core",
- "uuid",
 ]
 
 [[package]]

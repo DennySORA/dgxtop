@@ -47,8 +47,8 @@ impl FollowedProcesses {
         self.live_runs = model
             .runs
             .iter()
-            .take_while(|run| run.live)
-            .map(|run| run.key.pid.get())
+            .take_while(|run| run.info.is_live())
+            .map(|run| run.info.key.pid.get())
             .collect();
     }
 

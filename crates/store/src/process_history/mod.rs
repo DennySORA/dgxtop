@@ -1,27 +1,11 @@
-//! The process history's stores (D-76, D-77).
+//! The Process History's file, `process_history.sqlite3`: the runs with
+//! their bars of every size (D-76, D-77).
 //!
-//! A long-term SQLite database of runs with the latest buckets of each
-//! size, 1 minute to 24 hours ([`database`]), and a short-term JSON file
-//! of the live runs' 5 s buckets and the buckets being filled, replaced
-//! whole every 30 s ([`recent`]).
-//!
-//! The database is opened like the other partitions (0600, no symlinks,
-//! format, schema and integrity checked before any write, a file of
-//! another format recreated (D-85), `max_page_count`); one still unusable
-//! makes every call fail with its reason, and the history stays in memory.
-//! A bucket packs 12 bytes a metric.
-//!
-//! Nothing here decides what is kept (D-94): the history's journal says
-//! which buckets and runs go and its requests what to read. The one bound
-//! of the store's own is the small database's page cap (`max_page_count`):
-//! a write past it fails with `DiskFull` and deletes nothing. No
-//! `CapacityPolicy::admit` runs before a write: the database is best
-//! effort and reserves room for no outcome, so admission would protect
-//! nothing the page cap does not refuse already, and the history's byte
-//! budget gives runs way below it.
+//! The history says what is written, which runs go and when the file is
+//! pruned; 300 bars of each size of a run stay.
 
-mod database;
 mod recent;
+mod rows;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,12 +13,9 @@ use std::sync::Arc;
 use dgxtop_core::errors::InfraError;
 use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::ports::{Logger, ProcessHistoryStore};
-use dgxtop_core::process_history::{
-    BucketRequest, ProcessHistoryJournal, ProcessHistoryLoad, ProcessHistoryLoadRequest,
-    RecentHistory, RunBucketRow, StoreUsage,
-};
+use dgxtop_core::process_history::StoredRun;
 
-use crate::sqlite::{Database, Format};
+use crate::sqlite::{Database, Format, failure, keep_newest_bars};
 
 const FORMAT: Format = Format {
     tables: include_str!("schema.sql"),
@@ -42,53 +23,54 @@ const FORMAT: Format = Format {
     version: 1,
 };
 
-/// The process history's stores in dgxtop's state directory.
+/// See the module documentation.
 #[derive(Debug)]
-pub struct ProcessHistoryFiles {
-    database: Database,
-    /// The short-term file.
-    recent_path: PathBuf,
-}
+pub struct ProcessDatabase(Database);
 
-impl ProcessHistoryFiles {
-    /// The database at `path`, opened when it is read, and the short-term
-    /// file beside it.
+impl ProcessDatabase {
+    /// The database at `path`, opened when it is read; `logger` hears what
+    /// became of a file that cannot be used.
     #[must_use]
-    pub fn new(path: PathBuf, logger: Arc<dyn Logger>) -> Self {
-        Self {
-            recent_path: path.with_file_name("process_recent.json"),
-            database: Database::new(path, FORMAT, logger),
-        }
+    pub const fn new(path: PathBuf, logger: Arc<dyn Logger>) -> Self {
+        Self(Database::new(path, FORMAT, logger))
     }
 }
 
-impl ProcessHistoryStore for ProcessHistoryFiles {
-    fn load(
-        &mut self,
-        request: &ProcessHistoryLoadRequest,
-    ) -> Result<ProcessHistoryLoad, InfraError> {
-        let (runs, buckets) = database::load(self.database.connection()?, request)?;
-        Ok(ProcessHistoryLoad {
-            runs,
-            buckets,
-            recent: recent::read(&self.recent_path),
-        })
+impl ProcessHistoryStore for ProcessDatabase {
+    /// A file that holds something this build cannot read fails the load
+    /// before anything is pruned (D-120).
+    fn load(&mut self) -> Result<Vec<StoredRun>, InfraError> {
+        recent::take_over(&mut self.0)?;
+        let runs =
+            rows::read(self.0.connection()?).map_err(failure("reading the process history"))?;
+        self.prune()?;
+        Ok(runs)
     }
 
-    fn append(&mut self, journal: &ProcessHistoryJournal) -> Result<StoreUsage, InfraError> {
-        database::append(&mut self.database, journal)
+    fn save(&mut self, runs: &[StoredRun], gone: &[ProcessKey]) -> Result<(), InfraError> {
+        if runs.is_empty() && gone.is_empty() {
+            return Ok(());
+        }
+        self.0
+            .transaction("saving the process history", |transaction| {
+                for key in gone {
+                    rows::delete(transaction, key)?;
+                }
+                for run in runs {
+                    let run_id = rows::write_run(transaction, &run.info)?;
+                    for (tier, bar) in &run.buckets {
+                        rows::write_bar(transaction, (run_id, *tier), bar)?;
+                    }
+                }
+                Ok(())
+            })
     }
 
-    fn save_recent(&mut self, recent: &RecentHistory) -> Result<(), InfraError> {
-        recent::write(&self.recent_path, recent)
-    }
-
-    fn read_run(
-        &mut self,
-        key: &ProcessKey,
-        buckets: &BucketRequest,
-    ) -> Result<Vec<RunBucketRow>, InfraError> {
-        database::read_run(self.database.connection()?, key, buckets)
+    fn prune(&mut self) -> Result<(), InfraError> {
+        self.0
+            .transaction("pruning the process history", |transaction| {
+                keep_newest_bars(transaction, "process_buckets", "run_id").map(|_| ())
+            })
     }
 }
 

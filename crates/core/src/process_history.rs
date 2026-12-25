@@ -9,13 +9,12 @@
 //! ([`crate::tiers`], D-77): each size keeps its latest
 //! [`TIER_BUCKETS`](crate::tiers::TIER_BUCKETS) and older time lives in
 //! the coarser sizes, so a run costs the same however long it lasts, and
-//! its whole life stays at the coarse sizes. The 5 s buckets of the last
-//! 10 minutes are kept in a short-term file.
+//! its whole life stays at the coarse sizes.
 
 use serde::{Deserialize, Serialize};
 
 use crate::action::Signal;
-use crate::identity::{BootId, ProcessKey};
+use crate::identity::ProcessKey;
 use crate::tiers::Tier;
 
 /// Runs followed at once (live, probed every cycle).
@@ -149,39 +148,6 @@ impl RunMetric {
         let figures = GpuFigure::ALL.len();
         Some((offset / figures, GpuFigure::ALL[offset % figures]))
     }
-
-    /// Stable column stem in the database.
-    #[must_use]
-    pub const fn column(self) -> &'static str {
-        match self {
-            Self::Cpu => "cpu",
-            Self::Memory => "memory",
-            Self::GpuUtilization => "gpu_util",
-            Self::GpuMemory => "gpu_memory",
-            Self::DiskRead => "disk_read",
-            Self::DiskWrite => "disk_write",
-            Self::HostNetworkReceive => "net_rx",
-            Self::HostNetworkTransmit => "net_tx",
-            Self::Threads => "threads",
-            Self::Children => "children",
-            Self::ChildrenCpu => "children_cpu",
-            Self::ChildrenMemory => "children_memory",
-            Self::Swap => "swap",
-            Self::OpenFiles => "open_files",
-            Self::Gpu0Utilization => "gpu0_util",
-            Self::Gpu0Memory => "gpu0_memory",
-            Self::Gpu0Device => "gpu0_device",
-            Self::Gpu1Utilization => "gpu1_util",
-            Self::Gpu1Memory => "gpu1_memory",
-            Self::Gpu1Device => "gpu1_device",
-            Self::Gpu2Utilization => "gpu2_util",
-            Self::Gpu2Memory => "gpu2_memory",
-            Self::Gpu2Device => "gpu2_device",
-            Self::Gpu3Utilization => "gpu3_util",
-            Self::Gpu3Memory => "gpu3_memory",
-            Self::Gpu3Device => "gpu3_device",
-        }
-    }
 }
 
 /// GPUs whose figures a run keeps apart, in the order it used them
@@ -194,33 +160,32 @@ const SHARED_METRICS: usize = 14;
 /// metric empty.
 pub const RUN_METRICS: usize = SHARED_METRICS + GpuFigure::ALL.len() * RUN_GPU_SLOTS;
 
-/// The mean and peak of the samples a bucket merged. Single precision
-/// keeps a bucket small (seven digits are plenty for a chart), so a long
-/// run's buckets stay a few hundred kilobytes.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+/// The mean and peak of the samples a bucket merged.
+///
+/// The sum has double precision: a day's bucket takes its 86,400 samples
+/// one by one, and a single precision sum would drop part of each.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Aggregate {
     pub count: u32,
-    pub sum: f32,
     pub max: f32,
+    pub sum: f64,
 }
 
 impl Aggregate {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "a run's aggregate keeps f32 precision: seven digits of a mean or a peak"
+        reason = "seven digits of a peak are plenty for a chart"
     )]
     pub fn add(&mut self, value: f64) {
-        let value = value as f32;
-        if !value.is_finite() {
+        let peak = value as f32;
+        if !peak.is_finite() {
             return;
         }
-        self.max = if self.count == 0 {
-            value
-        } else {
-            self.max.max(value)
-        };
-        self.count = self.count.saturating_add(1);
-        self.sum += value;
+        self.merge(&Self {
+            count: 1,
+            max: peak,
+            sum: value,
+        });
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -239,7 +204,7 @@ impl Aggregate {
     /// `None` without a sample.
     #[must_use]
     pub fn mean(&self) -> Option<f64> {
-        (self.count > 0).then(|| f64::from(self.sum) / f64::from(self.count))
+        (self.count > 0).then(|| self.sum / f64::from(self.count))
     }
 
     #[must_use]
@@ -247,61 +212,23 @@ impl Aggregate {
         (self.count > 0).then_some(f64::from(self.max))
     }
 
-    /// Rebuilt from a stored mean, peak and count.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "rebuilt at the f32 precision it was stored with"
-    )]
+    /// Rebuilt from a stored count, mean and peak.
     #[must_use]
-    pub fn from_parts(count: u32, mean: f64, max: f64) -> Self {
+    pub fn from_parts(count: u32, mean: f32, max: f32) -> Self {
         Self {
             count,
-            sum: (mean * f64::from(count)) as f32,
-            max: max as f32,
+            max,
+            sum: f64::from(mean) * f64::from(count),
         }
     }
 }
 
 /// What a run used over one bucket of time.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RunBucket {
-    /// UTC start of the bucket, aligned to its tier's step.
+    /// UTC start of the bucket, aligned to its size's step.
     pub start_utc_ns: i64,
-    #[serde(
-        serialize_with = "values_through_the_last_used",
-        deserialize_with = "values_of_any_version"
-    )]
     pub values: [Aggregate; RUN_METRICS],
-}
-
-/// The values through the last metric with a sample, as the database packs
-/// them (D-120): the metrics after it read back empty.
-fn values_through_the_last_used<S>(
-    values: &[Aggregate; RUN_METRICS],
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    let used = values
-        .iter()
-        .rposition(|value| value.count > 0)
-        .map_or(0, |last| last + 1);
-    values[..used].serialize(serializer)
-}
-
-/// The values of a bucket saved by any version: metrics it did not know
-/// are empty, metrics it knew beyond these are left out.
-fn values_of_any_version<'de, D>(deserializer: D) -> Result<[Aggregate; RUN_METRICS], D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let saved = Vec::<Aggregate>::deserialize(deserializer)?;
-    let mut values = [Aggregate::default(); RUN_METRICS];
-    for (value, saved) in values.iter_mut().zip(saved) {
-        *value = saved;
-    }
-    Ok(values)
 }
 
 impl RunBucket {
@@ -452,6 +379,12 @@ pub struct RunDetails {
 }
 
 impl RunInfo {
+    /// Whether it still runs, as far as dgxtop has seen.
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        self.end.is_none()
+    }
+
     /// How long it ran (so far, while it runs).
     #[must_use]
     pub fn runtime_ns(&self) -> u64 {
@@ -460,100 +393,12 @@ impl RunInfo {
     }
 }
 
-/// One stored bucket of one run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunBucketRow {
-    pub key: ProcessKey,
-    pub tier: Tier,
-    pub bucket: RunBucket,
-}
-
-/// What the history hands its long-term store (D-94): runs that changed
-/// and buckets that closed, and what the history decided the store no
-/// longer keeps.
-///
-/// The store applies them in this order, in one transaction.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ProcessHistoryJournal {
-    pub runs: Vec<RunInfo>,
-    pub buckets: Vec<RunBucketRow>,
-    /// Each named size of a run keeps only its latest buckets.
-    pub keep_latest: Vec<KeepLatest>,
-    /// Runs deleted with their buckets.
-    pub forget: Vec<ProcessKey>,
-    /// Only this many runs stay, the last seen; the others are deleted.
-    pub keep_runs: Option<usize>,
-}
-
-impl ProcessHistoryJournal {
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.runs.is_empty()
-            && self.buckets.is_empty()
-            && self.keep_latest.is_empty()
-            && self.forget.is_empty()
-            && self.keep_runs.is_none()
-    }
-}
-
-/// One run's size keeps only its latest `buckets` buckets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeepLatest {
-    pub key: ProcessKey,
-    pub tier: Tier,
-    pub buckets: usize,
-}
-
-/// What the long-term store holds after an append, for the history's
-/// byte budget (D-94).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct StoreUsage {
-    /// Bytes of the database pages in use.
-    pub used_bytes: u64,
-    /// Runs it holds.
-    pub runs: u64,
-}
-
-/// Which of a run's stored buckets to read: of each size named, its latest
-/// this many, coarsest size first and each oldest first.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct BucketRequest {
-    pub latest: Vec<(Tier, usize)>,
-}
-
-/// What the history asks of its stores at startup (D-94).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ProcessHistoryLoadRequest {
-    /// The runs last seen, at most this many, the last seen first.
-    pub runs: usize,
-    /// The unfinished runs among them, and this many of the ended ones
-    /// last seen, come with their buckets.
-    pub ended_runs_with_buckets: usize,
-    pub buckets: BucketRequest,
-}
-
-/// The short-term file: the live runs' recent buckets and the minute each
-/// is filling, so a restart within the boot keeps the last minutes.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RecentHistory {
-    pub boot_id: BootId,
-    pub saved_utc_ns: i64,
-    pub runs: Vec<RecentRun>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RecentRun {
-    pub key: ProcessKey,
-    pub recent: Vec<RunBucket>,
-    pub filling: Vec<(Tier, RunBucket)>,
-}
-
-/// What the history finds at startup.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ProcessHistoryLoad {
-    pub runs: Vec<RunInfo>,
-    pub buckets: Vec<RunBucketRow>,
-    pub recent: Option<RecentHistory>,
+/// A run on its way to or from the history's file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredRun {
+    pub info: RunInfo,
+    /// Read, each size oldest first; written, only the ones the file lacks.
+    pub buckets: Vec<(Tier, RunBucket)>,
 }
 
 #[cfg(test)]
@@ -615,45 +460,6 @@ mod tests {
         let mut aggregate = Aggregate::default();
         aggregate.add(-3.0);
         assert_eq!(aggregate.peak(), Some(-3.0));
-    }
-
-    /// A bucket saved before metrics were added reads with them empty.
-    #[test]
-    fn buckets_of_older_versions_deserialize() {
-        let mut aggregate = Aggregate::default();
-        aggregate.add(3.0);
-        let saved = serde_json::json!({
-            "start_utc_ns": 60,
-            "values": vec![aggregate; 8],
-        });
-        let bucket: RunBucket = serde_json::from_value(saved).unwrap();
-        assert_eq!(bucket.value(RunMetric::HostNetworkTransmit).count, 1);
-        assert_eq!(bucket.value(RunMetric::Threads).count, 0);
-        let newer = serde_json::json!({
-            "start_utc_ns": 60,
-            "values": vec![aggregate; RUN_METRICS + 2],
-        });
-        let bucket: RunBucket = serde_json::from_value(newer).unwrap();
-        assert_eq!(bucket.value(RunMetric::OpenFiles).count, 1);
-    }
-
-    /// A bucket writes its values through its last metric with a sample,
-    /// as the database packs them (D-120): the short-term file of a run on
-    /// one GPU leaves the other GPUs' figures out, and reads back the same.
-    #[test]
-    fn buckets_write_their_values_through_the_last_used() {
-        let mut bucket = RunBucket::new(60);
-        bucket.add(RunMetric::Cpu, Some(5.0));
-        bucket.add(RunMetric::Gpu0Memory, Some(1024.0));
-        let written = serde_json::to_value(bucket).unwrap();
-        assert_eq!(
-            written["values"].as_array().unwrap().len(),
-            RunMetric::Gpu0Memory.index() + 1
-        );
-        let back: RunBucket = serde_json::from_value(written).unwrap();
-        assert_eq!(back, bucket);
-        let empty = serde_json::to_value(RunBucket::new(0)).unwrap();
-        assert_eq!(empty["values"].as_array().unwrap().len(), 0);
     }
 
     #[test]

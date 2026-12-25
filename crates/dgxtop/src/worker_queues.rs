@@ -10,11 +10,6 @@ pub const COLLECTOR_THREADS: usize = 2;
 pub const COLLECTOR_QUEUE: usize = 8;
 /// State jobs waiting: commits, gaps, maintenance and a changed interval.
 pub const STATE_QUEUE: usize = 64;
-/// Probe jobs waiting (D-76); the process actor keeps one in flight.
-pub const PROCESS_PROBE_QUEUE: usize = 2;
-/// Inputs waiting for the history's process actor (D-79): a table each
-/// process period, a tick each commit, the probe's and the stores' answers.
-pub const PROCESS_HISTORY_INPUTS: usize = 64;
-/// Process history store jobs waiting (D-76): a journal every 10 s, the
-/// short-term file every 30 s, a run's read now and then.
-pub const PROCESS_HISTORY_QUEUE: usize = 8;
+/// Probes of the followed processes waiting (D-76): each reads what is
+/// followed when it runs, so one behind the running one is enough.
+pub const PROCESS_PROBE_QUEUE: usize = 1;

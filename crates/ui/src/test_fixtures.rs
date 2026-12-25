@@ -830,6 +830,7 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
         settings: Settings::default(),
         held: HeldByCommandLine::default(),
         settings_trouble: None,
+        finished: Vec::new(),
         permit: None,
     }
 }

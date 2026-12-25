@@ -31,7 +31,8 @@ const _: () = assert!(rusqlite::ffi::SQLITE_VERSION_NUMBER >= 3_051_003);
 /// "DG", the high half of the `application_id` of dgxtop's files; the low
 /// half is the version of the file's format.
 const FORMAT_MAGIC: i32 = 0x4447_0000;
-/// The most room a database takes on the disk; past it writes fail.
+/// The most room a database takes on the disk; past it writes fail. Full to
+/// their last bar the two histories take 55 and 60 MiB.
 const MAX_PAGES: i64 = 64 * 1024 * 1024 / 4096;
 /// What the journal keeps after its pages went into the database.
 const MAX_JOURNAL_BYTES: i64 = 4 * 1024 * 1024;

@@ -149,11 +149,14 @@ impl OverviewStore for Store {
     }
 }
 
-fn keeper(rig: &Rig, file: &Arc<File>) -> (OverviewKeeper, Arc<MemoryLogger>) {
+fn keeper(rig: &Rig, file: &Arc<File>) -> (Keeper<OverviewFile>, Arc<MemoryLogger>) {
     let logger = Arc::new(MemoryLogger::default());
-    let store = Box::new(Store(Arc::clone(file)));
-    let keeper = OverviewKeeper::new(rig.history.clone(), store, logger.clone());
-    (keeper, logger)
+    let file = OverviewFile {
+        history: rig.history.clone(),
+        store: Box::new(Store(Arc::clone(file))),
+    };
+    let clock = rig.clock.clone();
+    (Keeper::new(file, clock, logger.clone()), logger)
 }
 
 /// Every size shows the mean of the time it holds; a time without readings
@@ -291,7 +294,7 @@ fn the_file_holds_every_bar_once() {
     let later = Rig::new(true);
     later.clock.advance_ms(125 * 60_000 + 23_000);
     assert!(self::keeper(&later, &file).0.load());
-    for tier in Tier::BARS {
+    for tier in Tier::ALL {
         assert_eq!(later.bars(tier), rig.bars(tier), "{tier:?}");
     }
     assert_eq!(logger.records(), vec![]);

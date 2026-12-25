@@ -378,16 +378,16 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | Purpose | Location |
 |---|---|
 | Configuration, and the folded panels | `$XDG_CONFIG_HOME/dgxtop/v2/config.json` (`~/.config/dgxtop/v2/config.json`) |
-| Overview History: every bar size (about 40 MiB) | `$XDG_STATE_HOME/dgxtop/v2/history_tiers.sqlite3` (`~/.local/state/...`) |
-| Process History (about 40 MiB) | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` and `process_recent.json` |
+| Overview History: every bar size (at most 64 MiB) | `$XDG_STATE_HOME/dgxtop/v2/history_tiers.sqlite3` (`~/.local/state/...`) |
+| Process History (at most 64 MiB) | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` |
 | Log file and instance lock | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`, `instance.lock` |
 
-Directories are created `0700` and files `0600`. When a database is full, the oldest data gives way
+Directories are created `0700` and files `0600`. When a history is full, the oldest data gives way
 first: in Process History, the ended runs seen longest ago. dgxtop deletes none of these files. A
 database it cannot use, damaged or of another format, is set aside as `<name>.unusable` (the latest
-one is kept) and a new one is started. `history.sqlite3`, the recent minutes of versions up to 2.7,
-goes into the bars once and is then called `history.sqlite3.before-3`; an `audit.sqlite3`, the log of
-process actions up to 2.7.0, is no longer used and stays where it is.
+one is kept) and a new one is started. `history.sqlite3` and `process_recent.json`, the recent
+minutes of versions up to 2.7, go into the bars once and then end in `.before-3`; an
+`audit.sqlite3`, the log of process actions up to 2.7.0, is no longer used and stays where it is.
 
 `config.json` needs to name only what differs from the defaults; `dgxtop --check-config` lists every
 setting. A name dgxtop does not know is skipped, and a value that does not fit is told, with the

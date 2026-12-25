@@ -15,7 +15,7 @@ use crate::bucket::{Bucket, merged_at};
 #[derive(Debug, Clone)]
 pub struct BarSeries<B> {
     /// Each size's buckets in time order.
-    sizes: [VecDeque<B>; Tier::BARS.len()],
+    sizes: [VecDeque<B>; Tier::ALL.len()],
     /// Added to UTC before aligning a bucket: the local offset.
     shift_ns: i64,
 }
@@ -37,11 +37,11 @@ impl<B: Bucket> BarSeries<B> {
     pub fn restored(shift_ns: i64, buckets: impl IntoIterator<Item = (Tier, B)>) -> Self {
         let mut series = Self::new(shift_ns);
         for (tier, bucket) in buckets {
-            series.sizes[tier.bar_level()].push_back(bucket);
+            series.sizes[tier.level()].push_back(bucket);
         }
-        for tier in Tier::BARS {
+        for tier in Tier::ALL {
             let lacking = series.lacking(tier);
-            let size = &mut series.sizes[tier.bar_level()];
+            let size = &mut series.sizes[tier.level()];
             size.extend(lacking);
             size.make_contiguous().sort_by_key(Bucket::start_utc_ns);
             keep_latest(size);
@@ -52,12 +52,12 @@ impl<B: Bucket> BarSeries<B> {
     /// The buckets of `tier` this series could make of the next finer size
     /// but does not hold.
     fn lacking(&self, tier: Tier) -> Vec<B> {
-        let Some(finer) = tier.finer_bar() else {
+        let Some(finer) = tier.source() else {
             return Vec::new();
         };
-        let held = &self.sizes[tier.bar_level()];
+        let held = &self.sizes[tier.level()];
         let mut made: Vec<B> = Vec::new();
-        for piece in &self.sizes[finer.bar_level()] {
+        for piece in &self.sizes[finer.level()] {
             let start = tier.align(piece.start_utc_ns(), self.shift_ns);
             if let Some(last) = made.last_mut().filter(|last| last.start_utc_ns() == start) {
                 last.merge(piece);
@@ -74,8 +74,8 @@ impl<B: Bucket> BarSeries<B> {
     /// Lets `fill` add a reading taken at `utc_ns` to the bucket of each
     /// size that takes it.
     pub fn add(&mut self, utc_ns: i64, fill: impl Fn(&mut B)) {
-        for tier in Tier::BARS {
-            let size = &mut self.sizes[tier.bar_level()];
+        for tier in Tier::ALL {
+            let size = &mut self.sizes[tier.level()];
             if let Some(bucket) = bucket_at(size, (tier, self.shift_ns), utc_ns) {
                 fill(bucket);
             }
@@ -85,8 +85,8 @@ impl<B: Bucket> BarSeries<B> {
     /// Lets `fill` add what was held over the span `[start, end)` to each
     /// bucket it crosses, given how much of it (ns) lies in that bucket.
     pub fn hold(&mut self, span: (i64, i64), fill: impl Fn(&mut B, u64)) {
-        for tier in Tier::BARS {
-            let size = &mut self.sizes[tier.bar_level()];
+        for tier in Tier::ALL {
+            let size = &mut self.sizes[tier.level()];
             hold_in(size, (tier, self.shift_ns), span, &fill);
         }
     }
@@ -101,7 +101,7 @@ impl<B: Bucket> BarSeries<B> {
         held: (i64, i64),
         fill: impl Fn(&mut B, u64),
     ) -> Vec<B> {
-        let size = &self.sizes[tier.bar_level()];
+        let size = &self.sizes[tier.level()];
         let first = size.partition_point(|bucket| bucket.start_utc_ns() < start);
         let mut bars: VecDeque<B> = size.range(first..).copied().collect();
         hold_in(&mut bars, (tier, self.shift_ns), held, &fill);
@@ -112,9 +112,9 @@ impl<B: Bucket> BarSeries<B> {
     /// The buckets of every size whose time ended after `after` and by
     /// `until`.
     pub fn ended(&self, (after, until): (i64, i64)) -> impl Iterator<Item = (Tier, B)> + '_ {
-        Tier::BARS.into_iter().flat_map(move |tier| {
+        Tier::ALL.into_iter().flat_map(move |tier| {
             let end = move |bucket: &B| bucket.start_utc_ns().saturating_add(tier.step_i64());
-            self.sizes[tier.bar_level()]
+            self.sizes[tier.level()]
                 .iter()
                 .rev()
                 .skip_while(move |bucket| end(bucket) > until)
@@ -126,7 +126,18 @@ impl<B: Bucket> BarSeries<B> {
     /// The buckets of `tier`, oldest first, the last one being filled.
     #[must_use]
     pub const fn buckets(&self, tier: Tier) -> &VecDeque<B> {
-        &self.sizes[tier.bar_level()]
+        &self.sizes[tier.level()]
+    }
+
+    /// How many buckets it holds, of every size.
+    #[must_use]
+    pub fn bucket_count(&self) -> usize {
+        self.sizes.iter().map(VecDeque::len).sum()
+    }
+
+    /// Added to UTC before aligning a bucket.
+    pub(crate) const fn shift_ns(&self) -> i64 {
+        self.shift_ns
     }
 
     /// Lets the buckets go that start after `utc_ns`: the clock was set
@@ -226,7 +237,7 @@ mod tests {
         for time in &times {
             count(&mut series, *time);
         }
-        for tier in Tier::BARS {
+        for tier in Tier::ALL {
             let expected = counted(&times, tier, shift);
             let kept = expected.len().saturating_sub(TIER_BUCKETS);
             assert_eq!(tallies(&series, tier), expected[kept..], "{tier:?}");
@@ -290,7 +301,7 @@ mod tests {
             .collect();
         stored.sort_by_key(|(tier, bucket)| (*tier, bucket.start_utc_ns));
         let mut restored = BarSeries::restored(0, stored);
-        for tier in Tier::BARS {
+        for tier in Tier::ALL {
             assert_eq!(tallies(&restored, tier), tallies(&series, tier), "{tier:?}");
         }
         count(&mut restored, stop + 10 * SECOND);

@@ -16,7 +16,7 @@ use dgxtop_core::commands::ViewKind;
 use dgxtop_core::identity::{EntityId, MetricKey};
 use dgxtop_core::metric::{CanonicalUnit, descriptor};
 use dgxtop_core::overview_history::{OverviewBucket, SeriesInEveryBoot};
-use dgxtop_core::ports::{OverviewReader, ProcessHistoryReader};
+use dgxtop_core::ports::{OverviewReader, ProcessHistoryPort};
 use dgxtop_core::tiers::{BarSize, Tier};
 use dgxtop_core::view::{
     DiskHistory, HistoryChartKind, HistoryChartView, HistoryPart, HistoryPointView, HistoryView,
@@ -99,7 +99,7 @@ struct Drawn {
 pub(crate) struct HistoryService {
     overview: Arc<dyn OverviewReader>,
     /// For the processes' parts of the memory charts.
-    processes: Arc<dyn ProcessHistoryReader>,
+    processes: Arc<dyn ProcessHistoryPort>,
     clock: Arc<dyn TimeProvider>,
     /// Local time's offset from UTC, seconds east: the bars' clock.
     utc_offset_s: i32,
@@ -109,7 +109,7 @@ pub(crate) struct HistoryService {
 impl HistoryService {
     pub(crate) fn new(
         overview: Arc<dyn OverviewReader>,
-        processes: Arc<dyn ProcessHistoryReader>,
+        processes: Arc<dyn ProcessHistoryPort>,
         clock: Arc<dyn TimeProvider>,
         utc_offset_s: i32,
     ) -> Self {
@@ -222,30 +222,16 @@ impl HistoryService {
             mean: whole.mean(),
             peak: whole.peak(),
             covered_ns: Some(whole.covered_ns),
-            parts: self.parts(&spec.parts_of, grid, window),
+            parts: self.parts(&spec.parts_of, tier, window),
         }
     }
 
-    /// Each tracked process's part of what `gpus` held, one cell for each
-    /// bar, so a part stacks on the bar it belongs to.
-    fn parts(
-        &self,
-        gpus: &BTreeSet<EntityId>,
-        grid: BarGrid,
-        (start, end): (i64, i64),
-    ) -> Vec<HistoryPart> {
+    /// Each tracked process's part of what `gpus` held in each bar.
+    fn parts(&self, gpus: &BTreeSet<EntityId>, tier: Tier, window: (i64, i64)) -> Vec<HistoryPart> {
         if gpus.is_empty() {
             return Vec::new();
         }
-        let window = (utc_u64(start), utc_u64(end));
-        self.processes
-            .memory_parts(gpus, window, usize::from(grid.columns))
-            .into_iter()
-            .map(|part| HistoryPart {
-                slot: part.slot,
-                means: part.means,
-            })
-            .collect()
+        self.processes.memory_parts(gpus, tier, window)
     }
 }
 

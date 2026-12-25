@@ -1,26 +1,24 @@
 //! # dgxtop-history
 //!
 //! The history of dgxtop (D-79): it takes what the state committed, decides
-//! what is kept and for how long, and answers the Manager's reads. The
-//! compression into bars of every size is `dgxtop-compression`'s; the SQLite
-//! files are the store's, reached through ports.
+//! what is kept and for how long, and answers the Manager's reads. The bars
+//! of every size are `dgxtop-compression`'s; the files are the store's.
 //!
-//! * [`OverviewHistory`] (D-82): the series of the history charts, from the
-//!   committed snapshot straight into their bars; an [`OverviewKeeper`]
-//!   keeps them in their file.
-//! * [`ProcessHistory`] (D-76): the process actor follows the GPU
-//!   processes' runs and memory; the Manager hands it the committed process
-//!   tables with the snapshot and catalog they came with and reads the model
-//!   it publishes ([`PublishedProcessHistory`]) through
-//!   `ProcessHistoryReader`.
+//! * [`OverviewHistory`] (D-82): the series of the history charts.
+//! * [`ProcessHistory`] (D-76): the GPU processes' runs, and what each
+//!   process held.
+//!
+//! Both record straight into their bars, answer from memory, and write what
+//! ended to their file once a minute, on a thread the composition root lends
+//! them ([`OverviewHistory::keep`], [`ProcessHistory::keep`]).
 
 #![forbid(unsafe_code)]
 
+mod clock;
 mod held;
+mod keeper;
 mod overview;
 mod process;
 
-pub use overview::{OverviewHistory, OverviewKeeper};
-pub use process::{
-    ProcessHistory, ProcessHistoryPorts, ProcessHistorySettings, PublishedProcessHistory,
-};
+pub use overview::OverviewHistory;
+pub use process::ProcessHistory;

@@ -1,21 +1,10 @@
 use dgxtop_core::clock::NANOS_PER_SECOND;
-use dgxtop_core::identity::{Pid, PidNamespace, ProcessKey};
 use dgxtop_core::process_probe::{IoCounters, ProbeLiveness, ProbeReading};
-use dgxtop_core::testing::{boot_id, host_id};
+use dgxtop_core::testing::test_process_key;
 
 use super::*;
 
 const SECOND: u64 = NANOS_PER_SECOND;
-
-fn key() -> ProcessKey {
-    ProcessKey {
-        host_id: host_id("host-test"),
-        boot_id: boot_id("boot-test"),
-        pid_namespace: PidNamespace::new("pid:[4026531836]").unwrap(),
-        pid: Pid::new(9).unwrap(),
-        start_time_ticks: 7,
-    }
-}
 
 fn running(io: Option<(u64, u64)>) -> ProbeReading {
     ProbeReading {
@@ -24,7 +13,7 @@ fn running(io: Option<(u64, u64)>) -> ProbeReading {
             read_bytes,
             write_bytes,
         }),
-        ..ProbeReading::gone(key())
+        ..ProbeReading::gone(test_process_key(9))
     }
 }
 
@@ -38,7 +27,7 @@ fn with_counts() -> ProbeReading {
 
 /// Derives `reading` read at `second` from `state`.
 fn derive(state: &ProbeState, reading: &ProbeReading, second: u64) -> ProbeState {
-    ProcessProbeDeriver.derive(state, reading, second * SECOND)
+    derive_probed(state, reading, second * SECOND)
 }
 
 /// The IO counters become disk rates from the second reading on.

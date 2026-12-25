@@ -6,26 +6,20 @@ use dgxtop_core::view::BannerLevel;
 
 use super::ControlCore;
 use crate::presentation::ended_runs_kept;
-use crate::process_link::Deletion;
 
 impl ControlCore {
     pub(crate) fn on_command(&mut self, command: Command) {
-        if !self.is_running() {
-            // The screen that asked is closing as well.
-            return;
-        }
         match command {
             Command::Show(state) => {
                 self.screen.show(state);
             }
             Command::StopProcess { target, signal } => self.stop_process(target, signal),
             Command::Set(setting) => self.change_setting(&setting),
-            Command::DeleteRuns(runs) => self.delete_runs(runs),
+            Command::DeleteRuns(runs) => self.delete_runs(&runs),
             Command::DeleteAllRuns { filter } => {
-                // The whole run list of the process actor, not the part a
-                // projection carries (D-128).
-                let runs = ended_runs_kept(&self.process_history.model(), &filter);
-                self.delete_runs(runs);
+                // Every run, not only the ones a projection carries (D-128).
+                let runs = ended_runs_kept(&self.process_history.latest(), &filter);
+                self.delete_runs(&runs);
             }
         }
     }
@@ -36,9 +30,8 @@ impl ControlCore {
             .tell(CommandResult { about, level, text });
     }
 
-    /// Hands runs of the Process History to the process actor to delete
-    /// (D-108); the list loses the ended ones with the actor's next model.
-    fn delete_runs(&self, runs: Vec<ProcessKey>) {
+    /// Deletes the ended ones among `runs` from the Process History (D-108).
+    fn delete_runs(&self, runs: &[ProcessKey]) {
         if runs.is_empty() {
             self.tell(
                 About::Deletion,
@@ -51,21 +44,12 @@ impl ControlCore {
             1 => "1 run".to_owned(),
             count => format!("{count} runs"),
         };
-        let (level, text) = match self.process_history.delete(runs) {
-            Deletion::Sent => (
-                BannerLevel::Info,
-                format!("deleted {count} from the Process History"),
-            ),
-            Deletion::Busy => (
-                BannerLevel::Warning,
-                "runs not deleted: the process history is busy; try again".to_owned(),
-            ),
-            Deletion::Off => (
-                BannerLevel::Error,
-                "runs not deleted: there is no process history".to_owned(),
-            ),
-        };
-        self.tell(About::Deletion, level, text);
+        self.process_history.delete(runs);
+        self.tell(
+            About::Deletion,
+            BannerLevel::Info,
+            format!("deleted {count} from the Process History"),
+        );
     }
 
     fn change_setting(&mut self, setting: &Setting) {

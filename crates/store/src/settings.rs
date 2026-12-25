@@ -65,7 +65,7 @@ impl SettingsFile {
         // A link to a file elsewhere stays a link.
         let path = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
         let text = settings.to_json();
-        whole_file::replace_after(&path, text.as_bytes(), || self.set_previous_aside(&path))
+        whole_file::replace(&path, text.as_bytes(), || self.set_previous_aside(&path))
     }
 
     fn set_previous_aside(&mut self, path: &Path) -> io::Result<()> {

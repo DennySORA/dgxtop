@@ -12,14 +12,14 @@ use dgxtop_core::budget::{ByteLedger, QueueGate};
 use dgxtop_core::canonical::CollectionPlan;
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::ports::{AdapterJob, SnapshotReader, StateJob};
-use dgxtop_core::testing::{CapturingDispatch, MemoryLogger, StaticOverview};
+use dgxtop_core::testing::{CapturingDispatch, MemoryLogger, StaticOverview, StaticProcessHistory};
 use dgxtop_core::trends::TrendBook;
 
 use crate::ManagerPorts;
 
 /// Ports where nothing happens: every job is captured and never reaches a
-/// worker, the histories are empty, no process history is attached, no
-/// setting is saved and the log is kept in memory.
+/// worker, the histories are empty, no setting is saved and the log is kept
+/// in memory.
 pub fn inert_ports(
     clock: Arc<dyn TimeProvider>,
     snapshots: Arc<dyn SnapshotReader>,
@@ -37,7 +37,8 @@ pub fn inert_ports(
         overview: Arc::new(StaticOverview::default()),
         settings: None,
         stops: Box::new(CapturingDispatch::<StopRequest>::new()),
-        process_history: None,
+        process_history: Arc::new(StaticProcessHistory::default()),
+        process_probe: None,
         logger: Arc::new(MemoryLogger::default()),
         ledger: ledger.clone(),
         ingress,
@@ -65,7 +66,6 @@ mod tests {
             &ledger,
             ingress,
         );
-        assert!(ports.process_history.is_none());
         assert!(ports.collector_registry.is_empty());
         assert!(Manager::new(harness_setup(&HarnessOptions::default()), ports).is_ok());
     }

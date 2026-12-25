@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::action::Signal;
 use crate::canonical::{
     CanonicalSample, CatalogSnapshot, DomainSnapshot, GpuUsageKind, ImmutableSnapshot,
     ProcessGpuLink, ProcessRow, ProcessTable, SnapshotEntry,
@@ -26,14 +27,11 @@ use crate::observation::{
     Attribute, BatchStatus, EntityKind, EntityRecord, Observation, ObservationBatch, Provenance,
 };
 use crate::overview_history::{OverviewBucket, SeriesInEveryBoot};
-use crate::ports::{
-    Dispatch, DispatchError, LogLevel, Logger, OverviewReader, ProbeDeriver, ProcessHistoryReader,
-};
-use crate::process_model::{MemoryPart, ProcessHistoryModel, ProcessTableSample};
-use crate::process_probe::{ProbeReading, ProbeState};
+use crate::ports::{Dispatch, DispatchError, LogLevel, Logger, OverviewReader, ProcessHistoryPort};
+use crate::process_model::{ProcessHistoryModel, RunDetail, RunRequest};
 use crate::quality::{Freshness, Quality, ReadStatus, SampleKind, SelectionState};
 use crate::tiers::Tier;
-use crate::view::DiskHistory;
+use crate::view::{DiskHistory, HistoryPart};
 
 /// UTC on a whole minute (2026-09-21T14:14:00Z), in nanoseconds.
 ///
@@ -210,22 +208,6 @@ impl Logger for MemoryLogger {
     }
 }
 
-/// Probe deriver of a setup without a live probe: every reading leaves the
-/// state as it was.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct IdleProbeDeriver;
-
-impl ProbeDeriver for IdleProbeDeriver {
-    fn derive(
-        &self,
-        previous: &ProbeState,
-        _reading: &ProbeReading,
-        _read_boot_ns: u64,
-    ) -> ProbeState {
-        *previous
-    }
-}
-
 /// An Overview History that answers every read with the same bars and keeps
 /// what it was asked for.
 #[derive(Debug)]
@@ -284,19 +266,27 @@ impl OverviewReader for StaticOverview {
     }
 }
 
-/// The history's process actor of a setup that publishes a fixed model
-/// and fixed memory parts (D-79): the presentation's and the Manager's
-/// tests shape what it holds without following any run.
+/// A Process History that shows a fixed model and fixed answers and keeps
+/// what it was asked.
 #[derive(Debug, Default)]
 pub struct StaticProcessHistory {
     model: Mutex<Arc<ProcessHistoryModel>>,
-    parts: Mutex<Vec<MemoryPart>>,
-    /// What the parts were asked for, in order.
-    asked: Mutex<Vec<PartsAsked>>,
+    opened: Mutex<Option<RunDetail>>,
+    parts: Mutex<Vec<HistoryPart>>,
+    asked: Mutex<Vec<HistoryCall>>,
+    last_cycle: AtomicU64,
 }
 
-/// The GPUs, window and cells a chart's parts were asked for.
-pub type PartsAsked = (BTreeSet<EntityId>, (u64, u64), usize);
+/// What a [`StaticProcessHistory`] was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryCall {
+    /// To take the process table of this cycle, read this often (ms).
+    Record(u64, u64),
+    Signal(ProcessKey, Signal),
+    Delete(Vec<ProcessKey>),
+    Run(RunRequest),
+    Parts(BTreeSet<EntityId>, Tier, (i64, i64)),
+}
 
 impl StaticProcessHistory {
     #[must_use]
@@ -310,34 +300,68 @@ impl StaticProcessHistory {
         *self.model.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(model);
     }
 
+    /// What every run asked for is answered with.
+    pub fn open(&self, detail: RunDetail) {
+        *self.opened.lock().unwrap_or_else(PoisonError::into_inner) = Some(detail);
+    }
+
     /// The parts every chart gets.
-    pub fn set_parts(&self, parts: Vec<MemoryPart>) {
+    pub fn set_parts(&self, parts: Vec<HistoryPart>) {
         *self.parts.lock().unwrap_or_else(PoisonError::into_inner) = parts;
     }
 
-    pub fn asked(&self) -> Vec<PartsAsked> {
+    /// The calls since the last look, in order.
+    pub fn take_asked(&self) -> Vec<HistoryCall> {
+        std::mem::take(&mut *self.asked.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn ask(&self, call: HistoryCall) {
         self.asked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .push(call);
     }
 }
 
-impl ProcessHistoryReader for StaticProcessHistory {
+impl ProcessHistoryPort for StaticProcessHistory {
+    fn record(
+        &self,
+        snapshot: &ImmutableSnapshot,
+        _catalog: &CatalogSnapshot,
+        period_ms: u64,
+    ) -> bool {
+        let cycle = snapshot.process_table.cycle_id;
+        self.ask(HistoryCall::Record(cycle, period_ms));
+        self.last_cycle.swap(cycle, Ordering::SeqCst) != cycle
+    }
+
+    fn note_signal(&self, key: &ProcessKey, signal: Signal) {
+        self.ask(HistoryCall::Signal(key.clone(), signal));
+    }
+
+    fn delete(&self, runs: &[ProcessKey]) {
+        self.ask(HistoryCall::Delete(runs.to_vec()));
+    }
+
     fn latest(&self) -> Arc<ProcessHistoryModel> {
         Arc::clone(&self.model.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn run(&self, request: &RunRequest) -> Option<RunDetail> {
+        self.ask(HistoryCall::Run(request.clone()));
+        self.opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn memory_parts(
         &self,
         gpus: &BTreeSet<EntityId>,
-        window: (u64, u64),
-        cells: usize,
-    ) -> Vec<MemoryPart> {
-        self.asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((gpus.clone(), window, cells));
+        tier: Tier,
+        window: (i64, i64),
+    ) -> Vec<HistoryPart> {
+        self.ask(HistoryCall::Parts(gpus.clone(), tier, window));
         self.parts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -661,24 +685,6 @@ pub fn catalog_of(entities: Vec<EntityRecord>) -> CatalogSnapshot {
             .map(|record| (record.entity_id.clone(), Arc::new(record)))
             .collect(),
         ..CatalogSnapshot::default()
-    }
-}
-
-/// `table` handed to the history as the Manager does, in a snapshot of its
-/// own beside `catalog`.
-#[must_use]
-pub fn table_sample(
-    table: ProcessTable,
-    catalog: CatalogSnapshot,
-    process_period_ms: u64,
-) -> ProcessTableSample {
-    ProcessTableSample {
-        snapshot: Arc::new(ImmutableSnapshot {
-            process_table: Arc::new(table),
-            ..ImmutableSnapshot::default()
-        }),
-        catalog: Arc::new(catalog),
-        process_period_ms,
     }
 }
 

@@ -21,7 +21,7 @@ pub(crate) const MAX_BANNERS: usize = 8;
 pub(crate) fn build_banners(context: &PresentationContext<'_>) -> Vec<Banner> {
     let mut banners = Vec::new();
     if let DiskHistory::Failed(issue) = context.disk_history {
-        let text = format!("history archive failed: {issue}; only in-memory history is kept");
+        let text = format!("history is not saved: {issue}; it is kept in memory only");
         push(&mut banners, BannerLevel::Error, note_text(&text));
     }
     host_banners(context.hosts, context.settings.reads_gpus, &mut banners);
@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(banners[0].level, BannerLevel::Error);
         assert_eq!(
             banners[0].text,
-            "history archive failed: no space left on the device; only in-memory history is kept"
+            "history is not saved: no space left on the device; it is kept in memory only"
         );
     }
 

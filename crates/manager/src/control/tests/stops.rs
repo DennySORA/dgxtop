@@ -6,17 +6,13 @@
 #![cfg(test)]
 
 use dgxtop_core::action::{Refusal, Signal, StopOutcome, StopReport, Stopping};
-use dgxtop_core::ports::ProcessHistoryInput;
-use dgxtop_core::testing::test_process_key;
+use dgxtop_core::testing::{HistoryCall, test_process_key};
 
 use super::*;
 use crate::test_support::harness_actor;
 
 fn harness() -> Harness {
-    ready_harness(&HarnessOptions {
-        process_history: true,
-        ..HarnessOptions::default()
-    })
+    ready_harness(&HarnessOptions::default())
 }
 
 fn kill_command(target: &ProcessKey) -> Command {
@@ -60,7 +56,7 @@ fn reads(harness: &Harness) -> Vec<String> {
 fn a_stop_goes_to_its_worker_with_the_rule_in_force() {
     let mut harness = harness();
     let target = test_process_key(4242);
-    harness.ports.process_inputs.take();
+    harness.ports.process_history.take_asked();
     kill(&mut harness, &target);
     let sent = harness.ports.stops.take();
     assert_eq!(sent.len(), 1);
@@ -79,9 +75,10 @@ fn a_stop_goes_to_its_worker_with_the_rule_in_force() {
             text: "pid 4242: signal sent (exit not observed)".into(),
         }]
     );
-    assert!(harness.ports.process_inputs.take().iter().any(|input| {
-        matches!(input, ProcessHistoryInput::Signal { key, signal: Signal::Sigkill } if *key == target)
-    }));
+    assert_eq!(
+        harness.ports.process_history.take_asked(),
+        vec![HistoryCall::Signal(target, Signal::Sigkill)]
+    );
 }
 
 /// Once a process is seen exiting, the process table is read again at once,

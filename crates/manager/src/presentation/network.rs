@@ -13,7 +13,6 @@ use super::ordering::busier;
 use super::reader::MetricReader;
 
 const INTERFACE_PREFIX: &str = "netif:";
-const LOOPBACK_NAME: &str = "lo";
 const INTERFACE_METRICS: [&str; 10] = [
     ids::NET_RX_BPS,
     ids::NET_TX_BPS,
@@ -62,9 +61,9 @@ pub(crate) fn ranked_interfaces(reader: &MetricReader<'_>) -> Vec<InterfaceView>
         .index()
         .entities_reporting(&INTERFACE_METRICS, INTERFACE_PREFIX)
         .into_iter()
-        .map(|entity_id| interface_view(reader, entity_id))
-        .filter(|view| view.name != LOOPBACK_NAME)
-        .map(|view| {
+        .filter(|entity_id| !reader.catalog().is_loopback(entity_id))
+        .map(|entity_id| {
+            let view = interface_view(reader, entity_id);
             let rates = [ids::NET_RX_BPS, ids::NET_TX_BPS];
             let id = view.entity_id.as_str();
             (reader.recent_rate(rates, id, entity::SCOPE_INTERFACE), view)

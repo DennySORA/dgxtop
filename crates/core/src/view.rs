@@ -549,9 +549,8 @@ pub struct ProcessesView {
     pub truncated: bool,
 }
 
-/// One point of a history chart on the wall clock (D-51): this run's
-/// points come from the boot clock, earlier runs' and boots' from the
-/// archive's UTC stamps, so every boot shares the chart's time axis.
+/// One point of a history chart, on the wall clock (D-51), so every boot
+/// shares the chart's time axis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryPointView {
     pub start_utc_ns: u64,
@@ -678,8 +677,6 @@ pub struct HistoryPart {
 /// Rows of runs a Process History projection carries at most: the newest
 /// its session's filter keeps (D-113).
 pub const MAX_RUN_ROWS: usize = 200;
-/// Bars a run chart carries at most (the widest plot).
-pub const MAX_RUN_CHART_POINTS: usize = 1_000;
 
 /// The Process History tab (D-76, D-77): GPU process runs, the newest
 /// start first, and the run the session opened.
@@ -723,6 +720,18 @@ pub struct RunRowView {
     pub slot: Option<u8>,
 }
 
+/// A run of five minutes or longer that ended since dgxtop started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinishedRun {
+    pub key: ProcessKey,
+    pub name: String,
+    /// The GPUs it used, by their labels (`GPU 0`).
+    pub gpus: Vec<String>,
+    pub runtime_ns: u64,
+    pub peak_gpu_memory: Option<f64>,
+    pub end: RunEnd,
+}
+
 /// The run opened: everything known of it, and its charts as bars of one
 /// size (D-77), the latest bar at the right.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -764,7 +773,7 @@ pub struct RunChartView {
 /// Where the history before this run comes from (D-51, D-82).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiskHistory {
-    /// No archive: the history starts with dgxtop.
+    /// Nothing is kept: the history starts with dgxtop.
     Off,
     /// Earlier runs and boots are kept on disk in every bar size.
     On,
@@ -984,6 +993,8 @@ pub struct ViewModel {
     /// Why the settings' file could not be read or written, in one line,
     /// while that is so.
     pub settings_trouble: Option<String>,
+    /// The runs that finished last, at most eight, the latest at the end.
+    pub finished: Vec<FinishedRun>,
     /// Bytes accounted in the presentation partition while this projection lives.
     #[serde(skip)]
     pub permit: Option<BytePermit>,
@@ -1089,6 +1100,7 @@ mod tests {
             settings: Settings::default(),
             held: HeldByCommandLine::default(),
             settings_trouble: None,
+            finished: Vec::new(),
             permit,
         }
     }

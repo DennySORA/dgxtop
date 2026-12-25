@@ -5,7 +5,7 @@ use crate::manager::{Iteration, Manager};
 use crate::presentation::HostFacts;
 use crate::session::SessionHandle;
 use crate::settings::StartSettings;
-use crate::setup::{ManagerInboxes, ManagerPorts, ManagerSetup, ProcessHistoryHandles};
+use crate::setup::{ManagerInboxes, ManagerPorts, ManagerSetup};
 use crate::testing::inert_ports;
 use crossbeam_channel::{Receiver, unbounded};
 use dgxtop_core::action::{Actor, StopRequest};
@@ -19,8 +19,7 @@ use dgxtop_core::identity::{MetricKey, OriginIdentity};
 use dgxtop_core::metric::{CanonicalUnit, NativeUnit};
 use dgxtop_core::observation::{CatalogDelta, ObservationBatch, SourceDescriptor};
 use dgxtop_core::ports::{
-    AdapterJob, ControlCompletion, IngestionCompletion, ProcessHistoryInput, ProcessHistoryReader,
-    SessionPort, StateJob,
+    AdapterJob, ControlCompletion, IngestionCompletion, SessionPort, StateJob,
 };
 use dgxtop_core::ports::{Collector, SnapshotReader};
 use dgxtop_core::quality::Availability;
@@ -208,6 +207,7 @@ pub(crate) fn empty_model(frame_revision: u64) -> ViewModel {
         settings: Settings::default(),
         held: HeldByCommandLine::default(),
         settings_trouble: None,
+        finished: Vec::new(),
         permit: None,
     }
 }
@@ -225,10 +225,8 @@ pub(crate) struct Ports {
     /// What the Manager gave out to be saved.
     pub(crate) saved: Receiver<Settings>,
     pub(crate) stops: CapturingDispatch<StopRequest>,
-    /// The history's process actor, wired with
-    /// [`HarnessOptions::process_history`].
-    pub(crate) process_inputs: CapturingDispatch<ProcessHistoryInput>,
     pub(crate) process_history: Arc<StaticProcessHistory>,
+    pub(crate) process_probe: CapturingDispatch<()>,
     pub(crate) snapshots: Arc<FakeSnapshots>,
     pub(crate) logger: Arc<MemoryLogger>,
     pub(crate) ledger: ByteLedger,
@@ -240,8 +238,6 @@ pub(crate) struct HarnessOptions {
     pub(crate) settings: StartSettings,
     pub(crate) adapters: Vec<AdapterId>,
     pub(crate) collectors: Vec<Arc<dyn Collector>>,
-    /// Wires a fake process actor (D-79); off, the Manager has none.
-    pub(crate) process_history: bool,
 }
 
 impl Default for HarnessOptions {
@@ -254,7 +250,6 @@ impl Default for HarnessOptions {
                 Arc::new(FakeCollector::new("memory", &[("procfs", "memory")])),
                 Arc::new(FakeCollector::new("process", &[("procfs", "process")])),
             ],
-            process_history: false,
         }
     }
 }
@@ -299,10 +294,8 @@ pub(crate) fn harness_ports(options: &HarnessOptions) -> (ManagerPorts, Ports) {
         overview: Arc::default(),
         saved,
         stops: CapturingDispatch::new(),
-        process_inputs: CapturingDispatch::new(),
-        process_history: StaticProcessHistory::new(
-            dgxtop_core::process_model::ProcessHistoryModel::default(),
-        ),
+        process_history: Arc::default(),
+        process_probe: CapturingDispatch::new(),
         snapshots: Arc::new(FakeSnapshots::default()),
         logger: Arc::new(MemoryLogger::default()),
         ingress: QueueGate::new("ingress", 32, 8 << 20, ledger.clone(), Partition::Ingress),
@@ -316,10 +309,8 @@ pub(crate) fn harness_ports(options: &HarnessOptions) -> (ManagerPorts, Ports) {
         overview: ports.overview.clone(),
         settings: Some(settings),
         stops: Box::new(ports.stops.clone()),
-        process_history: options.process_history.then(|| ProcessHistoryHandles {
-            inputs: Box::new(ports.process_inputs.clone()),
-            runs: Arc::clone(&ports.process_history) as Arc<dyn ProcessHistoryReader>,
-        }),
+        process_history: ports.process_history.clone(),
+        process_probe: Some(Box::new(ports.process_probe.clone())),
         logger: ports.logger.clone(),
         ..inert_ports(
             ports.clock.clone(),

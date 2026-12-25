@@ -152,7 +152,7 @@ impl TelemetryRig {
     /// not end in time.
     pub fn tear_down(&mut self) -> Vec<String> {
         let bound = Duration::from_millis(3_500);
-        let _ = self.manager.shut_down("fault test teardown", bound);
+        self.manager.shut_down("fault test teardown", bound);
         self.readers.stop();
         self.workers.stop_all(Duration::from_millis(500))
     }

@@ -1,6 +1,8 @@
 //! Due timers of one control iteration: scheduling, collector jobs, overload
 //! sampling, state maintenance and the next frame.
 
+use std::sync::Arc;
+
 use dgxtop_core::canonical::GapRecord;
 use dgxtop_core::clock::ms_to_ns;
 use dgxtop_core::commands::ViewKind;
@@ -20,18 +22,16 @@ use crate::scheduler::{RequestKind, TickReport};
 impl ControlCore {
     pub(crate) fn run_timers(&mut self, levels: QueueLevels) {
         let now_ns = self.clock.now_boot_ns();
-        if !self.is_running() {
-            return;
-        }
         self.tick_scheduler(now_ns);
         let gaps = self.ingestion.expire_jobs(now_ns);
         for gap in gaps {
             self.record_gap(gap);
         }
         self.pump_collectors(now_ns);
-        // The process actor published what the screen may show.
-        if self.process_history.take_changed() {
-            self.followed.take_live_runs(&self.process_history.model());
+        let runs = self.process_history.latest();
+        if !Arc::ptr_eq(&runs, &self.runs) {
+            self.runs = runs;
+            self.followed.take_live_runs(&self.runs);
             self.scheduler.ask_about(self.followed.pids());
             self.screen.mark_data_changed(now_ns);
         }
@@ -45,9 +45,6 @@ impl ControlCore {
 
     /// Dispatches one coalesced job to every idle collector with inputs.
     pub(super) fn pump_collectors(&mut self, now_ns: u64) {
-        if !self.is_running() {
-            return;
-        }
         let context = PumpContext {
             awaited: self
                 .scheduler
@@ -146,16 +143,10 @@ impl ControlCore {
             // Refused for a full state queue: asked again next period.
             self.ingestion.retry_interval();
             self.ingestion.request_maintenance().unwrap_or_default();
-            // The process history's writes leave on time without commits.
-            self.process_history.tick();
         }
     }
 
     fn publish_frame(&mut self, now_ns: u64) {
-        // The run the screen shows is asked of the process actor until its
-        // model answers it; the frame draws the latest answer meanwhile.
-        let shown = run_request(self.screen.state(), self.screen.viewport());
-        self.process_history.show(shown, now_ns);
         let frame_revision = self.presentation.next_frame_revision();
         // The frame budget is admitted before the model is built (AT21).
         let outcome = match self.presentation.reserve_frame(self.screen.session()) {
@@ -194,6 +185,8 @@ impl ControlCore {
             .view(self.screen.state(), columns, now_ns, |request| {
                 history_charts(&snapshot, &catalog, now_ns, request)
             });
+        let opened_run = run_request(self.screen.state(), self.screen.viewport())
+            .and_then(|request| self.process_history.run(&request));
         build_view_model_measured(&PresentationContext {
             frame_revision,
             now_boot_ns: now_ns,
@@ -214,7 +207,8 @@ impl ControlCore {
             history,
             disk_history: &self.history.disk(),
             trends: self.trends.as_ref(),
-            processes: &self.process_history.model(),
+            processes: &self.runs,
+            opened_run: opened_run.as_ref(),
             facts: &self.facts,
             slowdowns: &slowdowns,
         })

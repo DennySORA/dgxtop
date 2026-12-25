@@ -7,12 +7,13 @@ use dgxtop_core::canonical::{CatalogSnapshot, Explanation, ImmutableSnapshot, Sn
 use dgxtop_core::identity::{EntityId, MetricKey, ProcessKey};
 use dgxtop_core::metric::ids;
 use dgxtop_core::naming::entity;
+use dgxtop_core::num::sum_present;
 use dgxtop_core::ports::TrendReader;
 use dgxtop_core::view::{MetricCell, Trend};
 
 use super::cell::{build_metric_cell, missing_cell};
 use super::index::{KeyResolver, SnapshotLookup};
-use super::ordering::{mean, sum_present};
+use super::ordering::mean;
 
 /// Points [`MetricReader::recent_rate`] looks back.
 const RECENT_POINTS: usize = 60;

@@ -1,9 +1,8 @@
 //! The Overview History's file, `history_tiers.sqlite3`: every series' bars
 //! of every size.
 //!
-//! The history says what is written and when it is pruned (D-95); at most
-//! [`MAX_OVERVIEW_SERIES`] series with 300 bars of each size stay, about
-//! 50 MB.
+//! The history says what is written and when it is pruned; at most
+//! [`MAX_OVERVIEW_SERIES`] series with 300 bars of each size stay.
 
 mod archive;
 

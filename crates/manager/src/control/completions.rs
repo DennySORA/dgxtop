@@ -11,7 +11,6 @@ use dgxtop_core::identity::{AdapterId, CollectorId};
 use dgxtop_core::naming::{adapters, groups};
 use dgxtop_core::observation::{CatalogDelta, ObservationBatch};
 use dgxtop_core::ports::{AdapterFailure, ControlCompletion, IngestionCompletion, LogLevel};
-use dgxtop_core::process_model::ProcessTableSample;
 use dgxtop_core::quality::Availability;
 use dgxtop_core::sampling::{READ_DEADLINE_MS, stale_deadline};
 use dgxtop_core::text::sanitize_display;
@@ -43,10 +42,6 @@ impl ControlCore {
     }
 
     pub(crate) fn on_ingestion(&mut self, completion: IngestionCompletion) {
-        if !self.is_running() {
-            // Dropping the completion releases its byte permits.
-            return;
-        }
         let now = self.now_boot_ns();
         match completion {
             IngestionCompletion::Batch {
@@ -355,7 +350,7 @@ impl ControlCore {
         match self.ingestion.on_committed(ack, now) {
             CommitOutcome::Committed => {
                 let snapshot = self.ingestion.snapshots().latest();
-                self.forward_process_table(&snapshot);
+                self.record_processes(&snapshot);
                 self.screen.mark_data_changed(now);
                 self.pump_collectors(now);
             }
@@ -380,21 +375,18 @@ impl ControlCore {
         }
     }
 
-    /// Hands a new committed process table to the history's process actor
-    /// (D-76, D-79), as committed and with the catalog of the moment: the
-    /// history takes the GPUs' labels, the clock ticks and the host's
-    /// network from them (D-99). Most commits of a cycle carry the table
-    /// handed over already.
-    fn forward_process_table(&mut self, snapshot: &Arc<ImmutableSnapshot>) {
-        if self.process_history.has_table(&snapshot.process_table) {
-            self.process_history.tick();
-            return;
+    /// Hands a committed process table to the history (D-76, D-79) with the
+    /// catalog of the moment; after a new one the processes it follows are
+    /// probed. Most commits of a cycle carry the table taken already.
+    fn record_processes(&self, snapshot: &ImmutableSnapshot) {
+        let catalog = self.catalog.snapshot();
+        let is_new = self
+            .process_history
+            .record(snapshot, &catalog, self.process_period_ms);
+        if is_new && let Some(probe) = &self.process_probe {
+            // One still at work is asked again after the next table.
+            probe.try_dispatch(()).unwrap_or_default();
         }
-        self.process_history.send_table(ProcessTableSample {
-            snapshot: Arc::clone(snapshot),
-            catalog: self.catalog.snapshot(),
-            process_period_ms: self.process_period_ms,
-        });
     }
 
     // ----- hosts --------------------------------------------------------------

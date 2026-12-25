@@ -17,13 +17,12 @@ use dgxtop_core::config::Settings;
 use dgxtop_core::identity::{AdapterId, BootId, HostId};
 use dgxtop_core::ports::{
     AdapterJob, Collector, ControlCompletion, Dispatch, IngestionCompletion, Logger,
-    OverviewReader, SnapshotReader, StateJob, TrendReader,
+    OverviewReader, ProcessHistoryPort, SnapshotReader, StateJob, TrendReader,
 };
 use dgxtop_core::quality::Namespace;
 
 use crate::error::ManagerError;
 use crate::presentation::HostFacts;
-pub use crate::process_link::ProcessHistoryHandles;
 use crate::settings::StartSettings;
 
 /// Capacity of the data-path completion inbox (adapter replies, collector
@@ -53,9 +52,11 @@ pub struct ManagerPorts {
     /// Ends processes; its reports come back as
     /// [`ControlCompletion::Stop`].
     pub stops: Box<dyn Dispatch<StopRequest>>,
-    /// The history's process actor (D-76, D-79): the GPU process runs and
-    /// colors; `None` without one (tests and tools).
-    pub process_history: Option<ProcessHistoryHandles>,
+    /// The GPU process runs and colors (D-76, D-79).
+    pub process_history: Arc<dyn ProcessHistoryPort>,
+    /// Probes the processes the runs follow, asked after each new table;
+    /// `None` where they are not on this host (a replay).
+    pub process_probe: Option<Box<dyn Dispatch<()>>>,
     pub logger: Arc<dyn Logger>,
     pub ledger: ByteLedger,
     /// Ingress admission gate shared with the runtime (observed for overload).
