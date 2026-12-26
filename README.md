@@ -145,7 +145,8 @@ fold the disk I/O and network panels to one row so the processes get the rest, a
 (a click on a folded row does too); each foldable panel names its key on its title, and folded
 panels stay folded after a restart. The disk and network panels keep their charts however many
 processes there are: `z` shows the GPU processes alone on the whole Overview for a moment, to look
-through them and act on them; `z` again, `Esc` or another view brings the rest back.
+through them and act on them; `z` again, `Esc` or another view brings the rest back. The charts do
+not start empty: after a restart they go on from the seconds that were recorded before.
 
 <img src="docs/images/screenshots/workstation-overview.png" alt="dgxtop Overview on a workstation with an RTX 5080 at 97 % and an RTX 3060, the disk and network tables, and four GPU processes, each with its color" width="100%">
 

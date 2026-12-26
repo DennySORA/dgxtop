@@ -59,7 +59,7 @@ impl Telemetry {
     #[must_use]
     pub fn new(host: Host, adapters: &[AdapterId], schedule: Arc<Schedule>) -> Self {
         Self {
-            state: State::new(host, schedule.look(0).wanted.interval_ms, schedule.grid()),
+            state: State::new(host, schedule.look(0).wanted.interval_ms),
             schedule,
             readers: adapters
                 .iter()

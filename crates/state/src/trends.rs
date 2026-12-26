@@ -7,11 +7,16 @@
 //! the processes hold stands under the RAM in use without being fitted to
 //! it. Which GPUs share the RAM is a fact of the catalog, so the reader
 //! names them.
+//!
+//! What a series held before it was first told here comes from the history,
+//! as far as that recorded it ([`Trends::recall`], D-174): after a start or
+//! with a new interval no chart begins empty.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use dgxtop_core::clock::{Grid, ms_to_ns};
+use dgxtop_core::bars::{Bar, Window};
+use dgxtop_core::clock::{Grid, NANOS_PER_SECOND, ms_to_ns};
 use dgxtop_core::course::{Course, Span, Told};
 use dgxtop_core::entity::{CPU, SCOPE_HOST};
 use dgxtop_core::identity::{EntityId, ProcessKey, Series};
@@ -72,6 +77,27 @@ struct Steps {
     end: u64,
 }
 
+impl Steps {
+    /// The time of the steps that are kept before the one number `first`,
+    /// which is the next one when nothing was told yet.
+    fn before(self, first: Option<u64>) -> Window {
+        let second = |step: u64| {
+            let at_ns = self.grid.moment(step, self.step_ns);
+            i64::try_from(self.grid.count(at_ns, NANOS_PER_SECOND)).unwrap_or(i64::MAX)
+        };
+        let start_s = second(self.end.saturating_sub(KEPT_STEPS as u64));
+        let end_s = second(first.unwrap_or(self.end)) + 1;
+        let step_s = i64::try_from(self.step_ns / NANOS_PER_SECOND).unwrap_or(1);
+        let step_s = step_s.max(1);
+        let count = (end_s - start_s).max(0) / step_s + 1;
+        Window {
+            start_s,
+            step_s,
+            count: usize::try_from(count).unwrap_or(0),
+        }
+    }
+}
+
 /// What is known of one step: how much of it, and the levels that was held
 /// for, added up.
 #[derive(Debug, Clone, Copy, Default)]
@@ -98,6 +124,8 @@ struct Line {
     latest: Option<(f32, u64)>,
     /// Beat the series was last seen in.
     seen: u64,
+    /// The time before it was first told is asked for no more.
+    is_recalled: bool,
 }
 
 impl Line {
@@ -147,6 +175,33 @@ impl Line {
         self.fills.get_mut(place)
     }
 
+    /// Puts what `bars` over `window` held in front of the first step told.
+    fn precede(&mut self, bars: &[Bar], window: &Window, steps: Steps) {
+        let first = self.first().unwrap_or(steps.end);
+        let first_ns = steps.grid.moment(first, steps.step_ns);
+        let second_ns = |utc_s: i64| {
+            let second = u64::try_from(utc_s).unwrap_or(0);
+            steps.grid.moment(second, NANOS_PER_SECOND).min(first_ns)
+        };
+        let mut before = Self::default();
+        for (place, bar) in bars.iter().enumerate() {
+            if let Some(level) = bar.mean() {
+                let span = Span {
+                    from_ns: second_ns(window.bar_start_s(place)),
+                    until_ns: second_ns(window.bar_start_s(place + 1)),
+                    level,
+                };
+                before.fill(span, steps);
+            }
+        }
+        if let Some(begun) = before.first() {
+            let count = usize::try_from(first.saturating_sub(begun)).unwrap_or(0);
+            before.fills.resize(count, Fill::default());
+            before.fills.append(&mut self.fills);
+            (self.first, self.fills) = (begun, before.fills);
+        }
+    }
+
     /// The first step it tells anything of.
     fn first(&self) -> Option<u64> {
         (!self.fills.is_empty()).then_some(self.first)
@@ -171,6 +226,14 @@ impl Line {
     }
 }
 
+/// What has a trend.
+#[derive(Debug, Clone, Copy)]
+pub enum Drawn<'a> {
+    Series(&'a Series),
+    /// What a process holds on a GPU.
+    Held(&'a ProcessKey, &'a EntityId),
+}
+
 /// The last minutes of every drawn series.
 #[derive(Debug)]
 pub struct Trends {
@@ -182,20 +245,19 @@ pub struct Trends {
 }
 
 impl Default for Trends {
-    /// Beats a second apart.
     fn default() -> Self {
-        Self::new(Grid::default(), 1_000)
+        Self::new(Grid::default())
     }
 }
 
 impl Trends {
-    /// Nothing yet, for beats `interval_ms` apart on `grid`.
+    /// Nothing yet, of beats that lie on `grid`.
     #[must_use]
-    pub fn new(grid: Grid, interval_ms: u32) -> Self {
+    pub const fn new(grid: Grid) -> Self {
         Self {
             steps: Steps {
                 grid,
-                step_ns: ms_to_ns(u64::from(interval_ms.max(1))) / Trend::STEPS as u64,
+                step_ns: 0,
                 end: 0,
             },
             lines: BTreeMap::new(),
@@ -276,8 +338,31 @@ impl Trends {
         }
     }
 
-    /// Takes what `snapshot` tells at `now_ns`.
+    /// Asks `recorded` once for each new one what it was before: a mean for
+    /// every bar of the window, or `None` where that is not known yet.
+    pub fn recall(&mut self, mut recorded: impl FnMut(Drawn<'_>, &Window) -> Option<Vec<Bar>>) {
+        let steps = self.steps;
+        let lines = self.lines.iter_mut();
+        let lines = lines.map(|(series, line)| (Drawn::Series(series), line));
+        let held = self.processes.iter_mut();
+        let held = held.map(|((process, gpu), line)| (Drawn::Held(process, gpu), line));
+        for (drawn, line) in lines.chain(held).filter(|(_, line)| !line.is_recalled) {
+            let window = steps.before(line.first());
+            if let Some(bars) = recorded(drawn, &window) {
+                line.precede(&bars, &window, steps);
+                line.is_recalled = true;
+            }
+        }
+    }
+
+    /// Takes what `snapshot` tells at `now_ns`. With a new interval they
+    /// begin again: their steps are parts of it.
     pub fn record(&mut self, snapshot: &Snapshot, now_ns: u64) {
+        let step_ns = ms_to_ns(snapshot.interval_ms.max(1).into()) / Trend::STEPS as u64;
+        if self.steps.step_ns != step_ns {
+            *self = Self::new(self.steps.grid);
+            self.steps.step_ns = step_ns;
+        }
         self.beat += 1;
         let Steps { grid, step_ns, .. } = self.steps;
         let beats = grid.count(now_ns, step_ns * Trend::STEPS as u64);
@@ -357,10 +442,6 @@ mod tests {
     const B: &str = "gpu:GPU-b";
     const SECOND: u64 = 1_000_000_000;
 
-    fn trends() -> Trends {
-        Trends::new(Grid::default(), 1_000)
-    }
-
     fn both() -> BTreeSet<EntityId> {
         BTreeSet::from([A.into(), B.into()])
     }
@@ -410,7 +491,7 @@ mod tests {
     /// As fine as it was looked at, and each step where it was.
     #[test]
     fn a_rate_stands_where_it_was_measured() {
-        let mut trends = trends();
+        let mut trends = Trends::default();
         let mut snapshot = snapshot();
         let metric = Metric::CpuUtilizationTotal;
         let pieces = [(9_250, 0.0), (9_500, 0.0), (9_750, 80.0)];
@@ -456,7 +537,7 @@ mod tests {
     /// too old.
     #[test]
     fn a_level_holds_until_it_is_stale() {
-        let mut trends = trends();
+        let mut trends = Trends::default();
         let mut snapshot = snapshot();
         let level = Value {
             stale_ns: 4 * SECOND,
@@ -479,7 +560,7 @@ mod tests {
 
     #[test]
     fn a_series_keeps_its_latest_beats() {
-        let mut trends = trends();
+        let mut trends = Trends::default();
         let last = TREND_BEATS as u64 + 5;
         for second in 1..=last {
             beat(&mut trends, second, Some(1), &[]);
@@ -496,9 +577,91 @@ mod tests {
         assert_eq!(kept.last(), Some(&Some(1_245.0)));
     }
 
+    /// What the history has of the time before stands in front, each second
+    /// where it was and a gap a gap; one that cannot be told yet is asked
+    /// about again, one that was told is not (D-174).
+    #[test]
+    fn a_new_trend_goes_on_from_what_was_recorded() {
+        let mut trends = Trends::default();
+        let process = test_process_key(5);
+        for second in 500..503 {
+            beat(&mut trends, second, Some(1), &[(A, Some(4))]);
+        }
+        let used = Series::new(Metric::MemoryUsed, MEMORY, SCOPE_SYSTEM);
+        let mut asked = 0;
+        trends.recall(|_, _| {
+            asked += 1;
+            None
+        });
+        assert_eq!(asked, 4, "RAM, both GPUs' processes and one of them");
+        assert_eq!(trends.trend(&used, 9).steps.len(), 8);
+        let recorded = |drawn: Drawn<'_>, window: &Window| {
+            let mut bars = vec![Bar::default(); window.count];
+            let level = match drawn {
+                Drawn::Series(series) if *series == used => 70.0,
+                Drawn::Series(_) => return Some(bars),
+                Drawn::Held(key, gpu) => {
+                    assert_eq!((key, gpu.as_str()), (&process, A));
+                    3.0
+                }
+            };
+            for second in [300, 497, 499, 500] {
+                let bar = &mut bars[window.place_of(second)?];
+                bar.hold(1.0, level, level);
+            }
+            Some(bars)
+        };
+        trends.recall(recorded);
+        let drawn = beats(&trends.trend(&used, usize::MAX));
+        let told = [Some(500.0), Some(501.0)];
+        assert_eq!(drawn[drawn.len() - 2..], told, "it stays as it was told");
+        let before = [Some(70.0), None, Some(70.0)];
+        assert_eq!(drawn[drawn.len() - 5..drawn.len() - 2], before);
+        assert_eq!((drawn[0], drawn.len()), (Some(70.0), 202));
+        let held = beats(&trends.process_memory(&process, &both(), 5));
+        let its = [3.0, 3.0, 4.0, 4.0];
+        let its = [Some(its[0]), None, Some(its[1]), Some(its[2]), Some(its[3])];
+        assert_eq!(held[held.len() - 5..], its);
+        trends.recall(|_, _| unreachable!("each was told"));
+    }
+
+    /// Whatever the interval, the time asked for is that of the chart, in
+    /// a thousand bars or so; with another one the trends begin again.
+    #[test]
+    fn a_new_interval_asks_for_its_own_time() {
+        let mut trends = Trends::default();
+        for (interval_ms, step_s, seconds) in [(1_000, 1, 240), (250, 1, 60), (10_000, 2, 2_400)] {
+            let mut snapshot = Snapshot {
+                interval_ms,
+                ..snapshot()
+            };
+            let at_ns = 90_000 * SECOND;
+            let used = counted(8, at_ns);
+            let metric = Metric::MemoryUsed;
+            put(&mut snapshot, metric, MEMORY, SCOPE_SYSTEM, used);
+            trends.record(&snapshot, at_ns);
+            let series = Series::new(metric, MEMORY, SCOPE_SYSTEM);
+            assert_eq!(trends.trend(&series, 9).steps, [], "it begins again");
+            let mut windows = Vec::new();
+            trends.recall(|_, window| {
+                windows.push(*window);
+                let mut bar = Bar::default();
+                bar.hold(1.0, 7.0, 7.0);
+                Some(vec![bar; window.count])
+            });
+            let window = windows[0];
+            assert_eq!((windows.len(), window.step_s), (1, step_s));
+            assert_eq!(window.start_s, 90_000 - seconds);
+            assert!(window.end_s() >= 90_000 && window.count < 1_300);
+            let steps = trends.trend(&series, usize::MAX).steps;
+            let told = steps.iter().filter(|step| **step == Some(7.0));
+            assert_eq!(told.count(), KEPT_STEPS, "{interval_ms} ms");
+        }
+    }
+
     #[test]
     fn a_sum_over_the_gpus_is_whole_or_a_gap() {
-        let mut trends = trends();
+        let mut trends = Trends::default();
         for (second, a) in [(1, Some(10)), (2, None), (3, Some(30)), (4, Some(30))] {
             beat(&mut trends, second, a, &[]);
         }
@@ -512,7 +675,7 @@ mod tests {
 
     #[test]
     fn a_process_has_its_part_while_it_holds_something() {
-        let mut trends = trends();
+        let mut trends = Trends::default();
         let process = test_process_key(5);
         beat(&mut trends, 1, Some(0), &[]);
         beat(&mut trends, 2, Some(0), &[(A, Some(4))]);

@@ -15,7 +15,7 @@ const PACKAGE: &str = "cpu.package.0";
 const GPU: &str = "gpu:GPU-a";
 
 fn state() -> State {
-    State::new(host(), 1_000, Grid::default())
+    State::new(host(), 1_000)
 }
 
 fn source(id: &str, series: Series, group: ReadGroup, rank: u8) -> Source {
@@ -397,28 +397,6 @@ fn processes_and_the_lists_of_the_gpus_make_one_table() {
     state.set_catalog(AdapterId::Nvml, Catalog::default());
     state.settle(6 * SECOND);
     assert_eq!(used(&state).1, None, "the GPU is gone");
-}
-
-#[test]
-fn a_new_interval_begins_the_trends_again() {
-    let mut state = state();
-    let series = Series::new(Metric::CpuUtilizationTotal, CPU, SCOPE_HOST);
-    let busy = source("busy", series.clone(), ReadGroup::Cpu, 0);
-    state.set_catalog(AdapterId::Procfs, catalog(vec![busy]));
-    for at in 1..4 {
-        read(
-            &mut state,
-            AdapterId::Procfs,
-            at * SECOND,
-            &[Ok(level(5.0))],
-        );
-        state.settle(at * SECOND);
-    }
-    state.set_interval(1_000);
-    assert_eq!(state.trends().trend(&series, 9).steps.len(), 8);
-    state.set_interval(500);
-    assert_eq!(state.trends().trend(&series, 9).steps.len(), 0);
-    assert_eq!(state.snapshot().interval_ms, 500);
 }
 
 /// The value is of the whole beat; what was seen in between makes it finer

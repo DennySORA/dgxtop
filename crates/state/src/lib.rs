@@ -1,7 +1,8 @@
 //! # dgxtop-state
 //!
-//! What dgxtop knows now (D-79): the latest value of every series, the
-//! process table and the short trends, in memory and gone with the process.
+//! What dgxtop knows now (D-79): the latest value of every series and the
+//! process table ([`State`]), and what the last minutes were like
+//! ([`Trends`]), in memory and gone with the process.
 //!
 //! The adapters' readings come in ([`State::apply`]); a counter becomes a
 //! rate against the reading before it, and of several sources of one series
@@ -17,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dgxtop_collectors::processes::{self, Clock, CpuTimes, GpuList};
 use dgxtop_collectors::together;
-use dgxtop_core::clock::Grid;
 use dgxtop_core::entity::{Entity, EntityKind, HOST, attributes};
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::Metric;
@@ -26,7 +26,7 @@ use dgxtop_core::reading::{AdapterId, Catalog, GpuProcessList, ProcessFacts, Rea
 use dgxtop_core::snapshot::{Entry, Host, Snapshot, Values};
 
 use crate::sources::KnownSource;
-pub use crate::trends::{TREND_BEATS, Trends};
+pub use crate::trends::{Drawn, TREND_BEATS, Trends};
 
 /// What dgxtop knows now, and what it needs to understand the next reading.
 #[derive(Debug)]
@@ -34,9 +34,6 @@ pub struct State {
     snapshot: Snapshot,
     catalogs: BTreeMap<AdapterId, Known>,
     listed: Listed,
-    /// The beats lie on it.
-    grid: Grid,
-    trends: Trends,
 }
 
 /// What an adapter reads, by the places its readings name.
@@ -68,26 +65,19 @@ impl Known {
 
 impl State {
     /// Nothing read yet of `host`, whose adapters are read every
-    /// `interval_ms` at the moments of `grid`.
+    /// `interval_ms`.
     #[must_use]
-    pub fn new(host: Host, interval_ms: u32, grid: Grid) -> Self {
+    pub fn new(host: Host, interval_ms: u32) -> Self {
         Self {
             snapshot: Snapshot::empty(host, interval_ms),
             catalogs: BTreeMap::new(),
             listed: Listed::default(),
-            grid,
-            trends: Trends::new(grid, interval_ms),
         }
     }
 
     #[must_use]
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
-    }
-
-    #[must_use]
-    pub const fn trends(&self) -> &Trends {
-        &self.trends
     }
 
     /// Whether `adapter` told everything it can of the host as it is now: a
@@ -103,13 +93,9 @@ impl State {
         has_told && (!counts_ticks || rows.all(|row| row.cpu_percent.is_some()))
     }
 
-    /// Everything is read every `interval_ms` from now on. The trends begin
-    /// again: their steps are parts of it.
-    pub fn set_interval(&mut self, interval_ms: u32) {
-        if self.snapshot.interval_ms != interval_ms {
-            self.snapshot.interval_ms = interval_ms;
-            self.trends = Trends::new(self.grid, interval_ms);
-        }
+    /// Everything is read every `interval_ms` from now on.
+    pub const fn set_interval(&mut self, interval_ms: u32) {
+        self.snapshot.interval_ms = interval_ms;
     }
 
     /// Takes what `adapter` can read now. A source it had before goes on
@@ -209,7 +195,6 @@ impl State {
     pub fn settle(&mut self, now_ns: u64) {
         self.join_processes(now_ns);
         self.work_out(now_ns);
-        self.trends.record(&self.snapshot, now_ns);
         self.snapshot.revision += 1;
     }
 

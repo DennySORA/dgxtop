@@ -198,6 +198,15 @@ impl Rig {
         bars.iter().enumerate().filter_map(told).collect()
     }
 
+    /// What the job held on the GPU labelled `gpu` in the last three seconds
+    /// that are over; `None` while the file is awaited.
+    fn job_held(&self, gpu: &str) -> Option<Vec<Option<f64>>> {
+        let window = Window::ending_at(START + self.now() - 1, 1, 3, 0);
+        let mut pages = self.history.open();
+        let bars = pages.held_by(&test_process_key(9), gpu, &window);
+        (!pages.is_waiting()).then(|| bars.iter().map(Bar::mean).collect())
+    }
+
     fn job(&self, bar: BarSize) -> Option<RunDetail> {
         let request = RunRequest {
             key: test_process_key(9),
@@ -403,12 +412,18 @@ fn the_recording_starts_on_top_of_the_file() {
     assert_eq!(rig.history.runs().runs, []);
     assert_eq!(rig.history.runs().tracked.len(), 1);
     assert_eq!(rig.bars(1), []);
+    let gpu = entity::gpu_label(&GPU.into(), None);
+    assert_eq!(rig.job_held(&gpu), None, "it may be in the file");
     let store = Store::default();
     let file = rig.keeper.open(Box::new(store), &rig.logger);
     assert!(file.is_some());
     rig.run(2, 50.0);
     assert_eq!(rig.history.runs().runs.len(), 1);
     assert_eq!(rig.bars(1), [(3, 1.0, 50.0)]);
+    rig.run(2, 50.0);
+    let held = Some(f64::from(1 << 30));
+    assert_eq!(rig.job_held(&gpu), Some(vec![held, held, None]));
+    assert_eq!(rig.job_held("GPU 7"), Some(vec![None; 3]));
 }
 
 /// A file that cannot be read is left alone: this run is recorded in memory,

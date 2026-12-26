@@ -303,6 +303,29 @@ impl Runs {
         })
     }
 
+    /// What the run `key` held on the GPU labelled `gpu`; nothing in the bars
+    /// it told nothing of.
+    pub(crate) fn held_by(
+        &self,
+        key: &ProcessKey,
+        gpu: &str,
+        window: &Window,
+        blocks: &mut Blocks,
+    ) -> Vec<Bar> {
+        let metric = |run: &&Run| {
+            let slot = run.info().gpus.iter().position(|its| its == gpu)?;
+            RunMetric::of_gpu(slot, GpuFigure::Memory)
+        };
+        let track = self.by_key.get(key).and_then(|run| {
+            let metric = metric(&run)?;
+            Some(run.track(metric))
+        });
+        track.map_or_else(
+            || vec![Bar::default(); window.count],
+            |track| blocks.bars(track, window),
+        )
+    }
+
     /// The parts of a chart of what the GPUs labelled `gpus` held together,
     /// which was told for the time that `total` holds: one for each color, a
     /// mean for each bar, a time a process was not listed as 0. Processes of

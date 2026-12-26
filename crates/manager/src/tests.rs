@@ -57,7 +57,7 @@ fn bench_with(start: StartSettings, time: Arc<dyn TimeProvider>, clock: Arc<Fake
         system_details: false,
         processes: Vec::new(),
     };
-    let schedule = Arc::new(Schedule::new(wanted, Grid::default()));
+    let schedule = Arc::new(Schedule::new(wanted, Grid::of(&*clock)));
     let host = testing::host();
     let boot = host.boot.clone();
     let inbox = Inbox::default();
@@ -434,6 +434,29 @@ fn the_runs_are_recorded_and_deleted() {
     assert_eq!(run.pid.get(), 10);
     assert_eq!(told(&mut bench, Command::DeleteRuns(vec![run])), text);
     assert_eq!(runs(&bench), 0);
+}
+
+/// A live chart begins with what was recorded before, so another interval
+/// empties none (D-174).
+#[test]
+fn a_new_interval_keeps_the_live_charts() {
+    let mut bench = Bench::at_work();
+    let chart = |model: &ViewModel| -> Vec<Option<f32>> {
+        let cpu = model.modules.cpu.as_ref().unwrap();
+        cpu.utilization_trend.steps.clone()
+    };
+    let beat = |bench: &mut Bench, busy: f64| {
+        bench.clock.advance_ms(1_000);
+        bench.read(busy, &[10]);
+        chart(&bench.turn().unwrap())
+    };
+    for _ in 0..20 {
+        beat(&mut bench, 40.0);
+    }
+    bench.command(Command::Set(Setting::Interval(500)));
+    let steps = beat(&mut bench, 60.0);
+    let told = steps.iter().filter(|step| **step == Some(40.0)).count();
+    assert!(told > 18 * 8, "eight steps a second now: {steps:?}");
 }
 
 /// The history view has its charts in the frame that answers the key.

@@ -191,6 +191,14 @@ impl Pages<'_> {
         of.bars(series, window, blocks)
     }
 
+    /// What the run `key` held on the GPU labelled `gpu` in each bar of
+    /// `window`.
+    #[must_use]
+    pub fn held_by(&mut self, key: &ProcessKey, gpu: &str, window: &Window) -> Vec<Bar> {
+        let Book { runs, blocks, .. } = &mut *self.book;
+        runs.held_by(key, gpu, window, blocks)
+    }
+
     /// Each process's part of a chart of what the GPUs labelled `gpus` held
     /// together, whose bars over `window` are `total`.
     #[must_use]
@@ -213,10 +221,10 @@ impl Pages<'_> {
     }
 
     /// Whether some of what was read is missing because only the file has
-    /// it: the keeper brings it back and tells.
+    /// it: the keeper brings it back.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
-        self.book.blocks.is_waiting()
+        self.book.is_opening || self.book.blocks.is_waiting()
     }
 }
 

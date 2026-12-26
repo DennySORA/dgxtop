@@ -13,6 +13,7 @@ use dgxtop_core::action::{Actor, StopRequest};
 use dgxtop_core::clock::{TimeProvider, ms_to_ns, until};
 use dgxtop_core::commands::{About, Command};
 use dgxtop_core::config::Settings;
+use dgxtop_core::entity::Entity;
 use dgxtop_core::ports::{ControlCompletion, LogLevel, Logger};
 use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::reading::AdapterId;
@@ -21,6 +22,7 @@ use dgxtop_core::snapshot::Host;
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::BannerLevel;
 use dgxtop_history::History;
+use dgxtop_state::{Drawn, Trends};
 
 use crate::history::{HistoryCharts, Present};
 use crate::presentation::{Moment, charts, run_request, view_model};
@@ -128,6 +130,8 @@ pub struct Manager {
     utc_offset_s: i32,
     pub(crate) session: Session,
     pub(crate) telemetry: Telemetry,
+    /// The last minutes of what the live charts draw.
+    trends: Trends,
     pub(crate) history: History,
     pub(crate) settings: RunSettings,
     pub(crate) actor: Actor,
@@ -160,6 +164,7 @@ impl Manager {
         let settings = RunSettings::new(setup.settings, setup.actor.any_user, ports.settings);
         let charts = HistoryCharts::new(ports.history.clone(), setup.utc_offset_s);
         let manager = Self {
+            trends: Trends::new(ports.schedule.grid()),
             telemetry: Telemetry::new(setup.host, &setup.adapters, ports.schedule),
             clock: ports.clock,
             logger: ports.logger,
@@ -277,6 +282,7 @@ impl Manager {
     fn settle(&mut self, now_ns: u64) {
         self.telemetry.settle(now_ns);
         let snapshot = self.telemetry.state().snapshot();
+        self.trends.record(snapshot, now_ns);
         self.slowdowns.observe(snapshot, now_ns);
         self.charts.outdate();
         if self.history.record(snapshot)
@@ -285,7 +291,25 @@ impl Manager {
             // One still at work is asked again after the next table.
             probe.try_send(()).unwrap_or_default();
         }
+        self.recall();
         self.frame.is_outdated = true;
+    }
+
+    /// The live charts begin with what was recorded before (D-174).
+    fn recall(&mut self) {
+        let snapshot = self.telemetry.state().snapshot();
+        let mut pages = None;
+        self.trends.recall(|drawn, window| {
+            let pages = pages.get_or_insert_with(|| self.history.open());
+            let bars = match drawn {
+                Drawn::Series(series) => pages.bars(series, window),
+                Drawn::Held(process, gpu) => {
+                    let label = snapshot.entity(gpu).map(Entity::gpu_label);
+                    pages.held_by(process, &label.unwrap_or_default(), window)
+                }
+            };
+            (!pages.is_waiting()).then_some(bars)
+        });
     }
 
     // ----- the screen -------------------------------------------------------
@@ -312,8 +336,7 @@ impl Manager {
             is_outdated: false,
         };
         let columns = self.frame.columns;
-        let state = self.telemetry.state();
-        let (snapshot, trends) = (state.snapshot(), state.trends());
+        let (snapshot, trends) = (self.telemetry.state().snapshot(), &self.trends);
         let session = self.session.state();
         let interval_ms = self.settings.current().interval_ms;
         let present = Present::of(&*self.clock, interval_ms);
