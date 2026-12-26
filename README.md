@@ -24,11 +24,13 @@ every GPU job from start to end, and the last minutes before the machine went do
 - **Who holds my GPU memory?** Every job has its own color, the same in every bar, chart and list.
 - **What happened to last night's training?** Open its run: how long it ran, how it ended, and its
   charts second by second.
+- **What went wrong on this machine?** dgxtop collects the errors from the system's log by itself,
+  sorts them and says in plain words what each one means.
 - **Why did the machine turn off?** dgxtop keeps a flight recorder and names the parts to suspect.
 - **Does it cost much?** About 3 % of one CPU core and 75 MB of RAM, with two busy GPUs.
 
 **New in 3.0:** a new interface that glides instead of jumping, the live view, a history of every
-second, the flight recorder for crashes, GPUs side by side, voltages, RAM modules and fans, quiet
+second, an error log that collects itself, the flight recorder for crashes, GPUs side by side, voltages, RAM modules and fans, quiet
 messages, and an engine rebuilt to stay light. [All that changed](docs/releases/v3.0.0.md)
 
 ## Install
@@ -126,6 +128,37 @@ memory, and its end: a clean exit, an error code, a signal, out of memory, an er
 restart of the machine. `Enter` opens it with its command and charts. `e` shows the whole command and
 `y` copies it. `Space` marks runs and `d` deletes them.
 
+### Have every error collected · `5`
+
+<img src="docs/images/errors.png" alt="The page Serious of a workstation: seven sudden stops and a drive error with their dates, and below them the suspects and clues of the selected one" width="100%">
+
+<sub>The real record of a workstation, found in its system log. The log lines below it are cut off.</sub>
+
+You no longer search `journalctl` and `dmesg` yourself. dgxtop reads the system's log, picks out what
+matters, sorts it into pages (`h` / `l`) and keeps it, also after the system has thrown its own log
+away:
+
+| Page | What it collects | Kept |
+|---|---|---|
+| `Power & crashes` | Sudden stops, kernel crashes, standstills | for good |
+| | Proper restarts | 365 days |
+| `Hardware` | Errors of the CPU, memory, drives and file systems, voltages out of range | for good |
+| | Corrected PCIe errors, a CPU that got too warm | 90 days |
+| `GPU` | Failures of the GPU itself | for good |
+| | Errors of a program on the GPU, a GPU held back by heat or power | 90 days |
+| `Programs` | Out of memory | for good |
+| | Crashed programs and failed services | 30 days |
+| | Other errors of the kernel | 7 days |
+
+`Serious` gathers all that is kept for good. The same error within an hour is one row with a count.
+`Enter` opens a row: what it means, when it began and ended, and the original log lines.
+
+It also finds what happened while dgxtop was closed, and before it was installed, as far back as the
+system's log goes. Linux shows that log to root and to the groups `adm` and `systemd-journal`.
+
+**Ask an AI about it.** `y` copies an event as JSON that explains itself, and `dgxtop --events-json`
+prints all of them. Paste that into any chat.
+
 ### Find out why the machine died · `5`
 
 <img src="docs/images/sudden-stop.png" alt="A sudden stop opened: suspect power supply, then wall power or mainboard; seven clues; and three and a half minutes of power, load, voltages and temperatures before it" width="100%">
@@ -137,14 +170,6 @@ to the drive every ten seconds, every two under load, with power peaks, voltages
 the busiest programs. After a sudden stop you find the minutes before it and **the parts to
 suspect**, each with its reason: power supply, wall power, mainboard, CPU, memory, GPU, drive,
 cooling or software.
-
-`h` / `l` lead through the pages: `Serious`, `Power & crashes`, `Hardware`, `GPU` and `Programs`.
-They hold sudden stops, kernel crashes, errors of the CPU, memory, drives, PCIe and GPU, programs out
-of memory, crashes and failed services, also from before dgxtop was installed, as far back as the
-system's journal goes.
-
-**Ask an AI about it.** `y` copies an event as JSON that explains itself, and `dgxtop --events-json`
-prints all of them. Paste that into any chat.
 
 > The suspects are hints, not proof. A swing shorter than about 20 ms, or a voltage that dips
 > between two readings, is not seen.
