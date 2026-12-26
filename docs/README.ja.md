@@ -8,9 +8,9 @@ Linux の端末で動く NVIDIA GPU モニター。DGX Spark のために作り�
 
 [English](../README.md) · [繁體中文](README.zh-TW.md) · [プロジェクトページ](https://dennysora.me/en/projects/tools/dgxtop/) · [リリース](https://github.com/DennySORA/dgxtop/releases)
 
-<img src="images/tour.gif" alt="DGX Spark での dgxtop：大きな 96 % のライブ画面、概要、GPU、2 つの履歴、プロセス履歴と開いた実行、システム画面" width="100%">
+<img src="images/tour.gif" alt="GPU 2 基のワークステーションでの dgxtop：大きな数字のライブ画面、概要、GPU、2 つの履歴、プロセス履歴と開いたレンダリング、システム画面" width="100%">
 
-<sub>テスト負荷をかけた DGX Spark で、dgxtop を 30 秒で一巡り。</sub>
+<sub>ふだんの仕事をしている GPU 2 基のワークステーションで、dgxtop を 30 秒で一巡り。</sub>
 
 </div>
 

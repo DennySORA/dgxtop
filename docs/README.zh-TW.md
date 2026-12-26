@@ -8,9 +8,9 @@ Linux 終端機上的 NVIDIA GPU 監控工具，為 DGX Spark 打造，一般工
 
 [English](../README.md) · [日本語](README.ja.md) · [專案頁](https://dennysora.me/en/projects/tools/dgxtop/) · [版本發佈](https://github.com/DennySORA/dgxtop/releases)
 
-<img src="images/tour.gif" alt="在 DGX Spark 上瀏覽 dgxtop：大字 96 % 的即時畫面、總覽、GPU、兩種歷史、程序歷史與打開的一次執行，以及系統頁" width="100%">
+<img src="images/tour.gif" alt="在雙 GPU 工作站上瀏覽 dgxtop：即時大字畫面、總覽、GPU、兩種歷史、程序歷史與打開的一次算圖，以及系統頁" width="100%">
 
-<sub>DGX Spark 跑測試負載時，用半分鐘看完 dgxtop。</sub>
+<sub>雙 GPU 工作站的日常工作，用半分鐘看完 dgxtop。</sub>
 
 </div>
 

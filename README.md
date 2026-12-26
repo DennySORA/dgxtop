@@ -12,9 +12,9 @@ A terminal monitor for NVIDIA GPUs on Linux, made for DGX Spark and at home on a
 [![CI](https://github.com/DennySORA/dgxtop/actions/workflows/ci.yml/badge.svg)](https://github.com/DennySORA/dgxtop/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-<img src="docs/images/tour.gif" alt="A tour of dgxtop on a DGX Spark: the live view with a large 96 %, the Overview, the GPU view, both histories, the Process History with an opened run, and the System view" width="100%">
+<img src="docs/images/tour.gif" alt="A tour of dgxtop on a workstation with two GPUs: the live view in large digits, the Overview, the GPU view, both histories, the Process History with an opened render, and the System view" width="100%">
 
-<sub>Half a minute with dgxtop on a DGX Spark under a test load.</sub>
+<sub>Half a minute with dgxtop on a workstation with two GPUs, at its everyday work.</sub>
 
 </div>
 
