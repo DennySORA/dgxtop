@@ -1,0 +1,110 @@
+name: Apt repository
+
+# Rebuilds the signed apt repository on GitHub Pages from the newest published
+# releases, then installs dgxtop from it with apt. release.yml calls it after
+# publishing; on request it also publishes the repository without a release.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Release tag that apt must offer"
+        type: string
+        required: true
+    secrets:
+      APT_SIGNING_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag that apt must offer, such as v2.7.0"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apt-repository
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  # Redirects to the owner's custom domain while there is one.
+  REPOSITORY_URL: https://dennysora.github.io/dgxtop
+  # About 10 MB a release; a Pages site may hold 1 GB.
+  KEPT_RELEASES: "10"
+
+jobs:
+  build:
+    name: build and sign the repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apt-utils
+      # v0.x archives are named and packaged differently.
+      - name: Download the newest releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' \
+            | grep -E '^v([2-9]|[1-9][0-9]+)\.[0-9]+\.[0-9]+$' | sort -rV | head -n "$KEPT_RELEASES" > tags.txt
+          grep -qxF "$VERSION" tags.txt || { echo "${VERSION} is not among the newest releases"; exit 1; }
+          while read -r tag; do
+            gh release download "$tag" --dir "releases/${tag}" --pattern 'dgxtop-*.tar.gz' --pattern SHA256SUMS
+          done < tags.txt
+      - name: Build and sign
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          export GNUPGHOME="${RUNNER_TEMP}/gnupg"
+          install -d -m 0700 "$GNUPGHOME"
+          gpg --batch --import <<<"$APT_SIGNING_KEY"
+          APT_SIGNING_KEY_ID="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')"
+          export APT_SIGNING_KEY_ID
+          BASE_URL="$REPOSITORY_URL" scripts/build_apt_repository.sh releases site
+          rm -rf "${RUNNER_TEMP:?}/gnupg"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    name: publish the repository
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  install:
+    name: apt install on ${{ matrix.image }} (${{ matrix.runner }})
+    needs: deploy
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "debian:13"]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install with the README commands and run the binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+          curl -fsSL "${REPOSITORY_URL}/dgxtop-archive-keyring.gpg" -o /etc/apt/keyrings/dgxtop-archive-keyring.gpg
+          curl -fsSL "${REPOSITORY_URL}/dgxtop.sources" -o /etc/apt/sources.list.d/dgxtop.sources
+          # GitHub Pages may serve the previous index for up to ten minutes.
+          for attempt in $(seq 1 13); do
+            apt-get update
+            if apt-cache madison dgxtop | grep -qF " ${VERSION#v} "; then break; fi
+            test "$attempt" -lt 13 || { echo "apt does not offer ${VERSION}"; exit 1; }
+            sleep 60
+          done
+          apt-get install -y "dgxtop=${VERSION#v}"
+          dgxtop --version --verbose | tee version.txt
+          grep -qxF "dgxtop ${VERSION#v}" version.txt
