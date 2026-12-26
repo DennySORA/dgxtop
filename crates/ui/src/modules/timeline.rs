@@ -19,7 +19,9 @@ use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::state::Replay;
 use crate::theme::{LevelScale, ThemePalette};
-use crate::widgets::{Chart, RowCursor, draw_on_border, page_tails, say, split_columns};
+use crate::widgets::{
+    ARROWS_TURN, Chart, RowCursor, draw_on_border, page_tails, say, split_columns,
+};
 
 const PRESSURE: [(Metric, &str); 5] = [
     (Metric::IoPressureSomeAvg10, "I/O PSI some 10s"),
@@ -209,7 +211,7 @@ fn page_start(canvas: &mut Canvas<'_>, area: Rect, count: usize, show: &Show<'_>
     draw_on_border(
         canvas,
         area,
-        &page_tails((page, pages), Vec::new(), "part"),
+        &page_tails((page, pages), Vec::new(), "part", ARROWS_TURN),
         show.theme,
     );
     page * height

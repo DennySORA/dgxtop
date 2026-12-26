@@ -3,7 +3,7 @@
 //! and one run's whole record. The run's page keeps its top fixed
 //! ([`run_header`](super::run_header), D-116): what it ran and where, its
 //! parent, program and control group, when it started and ended and why,
-//! then the bar sizes `w` steps through. A divider joined to the panel's
+//! then the bar sizes `z`/`Z` step through. A divider joined to the panel's
 //! borders parts it from the charts, laid out like the Overview History's:
 //! panels of strips with their scale and legend, each column a bar of the
 //! chosen size, on the local clock's axis. Charts that would squeeze their
@@ -40,8 +40,8 @@ use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
 use crate::widgets::{
-    Column, RowCursor, Table, TableCell, crowds_out_the_pages, draw_divider, draw_on_border,
-    draw_panel, light_row, page_tails, say,
+    ARROWS_TURN, Column, RowCursor, Table, TableCell, crowds_out_the_pages, draw_divider,
+    draw_on_border, draw_panel, light_row, page_tails, say,
 };
 
 const MARK: &str = "✓";
@@ -73,9 +73,8 @@ const LIST_KEYS: &[&str] = &[
 ];
 /// An opened run's: the keys turning its pages are on its divider (D-116).
 const RUN_KEYS: &[&str] = &[
-    "h/l/←/→ bar · Enter back · e command · y copy · d delete",
-    "h/l bar · Enter back · e command · y copy · d delete",
-    "h/l bar · Enter back · y copy · d delete",
+    "z/Z zoom · Enter back · e command · y copy · d delete",
+    "z/Z zoom · Enter back · y copy · d delete",
     "Enter back · d delete",
 ];
 
@@ -261,7 +260,7 @@ fn draw_run(
         next.push("Details".to_owned());
     }
     let next = if page < last { next } else { Vec::new() };
-    let tails = page_tails((page, last + 1), next, "panel");
+    let tails = page_tails((page, last + 1), next, "panel", ARROWS_TURN);
     match divider {
         Some(divider) => draw_divider(canvas, divider, &tails, theme),
         None => draw_on_border(canvas, area, &tails, theme),

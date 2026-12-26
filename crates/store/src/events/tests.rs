@@ -59,6 +59,29 @@ fn what_was_kept_is_there_after_a_sudden_end() {
     assert_eq!(stored.moments, [moment(20), moment(30)]);
 }
 
+/// What led up to an older event is looked up in the same file (D-181), its
+/// programs only where they are asked for.
+#[test]
+fn the_moments_of_a_window_are_found_again() {
+    let folder = Scratch::new();
+    let mut file = EventFile::new(folder.path("events.sqlite3"), Arc::new(NullLogger));
+    file.load().unwrap();
+    let full = |at_ms| Moment {
+        programs: vec!["blender 42 · GPU 0 3.7 GiB".to_owned()],
+        ..moment(at_ms)
+    };
+    for at_ms in [10, 20, 30] {
+        file.keep(&full(at_ms), 0).unwrap();
+    }
+    let window = Window {
+        from_ms: 10,
+        to_ms: 20,
+    };
+    assert_eq!(file.moments(window, true).unwrap(), [full(10), full(20)]);
+    let without = [moment(10), moment(20)];
+    assert_eq!(file.moments(window, false).unwrap(), without);
+}
+
 fn all(path: &Path) -> Vec<Moment> {
     let mut found = Vec::new();
     let window = Window {

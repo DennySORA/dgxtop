@@ -99,6 +99,22 @@ pub struct Cli {
     )]
     pub incident_json: Option<i64>,
 
+    /// Write everything about this machine's errors into one package and print its path: each trouble with the system's log and dgxtop's readings around it, for a person or a language model that looks for the cause. The same as Settings, Report; it runs beside a running dgxtop.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "check_config",
+            "diagnostics_json",
+            "events_json",
+            "incident_json",
+            "snapshot_json",
+            "replay",
+            "version",
+            "any_user",
+        ]
+    )]
+    pub export_report: bool,
+
     /// With --snapshot-json: leave out what names the host, its hardware and its users, so the document can be shared: the host's name, GPU UUIDs and serial numbers, mount points and other paths, interface names, and the names and owners' login names of the GPU processes.
     #[arg(long, requires = "snapshot_json")]
     pub redact: bool,

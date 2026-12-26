@@ -8,6 +8,7 @@ use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::{HeldByCommandLine, Settings};
 use dgxtop_core::event::clues::{Clue, Part};
 use dgxtop_core::event::figures::{Column, Kept, Moment, Record};
+use dgxtop_core::event::trace::{NVIDIA, Trace, Versions};
 use dgxtop_core::event::{Event, EventKind, EventsView, Logged};
 use dgxtop_core::identity::{ProcessKey, Series};
 use dgxtop_core::metric::{Metric, Scalar, Unit};
@@ -897,14 +898,63 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
         settings_trouble: None,
         finished: Vec::new(),
         events: Arc::new(events()),
+        now_ms: EVENTS_MS + 3_600_000,
         utc_offset_s: 0,
     }
 }
 
-/// A sudden stop with the minutes before it, and an event or two of each
-/// other class.
+/// When the latest of [`events`] happened.
+const EVENTS_MS: i64 = 1_760_000_000_000;
+
+/// A standstill of NVIDIA's driver after its errors, in all its words.
+fn standstill() -> [Logged; 2] {
+    let at_ms = EVENTS_MS - 7_200_000;
+    let mut trace = Trace {
+        program: "blender".to_owned(),
+        pid: Some(4242),
+        cpu: Some(15),
+        seconds: 651,
+        ..Trace::default()
+    };
+    trace.step("btreeUnlink", NVIDIA);
+    trace.step("intermapDelDmaMapping", NVIDIA);
+    trace.waits("chrome");
+    let mut versions = Versions::default();
+    versions.take("Linux version 6.12.122+deb13-amd64 (gcc 14)");
+    versions.take("NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release");
+    let mut stuck = Event::new(at_ms, NVIDIA, trace.words());
+    stuck.last_ms = at_ms + 660_000;
+    stuck.times = 212;
+    stuck.add_line("watchdog: BUG: soft lockup - CPU#15 stuck for 26s! [blender:4242]");
+    stuck.add_line("Modules linked in: nvidia_uvm(O) nvidia(O) xfs");
+    stuck.add_line("RIP: 0010:btreeUnlink+0x1df/0x360 [nvidia]");
+    stuck.clues = vec![Clue {
+        seen: "the memory of GPU 0 was 97 % full, 0.4 GiB left".to_owned(),
+        weighs: vec![(Part::Software, 4)],
+    }];
+    stuck.trace = Some(trace);
+    stuck.versions = versions.clone();
+    let words = "intermapRegisterDmaMapping: Failed to insert new mapping node";
+    let mut failed = Event::new(at_ms - 4_500_000, NVIDIA, words);
+    failed.last_ms = at_ms - 36_000;
+    failed.times = 10;
+    failed.add_line(&format!("NVRM: {words}"));
+    failed.versions = versions;
+    [
+        (98, EventKind::Lockup, stuck),
+        (97, EventKind::DriverError, failed),
+    ]
+    .map(|(number, kind, event)| Logged {
+        number,
+        kind,
+        event,
+    })
+}
+
+/// A sudden stop with the minutes before it, a standstill, and an event or
+/// two of each other class.
 pub(crate) fn events() -> EventsView {
-    const AT_MS: i64 = 1_760_000_000_000;
+    const AT_MS: i64 = EVENTS_MS;
     let figure = |part: &str, metric, kept, value| {
         let column = Column {
             part: part.to_owned(),
@@ -964,9 +1014,9 @@ pub(crate) fn events() -> EventsView {
         EventKind::Restart,
     ];
     let others = (1..).zip(kinds).map(|(number, kind)| {
-        let mut event = Event::new(AT_MS - number * 3_600_000, "part", "it went wrong");
+        let mut event = Event::new(AT_MS - (number + 4) * 3_600_000, "part", "it went wrong");
         event.times = u32::try_from(number).unwrap_or(1);
-        event.add_line("what the kernel wrote about it");
+        event.add_line("what the kernel wrote about it: it failed");
         Logged {
             number,
             kind,
@@ -978,11 +1028,8 @@ pub(crate) fn events() -> EventsView {
         kind: EventKind::SuddenStop,
         event: stop,
     };
-    EventsView {
-        events: std::iter::once(stop).chain(others).collect(),
-        trouble: None,
-        is_ready: true,
-    }
+    let events = std::iter::once(stop).chain(standstill()).chain(others);
+    EventsView::new(events.collect(), None, true)
 }
 
 /// A run of 2 h 15 min in color 2 that exited at 14:02.

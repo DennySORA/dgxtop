@@ -46,6 +46,36 @@ impl EventLog {
         &self.events
     }
 
+    #[must_use]
+    pub fn find(&self, number: i64) -> Option<&Logged> {
+        let mut latest_first = self.events.iter().rev();
+        latest_first.find(|logged| logged.number == number)
+    }
+
+    /// Hands over all events, to be told again under new numbers. Each is
+    /// then to be put back or let go.
+    pub fn begin_again(&mut self) -> Vec<Logged> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Puts an event back that is written down as it is.
+    pub fn put_back(&mut self, logged: Logged) {
+        self.insert(logged);
+    }
+
+    /// Lets the event of `number` go, which was told again.
+    pub fn let_go(&mut self, number: i64) {
+        self.events.retain(|logged| logged.number != number);
+        self.changed.remove(&number);
+        self.gone.push(number);
+    }
+
+    fn insert(&mut self, logged: Logged) {
+        let at_ms = logged.event.at_ms;
+        let place = self.events.partition_point(|it| it.event.at_ms <= at_ms);
+        self.events.insert(place, logged);
+    }
+
     /// Takes in an event and returns its number: of the one before it where
     /// the same thing happened again.
     pub fn add(&mut self, kind: EventKind, event: Event) -> i64 {
@@ -54,17 +84,11 @@ impl EventLog {
         }
         self.last_number += 1;
         let number = self.last_number;
-        let place = self
-            .events
-            .partition_point(|logged| logged.event.at_ms <= event.at_ms);
-        self.events.insert(
-            place,
-            Logged {
-                number,
-                kind,
-                event,
-            },
-        );
+        self.insert(Logged {
+            number,
+            kind,
+            event,
+        });
         self.changed.insert(number);
         number
     }
@@ -85,9 +109,15 @@ impl EventLog {
         known.last_ms = known.last_ms.max(event.last_ms);
         known.summary.clone_from(&event.summary);
         for line in &event.lines {
-            known.add_line(line);
+            if kind == EventKind::DriverError {
+                known.add_new_line(line);
+            } else {
+                known.add_line(line);
+            }
         }
-        if event.record.is_some() {
+        // The minutes before the first time led to it; before a repeat the
+        // trouble was already there.
+        if known.record.is_none() {
             known.record.clone_from(&event.record);
         }
         self.changed.insert(same.number);
@@ -170,12 +200,13 @@ impl EventLog {
 }
 
 /// The same message about another address or process is the same message.
-fn without_numbers(text: &str) -> impl Iterator<Item = char> + '_ {
+pub(super) fn without_numbers(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars().filter(|it| !it.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::figures::Record;
     use super::*;
 
     const HOUR: i64 = SAME_MS;
@@ -201,6 +232,42 @@ mod tests {
     }
 
     #[test]
+    fn the_minutes_before_the_first_time_stay() {
+        let mut log = EventLog::default();
+        let stuck = |at_ms, program: &str| {
+            let mut event = Event::new(at_ms, "nvidia", "it does not get on");
+            let programs = vec![program.to_owned()];
+            event.record = Some(Record {
+                programs,
+                ..Record::default()
+            });
+            event
+        };
+        log.add(EventKind::Lockup, stuck(0, "what led to it"));
+        log.add(EventKind::Lockup, stuck(HOUR, "what came of it"));
+        let record = log.events()[0].event.record.as_ref().unwrap();
+        assert_eq!(record.programs, ["what led to it"]);
+    }
+
+    #[test]
+    fn a_journal_that_is_read_again_goes_on_with_new_numbers() {
+        let stop = |at_ms| Event::new(at_ms, "machine", "stopped");
+        let mut log = EventLog::default();
+        log.add(EventKind::SuddenStop, stop(1));
+        log.add(EventKind::SuddenStop, stop(2));
+        log.take_changes();
+        let mut earlier = log.begin_again();
+        assert_eq!(log.events(), []);
+        assert_eq!(log.add(EventKind::SuddenStop, stop(3)), 3);
+        log.put_back(earlier.remove(0));
+        log.let_go(2);
+        let changes = log.take_changes().unwrap();
+        assert_eq!((changes.put.len(), changes.gone), (1, vec![2]));
+        let at: Vec<i64> = log.events().iter().map(|it| it.event.at_ms).collect();
+        assert_eq!(at, [1, 3]);
+    }
+
+    #[test]
     fn each_sudden_stop_counts_for_itself() {
         let mut log = EventLog::default();
         for at_ms in [10, 5] {
@@ -218,7 +285,7 @@ mod tests {
         log.add(EventKind::KernelMessage, Event::new(5 * DAY_MS, "", "g"));
         let put = log.take_changes().unwrap().put.len();
         assert_eq!((put, log.take_changes()), (3, None));
-        log.prune(8 * DAY_MS);
+        log.prune(31 * DAY_MS);
         assert_eq!(log.events().len(), 2);
         let changes = log.take_changes().unwrap();
         assert_eq!((changes.put.len(), changes.gone), (0, vec![old]));

@@ -800,7 +800,7 @@ fn the_memory_legend_scrolls_by_itself() {
         .collect();
     let legend = desk.screen().area_of(&Hit::MemoryProcesses).unwrap();
     assert!(desk.screen().contains("▼"));
-    desk.keys("] ] [");
+    desk.keys("l Right h");
     assert_eq!(desk.ui().memory_scroll, 1);
     let over = (legend.x + 1, legend.y);
     desk.mouse(MouseEventKind::ScrollDown, over);
@@ -866,20 +866,24 @@ fn the_gpu_view_switches_the_gpu_and_turns_its_pages() {
     assert!(desk.screen().contains("page 1 of"));
 }
 
-/// The chart pages share a bar size and scroll by bands; `↑`/`↓` pick the
-/// GPU on the GPU History.
+/// The chart pages share a bar size and scroll by bands; `←`/`→` pick the
+/// GPU, as on the GPU view, and where there is none to pick they say what
+/// goes through the time (D-183).
 #[test]
-fn the_chart_pages_step_bars_scroll_and_pick_the_gpu() {
+fn the_chart_pages_zoom_scroll_and_pick_the_gpu() {
     let mut desk = Desk::on(Tab::OverviewHistory);
     desk.size = (120, 20);
     let first = desk.ui().history.charts.bar;
-    desk.keys("l");
+    desk.keys("Z");
     assert_eq!(
         desk.ui().history.charts.bar,
         first.step_of_the_machine(true)
     );
-    desk.keys("W h w");
+    desk.keys("z z Z");
     assert_eq!(desk.ui().history.charts.bar, first);
+    desk.keys("l Left");
+    assert_eq!(desk.ui().history.charts.bar, first);
+    assert_eq!(desk.answer(), Some(NOTHING_BESIDE));
     desk.click_on(&Hit::Bar(BarSize::OneHour));
     assert_eq!(desk.model.session.charts.bar.token(), "1h");
     desk.keys("Down Down Up");
@@ -893,13 +897,13 @@ fn the_chart_pages_step_bars_scroll_and_pick_the_gpu() {
     let picked = |desk: &Desk| (desk.ui().history.one_gpu, desk.ui().gpu.clone());
     let one = |gpu: &str| (true, Some(gpu.into()));
     assert_eq!(picked(&desk), (false, None), "all GPUs");
-    desk.keys("Down");
+    desk.keys("Right");
     assert_eq!(picked(&desk), one("gpu:GPU-0"));
-    desk.keys("Down");
+    desk.keys("l");
     assert_eq!(picked(&desk), one("gpu:GPU-1"));
-    desk.keys("Down");
+    desk.keys("Right");
     assert_eq!(picked(&desk), (false, Some("gpu:GPU-1".into())), "round");
-    desk.keys("Up");
+    desk.keys("Left");
     assert_eq!(picked(&desk), one("gpu:GPU-1"));
     desk.size = (150, 44);
     desk.click("GPU Overview");
@@ -907,7 +911,7 @@ fn the_chart_pages_step_bars_scroll_and_pick_the_gpu() {
     desk.click("GPU 1 · GB10");
     assert_eq!(picked(&desk), one("gpu:GPU-1"));
     desk.size = (100, 12);
-    desk.keys("PgDn");
+    desk.keys("Down");
     assert_eq!((desk.tab(), desk.ui().page()), (Tab::GpuHistory, 1));
     desk.size = (150, 44);
     desk.keys("2");
@@ -930,7 +934,7 @@ fn the_chart_pages_look_back_in_time() {
     assert_eq!(until(&desk), None, "nothing is known of later");
     desk.keys("[ [ [ ]");
     assert_eq!(until(&desk), Some(axis.recorded.1 - 2 * half_s));
-    desk.keys("4 W w");
+    desk.keys("4 z Z");
     assert_eq!(until(&desk), Some(axis.recorded.1 - 2 * half_s));
     desk.mouse(MouseEventKind::ScrollRight, (5, 5));
     desk.mouse(MouseEventKind::ScrollRight, (5, 5));
@@ -1007,7 +1011,7 @@ fn an_opened_run_has_keys_of_its_own() {
     desk.keys("Down");
     assert!(desk.screen().contains("page 2 of"));
     assert_eq!(desk.run(), Some(42));
-    desk.keys("w");
+    desk.keys("Z");
     assert_eq!(desk.ui().history.run_charts.bar, BarSize::Auto.step(true));
     desk.size = (120, 30);
     assert!(!desk.screen().contains("--preview-method"));

@@ -11,7 +11,7 @@ use dgxtop_core::view::{
 };
 use ratatui::style::Color;
 
-use super::{ARROW_SCROLL_KEYS, draw, history_gpus, recorded_notes, scroll_tails};
+use super::{SCROLL_KEYS, draw, history_gpus, recorded_notes, scroll_tails};
 use crate::scene::Hit;
 use crate::stage::Screen;
 use crate::state::UiState;
@@ -431,16 +431,9 @@ fn the_title_keys_fit_the_width() {
     assert!(!title_row(&list, 50).contains("delete"), "no room for any");
     let run = on_the_run();
     for (width, keys) in [
-        (
-            120,
-            "h/l/←/→ bar · Enter back · e command · y copy · d delete",
-        ),
-        (
-            85,
-            "h/l/←/→ bar · Enter back · e command · y copy · d delete",
-        ),
-        (82, "h/l bar · Enter back · e command · y copy · d delete"),
-        (75, "h/l bar · Enter back · y copy · d delete"),
+        (120, "z/Z zoom · Enter back · e command · y copy · d delete"),
+        (82, "z/Z zoom · Enter back · e command · y copy · d delete"),
+        (75, "z/Z zoom · Enter back · y copy · d delete"),
         (60, "Enter back · d delete"),
     ] {
         let row = title_row(&run, width);
@@ -451,7 +444,7 @@ fn the_title_keys_fit_the_width() {
     // title the same keys as on one page; no key switches the run (D-116).
     let paged = run_page_of(&view, 0, (213, 37)).row(0);
     assert!(
-        paged.ends_with(" h/l/←/→ bar · Enter back · e command · y copy · d delete ╮"),
+        paged.ends_with(" z/Z zoom · Enter back · e command · y copy · d delete ╮"),
         "{paged}"
     );
     assert!(!paged.contains("next") && !paged.contains("page"));
@@ -470,17 +463,14 @@ fn the_gpu_history_shows_the_gpu_picked_from_the_band_scrolled_to() {
     // Rows for two of the GPU's four panels.
     let screen = drawn(&model_of(Some(history), None), &ui, (116, 10), draw);
     let (rows, text) = (screen.rows(), screen.text());
-    assert!(rows[0].contains("↑/↓ GPU"), "{text}");
+    assert!(rows[0].contains("h/l/←/→ GPU · z/Z zoom"), "{text}");
     let choices = " GPU Overview  GPU 0 · GB10  GPU 1 · GB10 ";
     assert!(rows[1].contains(choices), "{text}");
     assert!(!rows[1].contains("panel"), "{text}");
     // Its panels scroll: a divider says what is above and below (D-116).
     assert!(rows[2].starts_with('├') && rows[2].ends_with('┤'), "{text}");
     assert!(rows[2].contains("─ 1 panel above · "), "{text}");
-    assert!(
-        rows[2].ends_with(" below  PgUp/PgDn/^U/^D scroll ┤"),
-        "{text}"
-    );
+    assert!(rows[2].ends_with(" below  j/k/↑/↓ scroll ┤"), "{text}");
     assert!(!text.contains("GPU utilization"), "scrolled past: {text}");
     for title in ["GPU memory ─", "GPU temperature ─"] {
         assert!(text.contains(title), "{title}: {text}");
@@ -580,7 +570,7 @@ fn an_opened_run_shows_everything_known_of_it() {
     let size = (120, 30);
     let screen = run_page_of(&view, 0, size);
     let text = screen.text();
-    for part in ["Process History · run", "y copy", "h/l/←/→ bar"] {
+    for part in ["Process History · run", "y copy", "z/Z zoom"] {
         assert!(screen.row(0).contains(part), "{part}: {text}");
     }
     for entry in [
@@ -719,12 +709,11 @@ fn an_earlier_time_shows_in_the_title() {
 
 /// While a chart page's panels scroll its divider says what is above and
 /// below the ones shown, both ways even in its short form, with the keys
-/// scrolling (D-107, D-116): PgUp/PgDn on the GPU History, whose ↑/↓ pick
-/// the GPU, the arrows on the Overview History (D-148); nothing while all
-/// show.
+/// scrolling (D-107, D-116), the same on both pages (D-183); nothing while
+/// all show.
 #[test]
 fn the_scroll_divider_tells_both_ways() {
-    let tails = |above, below| scroll_tails(above, below, ARROW_SCROLL_KEYS);
+    let tails = |above, below| scroll_tails(above, below, SCROLL_KEYS);
     let told = |text: &str, keys| (text.to_owned(), keys);
     assert_eq!(
         tails(0, 1),
@@ -738,14 +727,10 @@ fn the_scroll_divider_tells_both_ways() {
     assert_eq!(tails(2, 0)[0].0, "2 panels above");
     assert_eq!(tails(1, 2)[0].0, "1 panel above · 2 panels below");
     assert_eq!(tails(1, 2)[3].0, "1 above · 2 below");
-    // On the screen each page names its own keys.
     let view = process_history_view();
-    for (tab, keys) in [
-        (Tab::OverviewHistory, "  j/k/↑/↓ scroll ┤"),
-        (Tab::GpuHistory, "  PgUp/PgDn/^U/^D scroll ┤"),
-    ] {
+    for tab in [Tab::OverviewHistory, Tab::GpuHistory] {
         let divider = shown_runs(&view, &on(tab), (100, 10)).row(2);
-        assert!(divider.ends_with(keys), "{divider}");
+        assert!(divider.ends_with("  j/k/↑/↓ scroll ┤"), "{divider}");
     }
 }
 

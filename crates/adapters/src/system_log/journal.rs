@@ -17,6 +17,9 @@ pub(super) const ASK_FOR_THE_END: [&str; 4] = [
     "--output-fields=MESSAGE,SYSLOG_IDENTIFIER",
 ];
 
+/// As text for a reader, with times to the microsecond.
+pub(super) const ASK_FOR_TEXT: [&str; 3] = ["--no-pager", "--quiet", "--output=short-iso-precise"];
+
 /// The messages systemd numbers, and what they tell.
 const NUMBERED: [(&str, LineOf); 4] = [
     ("f77379a8490b408bbe5f6940505a777b", LineOf::JournalStarted),

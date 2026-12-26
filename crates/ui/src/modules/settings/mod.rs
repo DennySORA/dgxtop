@@ -5,6 +5,8 @@
 mod form;
 mod sources;
 
+use std::borrow::Cow;
+
 use dgxtop_core::num::ToF64Lossy as _;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -12,6 +14,7 @@ use ratatui::text::Span;
 
 use super::Show;
 use crate::color::Rgb;
+use crate::format::display_width;
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
@@ -19,7 +22,7 @@ use crate::widgets::{
     Choice, Fill, RowCursor, Segment, Window, draw_bar, draw_choices, draw_panel, draw_rule,
     draw_scrollbar, light_box, light_row, note_on_border,
 };
-pub(crate) use form::Field;
+pub(crate) use form::{Entry, Field};
 use form::{GROUPS, Value};
 
 /// The keys acting on the form, at the right of its title (D-70).
@@ -27,7 +30,12 @@ const KEYS: [&str; 2] = [
     "j/k/↑/↓ select · h/l/←/→ change · Space next",
     "↑/↓ select · ←/→ change",
 ];
+/// Those on the row that writes the package.
+const EXPORT_KEYS: [&str; 2] = ["j/k/↑/↓ select · Enter write it", "Enter write it"];
 const SAVED: &str = "every change is kept for the next start";
+const EXPORT_HEADING: &str = "Report";
+const EXPORT_NAME: &str = "Error report";
+const EXPORT_TELLS: &str = "all logs and readings around every error, for a person or an LLM";
 /// Said of a setting the command line holds, in place of what it does.
 const HELD: &str = "set on the command line for this run; a change here is kept";
 const SELECTION_MARKER: &str = "▶";
@@ -48,23 +56,22 @@ const LEAST_SOURCES: u16 = 5;
 enum Line {
     Blank,
     Heading(&'static str),
-    Field(usize, Field),
+    Entry(usize, Entry),
 }
 
 /// The form line by line, with a blank one between two groups when it is
 /// `roomy`.
 fn lines(roomy: bool) -> Vec<Line> {
     let mut lines = Vec::new();
-    let mut index = 0;
-    for group in &GROUPS {
+    let mut entries = Entry::all().enumerate();
+    let groups = GROUPS.iter().map(|it| (it.heading, it.fields.len()));
+    for (heading, count) in groups.chain([(EXPORT_HEADING, 1)]) {
         if roomy && !lines.is_empty() {
             lines.push(Line::Blank);
         }
-        lines.push(Line::Heading(group.heading));
-        for field in group.fields {
-            lines.push(Line::Field(index, *field));
-            index += 1;
-        }
+        lines.push(Line::Heading(heading));
+        let entries = entries.by_ref().take(count);
+        lines.extend(entries.map(|(index, entry)| Line::Entry(index, entry)));
     }
     lines
 }
@@ -101,27 +108,32 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
 
 fn draw_form(canvas: &mut Canvas<'_>, area: Rect, lines: &[Line], show: &Show<'_>) {
     let theme = show.theme;
-    let inner = draw_panel(canvas, area, "Settings", &KEYS, theme);
+    let selected = Entry::all().nth(show.ui.setting);
+    let keys = match selected {
+        Some(Entry::Export) => EXPORT_KEYS,
+        _ => KEYS,
+    };
+    let inner = draw_panel(canvas, area, "Settings", &keys, theme);
     let mut rows = RowCursor::new(inner);
     // Where the rows have no room for what their values do, the border says
     // it of the selected one.
-    let sentences = Field::all().map(|field| tells(field, show).len());
+    let sentences = Field::all().map(|field| of_a_field(field, show).len());
+    let widest = sentences.chain([EXPORT_TELLS.len()]).max();
     let beside = usize::from(inner.width.saturating_sub(SENTENCE_AT));
-    let has_room = sentences.max().is_none_or(|widest| widest <= beside);
+    let has_room = widest.is_none_or(|widest| widest <= beside);
     if let Some(trouble) = &show.model.settings_trouble {
         if let Some(row) = rows.next_row() {
             canvas.write(row, trouble, Style::new().fg(theme.warning));
         }
     } else {
-        let selected = Field::all().nth(show.ui.setting);
         let told = selected.filter(|_| !has_room);
-        let note = told.map_or(SAVED, |field| tells(field, show));
-        note_on_border(canvas, area, note, theme);
+        let note = told.map_or(Cow::Borrowed(SAVED), |entry| tells(entry, show));
+        note_on_border(canvas, area, &note, theme);
     }
     let Some(body) = rows.rest() else { return };
     let selected = lines
         .iter()
-        .position(|line| matches!(line, Line::Field(index, _) if *index == show.ui.setting));
+        .position(|line| matches!(line, Line::Entry(index, _) if *index == show.ui.setting));
     let window = Window::around(selected, lines.len(), usize::from(body.height));
     let mut rows = RowCursor::new(body);
     for line in lines.iter().skip(window.first).take(window.shown) {
@@ -129,8 +141,8 @@ fn draw_form(canvas: &mut Canvas<'_>, area: Rect, lines: &[Line], show: &Show<'_
         match line {
             Line::Blank => {}
             Line::Heading(heading) => draw_heading(canvas, row, heading, theme),
-            Line::Field(index, field) => {
-                draw_field(canvas, row, (*index, *field), has_room, show);
+            Line::Entry(index, entry) => {
+                draw_entry(canvas, row, (*index, *entry), has_room, show);
             }
         }
     }
@@ -143,8 +155,17 @@ fn draw_heading(canvas: &mut Canvas<'_>, row: Rect, heading: &'static str, theme
     draw_rule(canvas, row, (&lead, Rgb::from(theme.primary)), &[], theme);
 }
 
+/// What the row does, or where what it did last is.
+fn tells<'a>(entry: Entry, show: &Show<'a>) -> Cow<'a, str> {
+    match (entry, &show.ui.export.last) {
+        (Entry::Field(field), _) => of_a_field(field, show).into(),
+        (Entry::Export, None) => EXPORT_TELLS.into(),
+        (Entry::Export, Some(file)) => format!("last: {file}").into(),
+    }
+}
+
 /// What the value of `field` does, or why it is not the one that was set.
-fn tells(field: Field, show: &Show<'_>) -> &'static str {
+fn of_a_field(field: Field, show: &Show<'_>) -> &'static str {
     if field.is_held(show.model.held) {
         HELD
     } else {
@@ -154,10 +175,10 @@ fn tells(field: Field, show: &Show<'_>) -> &'static str {
 
 /// `▶ Theme   dark  cyan  green  amber   the colors of the whole screen`, the
 /// sentence where the rows have room for one.
-fn draw_field(
+fn draw_entry(
     canvas: &mut Canvas<'_>,
     row: Rect,
-    (index, field): (usize, Field),
+    (index, entry): (usize, Entry),
     has_room: bool,
     show: &Show<'_>,
 ) {
@@ -177,23 +198,44 @@ fn draw_field(
     });
     let marker_style = Style::new().fg(theme.accent);
     canvas.write(columns.next(MARKER_WIDTH), marker, marker_style);
-    canvas.write(columns.next(NAME_WIDTH), field.name(), name_style);
+    let (name, is_held) = match entry {
+        Entry::Field(field) => (field.name(), field.is_held(show.model.held)),
+        Entry::Export => (EXPORT_NAME, false),
+    };
+    canvas.write(columns.next(NAME_WIDTH), name, name_style);
     let values = columns.next(VALUES_WIDTH);
-    if field.is_scale() {
-        draw_scale(canvas, values, field, show);
-    } else {
-        draw_values(canvas, values, field, show);
+    match entry {
+        Entry::Field(field) if field.is_scale() => draw_scale(canvas, values, field, show),
+        Entry::Field(field) => draw_values(canvas, values, field, show),
+        Entry::Export => draw_export(canvas, values, show),
     }
     if has_room {
-        let style = if field.is_held(show.model.held) {
+        let style = if is_held {
             Style::new().fg(theme.warning)
         } else if selected {
             theme.text_style()
         } else {
             theme.label_style()
         };
-        canvas.write(columns.0, tells(field, show), style);
+        canvas.write(columns.0, &tells(entry, show), style);
     }
+}
+
+/// The button that has the package written, or that it is being written.
+fn draw_export(canvas: &mut Canvas<'_>, place: Rect, show: &Show<'_>) {
+    let theme = show.theme;
+    let (text, style) = if show.ui.export.is_running {
+        (" writing…", theme.muted_style())
+    } else {
+        let style = Style::new().fg(theme.accent);
+        (" ▸ write it now ", style.add_modifier(Modifier::BOLD))
+    };
+    canvas.write(place, text, style);
+    let button = Rect {
+        width: saturate_u16(display_width(text)).min(place.width),
+        ..place
+    };
+    canvas.hit(button, Hit::Export);
 }
 
 /// What is left of a row, given out from the left.
@@ -325,7 +367,7 @@ mod tests {
     /// under the form only where there is room.
     #[test]
     fn a_short_screen_scrolls() {
-        let last = Field::all().count() - 1;
+        let last = Entry::all().count() - 1;
         let ui = UiState {
             setting: last,
             ..UiState::default()

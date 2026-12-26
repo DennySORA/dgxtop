@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 
 use dgxtop_core::clock::NANOS_PER_MILLI;
 use dgxtop_core::event::clues::suspects;
+use dgxtop_core::event::trace::Trace;
 use dgxtop_core::event::{EventKind, Logged};
 use dgxtop_core::gpu_error::{GpuError, ReportedError, gpu_error};
 use dgxtop_core::identity::ProcessKey;
@@ -22,6 +23,10 @@ const MAX_ALERTS: usize = 8;
 const UNKNOWN_ERROR: u16 = 999;
 /// An event is told for an hour after it, or after the machine was back.
 const EVENT_TOLD_MS: i64 = 3_600_000;
+/// The kernel tells of a standstill at least this often while it lasts.
+const GOES_ON_MS: i64 = 3 * 60_000;
+/// A stop so soon after the last word of a standstill ended it.
+const ENDED_BY_MS: i64 = 5 * 60_000;
 const GIB: f64 = 1_073_741_824.0;
 /// With less time left it is urgent.
 const URGENT_MINUTES: f64 = 60.0;
@@ -62,30 +67,83 @@ const fn alert(severity: Severity, text: String, subject: String) -> Alert {
 fn event_alerts(moment: &Moment<'_>) -> impl Iterator<Item = Alert> {
     let now_ns = moment.present.utc_ns_of(moment.now_ns);
     let since_ms = now_ns / NANOS_PER_MILLI.cast_signed() - EVENT_TOLD_MS;
-    let events = moment.events.events.iter();
-    let new = events.filter(move |logged| {
+    let events = &moment.events.events;
+    let new = events.iter().filter(move |logged| {
         let kind = logged.kind;
-        kind.is_serious() && kind != EventKind::GpuFailure && logged.event.last_ms >= since_ms
+        let is_told_with_the_standstill = kind == EventKind::SuddenStop
+            && events
+                .iter()
+                .any(|it| stop_after(events, it).is_some_and(|stop| stop.number == logged.number));
+        kind.is_serious()
+            && kind != EventKind::GpuFailure
+            && logged.event.last_ms >= since_ms
+            && !is_told_with_the_standstill
     });
     new.map(|logged| event_alert(moment, logged))
 }
 
-/// `the machine stopped suddenly at 12:30 · suspect: power supply`
-fn event_alert(moment: &Moment<'_>, logged: &Logged) -> Alert {
+const fn is_standstill(kind: EventKind) -> bool {
+    matches!(kind, EventKind::Lockup | EventKind::KernelCrash)
+}
+
+/// The restart that ended a standstill or a crash.
+fn stop_after<'a>(events: &'a [Logged], incident: &Logged) -> Option<&'a Logged> {
+    let mut stops = events.iter().filter(|it| it.kind == EventKind::SuddenStop);
+    let since = |stop: &Logged| stop.event.at_ms - incident.event.last_ms;
+    let stop = stops.find(|stop| (0..=ENDED_BY_MS).contains(&since(stop)));
+    stop.filter(|_| is_standstill(incident.kind))
+}
+
+/// `NVIDIA's driver hangs since 16:32 · restart the machine · see System`
+fn standstill_words(moment: &Moment<'_>, logged: &Logged, trace: &Trace) -> String {
     let event = &logged.event;
     let at = |ms: i64| moment.time_of_day(ms * NANOS_PER_MILLI.cast_signed());
-    let text = if logged.kind == EventKind::SuddenStop {
-        let suspect = suspects(&event.clues).first().map(|(part, _)| part.words());
-        let suspect = suspect.map(|part| format!(" · suspect: {part}"));
-        let suspect = suspect.unwrap_or_default();
+    let (owner, since) = (label_text(&trace.owner()), at(event.at_ms));
+    let is_crash = logged.kind == EventKind::KernelCrash;
+    if let Some(stop) = stop_after(&moment.events.events, logged) {
+        let what = if is_crash { "failed" } else { "hung" };
+        let back = at(stop.event.last_ms);
+        return format!("{owner} {what} at {since}, back since {back} · see System");
+    }
+    let now_ms = moment.present.utc_ns_of(moment.now_ns) / NANOS_PER_MILLI.cast_signed();
+    if is_crash {
+        format!("the kernel crashed at {since} in {owner} · see System")
+    } else if now_ms - event.last_ms > GOES_ON_MS {
         format!(
-            "the machine stopped suddenly at {}{suspect}",
-            at(event.at_ms)
+            "{owner} hung from {since} to {} · see System",
+            at(event.last_ms)
         )
+    } else if trace.is_of_nvidia() {
+        format!("{owner} hangs since {since} · restart the machine · see System")
     } else {
+        format!("{owner} hangs since {since} · see System")
+    }
+}
+
+/// `the machine stopped suddenly at 12:30 · suspect: power supply`
+fn trouble_words(moment: &Moment<'_>, logged: &Logged) -> String {
+    let event = &logged.event;
+    let at = |ms: i64| moment.time_of_day(ms * NANOS_PER_MILLI.cast_signed());
+    if logged.kind != EventKind::SuddenStop {
         let (title, what) = (logged.kind.title(), label_text(&event.subject));
-        format!("{title}: {what} · {} · see System", at(event.last_ms))
-    };
+        return format!("{title}: {what} · {} · see System", at(event.last_ms));
+    }
+    let suspect = suspects(&event.clues).first().map(|(part, _)| part.words());
+    let suspect = suspect.map(|part| format!(" · suspect: {part}"));
+    format!(
+        "the machine stopped suddenly at {}{}",
+        at(event.at_ms),
+        suspect.unwrap_or_default()
+    )
+}
+
+fn event_alert(moment: &Moment<'_>, logged: &Logged) -> Alert {
+    let trace = logged.event.trace.as_ref();
+    let trace = trace.filter(|_| is_standstill(logged.kind));
+    let text = trace.map_or_else(
+        || trouble_words(moment, logged),
+        |trace| standstill_words(moment, logged, trace),
+    );
     let subject = format!("event:{}", logged.number);
     alert(Severity::Error, text, subject)
 }
@@ -353,12 +411,54 @@ mod tests {
             logged(EventKind::SuddenStop, 12),
             logged(EventKind::DriveError, 90),
         ];
-        stage.events = Arc::new(EventsView {
-            events,
-            ..EventsView::default()
-        });
+        stage.events = Arc::new(EventsView::new(events, None, true));
         let text = "the machine stopped suddenly at 15:01 · suspect: power supply".to_owned();
         assert_eq!(told(&stage), [(Severity::Error, text)]);
+    }
+
+    /// While it hangs it says what helps; the restart that ended it is no
+    /// second trouble.
+    #[test]
+    fn a_driver_that_hangs_is_told_until_after_the_restart() {
+        let mut stage = stage();
+        let utc_ns = stage.moment().present.utc_ns_of(stage.moment().now_ns);
+        let now_ms = utc_ns / NANOS_PER_MILLI.cast_signed();
+        let logged = |kind, from: i64, to: i64| {
+            let mut event = Event::new(now_ms - from * 60_000, "nvidia", "");
+            event.last_ms = now_ms - to * 60_000;
+            if kind == EventKind::Lockup {
+                let trace = event.trace.get_or_insert_default();
+                "nvidia".clone_into(&mut trace.module);
+            }
+            Logged {
+                number: from,
+                kind,
+                event,
+            }
+        };
+        let mut said = |events: Vec<Logged>| {
+            stage.events = Arc::new(EventsView::new(events, None, true));
+            let told = told(&stage);
+            let is_short = |text: &str| text.chars().count() <= BESIDE_THE_KEYS;
+            assert!(told.iter().all(|(_, text)| is_short(text)), "{told:?}");
+            told.into_iter().map(|(_, text)| text).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            said(vec![logged(EventKind::Lockup, 12, 1)]),
+            ["NVIDIA's driver hangs since 15:01 · restart the machine · see System"]
+        );
+        assert_eq!(
+            said(vec![logged(EventKind::Lockup, 22, 9)]),
+            ["NVIDIA's driver hung from 14:51 to 15:04 · see System"]
+        );
+        let ended = vec![
+            logged(EventKind::SuddenStop, 8, 7),
+            logged(EventKind::Lockup, 22, 9),
+        ];
+        assert_eq!(
+            said(ended),
+            ["NVIDIA's driver hung at 14:51, back since 15:06 · see System"]
+        );
     }
 
     /// Whatever waits behind the first is the less serious.

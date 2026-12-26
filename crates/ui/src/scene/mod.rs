@@ -193,7 +193,7 @@ pub(crate) enum Hit {
     Run(ProcessKey),
     /// Shows this page of the System view.
     SystemPage(SystemPage),
-    /// Selects the event of this number, or opens the selected one.
+    /// Selects the trouble of this number, or opens the selected one.
     Event(i64),
     /// Opens the CPU panel, or closes it.
     Cpu,
@@ -205,6 +205,8 @@ pub(crate) enum Hit {
     Setting(usize),
     /// Sets this.
     Set(Setting),
+    /// Writes the package about the machine's errors.
+    Export,
 }
 
 /// How many pages lie above and below what a view shows.
@@ -280,7 +282,7 @@ impl Scene {
         })
     }
 
-    /// How many events have a row in sight.
+    /// How many troubles have a row in sight.
     pub(crate) fn events(&self) -> usize {
         let hits = self.hits.iter();
         hits.filter(|(_, hit)| matches!(hit, Hit::Event(_))).count()

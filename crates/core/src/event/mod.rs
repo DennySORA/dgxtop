@@ -4,41 +4,79 @@
 //! one ([`figures`]) and what they say about the part to blame ([`clues`]).
 
 pub mod clues;
+pub mod evidence;
 pub mod figures;
 pub mod log;
+pub mod package;
+pub mod problems;
 pub mod report;
 pub mod system;
 pub mod timeline;
+pub mod trace;
 
 use serde::{Deserialize, Serialize};
 
 use self::clues::Clue;
 use self::figures::Record;
+use self::problems::Problem;
+use self::trace::{Trace, Versions};
 
 /// Lines kept with an event at most, and the bytes of one.
 pub const MOST_LINES: usize = 48;
 pub const LINE_BYTES: usize = 400;
+/// Words of a line that tells of a failure, in small letters.
+const FAILURES: [&str; 24] = [
+    "fail",
+    "error",
+    "assert",
+    "invalid",
+    "mismatch",
+    "unable",
+    "cannot",
+    "can't",
+    "could not",
+    "timeout",
+    "timed out",
+    "unknown symbol",
+    "disagrees",
+    "fallen off",
+    "corrupt",
+    "refus",
+    "denied",
+    "non-zero usage",
+    "warning",
+    "not responding",
+    "stuck",
+    "out of memory",
+    "not called",
+    "none of the nvidia",
+];
+/// How the kernel names the place it was in: on x86, and on arm.
+const PLACES: [&str; 2] = ["RIP: ", "pc : "];
+/// Who wrote a line of a boot's end, where the kernel did.
+const THE_KERNEL: &str = "kernel: ";
 
-/// Where an event is looked for.
+/// Where an event is looked for: each has one place alone (D-182).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventClass {
     /// The machine went down, or stood still.
-    Power,
-    Hardware,
+    Crashes,
     Gpu,
+    /// The other parts, and what the kernel says that has no kind here.
+    Hardware,
     Programs,
 }
 
 impl EventClass {
-    pub const ALL: [Self; 4] = [Self::Power, Self::Hardware, Self::Gpu, Self::Programs];
+    pub const ALL: [Self; 4] = [Self::Crashes, Self::Gpu, Self::Hardware, Self::Programs];
 
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Power => "Power & crashes",
-            Self::Hardware => "Hardware",
-            Self::Gpu => "GPU",
-            Self::Programs => "Programs",
+            Self::Crashes => "Crashes & hangs",
+            Self::Gpu => "GPU & driver",
+            Self::Hardware => "Hardware & kernel",
+            Self::Programs => "Apps & services",
         }
     }
 }
@@ -98,13 +136,13 @@ macro_rules! kinds {
 }
 
 kinds! {
-    SuddenStop = "sudden_stop", Power, Keep::Forever, true, "sudden stop",
+    SuddenStop = "sudden_stop", Crashes, Keep::Forever, true, "sudden stop",
         "The machine stopped without shutting down: the power went, it was reset, or it froze.";
-    KernelCrash = "kernel_crash", Power, Keep::Forever, true, "kernel crash",
+    KernelCrash = "kernel_crash", Crashes, Keep::Forever, true, "kernel crash",
         "The kernel itself failed: a driver's mistake, or memory or a CPU that computes wrongly.";
-    Lockup = "lockup", Power, Keep::Forever, true, "standstill",
+    Lockup = "lockup", Crashes, Keep::Forever, true, "standstill",
         "A CPU or a task did not go on for long: a driver, a drive that does not answer, or a CPU that is not stable.";
-    Restart = "restart", Power, Keep::Days(365), false, "restart",
+    Restart = "restart", Crashes, Keep::Days(365), false, "restart",
         "The machine was shut down properly and started again.";
     CpuError = "cpu_error", Hardware, Keep::Forever, true, "CPU error",
         "The CPU found an error in itself (machine check). Several of them, or several on one core, mean that it is not stable.";
@@ -124,6 +162,8 @@ kinds! {
         "The CPU was slowed down because it was too warm: check its cooler.";
     GpuFailure = "gpu_failure", Gpu, Keep::Forever, true, "GPU failure",
         "The driver reported an error of the GPU itself.";
+    DriverError = "driver_error", Gpu, Keep::Days(90), false, "driver error",
+        "The GPU's driver reported an error of its own. Some do no harm; before a standstill or a crash they are its first signs.";
     GpuProgramError = "gpu_program_error", Gpu, Keep::Days(90), false, "GPU program error",
         "A program's own work on the GPU failed; the GPU is well.";
     GpuHeldBack = "gpu_held_back", Gpu, Keep::Days(90), false, "GPU held back",
@@ -134,7 +174,7 @@ kinds! {
         "A program used memory it must not use and was ended. Many different programs that crash mean bad RAM or a CPU that is not stable.";
     ServiceFailure = "service_failure", Programs, Keep::Days(30), false, "service failed",
         "A service of the system ended with an error; its own log says why.";
-    KernelMessage = "kernel_message", Programs, Keep::Days(7), false, "kernel message",
+    KernelMessage = "kernel_message", Hardware, Keep::Days(30), false, "kernel message",
         "The kernel reported an error that has no kind of its own here.";
 }
 
@@ -181,6 +221,23 @@ impl EventKind {
     pub const fn is_counted(self) -> bool {
         !matches!(self, Self::SuddenStop | Self::Restart)
     }
+
+    /// Whether it is looked into where it happened, who took part and what
+    /// was measured just before it (D-181).
+    #[must_use]
+    pub const fn is_examined(self) -> bool {
+        matches!(self, Self::Lockup | Self::KernelCrash | Self::DriverError)
+    }
+}
+
+/// How often the memory of a GPU was nearly full when it happened (D-181).
+/// What is so each time is more than chance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FullMemory {
+    pub times: u32,
+    /// How often it was measured then.
+    pub of: u32,
 }
 
 /// Something that happened to the machine.
@@ -203,6 +260,13 @@ pub struct Event {
     /// The machine's last minutes before it, where dgxtop watched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record: Option<Record>,
+    /// Where the kernel or a driver stood, as its report says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Trace>,
+    #[serde(skip_serializing_if = "Versions::is_empty")]
+    pub versions: Versions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_full: Option<FullMemory>,
 }
 
 impl Event {
@@ -216,6 +280,65 @@ impl Event {
             summary: summary.into(),
             ..Self::default()
         }
+    }
+
+    /// Adds a line that says what no other one says: numbers alone are
+    /// nothing new.
+    pub fn add_new_line(&mut self, line: &str) {
+        let words = || log::without_numbers(line);
+        if !self
+            .lines
+            .iter()
+            .any(|it| log::without_numbers(it).eq(words()))
+        {
+            self.add_line(line);
+        }
+    }
+
+    /// What finds the reports of others about the same trouble.
+    #[must_use]
+    pub fn search(&self, kind: EventKind) -> Option<String> {
+        let of_the_trace = self.trace.as_ref().and_then(Trace::search);
+        of_the_trace.or_else(|| {
+            let lines = self.lines.iter().map(String::as_str);
+            self.is_of_the_driver(kind)
+                .then(|| trace::names_in(lines))?
+        })
+    }
+
+    /// Where NVIDIA wants to hear of it, if its driver takes part.
+    #[must_use]
+    pub fn tracker(&self, kind: EventKind) -> Option<&'static str> {
+        self.is_of_the_driver(kind).then(|| self.versions.tracker())
+    }
+
+    /// Whether NVIDIA's driver reported it, or stood in it.
+    #[must_use]
+    pub fn is_of_the_driver(&self, kind: EventKind) -> bool {
+        let is_reported = kind == EventKind::DriverError && self.subject.starts_with(trace::NVIDIA);
+        is_reported || self.trace.as_ref().is_some_and(Trace::is_of_nvidia)
+    }
+
+    /// The lines that say what went wrong, which a person reads: each once,
+    /// however often it came. The others are for a program that looks for the
+    /// cause (D-182).
+    #[must_use]
+    pub fn telling_lines(&self, kind: EventKind) -> Vec<&str> {
+        // The last words of a boot are of whoever happened to speak.
+        let is_of_everyone = matches!(kind, EventKind::SuddenStop | EventKind::Restart);
+        let is_telling = |line: &&str| {
+            let is_heard = !is_of_everyone || line.starts_with(THE_KERNEL);
+            let is_place = PLACES.iter().any(|place| line.trim().starts_with(place));
+            is_heard && (is_place || says_a_failure(line))
+        };
+        let mut told: Vec<&str> = Vec::new();
+        for line in self.lines.iter().map(String::as_str).filter(is_telling) {
+            let is_new = |it: &&str| !log::without_numbers(it).eq(log::without_numbers(line));
+            if told.iter().all(is_new) {
+                told.push(line);
+            }
+        }
+        told
     }
 
     /// Adds a line of the system's, unless there are enough.
@@ -240,10 +363,41 @@ pub struct Logged {
 pub struct EventsView {
     /// The latest first.
     pub events: Vec<Logged>,
+    /// What the pages list of them.
+    pub problems: Vec<Problem>,
     /// Why what the system writes down cannot be read.
     pub trouble: Option<String>,
     /// The journal was read to its end.
     pub is_ready: bool,
+}
+
+/// Whether the words of `line` tell of a failure.
+#[must_use]
+pub fn says_a_failure(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    FAILURES.iter().any(|words| line.contains(words))
+}
+
+/// `once`, `twice`, `9 times`
+#[must_use]
+pub fn times_words(times: u64) -> String {
+    match times {
+        1 => "once".to_owned(),
+        2 => "twice".to_owned(),
+        times => format!("{times} times"),
+    }
+}
+
+/// `26 s`, `11 min`, `5 h 12 min`, `3 days`
+#[must_use]
+pub fn span_words(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    match (seconds / 3_600, seconds / 60) {
+        (0, 0..=1) => format!("{seconds} s"),
+        (0, minutes) => format!("{minutes} min"),
+        (1..=47, minutes) => format!("{} h {} min", minutes / 60, minutes % 60),
+        (hours, _) => format!("{} days", hours / 24),
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +422,40 @@ mod tests {
         for kind in EventKind::ALL {
             assert_eq!(kind.is_serious(), kind.keep() == Keep::Forever, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_person_reads_the_lines_that_tell_and_no_others() {
+        let mut event = Event::new(1, "nvidia", "stuck");
+        let telling = [
+            "watchdog: BUG: soft lockup - CPU#15 stuck for 26s! [blender:77]",
+            "RIP: 0010:btreeUnlink+0x1df/0x360 [nvidia]",
+        ];
+        for line in [
+            telling[0],
+            "Modules linked in: nvidia(O) xfs",
+            telling[1],
+            "RAX: ffff88db5c5ebe50 RBX: ffff88cde90b6198",
+            "systemd[1]: Started session-5.scope",
+        ] {
+            event.add_line(line);
+        }
+        assert_eq!(event.telling_lines(EventKind::Lockup), telling);
+    }
+
+    /// The same words again and again are one line; of a boot's end only the
+    /// kernel is heard.
+    #[test]
+    fn nothing_is_told_twice_and_no_bystander_is_heard() {
+        let mut event = Event::new(1, "a.service", "it failed");
+        for number in 0..3 {
+            event.add_line(&format!("a.service: attempt {number} failed"));
+        }
+        event.add_line("kernel: nvme0: controller is down, failed to reset");
+        let told = event.telling_lines(EventKind::ServiceFailure);
+        assert_eq!((told.len(), told[0]), (2, "a.service: attempt 0 failed"));
+        let told = event.telling_lines(EventKind::SuddenStop);
+        assert_eq!(told, ["kernel: nvme0: controller is down, failed to reset"]);
     }
 
     #[test]

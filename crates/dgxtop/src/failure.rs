@@ -27,6 +27,11 @@ impl Failure {
         }
     }
 
+    /// It in words, for a place other than the shell.
+    pub fn into_words(self) -> String {
+        self.message
+    }
+
     /// Tells it, and ends dgxtop with its status.
     pub fn tell(&self) -> ExitCode {
         warn(&self.message);

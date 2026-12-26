@@ -29,23 +29,28 @@ fn tail_width((note, keys): &(&str, &str)) -> u16 {
 }
 
 /// The keys turning a view's pages (D-110, D-116), the fullest first.
-const PAGE_KEYS: [&str; 2] = ["j/k/↑/↓ page", "j/k page"];
+pub(crate) type TurnKeys = [&'static str; 2];
+pub(crate) const ARROWS_TURN: TurnKeys = ["j/k/↑/↓ page", "j/k page"];
+/// Those of pages under a list, along which `↑`/`↓` go; `^U`/`^D` stand in
+/// for PgUp/PgDn (D-111).
+pub(crate) const PAGE_KEYS_TURN: TurnKeys = ["PgUp/PgDn/^U/^D page", "^U/^D page"];
 
 /// What the divider over the pages of a view says (D-116): `page 1 of 3 ·
 /// next: PCIe, Thermal`, then the next page's count of `noun`s, then the
-/// place alone, each with the keys turning pages, then shorter keys and
+/// place alone, each with the `keys` turning pages, then shorter keys and
 /// `1/3`; nothing on one page. `next` names what the next page holds, what
 /// stands there in two parts once.
 pub(crate) fn page_tails(
     (page, count): (usize, usize),
     mut next: Vec<String>,
     noun: &str,
+    keys: TurnKeys,
 ) -> Vec<Tail> {
     if count < 2 {
         return Vec::new();
     }
     next.dedup();
-    let [full, short] = PAGE_KEYS;
+    let [full, short] = keys;
     let place = format!("page {} of {count}", page + 1);
     let mut tails = Vec::new();
     if !next.is_empty() {
@@ -167,7 +172,7 @@ mod tests {
     #[test]
     fn a_page_divider_gives_way_from_the_next_titles_on() {
         let next = ["Tasks", "Tasks", "Disk"].map(str::to_owned).to_vec();
-        let tails = page_tails((0, 2), next.clone(), "panel");
+        let tails = page_tails((0, 2), next.clone(), "panel", ARROWS_TURN);
         let tails: Vec<(&str, &str)> = tails
             .iter()
             .map(|(note, keys)| (note.as_str(), *keys))
@@ -183,8 +188,8 @@ mod tests {
                 ("1/2", ""),
             ]
         );
-        let last = page_tails((1, 2), Vec::new(), "panel");
+        let last = page_tails((1, 2), Vec::new(), "panel", ARROWS_TURN);
         assert_eq!(last[0], ("page 2 of 2".to_owned(), "j/k/↑/↓ page"));
-        assert_eq!(page_tails((0, 1), next, "panel"), []);
+        assert_eq!(page_tails((0, 1), next, "panel", ARROWS_TURN), []);
     }
 }

@@ -1,18 +1,18 @@
-//! The System view's keys: its pages, the cursor in a list of events and the
-//! event opened from it (D-177).
+//! The System view's keys: its pages, the cursor in a list of troubles and
+//! the one opened from it (D-177, D-182).
 
 use std::time::Duration;
 
 use crossterm::event::KeyCode;
 use dgxtop_core::event::Logged;
+use dgxtop_core::event::problems::Problem;
 use dgxtop_core::event::report::event_text;
 use dgxtop_core::event::timeline::Window;
-use dgxtop_core::view::Severity;
 use ratatui::layout::Rect;
 
 use super::steps::Step;
 use super::{Controller, Seen, sideways};
-use crate::modules::events::events_of;
+use crate::modules::events::listed;
 use crate::state::{Replay, SystemPage, SystemState};
 use crate::views::Tab;
 
@@ -26,12 +26,13 @@ impl Controller {
             }
             _ if state.is_timeline() => self.timeline_key(key, seen),
             KeyCode::Char('t') => {
-                let logged = self.under_the_cursor(seen);
-                self.open_timeline(logged);
+                let found = self.under_the_cursor(seen);
+                self.open_timeline(found);
             }
-            KeyCode::Enter if state.is_open => state.is_open = false,
+            KeyCode::Enter if state.is_open => self.close_event(),
             KeyCode::Enter => self.open_event(seen),
-            KeyCode::Char('y') if state.page != SystemPage::Machine => self.copy_event(seen),
+            KeyCode::Char('y') => self.copy_event(seen),
+            KeyCode::Char('e') => self.export(seen),
             _ => self.step_or_fold(key, seen),
         }
     }
@@ -49,17 +50,18 @@ impl Controller {
         self.ui.pages[Tab::System as usize] = 0;
     }
 
-    fn open_timeline(&mut self, logged: Option<&Logged>) {
+    fn open_timeline(&mut self, found: Option<(&Problem, &Logged)>) {
         let back_page = self.ui.page();
         let back = if self.ui.system.is_timeline() {
             SystemState::default()
         } else {
             let mut back = self.ui.system.clone();
-            if let Some(event) = logged {
-                back.event = Some(event.number);
+            if let Some((problem, _)) = found {
+                back.event = Some(problem.number);
             }
             back
         };
+        let logged = found.map(|(_, logged)| logged);
         self.ui.replay.start(logged, back, back_page);
         if let Some(reader) = &self.timeline {
             self.ui.replay.now_ms = reader.now_ms();
@@ -137,56 +139,69 @@ impl Controller {
         self.ui.replay.poll(&**reader, now)
     }
 
+    /// Whether `step` goes along the troubles listed. On the first page
+    /// `PgUp`/`PgDn` turn what stands under them.
+    pub(super) fn steps_on_events(&self, step: Step, seen: &Seen<'_>) -> bool {
+        let state = &self.ui.system;
+        let is_of_the_list = match state.page {
+            SystemPage::Timeline => false,
+            SystemPage::Machine => !matches!(step, Step::PageUp | Step::PageDown),
+            SystemPage::Class(_) => true,
+        };
+        is_of_the_list && !state.is_open && !self.listed(seen).is_empty()
+    }
+
     pub(super) fn step_to_event(&mut self, step: Step, seen: &Seen<'_>) {
-        let events = self.listed(seen);
+        let problems = self.listed(seen);
         let state = &mut self.ui.system;
         let shown = seen.scene.events();
-        if let Some(row) = step.row(state.row_in(&events), events.len(), shown) {
-            state.event = Some(events[row].number);
+        if let Some(row) = step.row(state.row_in(&problems), problems.len(), shown) {
+            state.event = Some(problems[row].number);
         }
     }
 
-    /// The first click puts the cursor on an event, the second opens it.
-    pub(super) fn click_event(&mut self, number: i64) {
-        let state = &mut self.ui.system;
-        if state.event == Some(number) {
-            state.is_open = true;
-            self.ui.pages[Tab::System as usize] = 0;
-        }
+    /// The first click puts the cursor on a trouble, the second opens it.
+    pub(super) fn click_event(&mut self, number: i64, seen: &Seen<'_>) {
+        let under = self.under_the_cursor(seen);
+        let is_under = under.is_some_and(|(problem, _)| problem.number == number);
         self.ui.system.event = Some(number);
+        if is_under {
+            self.open_event(seen);
+        }
     }
 
     fn open_event(&mut self, seen: &Seen<'_>) {
-        if let Some(logged) = self.under_the_cursor(seen) {
+        if let Some((problem, _)) = self.under_the_cursor(seen) {
             // It stays the one when a new one comes.
-            self.ui.system.event = Some(logged.number);
+            self.ui.system.event = Some(problem.number);
             self.ui.system.is_open = true;
             self.ui.pages[Tab::System as usize] = 0;
         }
+    }
+
+    pub(super) const fn close_event(&mut self) {
+        self.ui.system.is_open = false;
+        self.ui.pages[Tab::System as usize] = 0;
     }
 
     /// `y`: all that is known of the event goes to the clipboard, for a
     /// person or a program that looks for the cause.
     fn copy_event(&mut self, seen: &Seen<'_>) {
         let offset_s = seen.model.map_or(0, |model| model.utc_offset_s);
-        let text = self.under_the_cursor(seen);
-        self.clipboard = text.map(|logged| event_text(logged, offset_s));
-        let (severity, text) = if self.clipboard.is_some() {
-            (Severity::Info, "the event is copied to the clipboard")
-        } else {
-            (Severity::Warning, "no event to copy")
-        };
-        self.say(severity, text, seen);
+        let found = self.under_the_cursor(seen);
+        let text = found.map(|(_, logged)| event_text(logged, offset_s));
+        self.copy(text, "event", seen);
     }
 
-    fn listed<'a>(&self, seen: &Seen<'a>) -> Vec<&'a Logged> {
-        let events = seen.model.map(|model| &*model.events);
-        events.map_or_default(|events| events_of(events, self.ui.system.page))
+    fn listed<'a>(&self, seen: &Seen<'a>) -> Vec<&'a Problem> {
+        let model = seen.model;
+        model.map_or_default(|model| listed(model, self.ui.system.page))
     }
 
-    fn under_the_cursor<'a>(&self, seen: &Seen<'a>) -> Option<&'a Logged> {
-        let events = self.listed(seen);
-        let row = self.ui.system.row_in(&events)?;
-        events.get(row).copied()
+    /// The trouble under the cursor and its latest event.
+    fn under_the_cursor<'a>(&self, seen: &Seen<'a>) -> Option<(&'a Problem, &'a Logged)> {
+        let problems = self.listed(seen);
+        let problem = *problems.get(self.ui.system.row_in(&problems)?)?;
+        Some((problem, seen.model?.events.latest(problem)?))
     }
 }

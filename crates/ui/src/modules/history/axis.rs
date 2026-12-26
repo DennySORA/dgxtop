@@ -191,14 +191,14 @@ mod tests {
     #[test]
     fn the_keys_of_the_time_lead_somewhere() {
         let mut shown = axis(60, MIDNIGHT, 0);
-        let named = |axis: &TimeAxis| with_time_keys(&["w bar"], Some(axis));
-        assert_eq!(named(&shown), ["[ earlier · w bar", "[ earlier"]);
+        let named = |axis: &TimeAxis| with_time_keys(&["z/Z zoom"], Some(axis));
+        assert_eq!(named(&shown), ["[ earlier · z/Z zoom", "[ earlier"]);
         shown.recorded.1 = MIDNIGHT;
-        assert_eq!(named(&shown)[0], "[/] time · Esc now · w bar");
+        assert_eq!(named(&shown)[0], "[/] time · Esc now · z/Z zoom");
         shown.recorded.0 = shown.start_s();
-        assert_eq!(named(&shown)[0], "] later · Esc now · w bar");
+        assert_eq!(named(&shown)[0], "] later · Esc now · z/Z zoom");
         shown.recorded.1 -= 1;
-        assert_eq!(named(&shown), ["w bar"], "all of it shows");
-        assert_eq!(with_time_keys(&["w bar"], None), ["w bar"]);
+        assert_eq!(named(&shown), ["z/Z zoom"], "all of it shows");
+        assert_eq!(with_time_keys(&["z/Z zoom"], None), ["z/Z zoom"]);
     }
 }

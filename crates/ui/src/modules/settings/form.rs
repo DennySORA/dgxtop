@@ -30,6 +30,22 @@ pub(crate) enum Field {
     NetworkRows,
 }
 
+/// A row of the form: a setting, or something that is done from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Field(Field),
+    /// Writes the package about the machine's errors (D-184).
+    Export,
+}
+
+impl Entry {
+    /// Every row, in the order of the form.
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        let fields = Field::all().map(Self::Field);
+        fields.chain(std::iter::once(Self::Export))
+    }
+}
+
 /// The settings that belong together, under a heading.
 pub(super) struct Group {
     pub heading: &'static str,

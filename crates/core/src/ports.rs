@@ -54,6 +54,9 @@ pub enum ControlCompletion {
     HistoryRead,
     /// Something went wrong with the machine, or was found in its journal.
     Events(Arc<EventsView>),
+    /// The package about the machine's errors was written to this file, or
+    /// not: why, in words.
+    Exported(Result<String, String>),
 }
 
 /// Ends a frontend's wait for input: something for it arrived.

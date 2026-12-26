@@ -6,6 +6,7 @@
 //! | with `--snapshot-json` | one look at everything ([`snapshot`]) |
 //! | with `--events-json` | what went wrong with the machine ([`events`]) |
 //! | with `--incident-json` | all recorded readings around one problem ([`events`]) |
+//! | with `--export-report` | all about the machine's errors in one package ([`package`]) |
 //! | with `--diagnostics-json` | what it finds to read here ([`diagnostics`]) |
 //! | with `--version`, `--check-config` | a short answer ([`modes`]) |
 //! | by a reader of its own | the process of one adapter ([`sources`]) |
@@ -19,6 +20,7 @@ mod events;
 mod failure;
 mod modes;
 mod monitor;
+mod package;
 #[cfg(test)]
 mod provenance;
 mod snapshot;
@@ -46,6 +48,8 @@ fn main() -> ExitCode {
         events::print_document(&cli)
     } else if let Some(number) = cli.incident_json {
         events::print_incident(&cli, number)
+    } else if cli.export_report {
+        package::print_path(&cli)
     } else if cli.snapshot_json {
         snapshot::print_document(&cli)
     } else {

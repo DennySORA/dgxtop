@@ -1,10 +1,10 @@
 use std::sync::{Mutex, PoisonError};
 
 use dgxtop_core::event::Logged;
-use dgxtop_core::event::clues::{Part, suspects};
-use dgxtop_core::event::figures::{Column, Kept};
+use dgxtop_core::event::clues::{Clue, Part, suspects, verdict};
+use dgxtop_core::event::figures::{Column, Kept, full_name};
 use dgxtop_core::event::log::LogChanges;
-use dgxtop_core::event::system::StoredEvents;
+use dgxtop_core::event::system::{DriveCounters, LineOf, StoredEvents, SystemLine, SystemLines};
 
 use super::*;
 
@@ -75,6 +75,16 @@ impl EventStore for Fake {
         moments.push(moment.clone());
         drop(machine);
         Ok(())
+    }
+
+    fn moments(&mut self, window: Window, is_full: bool) -> Result<Vec<Moment>, InfraError> {
+        let mut found = of(&self.0).stored.moments.clone();
+        found.retain(|it| (window.from_ms..=window.to_ms).contains(&it.at_ms));
+        for moment in found.iter_mut().filter(|_| !is_full) {
+            moment.everything.clear();
+            moment.programs.clear();
+        }
+        Ok(found)
     }
 
     fn save(&mut self, changes: &LogChanges, progress: &Progress) -> Result<(), InfraError> {
@@ -408,4 +418,243 @@ fn the_journal_can_confirm_a_stop_or_correct_it_after_another_restart() {
         }
         drop(machine);
     }
+}
+
+/// One restart, and the journal has a line of the old boot among the first
+/// ones of the new boot, as it has after a power loss.
+#[test]
+fn one_restart_is_one_stop_though_the_journal_mixes_its_lines() {
+    let shared = Shared::default();
+    of(&shared).lines = vec![
+        line(1, "a", LineOf::JournalStarted, "started"),
+        line(50, "a", LineOf::Kernel, "usb 1-2: new device"),
+        line(100, "b", LineOf::JournalStarted, "started"),
+        line(51, "a", LineOf::Kernel, "usb 1-3: new device"),
+        line(101, "b", LineOf::Kernel, "usb 1-2: new device"),
+    ];
+    let mut first = recorder(&shared, "b");
+    first.take(moment(110, "b", 50.0)).unwrap();
+    assert_eq!(
+        kinds(&first.news().unwrap().events),
+        [EventKind::SuddenStop]
+    );
+    // A late last line can also show that it was shut down as it should.
+    of(&shared)
+        .lines
+        .push(line(52, "a", LineOf::JournalStopped, "stopped"));
+    first.take(moment(120, "b", 50.0)).unwrap();
+    let news = first.news().unwrap();
+    assert_eq!(kinds(&news.events), [EventKind::Restart]);
+    assert_eq!(news.events[0].event.last_ms, 100 * S);
+}
+
+const FAILED: &str = "NVRM: GPU1 nvAssertFailedNoLog: Assertion failed: NV_OK == status @ gpu_";
+const GIB: f64 = 1_073_741_824.0;
+
+/// A GPU of 16 GiB that holds `used` GiB.
+fn holding(at_s: i64, used: f64) -> Moment {
+    let mut moment = moment(at_s, "a", 200.0);
+    let memory = Column {
+        part: "GPU 0".to_owned(),
+        metric: Metric::GpuMemoryFbUsed,
+        kept: Kept::Highest,
+    };
+    moment.figures.push((memory, used * GIB));
+    let total = full_name("GPU 0", Metric::GpuMemoryFbTotal.id(), "gpu");
+    moment.everything.insert(total, 16.0 * GIB);
+    moment.programs = vec![format!("blender 77 · CPU 99 % · GPU 0 20 % {used:.1} GiB")];
+    moment
+}
+
+/// What the kernel writes when a program does not come back from NVIDIA's
+/// driver and others wait for it.
+fn standstill(from_s: i64) -> Vec<SystemLine> {
+    let kernel = |at_s: i64, text: &str| line(from_s + at_s, "a", LineOf::Kernel, text);
+    let mut lines = vec![kernel(
+        0,
+        "watchdog: BUG: soft lockup - CPU#15 stuck for 26s! [blender:77]",
+    )];
+    lines.extend(
+        [
+            "RIP: 0010:btreeUnlink+0x1df/0x360 [nvidia]",
+            "RAX: ffff88db5c5ebe50 RBX: ffff88cde90b6198",
+            " intermapDelDmaMapping+0xb3/0x160 [nvidia]",
+        ]
+        .map(|text| kernel(0, text)),
+    );
+    for at_s in [28, 56, 84] {
+        let text = format!("watchdog: BUG: soft lockup - CPU#15 stuck for {at_s}s! [blender:77]");
+        lines.push(kernel(at_s, &text));
+    }
+    for (task, at_s) in [("chrome:9", 120), ("nvidia-smi:8", 121), ("chrome:7", 240)] {
+        let text = format!("INFO: task {task} blocked for more than 120 seconds.");
+        lines.push(kernel(at_s, &text));
+        let mut echo = kernel(
+            at_s,
+            "\"echo 0 > /proc/sys/kernel/hung_task\" disables this",
+        );
+        echo.priority = 3;
+        lines.push(echo);
+    }
+    lines
+}
+
+/// The whole way of a trouble nobody knew before: the driver's first errors,
+/// the standstill, and the restart that ends it.
+#[test]
+fn a_driver_that_hangs_is_one_event_that_says_where_who_and_what_came_before() {
+    let shared = Shared::default();
+    let loading = "NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release";
+    of(&shared).lines = vec![
+        line(1, "a", LineOf::JournalStarted, "started"),
+        line(2, "a", LineOf::Kernel, "Linux version 6.12.122 (gcc)"),
+        line(3, "a", LineOf::Kernel, loading),
+    ];
+    of(&shared).drives = vec![drive(1)];
+    let mut before = recorder(&shared, "a");
+    let failed = |at_s, place: &str| line(at_s, "a", LineOf::Kernel, &format!("{FAILED}{place}"));
+    for at_s in (10..=1_000).step_by(10) {
+        // Full only when the driver reports errors, and at the end.
+        let is_full = at_s == 400 || at_s == 700 || at_s > 980;
+        if at_s == 400 || at_s == 700 {
+            let mut machine = of(&shared);
+            machine.lines.push(failed(at_s, "a.c:1"));
+            machine.lines.push(failed(at_s, "a.c:2"));
+            machine.lines.push(failed(at_s, "other.c:3"));
+        }
+        let used = if is_full { 15.7 } else { 9.0 };
+        before.take(holding(at_s, used)).unwrap();
+    }
+    of(&shared).lines.extend(standstill(1_005));
+    before.take(holding(1_250, 15.7)).unwrap();
+    let news = before.news().unwrap();
+    assert_eq!(
+        kinds(&news.events),
+        [EventKind::Lockup, EventKind::DriverError]
+    );
+    let errors = &news.events[1].event;
+    assert_eq!((errors.times, errors.lines.len()), (2, 2), "{errors:?}");
+    assert_eq!(errors.gpu_memory_full.unwrap().times, 2);
+    assert_eq!(errors.versions.driver().unwrap(), "620.85.02 (open)");
+
+    let stuck = &news.events[0].event;
+    assert_eq!((stuck.at_ms, stuck.times), (1_005 * S, 7));
+    assert_eq!(stuck.subject, "nvidia");
+    assert_eq!(
+        stuck.summary,
+        "blender is stuck in NVIDIA's driver (btreeUnlink) · 84 s · 2 programs wait"
+    );
+    assert_eq!(stuck.lines.len(), 5, "what is told again adds nothing");
+    let record = stuck.record.as_ref().unwrap();
+    assert_eq!(record.rows.last().unwrap().0, 1_000 * S, "its beginning");
+    let seen: Vec<_> = stuck.clues.iter().map(|clue| clue.seen.as_str()).collect();
+    for part in ["98 % full", "errors twice, the first 10 min before"] {
+        assert!(seen.iter().any(|it| it.contains(part)), "{part}: {seen:?}");
+    }
+
+    // The machine is switched off by its button, which its drives count.
+    drop(before);
+    of(&shared).drives = vec![drive(2)];
+    of(&shared)
+        .lines
+        .push(line(1_300, "b", LineOf::JournalStarted, "started"));
+    let mut after = recorder(&shared, "b");
+    after.take(moment(1_310, "b", 40.0)).unwrap();
+    let news = after.news().unwrap();
+    let stop = &news.events[0].event;
+    assert_eq!(
+        stop.summary,
+        "restarted after a standstill, back after 50 s"
+    );
+    assert_eq!(
+        verdict(&stop.clues).unwrap(),
+        "software",
+        "{:?}",
+        stop.clues
+    );
+}
+
+#[test]
+fn a_driver_that_keeps_a_question_hangs_before_the_kernel_says_so() {
+    let shared = Shared::default();
+    of(&shared).lines = vec![line(1, "a", LineOf::JournalStarted, "started")];
+    let mut recorder = recorder(&shared, "a");
+    recorder.take(moment(10, "a", 50.0)).unwrap();
+    for at_s in [40, 50] {
+        let mut silent = moment(at_s, "a", 50.0);
+        silent.silent_since_ms = Some(30 * S);
+        recorder.take(silent).unwrap();
+    }
+    let news = recorder.news().unwrap();
+    assert_eq!(kinds(&news.events), [EventKind::Lockup]);
+    let event = &news.events[0].event;
+    assert_eq!(event.at_ms, 30 * S);
+    assert_eq!(event.summary, "NVIDIA's driver does not answer · 20 s");
+    of(&shared).lines.extend(standstill(55));
+    recorder.take(moment(300, "a", 50.0)).unwrap();
+    let news = recorder.news().unwrap();
+    assert_eq!(kinds(&news.events), [EventKind::Lockup], "the same one");
+    assert!(news.events[0].event.summary.starts_with("blender is stuck"));
+}
+
+/// What was stored by a dgxtop that understood less is told again from the
+/// journal; what the journal does not have stays.
+#[test]
+fn a_journal_that_is_understood_better_is_read_again() {
+    let shared = Shared::default();
+    let stored = |number, kind, at_s: i64, line: &str| {
+        let mut event = Event::new(at_s * S, "x", format!("of {at_s}"));
+        event.last_ms = event.at_ms + 40 * S;
+        if !line.is_empty() {
+            event.add_line(line);
+        }
+        Logged {
+            number,
+            kind,
+            event,
+        }
+    };
+    let power_went = "the drives count a power loss without warning: the power did go away";
+    let mut stop = stored(8, EventKind::SuddenStop, 300, "its last line");
+    stop.event.clues = vec![Clue {
+        seen: power_went.to_owned(),
+        weighs: vec![],
+    }];
+    of(&shared).stored.events = vec![
+        stored(3, EventKind::SuddenStop, 20, "of a journal that is gone"),
+        stored(4, EventKind::VoltageOff, 150, ""),
+        stored(5, EventKind::KernelMessage, 200, "detail of a standstill"),
+        stop,
+        stored(9, EventKind::SuddenStop, 301, "the same stop again"),
+    ];
+    of(&shared).stored.progress.cursor = Some("9".to_owned());
+    of(&shared).lines = vec![line(100, "a", LineOf::JournalStarted, "started")];
+    of(&shared).lines.extend(standstill(200));
+    of(&shared)
+        .lines
+        .push(line(700, "b", LineOf::JournalStarted, "started"));
+    // Nothing is given up for a journal that cannot be read now.
+    of(&shared).is_mute = true;
+    let mut recorder = recorder(&shared, "b");
+    recorder.take(moment(710, "b", 50.0)).unwrap();
+    assert_eq!(recorder.news().unwrap().events.len(), 5);
+    of(&shared).is_mute = false;
+    of(&shared).fail_save = true;
+    assert!(recorder.take(moment(720, "b", 50.0)).is_err());
+    assert_eq!(of(&shared).stored.events.len(), 5, "all or nothing");
+    recorder.take(moment(730, "b", 50.0)).unwrap();
+    let mut events = of(&shared).stored.events.clone();
+    events.sort_by_key(|logged| logged.event.at_ms);
+    assert_eq!(
+        kinds(&events),
+        [
+            EventKind::SuddenStop,
+            EventKind::VoltageOff,
+            EventKind::Lockup,
+            EventKind::SuddenStop
+        ]
+    );
+    let numbers: Vec<i64> = events.iter().map(|logged| logged.number).collect();
+    assert_eq!(numbers, [3, 4, 10, 11]);
+    assert_eq!(of(&shared).stored.progress.rules, RULES);
 }

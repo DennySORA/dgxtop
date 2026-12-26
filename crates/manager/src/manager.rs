@@ -105,6 +105,9 @@ pub struct ManagerPorts {
     pub stops: Sender<StopRequest>,
     /// Writes down what the machine does; `None` for a recording.
     pub black_box: Option<Sender<Figures>>,
+    /// Writes the package about the machine's errors; `None` for a
+    /// recording.
+    pub export: Option<Sender<()>>,
 }
 
 impl std::fmt::Debug for ManagerPorts {
@@ -143,6 +146,7 @@ pub struct Manager {
     pub(crate) settings: RunSettings,
     pub(crate) actor: Actor,
     pub(crate) stops: Sender<StopRequest>,
+    pub(crate) export: Option<Sender<()>>,
 }
 
 /// The model the screen has.
@@ -197,6 +201,7 @@ impl Manager {
             settings,
             actor: setup.actor,
             stops: ports.stops,
+            export: ports.export,
         };
         if let Some(trouble) = manager.settings.trouble() {
             let trouble = trouble.to_owned();
@@ -294,8 +299,9 @@ impl Manager {
         self.trends.record(snapshot, now_ns);
         self.watches.observe(snapshot, now_ns);
         let utc_ms = unix_ms(self.clock.now_utc_ns());
-        let schedule = self.telemetry.schedule();
-        self.black_box.observe(snapshot, schedule, now_ns, utc_ms);
+        let (schedule, readers) = (self.telemetry.schedule(), self.telemetry.readers());
+        self.black_box
+            .observe(snapshot, schedule, readers, now_ns, utc_ms);
         self.charts.outdate();
         if self.history.record(snapshot)
             && let Some(probe) = &self.probe

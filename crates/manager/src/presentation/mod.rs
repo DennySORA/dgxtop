@@ -25,7 +25,7 @@ pub(crate) mod testkit;
 
 use std::sync::Arc;
 
-use dgxtop_core::clock::NANOS_PER_SECOND;
+use dgxtop_core::clock::{NANOS_PER_MILLI, NANOS_PER_SECOND};
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::OverviewPanel;
 use dgxtop_core::entity::HOST;
@@ -116,6 +116,7 @@ pub(crate) fn view_model(moment: &Moment<'_>) -> ViewModel {
         settings_trouble: moment.settings.trouble().map(note_text),
         finished: runs::finished_runs(moment),
         events: Arc::clone(moment.events),
+        now_ms: moment.present.utc_ns_of(moment.now_ns) / NANOS_PER_MILLI.cast_signed(),
         utc_offset_s: moment.utc_offset_s,
     }
 }

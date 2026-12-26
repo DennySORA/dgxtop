@@ -1,12 +1,36 @@
 //! What a line of the system's journal tells (D-177).
 
-use dgxtop_core::event::EventKind;
 use dgxtop_core::event::system::{LineOf, SystemLine};
+use dgxtop_core::event::trace::NVIDIA;
+use dgxtop_core::event::{EventKind, says_a_failure};
 use dgxtop_core::gpu_error::{GpuError, gpu_error, is_fault};
+
+use super::kernel_report::module_of;
 
 /// The kernel's `err`: from here on a line is told even where nothing here
 /// knows it.
 const ERROR: u8 = 3;
+/// How the lines of NVIDIA's driver begin. It gives the same priority to an
+/// error and to its greeting, so its words decide (D-181).
+const NVIDIA_LINES: [&str; 6] = [
+    "NVRM: ",
+    "nvidia-modeset: ",
+    "nvidia-uvm: ",
+    "nvidia_uvm: ",
+    "nvidia-nvlink: ",
+    "[drm:nv_drm",
+];
+/// The other modules that drive a GPU say with the priority what an error is.
+const GPU_LINES: [&str; 6] = ["nvidia ", "nvidia-", "amdgpu ", "i915 ", "xe ", "nouveau "];
+/// An update of the driver replaced the files, and the kernel still runs the
+/// old one.
+const OLD_DRIVER: [&str; 3] = [
+    "API mismatch",
+    "disagrees about version of symbol",
+    "Unknown symbol nvUvm",
+];
+const OLD_DRIVER_WORDS: &str =
+    "the driver was updated, but the old one still runs: restart the machine";
 
 /// What a line tells: its kind, what it is about, and in one line what.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +90,41 @@ fn of_the_kernel(text: &str, priority: u8) -> Option<Told> {
     if text.contains("NVRM: Xid (") {
         return of_a_gpu(text);
     }
-    (priority <= ERROR && !text.is_empty())
+    if let Some(module) = module_of(text) {
+        // The kernel found something that must not be, and went on.
+        let kind = if module.starts_with(NVIDIA) {
+            EventKind::DriverError
+        } else {
+            EventKind::KernelMessage
+        };
+        let module = if module.is_empty() { "kernel" } else { module };
+        return Some(told(kind, module, text));
+    }
+    if let Some(told) = of_a_gpu_driver(text, priority) {
+        return Some(told);
+    }
+    (priority <= ERROR && !text.is_empty() && !is_of_nvidia(text))
         .then(|| told(EventKind::KernelMessage, source(text), text))
+}
+
+/// Whether NVIDIA's driver wrote it, an error or not.
+pub(super) fn is_of_nvidia(text: &str) -> bool {
+    NVIDIA_LINES.iter().any(|begin| text.starts_with(begin)) || text.contains("[nvidia-drm]")
+}
+
+fn of_a_gpu_driver(text: &str, priority: u8) -> Option<Told> {
+    let kind = EventKind::DriverError;
+    if is_of_nvidia(text) {
+        if has(text, &OLD_DRIVER) {
+            return Some(told(kind, NVIDIA, OLD_DRIVER_WORDS));
+        }
+        let is_error = priority <= ERROR || says_a_failure(text);
+        let text = text.strip_prefix("NVRM: ").unwrap_or(text);
+        return is_error.then(|| told(kind, NVIDIA, text));
+    }
+    let is_of_a_gpu = GPU_LINES.iter().any(|begin| text.starts_with(begin));
+    let module = text.split([' ', '-']).next().unwrap_or_default();
+    (priority <= ERROR && is_of_a_gpu).then(|| told(kind, module, text))
 }
 
 fn has(text: &str, any: &[&str]) -> bool {
@@ -149,7 +206,9 @@ fn of_the_hardware(text: &str) -> Option<Told> {
 }
 
 fn of_a_drive(text: &str) -> Option<Told> {
-    if let Some((_, rest)) = text.split_once("I/O error, dev ") {
+    let named = ["error, dev ", "I/O error on dev "];
+    let named = named.iter().find_map(|mark| text.split_once(mark));
+    if let Some((_, rest)) = named {
         let drive = rest.split([',', ' ']).next().unwrap_or_default();
         let is_real = !["loop", "sr", "fd", "zram", "nbd"]
             .iter()
@@ -308,26 +367,6 @@ mod tests {
                 "RAM",
             ),
             (
-                "I/O error, dev sdb, sector 8 op 0x0:(READ) flags 0x0",
-                K::DriveError,
-                "sdb",
-            ),
-            (
-                "nvme nvme0: I/O tag 7 (1007) opcode 0x2 timeout, aborting",
-                K::DriveError,
-                "nvme nvme0",
-            ),
-            (
-                "ata3.00: exception Emask 0x0 SAct 0x0",
-                K::DriveError,
-                "ata3.00",
-            ),
-            (
-                "EXT4-fs error (device sdb1): ext4_lookup:1: bad",
-                K::FileSystemError,
-                "file system",
-            ),
-            (
                 "pcieport 0000:00:1c.0: PCIe Bus Error: severity=Corrected, type=x",
                 K::PcieError,
                 "pcieport 0000:00:1c.0",
@@ -363,6 +402,45 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_read_names_its_drive() {
+        use EventKind as K;
+        for (text, kind, subject) in [
+            (
+                "I/O error, dev sdb, sector 8 op 0x0:(READ) flags 0x0",
+                K::DriveError,
+                "sdb",
+            ),
+            (
+                "Buffer I/O error on dev sdd, logical block 4, async page read",
+                K::DriveError,
+                "sdd",
+            ),
+            (
+                "device offline error, dev sdd, sector 32 op 0x0:(READ)",
+                K::DriveError,
+                "sdd",
+            ),
+            (
+                "nvme nvme0: I/O tag 7 (1007) opcode 0x2 timeout, aborting",
+                K::DriveError,
+                "nvme nvme0",
+            ),
+            (
+                "ata3.00: exception Emask 0x0 SAct 0x0",
+                K::DriveError,
+                "ata3.00",
+            ),
+            (
+                "EXT4-fs error (device sdb1): ext4_lookup:1: bad",
+                K::FileSystemError,
+                "file system",
+            ),
+        ] {
+            assert_eq!(kernel(text), Some((kind, subject.to_owned())), "{text}");
+        }
+    }
+
+    #[test]
     fn what_is_no_trouble_or_only_the_detail_of_one_is_left_out() {
         for text in [
             "usb 1-2: new high-speed USB device number 4",
@@ -373,10 +451,45 @@ mod tests {
         ] {
             assert_eq!(kernel(text), None, "{text}");
         }
-        let driver = "NVRM: nvCheckOkFailedNoLog: Check failed: Out of memory [NV_ERR_NO_MEMORY]";
-        assert_eq!(kernel(driver), None);
-        let as_error = classify(&line(LineOf::Kernel, 3, driver)).unwrap();
+        let unknown = "ACPI Error: Aborting method";
+        assert_eq!(kernel(unknown), None);
+        let as_error = classify(&line(LineOf::Kernel, 3, unknown)).unwrap();
         assert_eq!(as_error.kind, EventKind::KernelMessage);
+    }
+
+    /// The driver writes its errors with the priority of its greeting.
+    #[test]
+    fn the_drivers_own_errors_are_told_and_its_everyday_lines_are_not() {
+        for text in [
+            "NVRM: intermapRegisterDmaMapping: Failed to insert new mapping node for range 0x1!",
+            "NVRM: GPU1 nvAssertFailedNoLog: Assertion failed: NV_OK == status @ gpu_vaspace.c:4155",
+            "NVRM: nvCheckOkFailedNoLog: Check failed: Out of memory [NV_ERR_NO_MEMORY]",
+            "nvidia-modeset: ERROR: GPU:0: Idling display engine timed out",
+            "[drm:nv_drm_atomic_commit [nvidia_drm]] *ERROR* [nvidia-drm] Flip event timeout",
+            "NVRM: The NVIDIA probe routine was not called for 1 device(s).",
+            "WARNING: CPU: 3 PID: 7 at nv.c:12 nv_drm_x+0x1/0x2 [nvidia_drm]",
+        ] {
+            let kind = kernel(text).map(|(kind, _)| kind);
+            assert_eq!(kind, Some(EventKind::DriverError), "{text}");
+        }
+        for text in [
+            "NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build",
+            "NVRM: GPU at PCI:0000:01:00: GPU-5c9b20b6-48a6-3f10-d330-71de85f770cd",
+            "nvidia-modeset: Loading NVIDIA UNIX Open Kernel Mode Setting Driver for x86_64",
+            "[drm] [nvidia-drm] [GPU ID 0x00000100] Loading driver",
+            "nvidia 0000:01:00.0: [drm] Cannot find any crtc or sizes",
+        ] {
+            assert_eq!(kernel(text), None, "{text}");
+        }
+        let updated = "NVRM: API mismatch: the client 'nvidia-smi' (pid 7)";
+        let updated = classify(&line(LineOf::Kernel, 4, updated)).unwrap();
+        assert!(updated.summary.ends_with("restart the machine"));
+        let other = classify(&line(
+            LineOf::Kernel,
+            3,
+            "amdgpu 0000:03:00.0: ring gfx timeout",
+        ));
+        assert_eq!(other.unwrap().subject, "amdgpu");
     }
 
     #[test]

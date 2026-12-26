@@ -41,6 +41,12 @@ impl Column {
     }
 }
 
+/// What a value is called in [`Moment::everything`].
+#[must_use]
+pub fn full_name(part: &str, metric_id: &str, scope: &str) -> String {
+    format!("{part} · {metric_id} · {scope}")
+}
+
 /// What was measured up to one moment.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -51,11 +57,17 @@ pub struct Moment {
     pub figures: Vec<(Column, f64)>,
     /// Every other value that was read, by name, in some of the moments.
     pub everything: BTreeMap<String, f64>,
-    /// The programs that worked most then.
+    /// The programs that worked most then, and those that held most of a
+    /// GPU's memory: `blender 42 · CPU 209 % · RAM 4.2 GiB · GPU 0 20 % 3.7
+    /// GiB`.
     pub programs: Vec<String>,
     /// What the GPUs are called, by their places on the bus.
     #[serde(skip)]
     pub gpus: BTreeMap<String, String>,
+    /// NVIDIA's driver has kept dgxtop's own question since then: it hangs
+    /// in the kernel (D-181).
+    #[serde(skip)]
+    pub silent_since_ms: Option<i64>,
 }
 
 impl Moment {

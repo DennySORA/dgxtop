@@ -16,7 +16,8 @@ use std::collections::BTreeSet;
 use dgxtop_core::action::Signal;
 use dgxtop_core::bars::{BarSize, Stretch};
 use dgxtop_core::commands::{Command, ViewKind};
-use dgxtop_core::event::{EventClass, Logged};
+use dgxtop_core::event::EventClass;
+use dgxtop_core::event::problems::Problem;
 use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::view::{RunRowView, SessionState};
 
@@ -56,6 +57,16 @@ pub(crate) struct UiState {
     pub settings: ShownSettings,
     /// The row under the cursor of their form.
     pub setting: usize,
+    pub export: Export,
+}
+
+/// The package about the machine's errors (D-184).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Export {
+    /// It is being written.
+    pub is_running: bool,
+    /// Where the last one is.
+    pub last: Option<String>,
 }
 
 impl UiState {
@@ -175,25 +186,22 @@ impl HistoryState {
     }
 }
 
-/// A page of the System view (D-177).
+/// A page of the System view (D-177, D-182).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum SystemPage {
-    /// The machine as it is.
+    /// The machine as it is, and what the last days brought.
     #[default]
     Machine,
-    /// What the owner should know of, then everything by its class.
-    Serious,
     Class(EventClass),
     Timeline,
 }
 
 impl SystemPage {
-    pub(crate) const ALL: [Self; 3 + EventClass::ALL.len()] = [
+    pub(crate) const ALL: [Self; 2 + EventClass::ALL.len()] = [
         Self::Machine,
-        Self::Serious,
-        Self::Class(EventClass::Power),
-        Self::Class(EventClass::Hardware),
+        Self::Class(EventClass::Crashes),
         Self::Class(EventClass::Gpu),
+        Self::Class(EventClass::Hardware),
         Self::Class(EventClass::Programs),
         Self::Timeline,
     ];
@@ -208,8 +216,8 @@ impl SystemPage {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SystemState {
     pub page: SystemPage,
-    /// The number of the event under the cursor; the latest until one is
-    /// picked.
+    /// The number of the trouble under the cursor; the first one listed
+    /// until another is picked.
     pub event: Option<i64>,
     /// It has the view to itself.
     pub is_open: bool,
@@ -220,15 +228,10 @@ impl SystemState {
         matches!(self.page, SystemPage::Timeline)
     }
 
-    /// Events are listed, rather than one of them or the machine shown.
-    pub(crate) const fn shows_a_list(&self) -> bool {
-        !matches!(self.page, SystemPage::Machine | SystemPage::Timeline) && !self.is_open
-    }
-
-    /// The row of the event under the cursor; `None` when there are none.
-    pub(crate) fn row_in(&self, events: &[&Logged]) -> Option<usize> {
-        let found = events.iter().position(|it| Some(it.number) == self.event);
-        (!events.is_empty()).then(|| found.unwrap_or(0))
+    /// The row of the trouble under the cursor; `None` when there are none.
+    pub(crate) fn row_in(&self, problems: &[&Problem]) -> Option<usize> {
+        let found = problems.iter().position(|it| Some(it.number) == self.event);
+        (!problems.is_empty()).then(|| found.unwrap_or(0))
     }
 }
 

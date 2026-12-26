@@ -28,12 +28,15 @@ use ratatui::layout::Rect;
 
 use crate::modules::folds::{fold_at, fold_of};
 use crate::modules::history::history_gpus;
-use crate::modules::settings::Field;
+use crate::modules::settings::{Entry, Field};
 use crate::num::beside;
 use crate::scene::{Hit, Scene};
-use crate::state::{FilterText, Mode, Question, RunSet, UiState};
+use crate::state::{FilterText, Mode, Question, RunSet, SystemPage, UiState};
 use crate::views::{Look, Tab};
 use steps::Step;
+
+/// Said where `←`/`→` have nothing to switch.
+const NOTHING_BESIDE: &str = "nothing beside this one: [ and ] go through time, z and Z zoom it";
 
 /// What was on the screen when an event came, and where commands go.
 #[derive(Clone, Copy)]
@@ -71,8 +74,10 @@ pub(crate) struct Controller {
     /// The runs being deleted: their marks stay until they are gone
     /// (D-108).
     deleting: Option<RunSet>,
-    /// A command line to copy with the next frame (D-76).
+    /// A text to copy with the next frame (D-76).
     clipboard: Option<String>,
+    /// The terminal has none to copy it to.
+    pub(crate) lacks_clipboard: bool,
     quit: bool,
     version: u64,
 }
@@ -105,6 +110,19 @@ impl Controller {
         self.clipboard.take()
     }
 
+    /// `y`: copies `text`, which is a `what`, and says so.
+    fn copy(&mut self, text: Option<String>, what: &str, seen: &Seen<'_>) {
+        let (severity, said) = if text.is_none() {
+            (Severity::Warning, format!("no {what} to copy"))
+        } else if self.lacks_clipboard {
+            (Severity::Warning, "this terminal has no clipboard".into())
+        } else {
+            (Severity::Info, format!("{what} copied to the clipboard"))
+        };
+        self.clipboard = text.filter(|_| !self.lacks_clipboard);
+        self.say(severity, said, seen);
+    }
+
     /// Asks the Manager for what the screen shows now, unless it was asked.
     /// While it takes no command the next call asks again.
     pub(crate) fn ask(&mut self, send: &dyn Fn(Command) -> bool) {
@@ -127,6 +145,7 @@ impl Controller {
         match result.about {
             About::Deletion => self.runs_left(result.severity == Severity::Info),
             About::Setting => self.ui.settings.answered(),
+            About::Export(ref file) => self.exported(file.as_ref()),
             About::Stop(_) => {}
         }
         let text = result.text.as_str();
@@ -191,35 +210,38 @@ impl Controller {
         }
     }
 
+    /// What a key does is the same on every tab (D-183): `←`/`→` lead to the
+    /// one beside what is shown, a GPU, a page or a value; `↑`/`↓` go along
+    /// it; `[`/`]` go through the time and `z`/`Z` zoom it.
     fn key_on_tab(&mut self, key: KeyCode, seen: &Seen<'_>) {
-        match (self.ui.asked.tab, Step::of(key)) {
-            (Tab::Overview, _) => self.key_on_overview(key, seen),
-            (Tab::ProcessHistory, _) => self.key_on_runs(key, seen),
-            (Tab::Settings, _) => self.key_on_settings(key, seen),
-            (Tab::System, _) => self.key_on_system(key, seen),
-            (Tab::Gpu, _) if let Some(forward) = sideways(key) => self.pick_gpu(forward, seen),
-            (Tab::GpuHistory, Some(step @ (Step::Up | Step::Down))) => {
-                self.pick_gpu(step == Step::Down, seen);
+        match self.ui.asked.tab {
+            Tab::Overview => self.key_on_overview(key, seen),
+            Tab::ProcessHistory => self.key_on_runs(key, seen),
+            Tab::Settings => self.key_on_settings(key, seen),
+            Tab::System => self.key_on_system(key, seen),
+            Tab::Gpu | Tab::GpuHistory if let Some(forward) = sideways(key) => {
+                self.pick_gpu(forward, seen);
             }
-            (Tab::OverviewHistory | Tab::GpuHistory, _) => self.key_on_charts(key, seen),
-            _ => self.step_or_fold(key, seen),
+            Tab::OverviewHistory | Tab::GpuHistory => self.key_on_charts(key, seen),
+            Tab::Gpu => self.step_or_fold(key, seen),
         }
     }
 
     /// The keys that change what time recorded charts show.
     fn key_on_charts(&mut self, key: KeyCode, seen: &Seen<'_>) {
         match key {
-            KeyCode::Char('[') => self.look_beside(false, seen),
-            KeyCode::Char(']') => self.look_beside(true, seen),
-            _ if let Some(longer) = longer_bar(key) => {
+            KeyCode::Char('[' | ']') => self.look_beside(key == KeyCode::Char(']'), seen),
+            KeyCode::Char('z' | 'Z') => {
+                let is_longer = key == KeyCode::Char('Z');
                 let bar = self.stretch_mut().bar;
                 let bar = if self.ui.asked.tab == Tab::ProcessHistory {
-                    bar.step(longer)
+                    bar.step(is_longer)
                 } else {
-                    bar.step_of_the_machine(longer)
+                    bar.step_of_the_machine(is_longer)
                 };
                 self.take_bar(bar, seen);
             }
+            _ if sideways(key).is_some() => self.say(Severity::Info, NOTHING_BESIDE, seen),
             _ => self.step_or_fold(key, seen),
         }
     }
@@ -232,8 +254,10 @@ impl Controller {
                 self.ui.zoomed = false;
                 self.ui.cpu_open = !self.ui.cpu_open;
             }
-            KeyCode::Char('[') => self.scroll_memory(Step::Up, seen),
-            KeyCode::Char(']') => self.scroll_memory(Step::Down, seen),
+            _ if let Some(forward) = sideways(key) => {
+                let step = if forward { Step::Down } else { Step::Up };
+                self.scroll_memory(step, seen);
+            }
             KeyCode::Char('s') => processes.sort = processes.sort.next(),
             KeyCode::Char('r') => processes.ascending = !processes.ascending,
             KeyCode::Char('g') => {
@@ -275,9 +299,9 @@ impl Controller {
             Tab::ProcessHistory if self.ui.history.opened_from.is_none() => {
                 self.step_to_run(step, seen);
             }
-            Tab::System if self.ui.system.shows_a_list() => self.step_to_event(step, seen),
+            Tab::System if self.steps_on_events(step, seen) => self.step_to_event(step, seen),
             Tab::Settings => {
-                let count = Field::all().count();
+                let count = Entry::all().count();
                 let row = step.row(Some(self.ui.setting), count, count);
                 self.ui.setting = row.unwrap_or_default();
             }
@@ -361,10 +385,16 @@ impl Controller {
         if seen.scene.covered || seen.scene.tab.is_none() {
             return;
         }
-        if over == Some(&Hit::MemoryProcesses) {
-            self.scroll_memory(step, seen);
-        } else {
-            self.step(step, seen);
+        let is_on_a_list = matches!(over, Some(Hit::Event(_)));
+        let on_the_machine = self.ui.asked.tab == Tab::System
+            && self.ui.system.page == SystemPage::Machine
+            && !is_on_a_list;
+        match step {
+            _ if over == Some(&Hit::MemoryProcesses) => self.scroll_memory(step, seen),
+            // Under the list of the first page its blocks turn.
+            Step::Up if on_the_machine => self.step(Step::PageUp, seen),
+            Step::Down if on_the_machine => self.step(Step::PageDown, seen),
+            _ => self.step(step, seen),
         }
     }
 
@@ -394,13 +424,14 @@ impl Controller {
             Hit::Timeline(plot) => self.zoom_timeline(*plot, column),
             Hit::Run(key) => self.click_run(key, seen),
             Hit::SystemPage(page) => self.show_system(*page),
-            Hit::Event(number) => self.click_event(*number),
+            Hit::Event(number) => self.click_event(*number, seen),
             Hit::Cpu => self.ui.cpu_open = !self.ui.cpu_open,
             Hit::MemoryProcesses => {}
             Hit::Unfold(panel) => self.toggle_fold(panel, seen),
             Hit::Setting(row) if self.ui.setting == *row => self.press(KeyCode::Enter, seen),
             Hit::Setting(row) => self.ui.setting = *row,
             Hit::Set(setting) => self.set(setting, seen),
+            Hit::Export => self.export(seen),
         }
         None
     }
@@ -437,7 +468,7 @@ impl Controller {
             _ if self.look_at_the_present(seen) => {}
             Tab::ProcessHistory if self.ui.history.opened_from.is_some() => self.close_run(seen),
             Tab::System if self.ui.system.is_timeline() => self.leave_timeline(),
-            Tab::System if self.ui.system.is_open => self.ui.system.is_open = false,
+            Tab::System if self.ui.system.is_open => self.close_event(),
             Tab::Overview if self.ui.zoomed => self.ui.zoomed = false,
             Tab::Overview | Tab::ProcessHistory => self.clear_filter(),
             _ => {}
@@ -606,16 +637,40 @@ impl Controller {
     /// has, `Space` for the next, the first after the last.
     fn key_on_settings(&mut self, key: KeyCode, seen: &Seen<'_>) {
         let settings = &self.ui.settings;
-        let field = Field::all().nth(self.ui.setting);
-        let change = match (key, sideways(key)) {
-            (_, Some(forward)) => field.and_then(|field| field.beside(settings, forward)),
-            (KeyCode::Char(' ') | KeyCode::Enter, _) => {
-                field.and_then(|field| field.next(settings))
-            }
-            _ => return self.go(key, seen),
+        let is_chosen = matches!(key, KeyCode::Char(' ') | KeyCode::Enter);
+        let field = match Entry::all().nth(self.ui.setting) {
+            Some(Entry::Export) if is_chosen => return self.export(seen),
+            Some(Entry::Field(field)) => Some(field),
+            _ => None,
+        };
+        let change = match sideways(key) {
+            Some(forward) => field.and_then(|field| field.beside(settings, forward)),
+            None if is_chosen => field.and_then(|field| field.next(settings)),
+            None => return self.go(key, seen),
         };
         if let Some(setting) = change {
             self.set(&setting, seen);
+        }
+    }
+
+    /// Has everything about the machine's errors written into one package
+    /// (D-184).
+    fn export(&mut self, seen: &Seen<'_>) {
+        if self.ui.export.is_running {
+            self.say(Severity::Info, "the report is still being written", seen);
+        } else if self.send(Command::Export, "the export", seen) {
+            self.ui.export.is_running = true;
+            self.say(Severity::Info, "writing the report…", seen);
+        }
+    }
+
+    /// The package was written to `file`, whose name is copied; or it was
+    /// not.
+    fn exported(&mut self, file: Option<&String>) {
+        self.ui.export.is_running = false;
+        if let Some(file) = file {
+            self.clipboard = (!self.lacks_clipboard).then(|| file.clone());
+            self.ui.export.last = Some(file.clone());
         }
     }
 
@@ -696,15 +751,6 @@ const fn sideways(key: KeyCode) -> Option<bool> {
         KeyCode::Right | KeyCode::Char('l') => Some(true),
         KeyCode::Left | KeyCode::Char('h') => Some(false),
         _ => None,
-    }
-}
-
-/// Whether `key` lets a bar cover more, or less.
-const fn longer_bar(key: KeyCode) -> Option<bool> {
-    match key {
-        KeyCode::Char('w') => Some(true),
-        KeyCode::Char('W') => Some(false),
-        _ => sideways(key),
     }
 }
 

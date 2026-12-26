@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use super::Logged;
 use super::figures::{Moment, Survived};
 use super::log::LogChanges;
+use super::timeline::Window;
+use super::trace::Versions;
 use crate::errors::InfraError;
 
 /// Who wrote a line, and what about.
@@ -72,6 +74,15 @@ pub trait SystemLog: Send {
     fn crash_dump(&mut self, from_ms: i64) -> Vec<String>;
 }
 
+/// The standstill or crash that is still told of: what the system says next
+/// of it belongs to the same event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Incident {
+    pub number: i64,
+    pub last_ms: i64,
+}
+
 /// The boot that is being read.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -82,14 +93,34 @@ pub struct BootSeen {
     pub last_ms: i64,
     /// The last serious trouble in it: when, and the id of its kind.
     pub trouble: Option<(i64, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incident: Option<Incident>,
+    #[serde(skip_serializing_if = "Versions::is_empty")]
+    pub versions: Versions,
+}
+
+/// A boot that ended, of which lines can still come: after a sudden stop the
+/// journal mixes its last ones with the first of the next boot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EndedBoot {
+    pub boot: BootSeen,
+    /// The event that tells of its end.
+    pub number: i64,
 }
 
 /// What is known from one run to the next beside the events.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Progress {
+    /// How the journal was understood. After a change it is read again, so
+    /// that what happened before is told as well as what comes.
+    pub rules: u32,
     pub cursor: Option<String>,
     pub boot: BootSeen,
+    /// The last ones before it, the earliest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ended: Vec<EndedBoot>,
     pub survived: Survived,
     /// Up to when the black box was counted to that.
     pub stood_ms: i64,
@@ -127,6 +158,13 @@ pub trait EventStore: Send {
     ///
     /// Returns an `InfraError` when it was not written.
     fn keep(&mut self, moment: &Moment, from_ms: i64) -> Result<(), InfraError>;
+    /// What is still there of `window`, the earliest first: every value and
+    /// the programs only where `is_full`, for they take long to read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` when the file cannot be read.
+    fn moments(&mut self, window: Window, is_full: bool) -> Result<Vec<Moment>, InfraError>;
     /// # Errors
     ///
     /// Returns an `InfraError` when nothing was written.

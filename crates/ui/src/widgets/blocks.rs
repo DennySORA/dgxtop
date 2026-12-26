@@ -13,7 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Span;
 
 use super::rows::RowCursor;
-use super::rule::{Tail, draw_divider, draw_on_border, page_tails};
+use super::rule::{Tail, TurnKeys, draw_divider, draw_on_border, page_tails};
 use crate::color::Rgb;
 use crate::format::{display_width, truncate_to_width};
 use crate::num::{mark, saturate_u16};
@@ -132,7 +132,7 @@ pub(crate) fn draw_blocks(
     canvas: &mut Canvas<'_>,
     area: Rect,
     blocks: &[Block],
-    page: usize,
+    (page, keys): (usize, TurnKeys),
     theme: &ThemePalette,
 ) {
     let mut rows = RowCursor::new(area);
@@ -140,7 +140,7 @@ pub(crate) fn draw_blocks(
         return;
     };
     let under = rows.rest().unwrap_or_default();
-    let tails = draw_page(canvas, under, blocks, page, theme);
+    let tails = draw_page(canvas, under, blocks, (page, keys), theme);
     draw_divider(canvas, divider, &tails, theme);
 }
 
@@ -150,10 +150,10 @@ pub(crate) fn draw_blocks_alone(
     canvas: &mut Canvas<'_>,
     area: Rect,
     blocks: &[Block],
-    page: usize,
+    (page, keys): (usize, TurnKeys),
     theme: &ThemePalette,
 ) {
-    let tails = draw_page(canvas, area, blocks, page, theme);
+    let tails = draw_page(canvas, area, blocks, (page, keys), theme);
     draw_on_border(canvas, area, &tails, theme);
 }
 
@@ -170,7 +170,7 @@ fn draw_page(
     canvas: &mut Canvas<'_>,
     area: Rect,
     blocks: &[Block],
-    page: usize,
+    (page, keys): (usize, TurnKeys),
     theme: &ThemePalette,
 ) -> Vec<Tail> {
     let (blocks, pages) = if area.is_empty() {
@@ -187,7 +187,7 @@ fn draw_page(
     let next = pages.get(shown + 1).map(|page| &blocks[page.blocks()]);
     let next = next.into_iter().flatten();
     let next: Vec<String> = next.map(|block| block.title.to_owned()).collect();
-    page_tails((shown, pages.len()), next, "section")
+    page_tails((shown, pages.len()), next, "section", keys)
 }
 
 /// `blocks` on pages of `width` × `rows`: whole while they fit on one, else
@@ -233,8 +233,9 @@ fn cut(blocks: &[Block], rows: u16) -> Vec<Block> {
 }
 
 /// The rows of the divider and all of `blocks` in `width` columns, with as
-/// many of them beside each other as show their rows whole.
-pub(crate) fn blocks_height(blocks: &[Block], width: u16) -> u16 {
+/// many of them beside each other as show their rows whole; or, where that
+/// needs more than `rows`, as they are drawn there.
+pub(crate) fn blocks_height(blocks: &[Block], (width, rows): (u16, u16)) -> u16 {
     let heights: Vec<u16> = blocks.iter().map(Block::height).collect();
     let shows_all = |columns: &Vec<Range<usize>>| {
         let room = column_width(width, columns.len());
@@ -245,7 +246,16 @@ pub(crate) fn blocks_height(blocks: &[Block], width: u16) -> u16 {
     let mut layouts = counts.map(|count| balanced(&heights, 0..blocks.len(), count));
     let columns = layouts.find(shows_all);
     let columns = columns.unwrap_or_else(|| balanced(&heights, 0..blocks.len(), 1));
-    tallest(&heights, &columns, 1).saturating_add(1)
+    let whole = tallest(&heights, &columns, 1).saturating_add(1);
+    if whole <= rows {
+        return whole;
+    }
+    let (parts, pages) = laid_out(blocks, (width, rows.saturating_sub(1)));
+    let heights: Vec<u16> = parts.iter().map(Block::height).collect();
+    match pages.as_slice() {
+        [page] => tallest(&heights, &page.columns, page.gap).saturating_add(1),
+        _ => whole,
+    }
 }
 
 fn most_columns(width: u16) -> u16 {
@@ -536,6 +546,7 @@ fn width_of(value: &[Span<'static>]) -> u16 {
 mod tests {
     use super::*;
     use crate::stage::{Screen, at_rest};
+    use crate::widgets::ARROWS_TURN;
 
     /// Blocks of `heights` rows each, their titles included.
     fn blocks(heights: &[usize]) -> Vec<Block> {
@@ -573,6 +584,7 @@ mod tests {
             let mut shown = String::new();
             for page in 0..pages.len() {
                 let screen = at_rest(Rect::new(0, 0, size.0, size.1), |canvas| {
+                    let page = (page, ARROWS_TURN);
                     draw_page(canvas, canvas.area(), &blocks, page, ThemePalette::dark());
                 });
                 shown.push_str(&screen.text());
@@ -616,18 +628,31 @@ mod tests {
     fn blocks_stand_beside_each_other_while_all_is_whole() {
         let mut all = blocks(&[5, 5, 5, 5]);
         assert_eq!(
-            [60, 134, 211].map(|width| blocks_height(&all, width)),
+            [60, 134, 211].map(|width| blocks_height(&all, (width, 60))),
             [24, 12, 6]
         );
         all[2].rows[0] = BlockRow::new("key", vec!["x".repeat(60).into()]);
         assert_eq!(
-            [60, 134, 211].map(|width| blocks_height(&all, width)),
+            [60, 134, 211].map(|width| blocks_height(&all, (width, 60))),
             [24, 12, 12]
         );
         for (width, columns) in [(134, 2), (211, 2)] {
-            let rows = blocks_height(&all, width) - 1;
+            let rows = blocks_height(&all, (width, 60)) - 1;
             assert_eq!(paginate(&all, (width, rows))[0].columns.len(), columns);
         }
+    }
+
+    /// Where whole rows would need more height than there is, the blocks
+    /// stand in more columns, and ask for no more than those take.
+    #[test]
+    fn blocks_ask_for_the_rows_they_are_drawn_in() {
+        let mut all = blocks(&[5, 5, 5, 5]);
+        all[2].rows[0] = BlockRow::new("key", vec!["x".repeat(60).into()]);
+        for (rows, needed) in [(12, 12), (11, 6), (6, 6)] {
+            assert_eq!(blocks_height(&all, (211, rows)), needed, "{rows}");
+        }
+        // They go on another page: all of these are taken, and more.
+        assert!(blocks_height(&all, (211, 4)) > 4);
     }
 
     /// Every block is on one page, in its place; one taller than a page has
@@ -650,7 +675,13 @@ mod tests {
     fn drawn(blocks: &[Block], page: usize, (width, height): (u16, u16)) -> Screen {
         at_rest(Rect::new(0, 0, width, height), |canvas| {
             let area = canvas.area();
-            draw_blocks(canvas, area, blocks, page, ThemePalette::dark());
+            draw_blocks(
+                canvas,
+                area,
+                blocks,
+                (page, ARROWS_TURN),
+                ThemePalette::dark(),
+            );
         })
     }
 

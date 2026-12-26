@@ -7,11 +7,10 @@
 //!
 //! - the title, with the time shown while that is an earlier one: `[` and
 //!   `]` go half of it back and on, `Esc` goes to the present;
-//! - the bar row: the sizes of a bar `←`/`→` (and `w`/`W`) step through
-//!   (D-78), on the GPU History of a host of several GPUs what its panels
-//!   show, all GPUs side by side (D-173) or one of them, `↑`/`↓` (D-107),
-//!   and how much of the charts' span is recorded (history starts with
-//!   dgxtop);
+//! - the bar row: the sizes of a bar `z`/`Z` step through (D-78), on the
+//!   GPU History of a host of several GPUs what its panels show, all GPUs
+//!   side by side (D-173) or one of them, `←`/`→` (D-107, D-183), and how
+//!   much of the charts' span is recorded (history starts with dgxtop);
 //! - while the panels do not all fit, a divider joined to the panel's
 //!   borders (D-116) that says at its right the panels above and below the
 //!   ones shown and the keys scrolling to them;
@@ -73,21 +72,19 @@ const EVERY_GPU: &str = "GPU Overview";
 
 /// The keys acting on a chart page, at the right of its title (D-70), the
 /// fullest that fits first: the letters stand in for the arrows on a
-/// keyboard without them (D-111).
-const BAR_SIZE_KEYS: &[&str] = &["h/l/←/→ bar size", "h/l bar size"];
+/// keyboard without them (D-111). They are the same on every page with
+/// charts (D-183).
+pub(super) const ZOOM_KEYS: &str = "z/Z zoom";
 /// The GPU History's on a host of several GPUs (D-107). Each panel names
 /// its own fold key (D-114).
-const BAR_SIZE_AND_GPU_KEYS: &[&str] = &[
-    "h/l/←/→ bar size · j/k/↑/↓ GPU",
-    "h/l bar size · j/k GPU",
-    "h/l bar size",
+const GPU_AND_ZOOM_KEYS: &[&str] = &[
+    "h/l/←/→ GPU · z/Z zoom",
+    "←/→ GPU · z/Z zoom",
+    "h/l GPU · z/Z zoom",
+    ZOOM_KEYS,
 ];
-/// The keys scrolling the Overview History's panels (D-148), the fullest
-/// first: with no GPU to pick its `↑`/`↓` scroll too, as PgUp/PgDn still do.
-const ARROW_SCROLL_KEYS: [&str; 2] = ["j/k/↑/↓ scroll", "j/k scroll"];
-/// The GPU History's (D-107), whose `↑`/`↓` pick the GPU; `^U`/`^D` stand in
-/// for PgUp/PgDn (D-111).
-const PAGE_SCROLL_KEYS: [&str; 2] = ["PgUp/PgDn/^U/^D scroll", "^U/^D scroll"];
+/// The keys scrolling the panels of either page (D-107, D-148).
+const SCROLL_KEYS: [&str; 2] = ["j/k/↑/↓ scroll", "j/k scroll"];
 
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     match show.ui.shown.tab {
@@ -110,9 +107,9 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
         .or_else(|| gpus.first())
         .filter(|_| gpus.len() == 1 || show.ui.history.one_gpu);
     let keys = if gpus.len() > 1 {
-        BAR_SIZE_AND_GPU_KEYS
+        GPU_AND_ZOOM_KEYS
     } else {
-        BAR_SIZE_KEYS
+        &[ZOOM_KEYS]
     };
     // Every size but `auto` (D-78).
     let sizes = size_choices(&BarSize::ALL[1..], show.ui.history.charts.bar);
@@ -164,12 +161,7 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
         && let Some(row) = rows.next_row()
     {
         layout = plan(inner.width, band_rows.saturating_sub(1), &strips, first);
-        let keys = if of_gpu {
-            PAGE_SCROLL_KEYS
-        } else {
-            ARROW_SCROLL_KEYS
-        };
-        let tails = scroll_tails(layout.above.panels, layout.below.panels, keys);
+        let tails = scroll_tails(layout.above.panels, layout.below.panels, SCROLL_KEYS);
         draw_divider(canvas, row, &tails, theme);
     }
     let bands = (&layout, panels.as_slice());

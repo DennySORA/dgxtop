@@ -54,6 +54,8 @@ pub enum Command {
     /// (all of them when it is empty). The Manager looks for them in the
     /// whole run list: the screen holds only the newest.
     DeleteAllRuns { filter: String },
+    /// Write everything about the machine's errors into one package (D-184).
+    Export,
 }
 
 /// One of the [`Settings`](crate::config::Settings) and its new value.
@@ -92,4 +94,6 @@ pub enum About {
     Setting,
     /// The deletion of runs.
     Deletion,
+    /// The package about the machine's errors, and where it was written.
+    Export(Option<String>),
 }

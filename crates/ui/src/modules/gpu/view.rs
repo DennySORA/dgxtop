@@ -15,8 +15,8 @@ use crate::modules::Show;
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::widgets::{
-    Block, Choice, RowCursor, blocks_height, crowds_out_the_pages, draw_blocks, draw_blocks_alone,
-    draw_choices, draw_titled_panel,
+    ARROWS_TURN, Block, Choice, RowCursor, blocks_height, crowds_out_the_pages, draw_blocks,
+    draw_blocks_alone, draw_choices, draw_titled_panel,
 };
 
 /// The keys that act on the view, at the right of its title (D-70): the
@@ -46,15 +46,17 @@ pub(super) fn draw(
         });
         draw_choices(canvas, row, "gpu", choices, theme);
     }
+    let page = (show.ui.page(), ARROWS_TURN);
     let readings = status_readings(shown);
     let mut blocks = blocks(shown, show.model.header.kernel.as_deref(), theme);
-    let needed = blocks_height(&blocks, rows.width());
     let top = saturate_u16(readings.len());
+    let under = (rows.width(), rows.remaining().saturating_sub(top));
+    let needed = blocks_height(&blocks, under);
     if crowds_out_the_pages(top, needed, rows.remaining()) {
         let bars = readings.iter().map(|reading| Some(reading.row(theme)));
         blocks.splice(0..0, Block::of("Now", bars));
         if let Some(rest) = rows.rest() {
-            draw_blocks_alone(canvas, rest, &blocks, show.ui.page(), theme);
+            draw_blocks_alone(canvas, rest, &blocks, page, theme);
         }
         return;
     }
@@ -66,7 +68,7 @@ pub(super) fn draw(
         }
     }
     if let Some(rest) = rows.rest() {
-        draw_blocks(canvas, rest, &blocks, show.ui.page(), theme);
+        draw_blocks(canvas, rest, &blocks, page, theme);
     }
 }
 

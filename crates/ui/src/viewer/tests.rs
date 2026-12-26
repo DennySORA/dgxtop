@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use dgxtop_core::action::{Signal, Stopping};
 use dgxtop_core::commands::{Setting, ViewKind};
+use dgxtop_core::event::EventClass;
 use dgxtop_core::metric::Unit;
 use dgxtop_core::reading::AdapterId;
 use dgxtop_core::view::{CellState, ModuleViews, ReaderState, ViewModel};
@@ -63,9 +64,12 @@ fn every_view_is_drawn_at_every_size() {
         (Tab::OverviewHistory, |_| {}),
         (Tab::GpuHistory, |_| {}),
         (Tab::System, |_| {}),
-        (Tab::System, |ui| ui.system.page = SystemPage::Serious),
         (Tab::System, |ui| {
-            (ui.system.page, ui.system.is_open) = (SystemPage::Serious, true);
+            ui.system.page = SystemPage::Class(EventClass::Crashes);
+        }),
+        (Tab::System, |ui| {
+            ui.system.page = SystemPage::Class(EventClass::Crashes);
+            ui.system.is_open = true;
         }),
         (Tab::ProcessHistory, |_| {}),
         (Tab::ProcessHistory, |ui| {

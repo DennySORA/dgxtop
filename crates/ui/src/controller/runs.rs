@@ -211,13 +211,8 @@ impl Controller {
     fn copy_command(&mut self, seen: &Seen<'_>) {
         let opened = seen.runs().and_then(|view| view.opened.as_ref());
         let command = opened.map(|run| run.info.command.clone());
-        self.clipboard = command.filter(|command| !command.is_empty());
-        let (severity, text) = if self.clipboard.is_some() {
-            (Severity::Info, "command line copied to the clipboard")
-        } else {
-            (Severity::Warning, "no command line to copy")
-        };
-        self.say(severity, text, seen);
+        let command = command.filter(|command| !command.is_empty());
+        self.copy(command, "command line", seen);
     }
 }
 

@@ -41,6 +41,7 @@ struct Bench {
     probes: Receiver<()>,
     saved: Receiver<Settings>,
     stops: Receiver<StopRequest>,
+    exports: Receiver<()>,
 }
 
 fn bench(start: StartSettings) -> Bench {
@@ -65,6 +66,7 @@ fn bench_with(start: StartSettings, time: Arc<dyn TimeProvider>, clock: Arc<Fake
     let (probe, probes) = bounded(1);
     let (writer, saved) = unbounded();
     let (stops, stop_requests) = bounded(2);
+    let (export, exports) = bounded(1);
     let (history, _keeper) = History::new(Arc::clone(&time), boot, false);
     let manager = Manager::new(
         ManagerSetup {
@@ -92,6 +94,7 @@ fn bench_with(start: StartSettings, time: Arc<dyn TimeProvider>, clock: Arc<Fake
             settings: Some(writer),
             stops,
             black_box: None,
+            export: Some(export),
         },
     );
     Bench {
@@ -104,6 +107,7 @@ fn bench_with(start: StartSettings, time: Arc<dyn TimeProvider>, clock: Arc<Fake
         probes,
         saved,
         stops: stop_requests,
+        exports,
     }
 }
 
@@ -301,6 +305,30 @@ fn a_trouble_with_the_settings_file_is_told_first() {
         ..StartSettings::default()
     });
     assert_eq!(bench.told(), [(About::Setting, Severity::Warning, trouble)]);
+}
+
+/// The package is written by its worker, one at a time, and the user hears
+/// where it is, or why there is none.
+#[test]
+fn a_report_is_written_by_its_worker() {
+    let mut bench = Bench::at_work();
+    bench.command(Command::Export);
+    bench.command(Command::Export);
+    assert_eq!(bench.exports.try_iter().count(), 1);
+    assert_eq!(bench.told(), []);
+    let file = "/home/u/dgxtop-reports/1".to_owned();
+    for (written, severity) in [
+        (Ok(file.clone()), Severity::Info),
+        (Err("no room".to_owned()), Severity::Error),
+    ] {
+        let about = About::Export(written.clone().ok());
+        let exported = ControlCompletion::Exported(written);
+        bench.completions.send(exported).unwrap();
+        bench.turn();
+        let told = bench.told();
+        assert_eq!((&told[0].0, told[0].1), (&about, severity));
+        assert!(told[0].2.contains(&file) || told[0].2.ends_with("no room"));
+    }
 }
 
 fn kill(target: &ProcessKey) -> Command {

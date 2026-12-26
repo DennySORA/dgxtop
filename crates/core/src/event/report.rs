@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use super::clues::{Clue, suspects, verdict};
 use super::figures::{Moment, Record, Survived};
 use super::timeline::Window;
-use super::{Event, EventKind, Logged};
+use super::{Event, EventKind, EventsView, Logged};
 use crate::clock::civil_from_days;
 
 const DAY_S: i64 = 86_400;
@@ -26,11 +26,15 @@ pub struct Told<'a> {
     pub trouble: Option<&'a str>,
 }
 
-const GUIDE: [&str; 7] = [
+const GUIDE: [&str; 11] = [
     "This is what dgxtop knows of the errors of one machine. Times are local. Fields ending in _ms use Unix milliseconds.",
-    "events: the latest first. times is how often it happened from at to last. lines are the system's own.",
+    "problems: each trouble once, as the screen of dgxtop lists it; latest_event is the number of its event. What the kernel says at every start is only among the events.",
+    "events: the latest first. times is how often it happened from at to last. lines are the system's own, without registers and other programs' stacks.",
+    "trace: what the kernel's own report says: the program, the CPU it kept busy (none: it only waited), the function it was in, the stack with the nearest function first, and the programs that waited.",
+    "search_for finds what others wrote of the same trouble; report_to is where the vendor takes a new report.",
+    "gpu_memory_full: at how many of the times it happened the memory of a GPU was nearly full.",
     "The incident range includes six hours before the first occurrence and six hours after the last. Its export reads the stored event by number in the same state directory. Only times when dgxtop recorded this machine have samples.",
-    "clues: what was seen around a sudden stop, and how much it speaks for (+) or against (-) a part. They are hints, no proof; judge them against record and lines.",
+    "clues: what was seen around a stop, a standstill, a crash or an error of a driver, and how much it speaks for (+) or against (-) a part. They are hints, no proof; judge them against record and lines.",
     "record: the machine's last minutes before the event as a table. A column is named part: metric kept unit; highest and lowest are of the time since the row before.",
     "gpu.power.peak and gpu.power.jump come from the driver's samples of about 20 ms. Shorter swings and the voltages between two readings are not seen.",
     "stood_before: the most load this machine went through without stopping while dgxtop watched.",
@@ -48,7 +52,23 @@ pub fn document(told: &Told<'_>) -> Value {
         });
         (kind.id().to_owned(), facts)
     });
-    let events = told.events.iter().rev();
+    let latest_first: Vec<Logged> = told.events.iter().rev().cloned().collect();
+    let view = EventsView::new(latest_first, None, true);
+    let problems = view.problems.iter().filter_map(|problem| {
+        let latest = view.latest(problem)?;
+        Some(json!({
+            "kind": problem.kind.id(),
+            "class": problem.kind.class().title(),
+            "subject": problem.subject,
+            "summary": latest.event.summary,
+            "times": problem.times,
+            "first": iso_time(problem.first_ms, told.utc_offset_s),
+            "last": iso_time(problem.last_ms, told.utc_offset_s),
+            "latest_event": latest.number,
+        }))
+    });
+    let problems: Vec<Value> = problems.collect();
+    let events = view.events.iter();
     let events = events.map(|logged| event(logged, told.utc_offset_s));
     json!({
         "how_to_read": GUIDE,
@@ -57,6 +77,7 @@ pub fn document(told: &Told<'_>) -> Value {
         "journal_trouble": told.trouble,
         "stood_before": told.survived,
         "kinds": kinds.collect::<Map<_, _>>(),
+        "problems": problems,
         "events": events.collect::<Vec<_>>(),
         "last_minutes": Record::of(told.moments).map(|it| table(&it, told.utc_offset_s)),
     })
@@ -79,7 +100,7 @@ struct Suspect {
     weight: i32,
 }
 
-fn event(logged: &Logged, offset_s: i32) -> Value {
+pub(super) fn event(logged: &Logged, offset_s: i32) -> Value {
     let Logged {
         number,
         kind,
@@ -94,6 +115,9 @@ fn event(logged: &Logged, offset_s: i32) -> Value {
         lines,
         clues,
         record,
+        trace,
+        versions,
+        gpu_memory_full,
     } = event;
     let mut told = json!({
         "number": number,
@@ -115,6 +139,22 @@ fn event(logged: &Logged, offset_s: i32) -> Value {
                 "export": format!("dgxtop --incident-json {number}"),
             });
             told.insert("incident".to_owned(), incident);
+        }
+        if let Some(trace) = trace {
+            told.insert("trace".to_owned(), json!(trace));
+        }
+        if let Some(search) = event.search(*kind) {
+            told.insert("search_for".to_owned(), json!(search));
+        }
+        if let Some(tracker) = event.tracker(*kind) {
+            told.insert("report_to".to_owned(), json!(tracker));
+        }
+        if !versions.is_empty() {
+            let versions = json!({"kernel": versions.kernel, "nvidia_driver": versions.driver()});
+            told.insert("versions".to_owned(), versions);
+        }
+        if let Some(full) = gpu_memory_full {
+            told.insert("gpu_memory_full".to_owned(), json!(full));
         }
         if !clues.is_empty() {
             let suspects = suspects(clues).into_iter().map(|(part, weight)| Suspect {
@@ -180,6 +220,7 @@ pub fn iso_time(at_ms: i64, offset_s: i32) -> String {
 mod tests {
     use super::super::figures::tests::{figure, moment};
     use super::super::figures::{Kept, Moment};
+    use super::super::trace::Trace;
     use super::*;
     use crate::metric::Metric;
 
@@ -226,7 +267,29 @@ mod tests {
         );
         let kinds = document["kinds"].as_object().unwrap();
         assert_eq!(kinds.len(), EventKind::ALL.len());
+        assert_eq!(document["problems"][0]["latest_event"], 7);
         let text = event_text(&events[0], 0);
         assert!(text.contains("how_to_read") && text.contains("a clue"));
+    }
+
+    #[test]
+    fn a_standstill_says_where_it_was_what_to_search_and_where_to_report() {
+        let mut stuck = Event::new(2_000, "nvidia", "blender is stuck");
+        let mut trace = Trace::default();
+        trace.step("btreeUnlink", "nvidia");
+        stuck.trace = Some(trace);
+        let line = "NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release";
+        stuck.versions.take(line);
+        let logged = Logged {
+            number: 1,
+            kind: EventKind::Lockup,
+            event: stuck,
+        };
+        let told = event(&logged, 0);
+        assert_eq!(told["trace"]["stack"][0], "btreeUnlink [nvidia]");
+        assert_eq!(told["search_for"], "btreeUnlink nvidia");
+        let tracker = told["report_to"].as_str().unwrap();
+        assert!(tracker.contains("open-gpu-kernel-modules"));
+        assert_eq!(told["versions"]["nvidia_driver"], "620.85.02 (open)");
     }
 }

@@ -17,24 +17,21 @@ use dgxtop_history::events::Recorder;
 use dgxtop_runtime::clock::{BootClock, local_utc_offset_s};
 use dgxtop_runtime::host::this_host;
 use dgxtop_store::events::EventFile;
+use dgxtop_store::paths::StatePaths;
 use serde::Serialize;
 
 use crate::cli::Cli;
 use crate::failure::{Failure, print};
 use crate::startup;
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     let utc_ms = BootClock.now_utc_ns() / i128::from(NANOS_PER_MILLI);
     i64::try_from(utc_ms).unwrap_or(0)
 }
 
 pub fn print_document(cli: &Cli) -> Result<ExitCode, Failure> {
     let utc_ms = now_ms();
-    let kept = EventFile::look(&startup::paths(cli)?.events_file)?;
-    let (stored, trouble) = match kept {
-        Some(stored) => (stored, None),
-        None => from_the_journal(utc_ms)?,
-    };
+    let (stored, trouble) = stored(&startup::paths(cli)?, utc_ms)?;
     let told = document(&Told {
         now_ms: utc_ms,
         utc_offset_s: local_utc_offset_s(),
@@ -123,7 +120,13 @@ impl Coverage {
     }
 }
 
-/// Where dgxtop kept nothing yet, the system's journal alone.
+/// What dgxtop kept, or where it kept nothing yet what the system's journal
+/// tells now; and why that could not be read.
+pub fn stored(paths: &StatePaths, at_ms: i64) -> Result<(StoredEvents, Option<String>), Failure> {
+    EventFile::look(&paths.events_file)?
+        .map_or_else(|| from_the_journal(at_ms), |stored| Ok((stored, None)))
+}
+
 fn from_the_journal(at_ms: i64) -> Result<(StoredEvents, Option<String>), Failure> {
     let boot = this_host()?.boot.as_str().to_owned();
     let mut recorder = Recorder::open(&boot, Box::new(HostLog), None)?;

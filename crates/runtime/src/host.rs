@@ -1,7 +1,7 @@
 //! Which machine this is, who uses it and as whom dgxtop runs on it.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dgxtop_core::digest::sha256_hex;
 use dgxtop_core::errors::InfraError;
@@ -88,10 +88,62 @@ pub fn sudo_uid() -> Option<u32> {
     std::env::var("SUDO_UID").ok()?.trim().parse().ok()
 }
 
+/// Who gets what dgxtop writes for its user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recipient {
+    pub home: PathBuf,
+    /// The user and the group to write it as, where dgxtop itself runs as
+    /// another one.
+    pub becomes: Option<(u32, u32)>,
+}
+
+/// The user who sits in front of dgxtop: with sudo not root, but the one who
+/// called it.
+#[must_use]
+pub fn recipient() -> Option<Recipient> {
+    let caller = sudo_uid().filter(|uid| effective_uid() == 0 && *uid != 0);
+    let accounts = fs::read("/etc/passwd").unwrap_or_default();
+    let accounts = String::from_utf8_lossy(&accounts);
+    let caller = caller.and_then(|uid| recipient_in(&accounts, uid));
+    caller.or_else(|| {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let becomes = None;
+        home.is_absolute().then_some(Recipient { home, becomes })
+    })
+}
+
+/// The entry of `uid` in the system's list of accounts.
+fn recipient_in(accounts: &str, uid: u32) -> Option<Recipient> {
+    let mut accounts = accounts.lines().map(|line| line.split(':'));
+    let mut account = accounts.find_map(|mut account| {
+        let is_it = account.nth(2)?.parse() == Ok(uid);
+        is_it.then_some(account)
+    })?;
+    let group = account.next()?.parse().ok()?;
+    let home = PathBuf::from(account.nth(1)?);
+    let becomes = Some((uid, group));
+    home.is_absolute().then_some(Recipient { home, becomes })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scratch::Scratch;
+
+    #[test]
+    fn a_caller_of_sudo_is_found_by_number() {
+        let accounts = "root:x:0:0:root:/root:/bin/sh\n\
+                        broken\n\
+                        alice:x:1000:1001:Alice,,,:/home/alice:/bin/zsh\n\
+                        nowhere:x:1002:1002:::/bin/false\n";
+        let alice = Recipient {
+            home: "/home/alice".into(),
+            becomes: Some((1000, 1001)),
+        };
+        assert_eq!(recipient_in(accounts, 1000), Some(alice));
+        assert_eq!(recipient_in(accounts, 1002), None, "without a home");
+        assert_eq!(recipient_in(accounts, 7), None);
+    }
 
     #[test]
     fn a_host_is_named_by_the_hash_of_its_machine_id() {

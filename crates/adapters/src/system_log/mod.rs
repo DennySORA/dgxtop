@@ -8,13 +8,14 @@ mod drives;
 mod journal;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
 use dgxtop_core::errors::InfraError;
 use dgxtop_core::event::system::{DriveCounters, SystemLines, SystemLog};
+use dgxtop_core::event::timeline::Window;
 
 const JOURNAL: &str = "journalctl";
 /// Lines of a boot's end.
@@ -79,6 +80,45 @@ impl SystemLog for HostLog {
     fn crash_dump(&mut self, from_ms: i64) -> Vec<String> {
         crash_dump(Path::new(DUMPS), from_ms)
     }
+}
+
+/// Whose lines of the journal are wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinesOf {
+    Kernel,
+    Everyone,
+}
+
+/// Copies all that the journal has of the time in `window` to `output`, as
+/// text and up to `most` bytes; whether that was all of it.
+///
+/// # Errors
+///
+/// Returns an `InfraError` when the journal cannot be read or `output` not
+/// be written.
+pub fn copy_journal(
+    of: LinesOf,
+    window: Window,
+    most: u64,
+    output: &mut impl Write,
+) -> Result<bool, InfraError> {
+    let failed = |error: io::Error| InfraError::from_io("copying the journal", &error);
+    let mut command = quiet(JOURNAL);
+    command
+        .args(journal::ASK_FOR_TEXT)
+        .arg(format!("--since=@{}", window.from_ms.div_euclid(1_000)))
+        .arg(format!("--until=@{}", window.to_ms.div_euclid(1_000) + 1));
+    if of == LinesOf::Kernel {
+        command.arg("_TRANSPORT=kernel");
+    }
+    let mut child = command.stdout(Stdio::piped()).spawn().map_err(failed)?;
+    let copied = child.stdout.take().map_or(Ok(0), |lines| {
+        io::copy(&mut lines.take(most), output).map_err(failed)
+    });
+    // It may have more to say than anybody listens to.
+    child.kill().unwrap_or_default();
+    child.wait().map_err(failed)?;
+    Ok(copied? < most)
 }
 
 /// The end of the newest dump below `folder` since `from_ms`.

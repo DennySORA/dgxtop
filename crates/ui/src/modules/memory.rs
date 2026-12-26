@@ -43,7 +43,7 @@ const MAX_GPU_ROWS: usize = 3;
 /// Columns they leave free to tell what is hidden: `  ▲9 ▼9`.
 const HIDDEN_WIDTH: u16 = 8;
 /// The keys acting on the panel while they scroll (D-70).
-const SCROLL_KEYS: &[&str] = &["[/] scroll GPU"];
+const SCROLL_KEYS: &[&str] = &["h/l/←/→ scroll GPU", "←/→ scroll GPU", "←/→ GPU"];
 /// The label column (D-143): its widest label, `avail`, and a space.
 const LABEL_WIDTH: u16 = 6;
 /// Columns of a share (`45.3%`, `100%`).
@@ -818,7 +818,7 @@ mod tests {
             let screen = drawn(&model, &UiState::default(), (54, height), draw);
             let hit = screen.area_of(&Hit::MemoryProcesses);
             assert_eq!(hit.is_some(), scrolls, "{}", screen.text());
-            assert_eq!(screen.row(0).contains("[/] scroll GPU"), scrolls);
+            assert_eq!(screen.row(0).contains("←/→ scroll GPU"), scrolls);
         }
     }
 

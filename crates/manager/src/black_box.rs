@@ -9,13 +9,14 @@ use dgxtop_core::clock::{NANOS_PER_SECOND, ns_to_ms};
 use dgxtop_core::entity::{
     CPU, Entity, SCOPE_DEVICE, SCOPE_GPU, SCOPE_HOST, attributes, block_layer,
 };
-use dgxtop_core::event::figures::{Column, Kept, Moment};
+use dgxtop_core::event::figures::{Column, Kept, Moment, full_name};
 use dgxtop_core::metric::Metric;
 use dgxtop_core::num::{ToF64Lossy, sum_present};
 use dgxtop_core::process_table::ProcessRow;
-use dgxtop_core::reading::ReadGroup;
+use dgxtop_core::reading::{AdapterId, ReadGroup};
 use dgxtop_core::schedule::Schedule;
 use dgxtop_core::snapshot::{Entry, Snapshot};
+use dgxtop_core::view::{ReaderState, ReaderStatus};
 
 const EVERY_NS: u64 = 10 * NANOS_PER_SECOND;
 const AT_WORK_NS: u64 = 2 * NANOS_PER_SECOND;
@@ -30,6 +31,10 @@ const EARLY_NS: u64 = NANOS_PER_SECOND / 4;
 const HARD_PERCENT: f64 = 80.0;
 const LARGE_JUMP_W: f64 = 80.0;
 const MOST_PROGRAMS: usize = 10;
+/// Of those that rest and hold a GPU's memory all the same.
+const MOST_HOLDERS: usize = 6;
+/// A driver that keeps a question for so long does not answer any more.
+const SILENT_NS: u64 = 15 * NANOS_PER_SECOND;
 const GIB: f64 = 1_073_741_824.0;
 
 /// What every moment has, and which of its values since the one before.
@@ -113,6 +118,7 @@ impl BlackBox {
         &mut self,
         snapshot: &Snapshot,
         schedule: &Schedule,
+        readers: &[ReaderStatus],
         now_ns: u64,
         utc_ms: i64,
     ) {
@@ -158,6 +164,8 @@ impl BlackBox {
             at_ms: utc_ms,
             boot: snapshot.host.boot.as_str().to_owned(),
             figures: std::mem::take(&mut self.held).into_iter().collect(),
+            silent_since_ms: silent_ns(readers, now_ns)
+                .map(|silent_ns| utc_ms - ns_to_ms(silent_ns).cast_signed()),
             ..Moment::default()
         };
         if is_due(self.full_ns, if works_hard { EVERY_NS } else { AT_REST_NS }) {
@@ -171,6 +179,15 @@ impl BlackBox {
         // tells the same and more.
         out.try_send(moment).unwrap_or_default();
     }
+}
+
+/// For how long NVIDIA's driver has kept a question of dgxtop's in the
+/// kernel, from where nothing brings it back.
+fn silent_ns(readers: &[ReaderStatus], now_ns: u64) -> Option<u64> {
+    let mut readers = readers.iter();
+    let nvml = readers.find(|reader| reader.adapter == AdapterId::Nvml)?;
+    let silent_ns = now_ns.saturating_sub(nvml.last_answer_ns?);
+    (nvml.state == ReaderState::Stuck && silent_ns >= SILENT_NS).then_some(silent_ns)
 }
 
 fn works_hard(held: &BTreeMap<Column, f64>) -> bool {
@@ -241,7 +258,7 @@ fn everything(snapshot: &Snapshot, since_ns: u64, now_ns: u64) -> BTreeMap<Strin
         let series = &entry.series;
         let entity = snapshot.entity(&series.entity);
         let name = entity.map_or_else(|| series.entity.to_string(), label);
-        let name = format!("{name} · {} · {}", series.metric.id(), series.scope);
+        let name = full_name(&name, series.metric.id(), series.scope.as_str());
         let level = entry.level(now_ns)?;
         Some((name, (level * 1e3).round() / 1e3))
     });
@@ -262,7 +279,8 @@ fn places(snapshot: &Snapshot) -> BTreeMap<String, String> {
     places.collect()
 }
 
-/// The programs that work most, those on a GPU first.
+/// The programs that work most, those on a GPU first, then those that hold
+/// most of a GPU's memory without work.
 fn programs(snapshot: &Snapshot) -> Vec<String> {
     let on_gpus = |row: &ProcessRow| {
         let shares = row.gpus.iter().map(|gpu| gpu.utilization_percent);
@@ -273,7 +291,15 @@ fn programs(snapshot: &Snapshot) -> Vec<String> {
         let work = |row: &ProcessRow| on_gpus(row) + row.cpu_percent.unwrap_or(0.0);
         work(right).total_cmp(&work(left))
     });
-    let rows = rows.into_iter().take(MOST_PROGRAMS);
+    let mut resting = rows.split_off(rows.len().min(MOST_PROGRAMS));
+    let held = |row: &ProcessRow| {
+        let gpus = row.gpus.iter().filter_map(|gpu| gpu.memory_bytes);
+        gpus.sum::<u64>()
+    };
+    resting.retain(|row| held(row) > 0);
+    resting.sort_by_key(|row| std::cmp::Reverse(held(row)));
+    resting.truncate(MOST_HOLDERS);
+    let rows = rows.into_iter().chain(resting);
     rows.map(|row| program(snapshot, row)).collect()
 }
 
@@ -320,6 +346,7 @@ mod tests {
         moments: Receiver<Moment>,
         schedule: Schedule,
         snapshot: Snapshot,
+        readers: Vec<ReaderStatus>,
     }
 
     fn bench() -> Bench {
@@ -342,6 +369,7 @@ mod tests {
             moments,
             schedule: Schedule::new(wanted, Grid::default()),
             snapshot,
+            readers: Vec::new(),
         }
     }
 
@@ -355,8 +383,9 @@ mod tests {
             let peak = Metric::GpuPowerPeak;
             put(snapshot, peak, GPU, SCOPE_GPU, measured(watts, now_ns));
             let at_ms = i64::try_from(second * 1_000).unwrap();
+            let (snapshot, schedule) = (&self.snapshot, &self.schedule);
             self.black_box
-                .observe(&self.snapshot, &self.schedule, now_ns, at_ms);
+                .observe(snapshot, schedule, &self.readers, now_ns, at_ms);
         }
     }
 
@@ -403,6 +432,41 @@ mod tests {
             told[0].contains("GPU 0") && told[0].ends_with("1.0 GiB"),
             "{told:?}"
         );
+    }
+
+    #[test]
+    fn one_that_rests_and_holds_a_gpus_memory_is_named_too() {
+        let mut bench = bench();
+        let busy = (1..=12).map(|pid| {
+            let mut row = gpu_process(pid, "busy", &[]);
+            row.cpu_percent = Some(50.0);
+            row
+        });
+        bench.snapshot.processes.rows = busy.collect();
+        let model = gpu_process(99, "model", &[(GPU, Some(12 << 30))]);
+        bench.snapshot.processes.rows.push(model);
+        let told = programs(&bench.snapshot);
+        assert_eq!(told.len(), MOST_PROGRAMS + 1);
+        assert!(told[MOST_PROGRAMS].starts_with("model 99"), "{told:?}");
+    }
+
+    /// One that only starts again, or is late once, does not hang.
+    #[test]
+    fn a_driver_that_keeps_a_question_is_silent_since_its_last_answer() {
+        let mut bench = bench();
+        let nvml = |state| ReaderStatus {
+            state,
+            last_answer_ns: Some(100 * S),
+            ..ReaderStatus::starting(AdapterId::Nvml)
+        };
+        let mut silent_since = |second, state| {
+            bench.readers = vec![nvml(state)];
+            bench.beat(second, 10.0, 90.0);
+            bench.moments.try_iter().last().unwrap().silent_since_ms
+        };
+        assert_eq!(silent_since(110, ReaderState::Stuck), None);
+        assert_eq!(silent_since(130, ReaderState::Restarting), None);
+        assert_eq!(silent_since(150, ReaderState::Stuck), Some(100_000));
     }
 
     #[test]

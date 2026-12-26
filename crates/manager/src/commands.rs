@@ -25,6 +25,7 @@ impl Manager {
                 let runs = ended_runs(&self.history.runs(), &filter);
                 self.delete_runs(&runs);
             }
+            Command::Export => self.export(),
         }
         self.outdate_frame();
     }
@@ -40,7 +41,29 @@ impl Manager {
             ControlCompletion::Stop(report) => self.on_stop(report),
             ControlCompletion::HistoryRead => self.outdate_frame(),
             ControlCompletion::Events(events) => self.take_events(events),
+            ControlCompletion::Exported(written) => self.on_exported(written),
         }
+    }
+
+    /// Has the package about the machine's errors written (D-184). One that
+    /// is being written already is enough.
+    fn export(&self) {
+        let Some(export) = &self.export else {
+            self.on_exported(Err("a recording has no errors of its own".to_owned()));
+            return;
+        };
+        export.try_send(()).unwrap_or_default();
+    }
+
+    fn on_exported(&self, written: Result<String, String>) {
+        let (file, severity, text) = match written {
+            Ok(file) => {
+                let text = format!("report written: {file}");
+                (Some(file), Severity::Info, text)
+            }
+            Err(why) => (None, Severity::Error, format!("no report: {why}")),
+        };
+        self.tell(About::Export(file), severity, text);
     }
 
     pub(crate) fn tell(&self, about: About, severity: Severity, text: String) {

@@ -53,6 +53,7 @@ use dgxtop_store::paths::{StatePaths, ensure_private_dir};
 
 use crate::cli::Cli;
 use crate::failure::{Failure, warn};
+use crate::package;
 use crate::sources::Sources;
 use crate::startup::{Kept, Start};
 
@@ -154,6 +155,8 @@ impl Monitor {
         let timeline = on_disk
             .map(|paths| timeline::start(paths.events_file.clone(), &mut beside))
             .transpose()?;
+        let export = kept.as_ref().filter(|_| !host.is_replay);
+        let export = export.map(|kept| beside.reports(kept.paths.clone(), inbox.completions()));
         let settings_writer = kept.map(|kept| beside.settings(kept, inbox.completions()));
         let stops = beside.stops(inbox.completions())?;
 
@@ -175,6 +178,7 @@ impl Monitor {
             settings: settings_writer.transpose()?,
             stops,
             black_box: black_box.transpose()?,
+            export: export.transpose()?,
         };
         let manager = Manager::new(setup, ports);
         let (session, shutdown) = (manager.session(), manager.shutdown_trigger());
@@ -327,6 +331,24 @@ impl Beside {
             events::record(&boot, file, &moments, &completions, &logger);
         })?;
         Ok(send)
+    }
+
+    /// Writes the package about the machine's errors when asked to (D-184).
+    fn reports(
+        &mut self,
+        paths: StatePaths,
+        completions: Sender<ControlCompletion>,
+    ) -> Result<Sender<()>, Failure> {
+        let (ask, asked) = bounded(1);
+        self.helper("report", move || {
+            for () in asked {
+                let written = package::write(&paths);
+                let written = written.map(|folder| folder.display().to_string());
+                let written = ControlCompletion::Exported(written.map_err(Failure::into_words));
+                completions.send(written).unwrap_or_default();
+            }
+        })?;
+        Ok(ask)
     }
 
     fn settings(

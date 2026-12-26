@@ -135,6 +135,16 @@ impl EventStore for EventFile {
         Ok(())
     }
 
+    fn moments(&mut self, window: Window, is_full: bool) -> Result<Vec<Moment>, InfraError> {
+        let mut found = Vec::new();
+        moments::visit(self.database.connection()?, window, is_full, |moment| {
+            found.push(moment);
+            true
+        })
+        .map_err(failure(READING))?;
+        Ok(found)
+    }
+
     fn save(&mut self, changes: &LogChanges, progress: &Progress) -> Result<(), InfraError> {
         let progress = packed(progress)?;
         let bodies = changes.put.iter().map(|logged| packed(&logged.event));
