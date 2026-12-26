@@ -72,6 +72,23 @@ brings it back, and `bash -s -- --version v3.0.0` takes a certain one. If you ch
 to a package, delete `~/.local/bin/dgxtop`, or that one may still start.
 
 <details>
+<summary>How do I know a package is genuine?</summary>
+
+These are the author's own repositories, not those of your distribution. The packages hold the same
+binaries as the [releases](https://github.com/DennySORA/dgxtop/releases), which GitHub Actions builds
+from this source. They are signed with one key, and your package manager refuses what does not carry
+its signature. The key's fingerprint is
+
+`22ED 169B 416D 4E46 7B17  CEEE 320C F4AC 75B8 4A1D`
+
+and this shows the one that is served:
+
+```bash
+curl -fsSL https://dennysora.github.io/dgxtop/rpm/dgxtop.asc | gpg --show-keys --fingerprint
+```
+</details>
+
+<details>
 <summary>Build it yourself</summary>
 
 ```bash

@@ -59,6 +59,20 @@ curl -fsSL https://raw.githubusercontent.com/DennySORA/dgxtop/main/install.sh | 
 glibc 2.34 以降の x86_64 と aarch64 で動きます：Ubuntu 22.04、Debian 12、RHEL 9 以降と WSL 2。GPU の値には NVIDIA ドライバーが必要です。なくても CPU、メモリ、ディスク、ネットワークは表示します。インストーラーはダウンロードを検証し、前の版を残します。`./install.sh --rollback` で戻せ、`bash -s -- --version v3.0.0` で版を選べます。インストーラーからパッケージに替えるときは `~/.local/bin/dgxtop` を削除してください。残すと古いほうが起動することがあります。
 
 <details>
+<summary>パッケージが本物かどうかの確かめ方</summary>
+
+これは作者自身のリポジトリで、ディストリビューション公式のものではありません。中身は[リリース](https://github.com/DennySORA/dgxtop/releases)と同じバイナリで、GitHub Actions がこのソースからビルドします。すべて 1 つの鍵で署名され、署名のないものはパッケージマネージャーが拒否します。鍵のフィンガープリントは
+
+`22ED 169B 416D 4E46 7B17  CEEE 320C F4AC 75B8 4A1D`
+
+配布されている鍵は次のコマンドで確認できます：
+
+```bash
+curl -fsSL https://dennysora.github.io/dgxtop/rpm/dgxtop.asc | gpg --show-keys --fingerprint
+```
+</details>
+
+<details>
 <summary>自分でビルドする</summary>
 
 ```bash

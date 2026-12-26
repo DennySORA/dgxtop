@@ -59,6 +59,20 @@ curl -fsSL https://raw.githubusercontent.com/DennySORA/dgxtop/main/install.sh | 
 支援 x86_64 與 aarch64，glibc 2.34 以上：Ubuntu 22.04、Debian 12、RHEL 9 之後的版本，以及 WSL 2。GPU 數值需要 NVIDIA 驅動程式；沒有的話，CPU、記憶體、硬碟與網路仍會顯示。安裝程式會驗證下載的檔案並保留前一版：`./install.sh --rollback` 可以換回去，`bash -s -- --version v3.0.0` 可以指定版本。從安裝程式改用套件時，請刪除 `~/.local/bin/dgxtop`，否則可能還是啟動舊的那個。
 
 <details>
+<summary>怎麼確認套件是真的？</summary>
+
+這是作者自己的套件倉庫，不是發行版官方的。套件裡的程式和[版本發佈](https://github.com/DennySORA/dgxtop/releases)的完全相同，由 GitHub Actions 從這份原始碼建置。所有套件都用同一把金鑰簽章，沒有這個簽章，套件管理程式就會拒絕安裝。金鑰指紋是
+
+`22ED 169B 416D 4E46 7B17  CEEE 320C F4AC 75B8 4A1D`
+
+用這行可以核對網站提供的金鑰：
+
+```bash
+curl -fsSL https://dennysora.github.io/dgxtop/rpm/dgxtop.asc | gpg --show-keys --fingerprint
+```
+</details>
+
+<details>
 <summary>自己編譯</summary>
 
 ```bash
