@@ -90,7 +90,7 @@ impl<'home> Terminal<'home> {
     }
 
     pub fn resize(&mut self, columns: usize, rows: usize) {
-        self.screen = Screen::new(columns, rows);
+        self.screen.resize(columns, rows);
         let size = ["rows", &rows.to_string(), "cols", &columns.to_string()];
         let mut stty = Command::new("stty");
         stty.args(size).stdin(self.user.try_clone().unwrap());
@@ -245,6 +245,12 @@ impl Screen {
             is_alternate: false,
             begun: Vec::new(),
         }
+    }
+
+    /// Empties it at a new size. The rest of a letter that has begun is still
+    /// on its way.
+    fn resize(&mut self, columns: usize, rows: usize) {
+        self.rows = vec![vec![' '; columns]; rows];
     }
 
     fn text(&self) -> String {
