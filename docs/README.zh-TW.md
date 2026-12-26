@@ -271,6 +271,7 @@ DGX Spark 的 CPU 和 GPU 共用同一塊記憶體，單看「VRAM」會誤判�
 dgxtop -i 0.5                    # 這次每秒讀兩次
 dgxtop -t amber                  # 顏色：dark、cyan、green 或 amber
 dgxtop --read-only               # 不能結束程序
+dgxtop | less                    # 用純文字印出一次總覽，也可以存成檔案或寄出去
 dgxtop --export-report           # 把這台機器的錯誤資料匯出成一包
 dgxtop --events-json             # 這台機器出過的問題，給人或 AI 看
 dgxtop --incident-json NUMBER    # 用 --events-json 列出的事件編號匯出異常前後的所有讀數
@@ -287,6 +288,7 @@ dgxtop --help                    # 其他選項
 - **在哪些機器上測過？** DGX Spark（GB10），以及裝有 RTX 5080 與 RTX 3060 的工作站。更多 GPU 應該也能用，但這裡還沒有人測過，歡迎告訴我們結果。
 - **支援 AMD 或 Intel GPU 嗎？** 不支援，可以用 [nvtop](https://github.com/Syllo/nvtop)。
 - **視窗可以多小？** 40×10。視窗小時會分成更多頁，不會少掉內容。
+- **哪些終端機可以用？** 幾乎都可以，不用設定。dgxtop 會自己問終端機能顯示什麼，再照著畫：顏色有 24 位元、256 色、16 色，也可以不用顏色（`NO_COLOR`）；在 Linux 純文字主控台只用它字型裡有的字元，在序列埠主控台或沒有 UTF-8 的地方只用 ASCII。走序列埠時畫面不會動，傳的資料很少。接到管線或 `TERM=dumb` 時，直接印出純文字的總覽。
 - **要一直開著嗎？** 要記錄就要。讓它留在 `tmux` 裡就好。
 
 <details>

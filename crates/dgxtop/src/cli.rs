@@ -10,7 +10,12 @@ use thiserror::Error;
 
 /// Terminal GPU monitor for NVIDIA DGX Spark and Linux machines with NVIDIA GPUs.
 #[derive(Debug, Clone, Parser)]
-#[command(name = "dgxtop", about, disable_version_flag = true)]
+#[command(
+    name = "dgxtop",
+    about,
+    disable_version_flag = true,
+    after_help = "In a pipe, into a file or with TERM=dumb the Overview is printed once, as plain text."
+)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is a switch of the command line"
@@ -134,6 +139,11 @@ pub struct Cli {
     /// Internal: the child process that runs one adapter for the dgxtop that started it.
     #[arg(long, hide = true, value_name = "ADAPTER_ID")]
     pub adapter_host: Option<String>,
+
+    /// There is no terminal to draw a screen on, so the Overview is printed
+    /// once (D-185): found out, never asked for.
+    #[arg(skip)]
+    pub prints_a_page: bool,
 }
 
 /// Invalid command line values (reported before anything starts).
@@ -183,11 +193,11 @@ impl Cli {
     }
 
     /// Whether this run leaves nothing behind and may end no process: a
-    /// recording is simulated data, and a snapshot runs beside the monitor
-    /// (D-140).
+    /// recording is simulated data, and a snapshot or a printed page runs
+    /// beside the monitor (D-140).
     #[must_use]
     pub const fn keeps_nothing(&self) -> bool {
-        self.replay.is_some() || self.snapshot_json
+        self.replay.is_some() || self.snapshot_json || self.prints_a_page
     }
 }
 

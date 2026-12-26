@@ -167,10 +167,14 @@ fn tells<'a>(entry: Entry, show: &Show<'a>) -> Cow<'a, str> {
 /// What the value of `field` does, or why it is not the one that was set.
 fn of_a_field(field: Field, show: &Show<'_>) -> &'static str {
     if field.is_held(show.model.held) {
-        HELD
-    } else {
-        field.tells(&show.ui.settings)
+        return HELD;
     }
+    let limit = match field {
+        Field::Theme => show.ui.limits.colors,
+        Field::Motion => show.ui.limits.motion,
+        _ => None,
+    };
+    limit.unwrap_or_else(|| field.tells(&show.ui.settings))
 }
 
 /// `▶ Theme   dark  cyan  green  amber   the colors of the whole screen`, the

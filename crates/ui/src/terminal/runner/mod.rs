@@ -13,15 +13,16 @@ use std::time::Duration;
 use crossterm::event::Event;
 use dgxtop_core::config::Motion;
 use dgxtop_core::event::timeline::Timeline;
-use dgxtop_core::ports::{SessionPort, TerminalTransport};
+use dgxtop_core::ports::SessionPort;
 use dgxtop_core::view::ViewModel;
 use ratatui::layout::Rect;
 
+use super::ability::Ability;
 use super::clock::LoopClock;
 use super::error::TuiError;
 use super::input::InputSource;
 use super::output::Output;
-use super::pace::Pace;
+use super::pace::{Link, Pace};
 use super::screen::Screen;
 use super::setup;
 use crate::controller::{Controller, Seen};
@@ -81,6 +82,15 @@ struct Drawing {
     second: Option<u64>,
 }
 
+/// What is known of the terminal once it was asked.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Facts {
+    pub ability: Ability,
+    pub link: Link,
+    /// Its columns and rows.
+    pub size: (u16, u16),
+}
+
 pub(super) struct TuiLoop {
     session: Box<dyn SessionPort>,
     input: Box<dyn InputSource>,
@@ -89,8 +99,8 @@ pub(super) struct TuiLoop {
     screen: Screen,
     stage: Stage,
     controller: Controller,
-    /// The terminal is reached over a network.
-    remote: bool,
+    ability: Ability,
+    link: Link,
     model: Option<Arc<ViewModel>>,
     received_at: Duration,
     /// Until the first view opens: when it does at the latest.
@@ -111,22 +121,30 @@ pub(super) struct TuiLoop {
 impl TuiLoop {
     pub(super) fn new(
         session: Box<dyn SessionPort>,
-        transport: Box<dyn TerminalTransport>,
+        output: Output,
         input: Box<dyn InputSource>,
         clock: Box<dyn LoopClock>,
-        remote: bool,
-        viewport: (u16, u16),
+        facts: Facts,
     ) -> Self {
+        let Facts {
+            ability,
+            link,
+            size: viewport,
+        } = facts;
         session.set_columns(viewport.0);
+        let mut controller = Controller::default();
+        controller.lacks_clipboard = !ability.has_clipboard;
+        controller.ui.limits = link.limits(ability);
         Self {
             session,
             input,
             clock,
-            output: Output::new(transport),
-            screen: Screen::new(),
-            stage: Stage::new(Motion::Full),
-            controller: Controller::default(),
-            remote,
+            output,
+            screen: Screen::new(ability),
+            stage: Stage::new(link.motion(Motion::Full, ability), ability.is_plain()),
+            controller,
+            ability,
+            link,
             model: None,
             received_at: Duration::ZERO,
             opens_at: Some(Duration::MAX),
@@ -144,6 +162,13 @@ impl TuiLoop {
         self.controller.timeline = timeline;
     }
 
+    /// Takes the keys that were pressed while the terminal was asked.
+    pub(super) fn take_early(&mut self, keys: &[Event]) {
+        for key in keys {
+            self.handle(key);
+        }
+    }
+
     /// Runs until the owner quits, the Manager stops or the terminal is
     /// gone, and gives the terminal back.
     ///
@@ -151,7 +176,6 @@ impl TuiLoop {
     ///
     /// Returns a `TuiError` when reading the terminal fails.
     pub(super) fn run(&mut self) -> Result<TuiExit, TuiError> {
-        self.output.bytes_mut().extend(setup::enter_sequence());
         loop {
             match self.step() {
                 Ok(None) => {}
@@ -312,11 +336,12 @@ impl TuiLoop {
     }
 
     fn motion(&self) -> Motion {
-        self.controller.ui.settings.motion
+        let set = self.controller.ui.settings.motion;
+        self.link.motion(set, self.ability)
     }
 
     fn pace(&self) -> Pace {
-        Pace::of(self.motion(), self.remote || !self.stage.is_watched())
+        Pace::of(self.motion(), self.link, self.stage.is_watched())
     }
 
     /// When the frame after this one is due.

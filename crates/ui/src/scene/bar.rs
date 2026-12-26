@@ -40,14 +40,22 @@ pub(crate) fn paint_bar(surface: &mut impl Surface, bar: &Bar, marks: &[Mark]) {
     let Bar {
         area, track, lit, ..
     } = *bar;
-    let tip = marks.last().map_or(0.0, |mark| mark.end);
+    let end_of = |mark: &Mark| {
+        if bar.is_plain {
+            mark.end.round()
+        } else {
+            mark.end
+        }
+    };
+    let tip = marks.last().map_or(0.0, end_of);
     for (index, x) in (0_u16..).zip(area.left()..area.right()) {
         let left = f32::from(index);
         let mut cell_color = Blend::default();
         let mut start = 0.0_f32;
         for mark in marks {
-            let share = mark.end.min(left + 1.0) - start.max(left);
-            start = start.max(mark.end);
+            let end = end_of(mark);
+            let share = end.min(left + 1.0) - start.max(left);
+            start = start.max(end);
             if share > 0.0 {
                 let own = if lit {
                     lit_color(mark.color, track, tip - left - 1.0)

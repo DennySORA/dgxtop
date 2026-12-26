@@ -29,7 +29,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::color::Rgb;
-use crate::scene::{Canvas, Meteors, Scene};
+use crate::scene::{Canvas, Light, Meteors, Scene};
 use bars::Bars;
 use figures::Figures;
 pub(crate) use figures::rows_for_percent;
@@ -121,13 +121,16 @@ pub(crate) struct Stage {
     /// Kept for its room.
     spare: Scene,
     motion: Motion,
+    /// The terminal has too few colors for shades of light: a light and each
+    /// cell of a bar have one color, and the sky stays dark (D-185).
+    is_plain: bool,
     /// Whether somebody watches.
     watched: bool,
 }
 
 impl Stage {
     /// An empty screen on which so much moves.
-    pub(crate) fn new(motion: Motion) -> Self {
+    pub(crate) fn new(motion: Motion, is_plain: bool) -> Self {
         Self {
             still: Buffer::empty(Rect::ZERO),
             redrawn: true,
@@ -147,6 +150,7 @@ impl Stage {
             frame: Frame::new(),
             spare: Scene::default(),
             motion,
+            is_plain,
             watched: true,
         }
     }
@@ -218,6 +222,13 @@ impl Stage {
         self.still.resize(area);
         self.still.reset();
         let place = paint(&mut Canvas::new(&mut self.still, &mut self.scene));
+        if self.is_plain {
+            self.scene.sky = None;
+            flatten(&mut self.scene.lights);
+            for bar in &mut self.scene.bars {
+                bar.is_plain = true;
+            }
+        }
         let tab = |place: Option<Place>| place.map(|place| place.tab);
         let entered = place.is_some() && tab(self.place) != tab(place);
         if let Some(place) = place.filter(|_| self.moves()) {
@@ -320,6 +331,24 @@ impl Stage {
             need = Need::Glide;
         }
         need
+    }
+}
+
+/// Gives every light one color. One that lies on another is cut out of it:
+/// the value that is chosen on the chosen row.
+fn flatten(lights: &mut [Light]) {
+    for index in 0..lights.len() {
+        let (under, rest) = lights.split_at_mut(index);
+        let Some(light) = rest.first_mut() else {
+            return;
+        };
+        let holds = |it: &Light| it.area.intersection(light.area) == light.area;
+        let color = if under.iter().any(holds) {
+            Rgb(0, 0, 0)
+        } else {
+            light.fill.0
+        };
+        light.fill = (color, color);
     }
 }
 

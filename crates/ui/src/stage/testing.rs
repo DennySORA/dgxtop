@@ -19,7 +19,7 @@ pub(crate) struct Screen {
 
 /// What `paint` leaves on a screen of `area` once everything stands still.
 pub(crate) fn at_rest(area: Rect, paint: impl FnOnce(&mut Canvas<'_>)) -> Screen {
-    let mut stage = Stage::new(Motion::Off);
+    let mut stage = Stage::new(Motion::Off, false);
     stage.draw(area, Duration::ZERO, |canvas| {
         paint(canvas);
         None

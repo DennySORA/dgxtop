@@ -19,7 +19,7 @@ mod timeline;
 mod worker;
 
 use std::convert::Infallible;
-use std::io::stdout;
+use std::io::{IsTerminal as _, stdout};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
@@ -45,14 +45,14 @@ use dgxtop_runtime::host::{effective_uid, sudo_uid};
 use dgxtop_runtime::logger::FileLogger;
 use dgxtop_runtime::readers::Readers;
 use dgxtop_runtime::signals::on_termination;
-use dgxtop_runtime::terminal::{NonBlockingTerminal, TtyInputGate};
+use dgxtop_runtime::terminal::{NonBlockingTerminal, TtyInputGate, is_serial};
 use dgxtop_store::events::EventFile;
 use dgxtop_store::history::HistoryFile;
 use dgxtop_store::lock::InstanceLock;
 use dgxtop_store::paths::{StatePaths, ensure_private_dir};
 
 use crate::cli::Cli;
-use crate::failure::{Failure, warn};
+use crate::failure::{Failure, print, warn};
 use crate::package;
 use crate::sources::Sources;
 use crate::startup::{Kept, Start};
@@ -73,12 +73,33 @@ const STOPS: usize = 8;
 /// Moments of the black box that wait for a slow drive: over a minute.
 const MOMENTS: usize = 32;
 
-/// Runs until the user quits, a signal arrives or the terminal goes away.
-pub fn run(cli: &Cli) -> Result<ExitCode, Failure> {
-    let monitor = Monitor::start(cli)?;
-    let shown = monitor.show();
+/// The first readings of a printed page are waited for this long at most,
+/// what is missing of them then this long, and it is looked for so often.
+const PAGE_WITHIN: Duration = Duration::from_secs(10);
+const PAGE_WHOLE_WITHIN: Duration = Duration::from_secs(2);
+const PAGE_LOOK: Duration = Duration::from_millis(20);
+
+/// Runs until the user quits, a signal arrives or the terminal goes away;
+/// where no screen can be drawn it prints the Overview once.
+pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
+    let cli = Cli {
+        prints_a_page: !can_draw(),
+        ..cli
+    };
+    let monitor = Monitor::start(&cli)?;
+    let shown = if cli.prints_a_page {
+        monitor.print_page()
+    } else {
+        monitor.show().map(|()| ExitCode::SUCCESS)
+    };
     monitor.end()?;
-    shown.map(|()| ExitCode::SUCCESS)
+    shown
+}
+
+/// Whether the output is a terminal that can do more than write lines.
+fn can_draw() -> bool {
+    let term = std::env::var("TERM").unwrap_or_default();
+    stdout().is_terminal() && !matches!(term.as_str(), "" | "dumb")
 }
 
 struct Monitor {
@@ -151,7 +172,8 @@ impl Monitor {
         let (history, keeper) = beside.history(&host, on_disk, inbox.completions())?;
         let probe = (!host.is_replay).then(|| beside.probe(history.clone()));
         let probe = probe.transpose()?;
-        let black_box = (!host.is_replay).then(|| beside.events(&host, on_disk, &inbox));
+        let records = !host.is_replay && !cli.prints_a_page;
+        let black_box = records.then(|| beside.events(&host, on_disk, &inbox));
         let timeline = on_disk
             .map(|paths| timeline::start(paths.events_file.clone(), &mut beside))
             .transpose()?;
@@ -218,15 +240,37 @@ impl Monitor {
             terminal.map_err(|error| Failure::from(format!("terminal unavailable: {error}")))?;
         self.session.wake_with(input.waker());
         let session = Box::new(self.session.clone());
+        let terminal = dgxtop_ui::Terminal {
+            output: Box::new(output),
+            input: Box::new(input),
+            is_serial: is_serial(stdout()),
+        };
         // It gives the terminal back itself and waits for it only so long. One
         // more write here would wait for ever where nobody reads.
-        dgxtop_ui::run_tui(
-            session,
-            Box::new(output),
-            Box::new(input),
-            self.timeline.clone(),
-        )?;
+        dgxtop_ui::run_tui(session, terminal, self.timeline.clone())?;
         Ok(())
+    }
+
+    /// The Overview once, as text, when its readings are there.
+    fn print_page(&self) -> Result<ExitCode, Failure> {
+        let mut until = Instant::now() + PAGE_WITHIN;
+        let mut latest = None;
+        while Instant::now() < until && !self.session.shutdown_requested() {
+            if let Some(model) = self.session.take_model() {
+                if latest.is_none() {
+                    until = until.min(Instant::now() + PAGE_WHOLE_WITHIN);
+                }
+                let is_whole = dgxtop_ui::is_page_read(&model);
+                latest = Some(model);
+                if is_whole {
+                    break;
+                }
+            }
+            thread::sleep(PAGE_LOOK);
+        }
+        let model = latest.ok_or("nothing could be read within 10 s")?;
+        let variable = |name: &str| std::env::var(name).ok();
+        Ok(print(&dgxtop_ui::page(&model, &variable)))
     }
 
     /// Ends everything, in time, and tells what was left behind.

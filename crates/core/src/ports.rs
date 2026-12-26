@@ -151,6 +151,14 @@ pub trait InputGate: Send {
     ///
     /// Returns the operating system's error when the call fails.
     fn wait_for_hang_up(&mut self, timeout: Duration) -> std::io::Result<bool>;
+
+    /// Reads what [`InputGate::wait`] found, for what only the terminal
+    /// itself can tell of it. Once the input library reads, nobody else does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system's error when the call fails.
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize>;
 }
 
 /// Log severity.

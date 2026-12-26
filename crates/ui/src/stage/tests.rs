@@ -6,7 +6,7 @@ use ratatui::style::{Color, Style};
 
 use super::*;
 use crate::color::Rgb;
-use crate::scene::{Above, BAR_CELL, Brand, HALF, Light, Mark, Meteors, Sky};
+use crate::scene::{Above, BAR_CELL, Brand, HALF, Mark, Meteors, Sky};
 use crate::test_fixtures::trend;
 use crate::widgets::Chart;
 
@@ -50,7 +50,7 @@ fn filled(frame: &Buffer) -> f32 {
 
 /// A stage nobody watches, so only what changes moves.
 fn stage() -> Stage {
-    let mut stage = Stage::new(Motion::Full);
+    let mut stage = Stage::new(Motion::Full, false);
     stage.set_watched(false);
     stage
 }
@@ -103,7 +103,7 @@ fn a_chart_flows_from_beat_to_beat() {
     const NOW_NS: u64 = 5_000_000_000;
     let place = Rect::new(0, 2, 8, 2);
     let chart = |motion, load: [f64; 9]| {
-        let mut stage = Stage::new(motion);
+        let mut stage = Stage::new(motion, false);
         stage.set_watched(false);
         let load = trend(load.map(Some));
         stage.beat(ms(0), NOW_NS, ms(1000));
@@ -138,7 +138,7 @@ fn a_chart_flows_from_beat_to_beat() {
 fn a_new_bar_moves_in_within_a_second() {
     const NOW_NS: u64 = 5_000_000_000;
     let edge = |came_ns, at| {
-        let mut stage = Stage::new(Motion::Full);
+        let mut stage = Stage::new(Motion::Full, false);
         stage.set_watched(false);
         stage.beat(ms(0), NOW_NS, ms(1000));
         let bars = [0.0, 0.0, 0.0, 100.0].map(Some);
@@ -316,7 +316,7 @@ fn the_motion_that_is_set_says_what_moves() {
         (Motion::Calm, Need::Rest, true),
         (Motion::Off, Need::Rest, false),
     ] {
-        let mut stage = Stage::new(motion);
+        let mut stage = Stage::new(motion, false);
         stage.draw(AREA, ms(0), |canvas| draw(canvas, 4.0));
         let opens = stage.frame(ms(0)).1 == Need::Answer;
         assert_eq!(opens, glides, "{motion:?}: the view uncovers itself");
@@ -372,7 +372,7 @@ fn a_shower_falls_once_for_each_number() {
         assert_eq!(falls(&mut unwatched, meteors, at), expected, "{at} ms");
     }
     for motion in [Motion::Calm, Motion::Off] {
-        let mut stage = Stage::new(motion);
+        let mut stage = Stage::new(motion, false);
         assert_eq!(falls(&mut stage, shower(1), 0), STILL, "{motion:?}");
     }
 }
@@ -414,6 +414,49 @@ fn another_theme_comes_over_the_whole_screen() {
     assert_eq!(shown(GROUND, 3000), Need::Rest);
     assert_eq!(shown(TRACK, 6000), Need::Answer);
     assert_eq!(shown(TRACK, 9000), Need::Rest);
+}
+
+/// With few colors a cell of a bar has one of them: a shade between the bar
+/// and its track would be a color of its own there (D-185).
+#[test]
+fn a_plain_screen_fills_whole_cells_of_a_bar() {
+    for (is_plain, end, shown) in [(true, 4.6, 5.0), (true, 4.4, 4.0), (false, 4.4, 4.4)] {
+        let mut stage = Stage::new(Motion::Off, is_plain);
+        stage.draw(AREA, ms(0), |canvas| {
+            bar(canvas, end);
+            None
+        });
+        let filled = filled(stage.frame(ms(0)).0.cells());
+        assert!((filled - shown).abs() < 0.02, "{end}: {filled}");
+    }
+}
+
+/// With few colors a light has one, and the value chosen on the chosen row
+/// is cut out of its light (D-185).
+#[test]
+fn a_plain_screen_tells_the_chosen_value_from_its_row() {
+    let mut stage = Stage::new(Motion::Off, true);
+    stage.draw(AREA, ms(0), |canvas| {
+        for (of, area, fill) in [
+            ("row", Rect::new(0, 1, 20, 1), (FILL, TRACK)),
+            ("value", Rect::new(5, 1, 4, 1), (TRACK, FILL)),
+            ("other", Rect::new(5, 2, 4, 1), (FILL, TRACK)),
+        ] {
+            let ink = None;
+            canvas.light(Light {
+                of,
+                area,
+                fill,
+                ink,
+            });
+        }
+        None
+    });
+    let cells = stage.frame(ms(0)).0.cells();
+    let behind = |x: u16, y: u16| Rgb::of(cells[(x, y)].bg, GROUND);
+    assert_eq!([behind(0, 1), behind(19, 1)], [FILL, FILL]);
+    assert_eq!([behind(5, 1), behind(8, 1)], [GROUND, GROUND]);
+    assert_eq!([behind(5, 2), behind(8, 2)], [FILL, FILL]);
 }
 
 /// A frame is composed from the rows that were painted on; it must look as

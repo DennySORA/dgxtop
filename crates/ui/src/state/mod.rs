@@ -58,6 +58,14 @@ pub(crate) struct UiState {
     /// The row under the cursor of their form.
     pub setting: usize,
     pub export: Export,
+    pub limits: Limits,
+}
+
+/// What the terminal cannot show of the settings, in words (D-185).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub colors: Option<&'static str>,
+    pub motion: Option<&'static str>,
 }
 
 /// The package about the machine's errors (D-184).

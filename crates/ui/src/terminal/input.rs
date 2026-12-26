@@ -152,6 +152,10 @@ mod tests {
             self.waits.lock().unwrap().push(Wait::HangUp(timeout));
             Ok(self.hang_ups.pop_front().unwrap_or(false))
         }
+
+        fn read(&mut self, _bytes: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
     }
 
     /// Scripted crossterm stand-in; counts how often it was entered.

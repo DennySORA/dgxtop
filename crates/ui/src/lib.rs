@@ -39,5 +39,6 @@ mod widgets;
 mod test_fixtures;
 
 pub use terminal::{
-    TuiError, TuiExit, TuiExitReason, install_panic_hook, restore_terminal, run_tui,
+    Terminal, TuiError, TuiExit, TuiExitReason, install_panic_hook, restore_terminal, run_tui,
 };
+pub use viewer::{is_page_read, page};

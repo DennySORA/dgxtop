@@ -11,6 +11,7 @@ mod live;
 mod message;
 mod notes;
 mod overview;
+mod page;
 mod question;
 
 use dgxtop_core::view::{CellState, MetricCell, ViewModel};
@@ -23,6 +24,7 @@ use crate::state::{Mode, UiState};
 use crate::theme::ThemePalette;
 use crate::views::Tab;
 use header::Header;
+pub use page::{is_page_read, page};
 
 /// The smallest screen a view is drawn on, in columns and rows.
 const SMALLEST: (u16, u16) = (40, 10);

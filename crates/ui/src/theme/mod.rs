@@ -21,6 +21,17 @@ use crate::format::{CellTone, cell_tone, gpu_number};
 pub(crate) use colors::MemoryRow;
 pub(crate) use levels::LevelScale;
 
+/// The number `color` has on a terminal of sixteen colors, where it names
+/// something that must not be mistaken for something else there.
+pub(crate) fn color_of_sixteen(color: Rgb) -> Option<u8> {
+    let programs = colors::PROCESSES.iter().zip(colors::PROCESSES_OF_SIXTEEN);
+    let gpus = colors::GPUS.iter().zip(colors::GPUS_OF_SIXTEEN);
+    let (cache, gray) = &colors::CACHE_OF_SIXTEEN;
+    let mut named = programs.chain(gpus).chain([(cache, *gray)]);
+    let found = named.find(|(its, _)| **its == Color::from(color));
+    found.map(|(_, number)| number)
+}
+
 /// Everything a theme colors.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ThemePalette {

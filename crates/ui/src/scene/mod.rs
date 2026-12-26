@@ -28,7 +28,6 @@ use crate::color::Rgb;
 use crate::state::SystemPage;
 use crate::views::Tab;
 
-#[cfg(test)]
 pub(crate) use bar::BAR_CELL;
 pub(crate) use bar::{Surface, paint_bar};
 pub(crate) use plot::{Curve, Moment, Pace, Plot};
@@ -47,6 +46,8 @@ pub(crate) struct Bar {
     pub track: Rgb,
     /// Whether it grows brighter toward its tip.
     pub lit: bool,
+    /// Each of its cells has one color, with none between two (D-185).
+    pub is_plain: bool,
     /// Its marks in the scene.
     pub first: usize,
     pub count: usize,
@@ -245,6 +246,8 @@ pub(crate) struct Scene {
     pub pages: Pages,
     /// A question stands above the view.
     pub covered: bool,
+    /// It is printed (D-185): nobody can press a key, and there is no past.
+    pub is_printed: bool,
 }
 
 impl Scene {
@@ -265,6 +268,7 @@ impl Scene {
         self.hits.clear();
         self.pages = Pages::default();
         self.covered = false;
+        self.is_printed = false;
     }
 
     /// What a click at this cell does.
@@ -351,6 +355,16 @@ impl<'a> Canvas<'a> {
         self.cells
     }
 
+    /// From here on nothing is drawn that only a screen has a use for: no
+    /// keys, and no word on a chart that would come with time.
+    pub(crate) const fn print(&mut self) {
+        self.scene.is_printed = true;
+    }
+
+    pub(crate) const fn is_printed(&self) -> bool {
+        self.scene.is_printed
+    }
+
     pub(crate) fn render_widget(&mut self, widget: impl Widget, area: Rect) {
         widget.render(area, self.cells);
     }
@@ -395,6 +409,7 @@ impl<'a> Canvas<'a> {
             area,
             track,
             lit,
+            is_plain: false,
             first,
             count: self.scene.marks.len() - first,
         });

@@ -201,6 +201,17 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, body: Rect, show: &Show<'_>) {
     });
 }
 
+/// The rows in which nothing is left out, `width` wide.
+pub(super) fn whole(width: u16, show: &Show<'_>) -> u16 {
+    let rows = rows_of(width, show, false).into_iter().map(|row| {
+        let at_turns = (OPENED..=LAST_TURN).map(|turn| row.wants(turn, show, u16::MAX));
+        let all = row.holds(PROCESSES.id).then(|| processes::rows(show));
+        let rows = at_turns.chain(all).max().unwrap_or(0);
+        rows.max(row.least(show, u16::MAX))
+    });
+    total(rows)
+}
+
 /// Gives each panel its part of `body`.
 fn place(body: Rect, show: &Show<'_>, mut put: impl FnMut(&'static Panel, Rect)) {
     // The processes alone (`z`, D-121).

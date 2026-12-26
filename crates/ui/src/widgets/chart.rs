@@ -127,7 +127,7 @@ impl Chart {
     pub(crate) fn draw_or_say(self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) {
         if self.peak(area.width).is_some() {
             self.draw(canvas, area);
-        } else if !area.is_empty() {
+        } else if !area.is_empty() && !canvas.is_printed() {
             let bottom = Rect::new(area.x, area.bottom() - 1, area.width, 1);
             canvas.write(bottom, NO_HISTORY, theme.muted_style());
         }

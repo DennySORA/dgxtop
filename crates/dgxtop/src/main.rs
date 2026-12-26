@@ -2,7 +2,7 @@
 //!
 //! | Started | It is |
 //! |---|---|
-//! | by itself | the [`monitor`] |
+//! | by itself | the [`monitor`], or its Overview as text where no screen can be drawn |
 //! | with `--snapshot-json` | one look at everything ([`snapshot`]) |
 //! | with `--events-json` | what went wrong with the machine ([`events`]) |
 //! | with `--incident-json` | all recorded readings around one problem ([`events`]) |
@@ -53,7 +53,7 @@ fn main() -> ExitCode {
     } else if cli.snapshot_json {
         snapshot::print_document(&cli)
     } else {
-        monitor::run(&cli)
+        monitor::run(cli)
     };
     done.unwrap_or_else(|failure| failure.tell())
 }

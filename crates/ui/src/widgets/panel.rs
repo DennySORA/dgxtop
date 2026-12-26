@@ -60,7 +60,9 @@ pub(crate) fn draw_titled_panel(
     canvas.write(top, &label, title.style);
     let free = inside.saturating_sub(saturate_u16(display_width(&label)));
     let fits = |keys: &&&str| keys_width(keys) + LEAST_RULE <= free;
-    if let Some(keys) = keys.iter().find(fits) {
+    if let Some(keys) = keys.iter().find(fits)
+        && !canvas.is_printed()
+    {
         let width = keys_width(keys);
         let place = Rect::new(top.right() - width, area.y, width, 1);
         canvas.write(place, &" ".repeat(usize::from(width)), Style::new());

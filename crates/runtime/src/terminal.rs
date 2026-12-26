@@ -11,6 +11,7 @@
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -192,6 +193,27 @@ impl InputGate for TtyInputGate {
         let (terminal, _) = self.look(PollFlags::empty(), timeout)?;
         Ok(terminal.intersects(GONE))
     }
+
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match nix::unistd::read(&self.terminal, bytes) {
+            Err(Errno::EAGAIN | Errno::EINTR) => Ok(0),
+            taken => Ok(taken?),
+        }
+    }
+}
+
+/// Whether `terminal` is a serial line, where every byte takes its time.
+#[must_use]
+pub fn is_serial(terminal: impl AsFd) -> bool {
+    nix::unistd::ttyname(terminal).is_ok_and(|name| is_serial_name(&name))
+}
+
+/// `/dev/ttyS0`, `/dev/ttyUSB0`, `/dev/hvc0`; `/dev/tty1` is the screen of
+/// the machine and `/dev/pts/1` a window somewhere.
+fn is_serial_name(name: &Path) -> bool {
+    let name = name.strip_prefix("/dev").unwrap_or(name).to_string_lossy();
+    let after = name.strip_prefix("tty").map(|rest| rest.chars().next());
+    name.starts_with("hvc") || after.flatten().is_some_and(|it| it.is_ascii_alphabetic())
 }
 
 #[cfg(test)]
@@ -272,7 +294,24 @@ mod tests {
         let (is_gone, waited) = timed(|| gate.wait_for_hang_up(SHORT).unwrap());
         assert!(!is_gone && waited >= SHORT, "{waited:?}");
         let mut key = [0; 4];
-        assert_eq!((read(&reader, &mut key).unwrap(), key[0]), (1, b'q'));
+        assert_eq!((gate.read(&mut key).unwrap(), key[0]), (1, b'q'));
+    }
+
+    #[test]
+    fn a_serial_line_is_told_from_a_window() {
+        for (name, is_so) in [
+            ("/dev/ttyS0", true),
+            ("/dev/ttyUSB1", true),
+            ("/dev/ttyAMA0", true),
+            ("/dev/hvc0", true),
+            ("/dev/tty1", false),
+            ("/dev/tty", false),
+            ("/dev/pts/3", false),
+        ] {
+            assert_eq!(is_serial_name(Path::new(name)), is_so, "{name}");
+        }
+        let pty = openpty(None, None).unwrap();
+        assert!(!is_serial(&pty.slave));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use ratatui::style::Color;
 use crate::num::{saturate_u16, scaled_round};
 
 /// A 24-bit color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {

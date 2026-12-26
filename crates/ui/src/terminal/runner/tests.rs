@@ -223,18 +223,21 @@ impl Rig {
             Box::new(FakeSession {
                 state: Arc::clone(&session),
             }),
-            Box::new(FakeTransport {
+            Output::new(Box::new(FakeTransport {
                 state: Arc::clone(&transport),
                 time: time.clone(),
-            }),
+            })),
             Box::new(ScriptedInput {
                 time: time.clone(),
                 script: script.clone(),
                 polls: Arc::clone(&polls),
             }),
             Box::new(FakeClock(time.clone())),
-            false,
-            viewport,
+            Facts {
+                ability: Ability::FULL,
+                link: Link::Here,
+                size: viewport,
+            },
         );
         Self {
             time,
@@ -387,7 +390,6 @@ fn q_requests_shutdown_and_restores_the_terminal() {
     assert_eq!(rig.session.lock().unwrap().shutdown_reasons, ["user"]);
     assert!(rig.transport.lock().unwrap().restored >= 1);
     let accepted = rig.accepted();
-    assert!(accepted.starts_with(&setup::enter_sequence()));
     assert!(accepted.ends_with(&setup::restore_sequence()));
 }
 

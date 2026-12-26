@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use crossterm::cursor::{Hide, Show};
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
 };
@@ -14,11 +14,14 @@ use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternate
 use dgxtop_core::event::timeline::Timeline;
 use dgxtop_core::ports::{InputGate, SessionPort, TerminalTransport};
 
-use super::clock::SystemClock;
+use super::ability::{Ability, is_color_open};
+use super::clock::{LoopClock, SystemClock};
 use super::error::TuiError;
 use super::input::GatedInput;
-use super::pace::is_remote;
-use super::runner::{TuiExit, TuiLoop};
+use super::output::Output;
+use super::pace::Link;
+use super::probe::{self, Heard};
+use super::runner::{Facts, TuiExit, TuiLoop};
 
 /// Fallback size when the terminal size cannot be read.
 const FALLBACK_SIZE: (u16, u16) = (80, 24);
@@ -39,7 +42,8 @@ pub(super) fn enter_sequence() -> Vec<u8> {
     bytes
 }
 
-/// Bytes that undo [`enter_sequence`].
+/// Bytes that undo [`enter_sequence`]. The screen is cleared for a terminal
+/// that has no other one to go back to.
 pub(super) fn restore_sequence() -> Vec<u8> {
     let mut bytes = Vec::new();
     queue!(
@@ -48,6 +52,8 @@ pub(super) fn restore_sequence() -> Vec<u8> {
         DisableMouseCapture,
         ResetColor,
         SetAttribute(Attribute::Reset),
+        Clear(ClearType::All),
+        MoveTo(0, 0),
         Show,
         LeaveAlternateScreen
     )
@@ -71,6 +77,51 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// The terminal as the program finds it.
+pub struct Terminal {
+    pub output: Box<dyn TerminalTransport>,
+    pub input: Box<dyn InputGate>,
+    /// It is at the other end of a serial line.
+    pub is_serial: bool,
+}
+
+impl std::fmt::Debug for Terminal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = formatter.debug_struct("Terminal");
+        shown
+            .field("is_serial", &self.is_serial)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Goes to the interface's screen and asks the terminal what it can show
+/// (D-185), before the input library reads it.
+fn meet(
+    output: &mut Output,
+    input: &mut dyn InputGate,
+    is_serial: bool,
+    clock: &dyn LoopClock,
+) -> (Facts, Heard) {
+    let variable = |name: &str| std::env::var(name).ok();
+    // Asked once: a resize event carries the later sizes, and crossterm's
+    // fallback may start `tput`, which has no place in a frame.
+    let told = crossterm::terminal::size().ok();
+    output.bytes_mut().extend(enter_sequence());
+    let heard = probe::ask(output, input, clock, |answers| {
+        is_color_open(variable, answers)
+    });
+    // That the terminal is gone shows with the first frame.
+    let heard = heard.unwrap_or_default();
+    // Of a line the kernel only knows what somebody told it.
+    let told = told.filter(|(columns, rows)| !is_serial && *columns > 0 && *rows > 0);
+    let facts = Facts {
+        ability: Ability::of(variable, &heard.answers),
+        link: Link::of(is_serial, variable),
+        size: told.or(heard.answers.size).unwrap_or(FALLBACK_SIZE),
+    };
+    (facts, heard)
+}
+
 /// Runs the interface on the calling thread until it ends, and restores the
 /// terminal. The caller also installs [`install_panic_hook`].
 ///
@@ -80,23 +131,27 @@ impl Drop for RawModeGuard {
 /// up.
 pub fn run_tui(
     session: Box<dyn SessionPort>,
-    transport: Box<dyn TerminalTransport>,
-    input_gate: Box<dyn InputGate>,
+    terminal: Terminal,
     timeline: Option<Arc<dyn Timeline>>,
 ) -> Result<TuiExit, TuiError> {
-    // Asked once: a resize event carries the later sizes, and crossterm's
-    // fallback may start `tput`, which has no place in a frame.
-    let size = crossterm::terminal::size().unwrap_or(FALLBACK_SIZE);
+    let Terminal {
+        output,
+        mut input,
+        is_serial,
+    } = terminal;
     let raw_mode = RawModeGuard::enable()?;
+    let clock = SystemClock::new();
+    let mut output = Output::new(output);
+    let (facts, heard) = meet(&mut output, &mut *input, is_serial, &clock);
     let mut tui = TuiLoop::new(
         session,
-        transport,
-        Box::new(GatedInput::crossterm(input_gate)),
-        Box::new(SystemClock::new()),
-        is_remote(),
-        size,
+        output,
+        Box::new(GatedInput::crossterm(input)),
+        Box::new(clock),
+        facts,
     );
     tui.set_timeline(timeline);
+    tui.take_early(&heard.keys);
     let result = tui.run();
     drop(tui);
     drop(raw_mode);

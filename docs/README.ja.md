@@ -271,6 +271,7 @@ DGX Spark では CPU と GPU が 1 つのメモリを共有するので、「VRA
 dgxtop -i 0.5                    # 今回は毎秒 2 回読む
 dgxtop -t amber                  # 色：dark、cyan、green、amber
 dgxtop --read-only               # プロセスを終了できなくする
+dgxtop | less                    # 概要を 1 回、文字だけで：ファイルやメールにも
 dgxtop --export-report           # このマシンのエラーに関するすべてを 1 つのパッケージに
 dgxtop --events-json             # このマシンに起きた問題を、人や AI のために
 dgxtop --incident-json NUMBER    # --events-json のイベント番号で異常の前後の全測定値を出力
@@ -287,6 +288,7 @@ dgxtop --help                    # そのほか
 - **どのマシンで試しましたか？** DGX Spark（GB10）と、RTX 5080 と RTX 3060 のワークステーションです。それより多い GPU でも動くはずですが、ここではまだ試していません。結果を教えてください。
 - **AMD や Intel の GPU は？** 対応していません。[nvtop](https://github.com/Syllo/nvtop) をどうぞ。
 - **ウィンドウはどこまで小さくできますか？** 40×10 です。小さいとページが増え、内容は減りません。
+- **どの端末で動きますか？** ほとんどの端末で、設定なしに動きます。何を表示できるかを dgxtop が端末に尋ね、それに合わせて描きます。色は 24 ビット、256 色、16 色、色なし（`NO_COLOR`）。Linux のテキストコンソールではそのフォントにある文字だけ、シリアルコンソールや UTF-8 のない端末では ASCII だけを使います。シリアル回線では画面を動かさず、送る量を抑えます。パイプや `TERM=dumb` では、概要を文字だけで出力します。
 - **ずっと動かしておく必要は？** 記録するには必要です。`tmux` に置いておきましょう。
 
 <details>

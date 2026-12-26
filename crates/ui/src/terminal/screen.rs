@@ -3,18 +3,29 @@
 //! The screen remembers what the terminal shows and sends only the cells
 //! and attributes that differ, between the marks of a synchronized update,
 //! so a terminal that knows them shows the whole frame at once. A frame that
-//! changed nothing sends nothing.
+//! changed nothing sends nothing. What it remembers is what the terminal can
+//! show of the frame ([`super::fit`]): a shade that is lost on it is no
+//! change.
+
+use std::borrow::Cow;
 
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use unicode_width::UnicodeWidthStr;
 
+use super::ability::Ability;
+use super::fit::Fit;
 use crate::stage::Frame;
 
 /// Begin and end of a synchronized update; other terminals ignore the mode.
 const BEGIN: &[u8] = b"\x1b[?2026h";
 const END: &[u8] = b"\x1b[?2026l";
+
+/// The first of the eight bright colors, and of those of the palette that are
+/// not the sixteen of a console.
+const BRIGHT: u8 = 8;
+const PALETTE: u8 = 16;
 
 /// The attributes the terminal draws with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,13 +50,16 @@ pub(super) struct Screen {
     /// Whether the terminal really shows it: not after it was resized or
     /// something else may have written on it.
     known: bool,
+    fit: Fit,
 }
 
 impl Screen {
-    pub(super) fn new() -> Self {
+    /// Of a terminal that can show so much.
+    pub(super) fn new(ability: Ability) -> Self {
         Self {
             shown: Buffer::empty(Rect::ZERO),
             known: false,
+            fit: Fit::new(ability),
         }
     }
 
@@ -77,6 +91,7 @@ impl Screen {
         let rows = self.shown.content.chunks_mut(width).zip(frame.rows());
         for (y, (shown, (next, changed))) in (0_u16..).zip(rows) {
             if whole || changed {
+                let next = next.iter().map(|cell| self.fit.cell(cell));
                 update_row(y, shown, next, whole, &mut encoder);
             }
         }
@@ -86,12 +101,19 @@ impl Screen {
 
 /// Sends the cells of row `y` that differ from what is `shown`, all of them
 /// when `whole`, and notes that they are shown now.
-fn update_row(y: u16, shown: &mut [Cell], next: &[Cell], whole: bool, encoder: &mut Encoder<'_>) {
+fn update_row<'a>(
+    y: u16,
+    shown: &mut [Cell],
+    next: impl Iterator<Item = Cow<'a, Cell>>,
+    whole: bool,
+    encoder: &mut Encoder<'_>,
+) {
     // Cells before this one lie under a wide character or were wiped by the
     // one they held.
     let mut covered = 0;
     let mut wiped = 0;
     for (index, (old, new)) in shown.iter_mut().zip(next).enumerate() {
+        let new = new.as_ref();
         if index < covered {
             old.clone_from(new);
             continue;
@@ -180,13 +202,19 @@ impl Encoder<'_> {
 
     /// Sends only the attributes that differ from the present ones.
     fn take_pen(&mut self, wanted: Pen) {
-        let from = self.pen;
+        let mut from = self.pen;
         if wanted == from {
             return;
         }
         self.pen = wanted;
         self.put(b"\x1b[");
         if wanted != Pen::PLAIN {
+            // To a console a bright color is a dim one in bold, so it only
+            // ends with everything else.
+            if matches!(from.fg, Color::Indexed(BRIGHT..PALETTE)) {
+                self.code(0);
+                from = Pen::PLAIN;
+            }
             self.modifiers(from.modifier, wanted.modifier);
             if from.fg != wanted.fg {
                 self.color(wanted.fg, 30);
@@ -231,15 +259,23 @@ impl Encoder<'_> {
         self.number(u16::from(code));
     }
 
-    /// `base` is 30 for text and 40 for the background. The interface draws
-    /// in 24-bit colors; a named one stands for the terminal's own.
+    /// `base` is 30 for text and 40 for the background. A color without a
+    /// number stands for the terminal's own.
     fn color(&mut self, color: Color, base: u8) {
-        if let Color::Rgb(red, green, blue) = color {
-            for code in [base + 8, 2, red, green, blue] {
-                self.code(code);
+        match color {
+            Color::Rgb(red, green, blue) => {
+                for code in [base + 8, 2, red, green, blue] {
+                    self.code(code);
+                }
             }
-        } else {
-            self.code(base + 9);
+            Color::Indexed(number @ 0..BRIGHT) => self.code(base + number),
+            Color::Indexed(number @ BRIGHT..PALETTE) => self.code(base + 60 + number - BRIGHT),
+            Color::Indexed(number) => {
+                for code in [base + 8, 5, number] {
+                    self.code(code);
+                }
+            }
+            _ => self.code(base + 9),
         }
     }
 
@@ -293,6 +329,7 @@ fn certain_columns(symbol: &str) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ability::{Colors, Glyphs};
     use super::*;
     use ratatui::style::Style;
 
@@ -308,7 +345,7 @@ mod tests {
 
     #[test]
     fn only_what_changed_is_sent_in_one_synchronized_write() {
-        let mut screen = Screen::new();
+        let mut screen = Screen::new(Ability::FULL);
         let first = sent(&mut screen, &frame(&["abc", "def"]));
         assert_eq!(
             first,
@@ -328,7 +365,7 @@ mod tests {
 
     #[test]
     fn attributes_are_sent_once_and_never_left_behind() {
-        let mut screen = Screen::new();
+        let mut screen = Screen::new(Ability::FULL);
         sent(&mut screen, &frame(&["     "]));
         let mut next = frame(&["ab cd"]);
         let red = Style::new().fg(Color::Rgb(200, 0, 1));
@@ -340,11 +377,34 @@ mod tests {
         );
     }
 
+    /// On a console a bright color is a bold one, and what comes after it
+    /// must not stay bold.
+    #[test]
+    fn a_console_gets_its_own_colors() {
+        let mut screen = Screen::new(Ability {
+            colors: Colors::Sixteen,
+            glyphs: Glyphs::Console,
+            has_clipboard: false,
+        });
+        let mut next = frame(&["▆▆x "]);
+        next.set_style(Rect::new(0, 0, 1, 1), Color::Rgb(90, 200, 120));
+        next.set_style(Rect::new(1, 0, 1, 1), Color::Rgb(37, 43, 64));
+        next.set_style(Rect::new(2, 0, 2, 1), Color::Rgb(158, 167, 194));
+        assert_eq!(
+            sent(&mut screen, &next),
+            "\u{1b}[?2026h\u{1b}[m\u{1b}[2J\u{1b}[1;1H\u{1b}[92;40m█\u{1b}[0;90;40m░\
+             \u{1b}[0;37;40mx \u{1b}[m\u{1b}[?2026l"
+        );
+        // A shade that is lost on it changes nothing.
+        next.set_style(Rect::new(0, 0, 1, 1), Color::Rgb(94, 204, 124));
+        assert_eq!(sent(&mut screen, &next), "");
+    }
+
     /// A wide character covers the cell after it; once it goes, that cell is
     /// sent again although it did not change.
     #[test]
     fn wide_characters_leave_no_halves() {
-        let mut screen = Screen::new();
+        let mut screen = Screen::new(Ability::FULL);
         sent(&mut screen, &frame(&["電 x"]));
         assert_eq!(
             sent(&mut screen, &frame(&["a  x"])),

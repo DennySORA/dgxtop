@@ -47,6 +47,12 @@ pub(super) const GPUS: [Color; 8] = [
     Color::Rgb(0x00, 0xb0, 0xa0),
 ];
 
+/// The colors of [`PROCESSES`] and [`GPUS`] on a terminal that has sixteen
+/// (D-185), by their number there: the nearest ones would give two of them
+/// the same.
+pub(super) const PROCESSES_OF_SIXTEEN: [u8; PROCESS_COLOR_SLOTS] = [6, 3, 13, 12, 1, 5, 2, 14];
+pub(super) const GPUS_OF_SIXTEEN: [u8; 8] = [12, 13, 11, 14, 5, 10, 9, 6];
+
 /// Title colors of the resources (D-74), bright and the same in every
 /// theme, so a resource's panels look alike on every page; the host's
 /// power (D-106) takes the teal the removed Sources view had.
@@ -72,8 +78,11 @@ pub(super) const MEMORY_HOLDERS: [(MemoryHolder, Color); 5] = [
     (MemoryHolder::Devices, Color::Rgb(0xe0, 0xaf, 0x68)),
     (MemoryHolder::Shared, Color::Rgb(0x73, 0xda, 0xca)),
     (MemoryHolder::Kernel, Color::Rgb(0xd5, 0x6f, 0xa8)),
-    (MemoryHolder::Cache, Color::Rgb(0x5b, 0x64, 0x8c)),
+    (MemoryHolder::Cache, CACHE),
 ];
+const CACHE: Color = Color::Rgb(0x5b, 0x64, 0x8c);
+/// [`CACHE`] on a terminal of sixteen: a gray lighter than what is free.
+pub(super) const CACHE_OF_SIXTEEN: (Color, u8) = (CACHE, 7);
 
 /// What a row of the memory panel speaks of (D-143); each has a label
 /// color of its own.

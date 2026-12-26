@@ -334,6 +334,7 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 dgxtop -i 0.5                    # read twice a second, this time
 dgxtop -t amber                  # colors: dark, cyan, green or amber
 dgxtop --read-only               # processes cannot be ended
+dgxtop | less                    # the Overview once, as plain text: also into a file or a mail
 dgxtop --export-report           # everything about the machine's errors in one package
 dgxtop --events-json             # what went wrong with this machine, for a person or an AI
 dgxtop --incident-json NUMBER    # all readings around a problem listed by --events-json
@@ -357,6 +358,11 @@ unless you add `--any-user`.
   RTX 3060. More GPUs should work, but nobody has tested them here yet: please tell how it goes.
 - **AMD or Intel GPUs?** No. [nvtop](https://github.com/Syllo/nvtop) shows those.
 - **How small may the window be?** 40×10. Small windows get more pages, not less content.
+- **Which terminals does it run in?** Nearly any, and nothing has to be set: dgxtop asks the terminal
+  what it can show and draws for that. It uses 24-bit color, 256 or 16 colors or none (`NO_COLOR`), the
+  characters of the Linux text console, or ASCII alone on a serial console or without UTF-8. Over a
+  serial line nothing moves, so little is sent. In a pipe or with `TERM=dumb` it prints the Overview as
+  text.
 - **Does it need to run all the time?** To record, yes. Leave it in `tmux`.
 
 <details>
