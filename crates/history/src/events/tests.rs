@@ -3,6 +3,7 @@ use std::sync::{Mutex, PoisonError};
 use dgxtop_core::event::Logged;
 use dgxtop_core::event::clues::{Part, suspects};
 use dgxtop_core::event::figures::{Column, Kept};
+use dgxtop_core::event::log::LogChanges;
 use dgxtop_core::event::system::StoredEvents;
 
 use super::*;
@@ -16,6 +17,9 @@ struct Machine {
     drives: Vec<DriveCounters>,
     is_mute: bool,
     stored: StoredEvents,
+    expire_before_ms: i64,
+    fail_save: bool,
+    fail_sample: bool,
 }
 
 type Shared = Arc<Mutex<Machine>>;
@@ -61,20 +65,31 @@ impl EventStore for Fake {
     }
 
     fn keep(&mut self, moment: &Moment, from_ms: i64) -> Result<(), InfraError> {
-        let moments = &mut of(&self.0).stored.moments;
+        let mut machine = of(&self.0);
+        machine.expire_before_ms = from_ms;
+        if std::mem::take(&mut machine.fail_sample) {
+            return Err(InfraError::Database("sample failed".to_owned()));
+        }
+        let moments = &mut machine.stored.moments;
         moments.retain(|moment| moment.at_ms >= from_ms);
         moments.push(moment.clone());
+        drop(machine);
         Ok(())
     }
 
     fn save(&mut self, changes: &LogChanges, progress: &Progress) -> Result<(), InfraError> {
-        let stored = &mut of(&self.0).stored;
+        let mut machine = of(&self.0);
+        if std::mem::take(&mut machine.fail_save) {
+            return Err(InfraError::Database("save failed".to_owned()));
+        }
+        let stored = &mut machine.stored;
         let is_new = |number: i64| {
             changes.gone.contains(&number) || changes.put.iter().any(|it| it.number == number)
         };
         stored.events.retain(|logged| !is_new(logged.number));
         stored.events.extend(changes.put.iter().cloned());
         stored.progress = progress.clone();
+        drop(machine);
         Ok(())
     }
 }
@@ -284,4 +299,113 @@ fn a_drive_that_cannot_read_its_data_is_told_once() {
     let news = recorder.news().unwrap();
     assert_eq!(kinds(&news.events), [EventKind::DriveError]);
     assert_eq!(news.events[0].event.times, 1);
+}
+
+#[test]
+fn even_days_later_expiry_waits_for_the_stop_and_cursor_to_commit() {
+    let shared = Shared::default();
+    of(&shared)
+        .lines
+        .push(line(1, "a", LineOf::JournalStarted, "started"));
+    recorder(&shared, "a").take(moment(10, "a", 420.0)).unwrap();
+    let back = 3 * DAY_MS / S;
+    of(&shared)
+        .lines
+        .push(line(back, "b", LineOf::JournalStarted, "started"));
+    of(&shared).fail_save = true;
+    let mut after = recorder(&shared, "b");
+    assert!(after.take(moment(back, "b", 40.0)).is_err());
+    assert_eq!(of(&shared).expire_before_ms, i64::MIN);
+    assert_eq!(of(&shared).stored.progress.cursor.as_deref(), Some("1"));
+    assert_eq!(of(&shared).stored.events, []);
+    assert!(after.news().unwrap().trouble.is_some());
+    after.take(moment(back + 2, "b", 40.0)).unwrap();
+    assert_eq!(of(&shared).expire_before_ms, i64::MIN);
+    assert_eq!(of(&shared).stored.moments[0].at_ms, 10 * S);
+    assert_eq!(of(&shared).stored.progress.cursor.as_deref(), Some("2"));
+    assert_eq!(kinds(&of(&shared).stored.events), [EventKind::SuddenStop]);
+    assert_eq!(of(&shared).stored.events[0].event.at_ms, 10 * S);
+    assert!(after.news().unwrap().trouble.is_none());
+    after.take(moment(back + 4, "b", 40.0)).unwrap();
+    assert_eq!(of(&shared).expire_before_ms, back * S - DAY_MS);
+}
+
+#[test]
+fn failed_sample_and_live_alarm_are_retried_with_the_latest_repeat() {
+    let shared = Shared::default();
+    of(&shared)
+        .lines
+        .push(line(1, "a", LineOf::JournalStarted, "started"));
+    of(&shared).fail_sample = true;
+    of(&shared).fail_save = true;
+    let mut recorder = recorder(&shared, "a");
+    let mut first = moment(10, "a", 300.0);
+    first.figures[1].1 = 11.2;
+    assert!(recorder.take(first.clone()).is_err());
+    first.at_ms += 2 * S;
+    recorder.take(first).unwrap();
+    let machine = of(&shared);
+    assert_eq!(machine.stored.moments.len(), 2);
+    assert_eq!(kinds(&machine.stored.events), [EventKind::VoltageOff]);
+    let event = &machine.stored.events[0].event;
+    assert_eq!(
+        (event.at_ms, event.last_ms, event.times),
+        (10 * S, 12 * S, 2)
+    );
+    drop(machine);
+}
+
+#[test]
+fn when_only_this_boot_has_a_journal_the_previous_reading_still_reveals_a_stop() {
+    let shared = Shared::default();
+    of(&shared).is_mute = true;
+    recorder(&shared, "a").take(moment(10, "a", 300.0)).unwrap();
+    // Quitting before the first beat cannot mark the previous boot closed.
+    recorder(&shared, "b").close().unwrap();
+    of(&shared).is_mute = false;
+    of(&shared)
+        .lines
+        .push(line(90, "b", LineOf::JournalStarted, "started"));
+    let mut after = recorder(&shared, "b");
+    after.take(moment(100, "b", 60.0)).unwrap();
+    assert_eq!(kinds(&of(&shared).stored.events), [EventKind::SuddenStop]);
+    assert_eq!(of(&shared).stored.events[0].event.at_ms, 10 * S);
+}
+
+#[test]
+fn the_journal_can_confirm_a_stop_or_correct_it_after_another_restart() {
+    for closed in [false, true] {
+        let shared = Shared::default();
+        of(&shared)
+            .lines
+            .push(line(1, "a", LineOf::JournalStarted, "started"));
+        recorder(&shared, "a").take(moment(10, "a", 300.0)).unwrap();
+        of(&shared).is_mute = true;
+        recorder(&shared, "b").take(moment(90, "b", 60.0)).unwrap();
+        let number = of(&shared).stored.events[0].number;
+        assert_eq!(of(&shared).stored.progress.cursor.as_deref(), Some("1"));
+        assert_eq!(of(&shared).stored.progress.provisional_stops["a"], number);
+        if closed {
+            of(&shared)
+                .lines
+                .push(line(8, "a", LineOf::JournalStopped, "stopped"));
+        }
+        of(&shared).is_mute = false;
+        of(&shared)
+            .lines
+            .push(line(80, "b", LineOf::JournalStarted, "started"));
+        recorder(&shared, "b").take(moment(110, "b", 40.0)).unwrap();
+        let machine = of(&shared);
+        assert!(machine.stored.progress.provisional_stops.is_empty());
+        let events = &machine.stored.events;
+        if closed {
+            assert_eq!(kinds(events), [EventKind::Restart]);
+        } else {
+            assert_eq!(kinds(events), [EventKind::SuddenStop]);
+            assert_eq!(events[0].number, number);
+            assert!(events[0].event.record.is_some());
+            assert_ne!(events[0].event.lines, [] as [String; 0]);
+        }
+        drop(machine);
+    }
 }

@@ -8,6 +8,7 @@ pub mod figures;
 pub mod log;
 pub mod report;
 pub mod system;
+pub mod timeline;
 
 use serde::{Deserialize, Serialize};
 

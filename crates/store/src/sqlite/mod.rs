@@ -2,8 +2,9 @@
 //! and to say what failed.
 //!
 //! dgxtop stamps every file it creates with its magic, the version of the
-//! file's format and the version of its tables. A file with other stamps, or
-//! one SQLite finds damaged, is not converted: it is set aside as
+//! file's format and the version of its tables. One explicitly supported
+//! previous revision can be upgraded in place. Other formats and files
+//! SQLite finds damaged are set aside as
 //! `<name>.unusable` and a new one takes its place, with a line in the log.
 //! What is not the file's fault, such as a full disk or a lock held by a
 //! program that looks into it, leaves the file alone.
@@ -30,8 +31,7 @@ const _: () = assert!(rusqlite::ffi::SQLITE_VERSION_NUMBER >= 3_051_003);
 /// "DG", the high half of the `application_id` of dgxtop's files; the low
 /// half is the version of the file's format.
 const FORMAT_MAGIC: i32 = 0x4447_0000;
-/// The most room a database takes on the disk; past it writes fail. The
-/// history keeps itself to little more than half of it.
+/// Small databases only. The timeline grows with the saved incidents.
 const MAX_PAGES: i64 = 64 * 1024 * 1024 / 4096;
 /// What the journal keeps after its pages went into the database.
 const MAX_JOURNAL_BYTES: i64 = 4 * 1024 * 1024;
@@ -54,6 +54,11 @@ pub(crate) struct Format {
     /// Raised when what the file holds changes its meaning. Files of any
     /// other version start over, empty.
     pub version: u16,
+    /// Optional additive migration from the preceding tables version.
+    pub upgrade: Option<fn(&Transaction<'_>) -> rusqlite::Result<()>>,
+    /// For a long-lived archive check just its catalog on open, without
+    /// walking or limiting several years of stored samples.
+    pub archive_catalog: Option<&'static str>,
 }
 
 impl Format {
@@ -179,20 +184,26 @@ fn open_as_found(path: &Path, format: &Format) -> Result<Connection, Unusable> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut connection = Connection::open_with_flags(path, flags)?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
-    let empty = is_empty(&connection, format)?;
+    let found = inspect(&connection, format)?;
     // A commit is on the disk when it returns: what was kept last before
     // the machine hung is what is looked at first.
     connection.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;
-         PRAGMA max_page_count = {MAX_PAGES};
          PRAGMA journal_size_limit = {MAX_JOURNAL_BYTES};"
     ))?;
-    if empty {
+    if format.archive_catalog.is_none() {
+        connection.pragma_update(None, "max_page_count", MAX_PAGES)?;
+    }
+    if !matches!(found, Found::Current) {
         let (stamp, tables_version) = format.stamps();
         let transaction = connection.transaction()?;
-        transaction.execute_batch(format.tables)?;
+        if let Found::Previous(upgrade) = found {
+            upgrade(&transaction)?;
+        } else {
+            transaction.execute_batch(format.tables)?;
+        }
         transaction.pragma_update(None, "user_version", tables_version)?;
         transaction.pragma_update(None, "application_id", stamp)?;
         transaction.commit()?;
@@ -222,9 +233,13 @@ fn create_private(path: &Path) -> Result<(), Unusable> {
     }
 }
 
-/// Whether nothing was ever written to the file; an error unless it is this
-/// build's and undamaged.
-fn is_empty(connection: &Connection, format: &Format) -> Result<bool, Unusable> {
+enum Found {
+    Empty,
+    Previous(fn(&Transaction<'_>) -> rusqlite::Result<()>),
+    Current,
+}
+
+fn inspect(connection: &Connection, format: &Format) -> Result<Found, Unusable> {
     let stamps: (i32, i32) = (
         connection.pragma_query_value(None, "application_id", |row| row.get(0))?,
         connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
@@ -232,14 +247,23 @@ fn is_empty(connection: &Connection, format: &Format) -> Result<bool, Unusable> 
     let objects: i64 =
         connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
     if stamps == (0, 0) && objects == 0 {
-        return Ok(true);
+        return Ok(Found::Empty);
     }
-    if stamps != format.stamps() {
+    let (stamp, revision) = format.stamps();
+    let found = if stamps == (stamp, revision) {
+        Found::Current
+    } else if let Some(upgrade) = format.upgrade
+        && stamps == (stamp, revision - 1)
+    {
+        Found::Previous(upgrade)
+    } else {
         return Err(Unusable::File("written in another format".to_owned()));
-    }
-    let verdict: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    };
+    let catalog = format.archive_catalog.unwrap_or("1");
+    let check = format!("PRAGMA quick_check({catalog})");
+    let verdict: String = connection.query_row(&check, [], |row| row.get(0))?;
     if verdict == "ok" {
-        Ok(false)
+        Ok(found)
     } else {
         Err(Unusable::File(sanitize_message(&verdict)))
     }

@@ -19,6 +19,7 @@ pub mod events;
 mod history;
 mod keeper;
 mod pen;
+pub mod playback;
 mod process;
 mod series;
 #[cfg(test)]

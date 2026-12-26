@@ -15,8 +15,8 @@ use ratatui::text::Span;
 
 use super::Show;
 use super::entries::{dotted, fan, part_of, reading, share, words};
-use super::events;
 use super::figures::{NOT_READ, named, swatch};
+use super::{events, timeline};
 use crate::color::Rgb;
 use crate::format::{clean, format_bytes, format_duration_ms, format_link_speed, value_text};
 use crate::num::saturate_u16;
@@ -29,7 +29,11 @@ use crate::widgets::{
     draw_panel, split_columns,
 };
 
-const MACHINE_KEYS: &[&str] = &["h/l/←/→ page", "h/l page"];
+const MACHINE_KEYS: &[&str] = &[
+    "h/l/←/→ page · t timeline",
+    "h/l page · t timeline",
+    "t timeline",
+];
 /// Columns before the RAM's names and its bar.
 const RAM_WIDTH: u16 = 4;
 /// The most rows of the chart under its bar.
@@ -57,12 +61,15 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     };
     let view = Machine { system, theme };
     let product = view.attribute(attributes::PRODUCT);
-    let title = product.map_or_else(
-        || "System".to_owned(),
-        |product| format!("System · {product}"),
-    );
+    let title = product
+        .filter(|_| !state.is_timeline() && area.width >= 80)
+        .map_or_else(
+            || "System".to_owned(),
+            |product| format!("System · {product}"),
+        );
     let keys = match state.page {
         SystemPage::Machine => MACHINE_KEYS,
+        SystemPage::Timeline => timeline::keys(&show.ui.replay),
         _ if state.is_open => events::OPENED_KEYS,
         _ if events::events_of(&show.model.events, state.page).is_empty() => MACHINE_KEYS,
         _ => events::LIST_KEYS,
@@ -73,6 +80,10 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         draw_choices(canvas, row, "system", pages(show), theme);
         inner.y += 1;
         inner.height -= 1;
+    }
+    if state.is_timeline() {
+        timeline::draw(canvas, inner, show);
+        return;
     }
     if state.page != SystemPage::Machine {
         events::draw(canvas, inner, show);

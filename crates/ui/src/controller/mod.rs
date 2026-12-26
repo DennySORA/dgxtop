@@ -10,6 +10,7 @@ mod runs;
 mod steps;
 mod system;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{
@@ -18,6 +19,7 @@ use crossterm::event::{
 use dgxtop_core::action::Signal;
 use dgxtop_core::bars::{BarSize, Stretch};
 use dgxtop_core::commands::{About, Command, CommandResult, Setting};
+use dgxtop_core::event::timeline::Timeline;
 use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::view::{
     Alert, ProcessHistoryView, ProcessesView, SessionState, Severity, TimeAxis, ViewModel,
@@ -61,6 +63,7 @@ impl<'a> Seen<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct Controller {
     pub(crate) ui: UiState,
+    pub(crate) timeline: Option<Arc<dyn Timeline>>,
     /// What the Manager was asked to read last.
     sent: SessionState,
     /// The filter whose ended runs are all marked, listed or not (D-128).
@@ -91,7 +94,8 @@ impl Controller {
     }
 
     pub(crate) fn tick(&mut self, now: Duration) {
-        if self.ui.messages.expire(now) {
+        let changed = self.poll_timeline(now);
+        if self.ui.messages.expire(now) || changed {
             self.version += 1;
         }
     }
@@ -387,6 +391,7 @@ impl Controller {
             Hit::EveryGpu => self.ui.pick_gpu(None),
             Hit::Bar(size) => self.take_bar(*size, seen),
             Hit::Chart(plot) => self.look_closer(*plot, column, seen),
+            Hit::Timeline(plot) => self.zoom_timeline(*plot, column),
             Hit::Run(key) => self.click_run(key, seen),
             Hit::SystemPage(page) => self.show_system(*page),
             Hit::Event(number) => self.click_event(*number),
@@ -431,6 +436,7 @@ impl Controller {
             _ if gone => {}
             _ if self.look_at_the_present(seen) => {}
             Tab::ProcessHistory if self.ui.history.opened_from.is_some() => self.close_run(seen),
+            Tab::System if self.ui.system.is_timeline() => self.leave_timeline(),
             Tab::System if self.ui.system.is_open => self.ui.system.is_open = false,
             Tab::Overview if self.ui.zoomed => self.ui.zoomed = false,
             Tab::Overview | Tab::ProcessHistory => self.clear_filter(),
@@ -535,6 +541,10 @@ impl Controller {
     /// `[`/`]` and the wheel sideways: half of what shows back, or on, where
     /// there is something.
     fn look_beside(&mut self, later: bool, seen: &Seen<'_>) {
+        if self.timeline_due().is_some() && !self.ui.replay.inspecting() {
+            self.ui.replay.pan(later);
+            return;
+        }
         let axis = self.axis(seen);
         if let Some(axis) = axis.filter(|axis| later || axis.has_earlier()) {
             let shown = self.stretch_mut();

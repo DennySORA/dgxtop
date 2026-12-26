@@ -15,6 +15,7 @@
 mod events;
 mod settings;
 mod stops;
+mod timeline;
 mod worker;
 
 use std::convert::Infallible;
@@ -30,6 +31,7 @@ use dgxtop_adapters::procfs::ProcfsProcessProbe;
 use dgxtop_core::action::{Actor, StopRequest, acting_uid};
 use dgxtop_core::clock::{Grid, TimeProvider};
 use dgxtop_core::event::figures::Moment;
+use dgxtop_core::event::timeline::Timeline;
 use dgxtop_core::isolated::isolated;
 use dgxtop_core::ports::{
     ControlCompletion, HistoryStore, LogLevel, Logger, NullLogger, SessionPort,
@@ -91,6 +93,7 @@ struct Monitor {
     history: History,
     keeper: Worker,
     files: Option<Files>,
+    timeline: Option<Arc<dyn Timeline>>,
     /// Open as long as the screen is.
     screen: Sender<Infallible>,
 }
@@ -148,6 +151,9 @@ impl Monitor {
         let probe = (!host.is_replay).then(|| beside.probe(history.clone()));
         let probe = probe.transpose()?;
         let black_box = (!host.is_replay).then(|| beside.events(&host, on_disk, &inbox));
+        let timeline = on_disk
+            .map(|paths| timeline::start(paths.events_file.clone(), &mut beside))
+            .transpose()?;
         let settings_writer = kept.map(|kept| beside.settings(kept, inbox.completions()));
         let stops = beside.stops(inbox.completions())?;
 
@@ -191,6 +197,7 @@ impl Monitor {
             history,
             keeper,
             files,
+            timeline,
             screen,
         })
     }
@@ -209,13 +216,19 @@ impl Monitor {
         let session = Box::new(self.session.clone());
         // It gives the terminal back itself and waits for it only so long. One
         // more write here would wait for ever where nobody reads.
-        dgxtop_ui::run_tui(session, Box::new(output), Box::new(input))?;
+        dgxtop_ui::run_tui(
+            session,
+            Box::new(output),
+            Box::new(input),
+            self.timeline.clone(),
+        )?;
         Ok(())
     }
 
     /// Ends everything, in time, and tells what was left behind.
     fn end(self) -> Result<(), Failure> {
         drop(self.screen);
+        drop(self.timeline);
         let until = Instant::now() + QUIT_WITHIN;
         self.shutdown.trigger("the screen was closed");
         // Nothing is read any more. A reader that hangs in the kernel stays.

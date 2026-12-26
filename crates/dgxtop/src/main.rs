@@ -5,6 +5,7 @@
 //! | by itself | the [`monitor`] |
 //! | with `--snapshot-json` | one look at everything ([`snapshot`]) |
 //! | with `--events-json` | what went wrong with the machine ([`events`]) |
+//! | with `--incident-json` | all recorded readings around one problem ([`events`]) |
 //! | with `--diagnostics-json` | what it finds to read here ([`diagnostics`]) |
 //! | with `--version`, `--check-config` | a short answer ([`modes`]) |
 //! | by a reader of its own | the process of one adapter ([`sources`]) |
@@ -43,6 +44,8 @@ fn main() -> ExitCode {
         diagnostics::print_document(&cli)
     } else if cli.events_json {
         events::print_document(&cli)
+    } else if let Some(number) = cli.incident_json {
+        events::print_incident(&cli, number)
     } else if cli.snapshot_json {
         snapshot::print_document(&cli)
     } else {

@@ -1,6 +1,8 @@
 //! What the system itself writes down about its trouble, and the store of
 //! the events (D-177).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::Logged;
@@ -94,6 +96,13 @@ pub struct Progress {
     pub drives: Vec<DriveCounters>,
     /// When dgxtop was last closed, and not cut off.
     pub closed_ms: i64,
+    /// Boot IDs and numbers of stops seen only by the recorder, so a
+    /// returning journal can confirm them without creating another copy.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub provisional_stops: BTreeMap<String, i64>,
+    /// Beginning of an interruption of a previously readable journal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outage_ms: Option<i64>,
 }
 
 /// Everything the store has.

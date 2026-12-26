@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 dgxtop-core.workspace = true
 libc.workspace = true
+miniz_oxide.workspace = true
 nix.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

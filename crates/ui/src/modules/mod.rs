@@ -16,6 +16,7 @@ pub(crate) mod processes;
 mod rates;
 pub(crate) mod settings;
 pub(crate) mod system;
+mod timeline;
 
 pub(crate) use self::rates::CHARTED_RATE_ROWS;
 

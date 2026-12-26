@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 
 use super::clues::{Clue, suspects, verdict};
 use super::figures::{Moment, Record, Survived};
+use super::timeline::Window;
 use super::{Event, EventKind, Logged};
 use crate::clock::civil_from_days;
 
@@ -25,9 +26,10 @@ pub struct Told<'a> {
     pub trouble: Option<&'a str>,
 }
 
-const GUIDE: [&str; 6] = [
-    "This is what dgxtop knows of the errors of one machine. Times are local.",
+const GUIDE: [&str; 7] = [
+    "This is what dgxtop knows of the errors of one machine. Times are local. Fields ending in _ms use Unix milliseconds.",
     "events: the latest first. times is how often it happened from at to last. lines are the system's own.",
+    "The incident range includes six hours before the first occurrence and six hours after the last. Its export reads the stored event by number in the same state directory. Only times when dgxtop recorded this machine have samples.",
     "clues: what was seen around a sudden stop, and how much it speaks for (+) or against (-) a part. They are hints, no proof; judge them against record and lines.",
     "record: the machine's last minutes before the event as a table. A column is named part: metric kept unit; highest and lowest are of the time since the row before.",
     "gpu.power.peak and gpu.power.jump come from the driver's samples of about 20 ms. Shorter swings and the voltages between two readings are not seen.",
@@ -104,6 +106,16 @@ fn event(logged: &Logged, offset_s: i32) -> Value {
         "lines": lines,
     });
     if let Some(told) = told.as_object_mut() {
+        if let Some(window) = Window::of(logged) {
+            let incident = json!({
+                "from": iso_time(window.from_ms, offset_s),
+                "to": iso_time(window.to_ms, offset_s),
+                "from_ms": window.from_ms,
+                "to_ms": window.to_ms,
+                "export": format!("dgxtop --incident-json {number}"),
+            });
+            told.insert("incident".to_owned(), incident);
+        }
         if !clues.is_empty() {
             let suspects = suspects(clues).into_iter().map(|(part, weight)| Suspect {
                 part: part.words(),

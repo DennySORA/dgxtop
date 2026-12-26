@@ -8,6 +8,7 @@
 mod filter;
 mod messages;
 mod processes;
+mod replay;
 mod settings;
 
 use std::collections::BTreeSet;
@@ -22,6 +23,7 @@ use dgxtop_core::view::{RunRowView, SessionState};
 pub(crate) use filter::FilterText;
 pub(crate) use messages::{Answer, Message, Messages};
 pub(crate) use processes::ProcessList;
+pub(crate) use replay::Replay;
 pub(crate) use settings::ShownSettings;
 
 use crate::num::beside;
@@ -50,6 +52,7 @@ pub(crate) struct UiState {
     pub processes: ProcessList,
     pub history: HistoryState,
     pub system: SystemState,
+    pub replay: Replay,
     pub settings: ShownSettings,
     /// The row under the cursor of their form.
     pub setting: usize,
@@ -181,16 +184,18 @@ pub(crate) enum SystemPage {
     /// What the owner should know of, then everything by its class.
     Serious,
     Class(EventClass),
+    Timeline,
 }
 
 impl SystemPage {
-    pub(crate) const ALL: [Self; 2 + EventClass::ALL.len()] = [
+    pub(crate) const ALL: [Self; 3 + EventClass::ALL.len()] = [
         Self::Machine,
         Self::Serious,
         Self::Class(EventClass::Power),
         Self::Class(EventClass::Hardware),
         Self::Class(EventClass::Gpu),
         Self::Class(EventClass::Programs),
+        Self::Timeline,
     ];
 
     pub(crate) fn beside(self, forward: bool) -> Self {
@@ -211,9 +216,13 @@ pub(crate) struct SystemState {
 }
 
 impl SystemState {
+    pub(crate) const fn is_timeline(&self) -> bool {
+        matches!(self.page, SystemPage::Timeline)
+    }
+
     /// Events are listed, rather than one of them or the machine shown.
-    pub(crate) fn shows_a_list(&self) -> bool {
-        self.page != SystemPage::Machine && !self.is_open
+    pub(crate) const fn shows_a_list(&self) -> bool {
+        !matches!(self.page, SystemPage::Machine | SystemPage::Timeline) && !self.is_open
     }
 
     /// The row of the event under the cursor; `None` when there are none.

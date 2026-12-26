@@ -19,7 +19,7 @@ A terminal monitor for NVIDIA GPUs on Linux, made for DGX Spark and at home on a
 </div>
 
 Most monitors show the present and forget it. dgxtop also **remembers**: every second of every GPU,
-every GPU job from start to end, and the last minutes before the machine went down.
+every GPU job from start to end, and the hours around each problem.
 
 - **Who holds my GPU memory?** Every job has its own color, the same in every bar, chart and list.
 - **What happened to last night's training?** Open its run: how long it ran, how it ended, and its
@@ -147,8 +147,8 @@ network.
 
 <img src="docs/images/overview-history.png" alt="Overview History of a workstation: CPU, memory, four temperatures, total and CPU power with energy, disk and network over more than an hour" width="100%">
 
-Seconds stay for about a week, minutes for months, quarters of an hour for years, all in one file of
-at most about 40 MB. dgxtop records while it runs.
+Seconds stay for about a week, minutes for months, quarters of an hour for years. These histories
+share a file of at most about 40 MB. The flight recorder has a separate file. dgxtop records while it runs.
 
 ### Find out how a job ended · `6`
 
@@ -187,8 +187,28 @@ away:
 It also finds what happened while dgxtop was closed, and before it was installed, as far back as the
 system's log goes. Linux shows that log to root and to the groups `adm` and `systemd-journal`.
 
-**Ask an AI about it.** `y` copies an event as JSON that explains itself, and `dgxtop --events-json`
-prints all of them. Paste that into any chat.
+**Export a problem.** `y` copies one event as JSON and `dgxtop --events-json` lists all events.
+Use a problem's `number` with `dgxtop --incident-json NUMBER` in the same state directory to stream
+the event, every recorded sample in its time range and a count of gaps.
+
+### Replay the hours around a problem · `5` then `t`
+
+On **System → Machine**, press `t` for the last **24 hours**. Select a problem in an event list
+and press `t` for **six hours before and six hours after**. For repeated errors the range runs from
+six hours before the first to six hours after the last. For a sudden stop it extends six hours
+past the next boot. An orderly restart alone saves no extra readings.
+
+At startup dgxtop checks the log, keeps the readings it still has and resumes recording.
+Time with the machine or dgxtop off stays blank. Overlapping events share the same samples,
+which stay available as long as any of those events is kept.
+
+Use `a` to fit the captured span. Zoom to an hour or less for individual samples.
+Compare disk throughput, IOPS, queue depth and wait time with CPU, memory and I/O pressure.
+These readings describe the machine as a whole.
+
+**Events file** shows the size of the database. **Recent samples** estimates one day's worth of
+stored readings at the recent rate, excluding indexes and transaction logs. Actual disk writes
+can be higher.
 
 ### Find out why the machine died · `5`
 
@@ -196,11 +216,11 @@ prints all of them. Paste that into any chat.
 
 <sub>A rehearsal: the readings are real ones of this workstation, the power cut was staged.</sub>
 
-A machine that loses its power writes no last words. dgxtop writes them beforehand: its readings go
-to the drive every ten seconds, every two under load, with power peaks, voltages, temperatures and
-the busiest programs. After a sudden stop you find the minutes before it and **the parts to
-suspect**, each with its reason: power supply, wall power, mainboard, CPU, memory, GPU, drive,
-cooling or software.
+dgxtop saves key readings such as power peaks, voltages and temperatures every ten seconds,
+every two under load. A fuller snapshot with the busiest programs follows every minute, every ten
+seconds under load. Open a sudden stop with `Enter` for a separate summary of up to five minutes
+before it and **the parts to suspect**, each with its reason. These can include the power supply,
+wall power, mainboard, CPU, memory, GPU, drive, cooling or software. Press `t` for the full timeline.
 
 > The suspects are hints, not proof. A swing shorter than about 20 ms, or a voltage that dips
 > between two readings, is not seen.
@@ -266,8 +286,14 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | `c` `m` `t` `p` `i` `n` / `u` `v` `t` `p`, `o` | Fold a panel; unfold all |
 | `s` | In Overview History: memory pressure |
 | **System** | |
-| `←` / `→` | Machine, Serious, Power & crashes, Hardware, GPU, Programs |
+| `←` / `→` | Machine, Serious, Power & crashes, Hardware, GPU, Programs, Timeline |
 | `↑` / `↓`, `Enter`, `y` | Select an event; open it; copy it for a person or an AI |
+| `t` | Replay the last 24 hours from Machine or the hours around the selected problem |
+| **Timeline** | |
+| `a` | Fit the available readings to the chart |
+| `z` / `Z`, click a chart | Zoom in or out, or zoom in where you click |
+| `[` / `]`, `,` / `.` | Pan earlier or later, move the cursor |
+| `Enter`, `r`, `Esc` | Inspect a reading, reset the range, go back |
 | **Process History** | |
 | `↑` / `↓`, `g` / `G`, `/` | Select; first or last; find |
 | `Enter`, `e`, `y` | Open the run; its whole command; copy that |
@@ -284,6 +310,7 @@ dgxtop -i 0.5                    # read twice a second, this time
 dgxtop -t amber                  # colors: dark, cyan, green or amber
 dgxtop --read-only               # processes cannot be ended
 dgxtop --events-json             # what went wrong with this machine, for a person or an AI
+dgxtop --incident-json NUMBER    # all readings around a problem listed by --events-json
 dgxtop --snapshot-json           # every value once, for scripts
 dgxtop --snapshot-json --redact  # the same without names and ids, fit to share
 dgxtop --help                    # the rest
@@ -298,7 +325,7 @@ unless you add `--any-user`.
 
 - **Does it send anything?** No. dgxtop uses no network and has no telemetry. Its files are on your
   machine and only you can read them. They hold the command lines of GPU processes and lines of the
-  system's log, so read `--events-json` before you share it.
+  system's log, so review the output of `--events-json` and `--incident-json` before sharing.
 - **Which machines is it tested on?** A DGX Spark (GB10), and a workstation with an RTX 5080 and an
   RTX 3060. More GPUs should work, but nobody has tested them here yet: please tell how it goes.
 - **AMD or Intel GPUs?** No. [nvtop](https://github.com/Syllo/nvtop) shows those.
@@ -312,7 +339,7 @@ unless you add `--any-user`.
 |---|---|
 | Settings | `~/.config/dgxtop/v2/config.json` |
 | Histories | `~/.local/state/dgxtop/v2/recorded.sqlite3` |
-| What went wrong, and the last 15 minutes | `~/.local/state/dgxtop/v2/events.sqlite3` |
+| Events, the last 24 hours and readings around problems | `~/.local/state/dgxtop/v2/events.sqlite3` |
 | Log | `~/.local/state/dgxtop/v2/dgxtop.log` |
 
 `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are followed. The records of version 2 are taken over at the

@@ -25,6 +25,8 @@ const FORMAT: Format = Format {
     tables: include_str!("schema.sql"),
     tables_version: 1,
     version: 3,
+    upgrade: None,
+    archive_catalog: None,
 };
 
 /// See the module documentation.

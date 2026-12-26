@@ -14,10 +14,11 @@ use std::sync::Arc;
 use dgxtop_core::errors::InfraError;
 use dgxtop_core::event::clues::{Traces, is_off, of_a_sudden_stop};
 use dgxtop_core::event::figures::{Moment, Record};
-use dgxtop_core::event::log::{EventLog, LogChanges};
+use dgxtop_core::event::log::EventLog;
 use dgxtop_core::event::system::{
     BootSeen, DriveCounters, EventStore, LineOf, Progress, SystemLine, SystemLines, SystemLog,
 };
+use dgxtop_core::event::timeline::DAY_MS;
 use dgxtop_core::event::{Event, EventKind, EventsView};
 use dgxtop_core::gpu_state::{HARDWARE_THERMAL_SLOWDOWN, POWER_BRAKE, THERMAL_SLOWDOWN};
 use dgxtop_core::metric::Metric;
@@ -25,16 +26,16 @@ use dgxtop_core::num::ToF64Lossy;
 
 use self::classify::{Told, classify};
 
-/// How much of the black box an event gets, and how much is kept beside it.
+/// The short diagnostic summary and its in-memory working set. The full
+/// timeline around every incident stays on disk, shared by overlapping events.
 const BEFORE_MS: i64 = 5 * 60_000;
-const RING_MS: i64 = 15 * 60_000;
+const CACHE_MS: i64 = 15 * 60_000;
 /// What was this long ago did not stop the machine.
 const STOOD_MS: i64 = 60_000;
 /// From one look into the journal to the next.
 const JOURNAL_MS: i64 = 9_000;
 const DRIVES_MS: i64 = 3_600_000;
 const PROGRESS_MS: i64 = 60_000;
-const DAY_MS: i64 = 86_400_000;
 /// Trouble this long before the end of a boot belongs to it.
 const LAST_TROUBLE_MS: i64 = 5 * 60_000;
 /// The kernel writes a report in one go: its lines are this close together.
@@ -52,6 +53,10 @@ pub struct Recorder {
     log: EventLog,
     progress: Progress,
     moments: VecDeque<Moment>,
+    /// Tail of `moments` awaiting a successful write.
+    unsaved: usize,
+    /// Only a committed journal read may expire unprotected samples.
+    expire_before_ms: i64,
     /// What the GPUs are called, by their place on the bus.
     gpus: BTreeMap<String, String>,
     /// The kernel's last lines, of which some belong to an event.
@@ -59,11 +64,12 @@ pub struct Recorder {
     /// The event whose report the kernel is still writing.
     open: Option<(i64, i64)>,
     trouble: Option<String>,
+    write_error: Option<String>,
     is_ready: bool,
     looked_ms: i64,
     asked_drives_ms: i64,
     pruned_ms: i64,
-    saved_ms: i64,
+    saved_ms: Option<i64>,
     has_news: bool,
 }
 
@@ -98,15 +104,18 @@ impl Recorder {
             log: EventLog::new(stored.events),
             progress: stored.progress,
             moments: stored.moments.into(),
+            unsaved: 0,
+            expire_before_ms: i64::MIN,
             gpus: BTreeMap::new(),
             lately: VecDeque::new(),
             open: None,
             trouble: None,
+            write_error: None,
             is_ready: false,
             looked_ms: 0,
             asked_drives_ms: 0,
             pruned_ms: 0,
-            saved_ms: 0,
+            saved_ms: None,
             has_news: true,
         })
     }
@@ -124,32 +133,44 @@ impl Recorder {
             self.name_gpus(std::mem::take(&mut moment.gpus));
         }
         let now_ms = moment.at_ms;
-        // First of all, before anything can go wrong.
-        let kept = self
-            .store
-            .as_mut()
-            .map_or(Ok(()), |store| store.keep(&moment, now_ms - RING_MS));
         self.push(moment);
-        if now_ms - self.looked_ms >= JOURNAL_MS || now_ms < self.looked_ms {
+        // Write before asking the system anything. After a long outage the
+        // first reading must not erase the very boot we are about to inspect.
+        self.unsaved += 1;
+        let kept = self.keep();
+        if !self.is_ready || now_ms - self.looked_ms >= JOURNAL_MS || now_ms < self.looked_ms {
             self.look(now_ms);
         }
         self.look_at_the_moment();
         self.moments
-            .retain(|moment| moment.at_ms >= now_ms - RING_MS);
+            .retain(|moment| moment.at_ms >= now_ms - CACHE_MS);
+        self.unsaved = self.unsaved.min(self.moments.len());
         if now_ms - self.pruned_ms >= DAY_MS {
             self.pruned_ms = now_ms;
             self.log.prune(now_ms);
         }
-        let changes = self.log.take_changes();
-        self.has_news |= changes.is_some();
-        // What the machine has stood is to be known after it stops.
-        let is_due = now_ms - self.saved_ms >= PROGRESS_MS;
-        let changes = changes.or_else(|| is_due.then(LogChanges::default));
-        if changes.is_some() {
-            self.saved_ms = now_ms;
+        let saved = self.save(now_ms);
+        let result = kept.and(saved);
+        let write_error = result.as_ref().err().map(ToString::to_string);
+        if write_error != self.write_error {
+            self.write_error = write_error;
+            self.has_news = true;
         }
-        let saved = self.save(changes);
-        kept.and(saved)
+        result
+    }
+
+    /// A temporary failure is retried within the bounded cache, in order.
+    fn keep(&mut self) -> Result<(), InfraError> {
+        let Some(store) = &mut self.store else {
+            self.unsaved = 0;
+            return Ok(());
+        };
+        let first = self.moments.len() - self.unsaved;
+        for moment in self.moments.range(first..) {
+            store.keep(moment, self.expire_before_ms)?;
+            self.unsaved -= 1;
+        }
+        Ok(())
     }
 
     /// The journal calls a GPU by its place on the bus, and is read before
@@ -176,10 +197,16 @@ impl Recorder {
     ///
     /// Returns an `InfraError` when that could not be written down.
     pub fn close(mut self) -> Result<(), InfraError> {
-        let last = self.moments.back();
-        self.progress.closed_ms = last.map_or(0, |moment| moment.at_ms);
-        let changes = self.log.take_changes().unwrap_or_default();
-        self.save(Some(changes))
+        // Closed before the first beat: nothing from a previous boot was
+        // observed shutting down.
+        if !self.is_ready {
+            return Ok(());
+        }
+        self.progress.closed_ms = self.moments.back().map_or(0, |moment| moment.at_ms);
+        self.saved_ms = None;
+        let kept = self.keep();
+        let saved = self.save(self.progress.closed_ms);
+        kept.and(saved)
     }
 
     /// What there is to show, when it is not what was shown before.
@@ -187,17 +214,50 @@ impl Recorder {
         std::mem::take(&mut self.has_news).then(|| {
             Arc::new(EventsView {
                 events: self.log.events().iter().rev().cloned().collect(),
-                trouble: self.trouble.clone(),
+                trouble: self.write_error.clone().or_else(|| self.trouble.clone()),
                 is_ready: self.is_ready,
             })
         })
     }
 
-    fn save(&mut self, changes: Option<LogChanges>) -> Result<(), InfraError> {
+    fn save(&mut self, now_ms: i64) -> Result<(), InfraError> {
+        let changes = self.log.take_changes();
+        self.has_news |= changes.is_some();
         let Some(store) = &mut self.store else {
             return Ok(());
         };
-        changes.map_or(Ok(()), |changes| store.save(&changes, &self.progress))
+        // Save incident ranges immediately and the load the machine has
+        // withstood at least once a minute.
+        if changes.is_none()
+            && self
+                .saved_ms
+                .is_some_and(|at| (0..PROGRESS_MS).contains(&(now_ms - at)))
+        {
+            return Ok(());
+        }
+        let changes = changes.unwrap_or_default();
+        if !changes.gone.is_empty() {
+            self.progress
+                .provisional_stops
+                .retain(|_, number| !changes.gone.contains(number));
+        }
+        if let Err(error) = store.save(&changes, &self.progress) {
+            self.log.retry(changes);
+            self.saved_ms = None;
+            return Err(error);
+        }
+        self.saved_ms = Some(now_ms);
+        // Give a previously available journal one day to recover. After
+        // that use the black box alone so a broken journal cannot fill the
+        // drive. Anchor expiry to the read, even across a long suspend.
+        if self
+            .progress
+            .outage_ms
+            .is_none_or(|since| self.looked_ms - since >= DAY_MS)
+        {
+            self.expire_before_ms = self.looked_ms.saturating_sub(DAY_MS);
+        }
+        Ok(())
     }
 
     /// Keeps the moment in memory, and counts one that is long enough ago as
@@ -264,12 +324,17 @@ impl Recorder {
     fn add_live(&mut self, kind: EventKind, event: Event) {
         let at_ms = event.at_ms;
         let number = self.log.add(kind, event);
+        if self
+            .log
+            .events()
+            .iter()
+            .rev()
+            .any(|it| it.number == number && it.event.record.is_some())
+        {
+            return;
+        }
         let record = self.record_before(at_ms, None);
-        self.log.change(number, |event| {
-            if event.record.is_none() {
-                event.record = record;
-            }
-        });
+        self.log.change(number, |event| event.record = record);
     }
 
     /// The black box up to `at_ms`, of `boot` alone where one is named.
@@ -294,8 +359,11 @@ impl Recorder {
         let read = self.system.after(self.progress.cursor.as_deref());
         let trouble = match read {
             Ok(SystemLines { lines, cursor }) => {
-                let is_mute = lines.is_empty() && self.progress.cursor.is_none();
-                self.progress.cursor = cursor;
+                let is_mute = lines.is_empty()
+                    && (self.progress.cursor.is_none() || self.progress.boot.id != self.boot);
+                if cursor.is_some() {
+                    self.progress.cursor = cursor;
+                }
                 for line in &lines {
                     self.take_line(line, losses);
                 }
@@ -306,17 +374,21 @@ impl Recorder {
             }
             Err(why) => Some(why.to_string()),
         };
-        if trouble.is_some() {
+        if trouble.is_some() && self.progress.cursor.is_some() {
+            self.progress.outage_ms.get_or_insert(now_ms);
+        } else {
+            self.progress.outage_ms = None;
+        }
+        // A readable journal can still omit the previous boot entirely,
+        // e.g. when its directory was in RAM.
+        if is_first || trouble.is_some() {
             self.find_a_stop_without_the_journal(losses);
         }
         if is_first || trouble != self.trouble {
             (self.trouble, self.is_ready) = (trouble, true);
             self.has_news = true;
-            // The cursor is written at once: the next start goes on there.
-            let changes = self.log.take_changes().unwrap_or_default();
-            if let Err(why) = self.save(Some(changes)) {
-                self.trouble = Some(why.to_string());
-            }
+            // Commit the cursor and incident ranges together on this beat.
+            self.saved_ms = None;
         }
     }
 
@@ -432,11 +504,25 @@ impl Recorder {
         let last_lines = self.system.end_of(&ended.id);
         let last_ms = last_lines.iter().map(|(at_ms, _)| *at_ms).max();
         let last_ms = last_ms.unwrap_or(ended.last_ms).max(ended.last_ms);
+        // A journal that returns after an outage may explain a stop already
+        // seen in the black box. Keep the original readings in that case.
+        let provisional = self.progress.provisional_stops.remove(&ended.id);
         if ended.is_closed {
+            if let Some(number) = provisional {
+                self.log.dismiss_stop(number);
+            }
             let away = away(last_ms, next.at_ms);
             let mut event = Event::new(last_ms, "machine", format!("shut down, back {away}"));
             event.last_ms = next.at_ms;
             self.log.add(EventKind::Restart, event);
+            return;
+        }
+        if let Some(number) = provisional {
+            self.log.change(number, |event| {
+                for (_, line) in &last_lines {
+                    event.add_line(line);
+                }
+            });
             return;
         }
         let lines: Vec<String> = last_lines.into_iter().map(|(_, line)| line).collect();
@@ -452,21 +538,27 @@ impl Recorder {
             return;
         };
         let (last_ms, ended) = (last.at_ms, last.boot.clone());
-        if last_ms <= self.progress.closed_ms {
-            return;
-        }
-        let known = self.log.events().iter().rev();
-        let mut stops = known.filter(|logged| logged.kind == EventKind::SuddenStop);
-        if stops.any(|stop| stop.event.at_ms == last_ms) {
+        if last_ms <= self.progress.closed_ms
+            || (ended == self.progress.boot.id && self.progress.boot.is_closed)
+        {
             return;
         }
         let back = self.moments.iter().find(|moment| moment.boot == *boot);
         let back_ms = back.map_or(last_ms, |moment| moment.at_ms);
+        // A final reading may be later than the journal's shutdown line.
+        if self.log.events().iter().rev().any(|it| {
+            matches!(it.kind, EventKind::SuddenStop | EventKind::Restart)
+                && it.event.at_ms <= back_ms
+                && it.event.last_ms >= last_ms
+        }) {
+            return;
+        }
         let ended = BootSeen {
             id: ended,
             ..self.progress.boot.clone()
         };
-        self.add_stop(&ended, last_ms, back_ms, &[], losses);
+        let number = self.add_stop(&ended, last_ms, back_ms, &[], losses);
+        self.progress.provisional_stops.insert(ended.id, number);
     }
 
     fn add_stop(
@@ -476,7 +568,7 @@ impl Recorder {
         back_ms: i64,
         lines: &[String],
         losses: Option<u64>,
-    ) {
+    ) -> i64 {
         // The black box may have seen more than the journal kept.
         let watched = self.moments.iter().filter(|it| it.boot == ended.id);
         let watched_ms = watched.map(|it| it.at_ms).max();
@@ -499,7 +591,7 @@ impl Recorder {
         for line in lines.iter().chain(&self.system.crash_dump(at_ms)) {
             event.add_line(line);
         }
-        self.log.add(EventKind::SuddenStop, event);
+        self.log.add(EventKind::SuddenStop, event)
     }
 }
 

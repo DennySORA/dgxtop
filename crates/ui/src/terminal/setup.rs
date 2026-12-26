@@ -2,6 +2,7 @@
 //! focus reports, and all of them back on every way out, a panic included.
 
 use std::io::Write;
+use std::sync::Arc;
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
@@ -10,6 +11,7 @@ use crossterm::event::{
 use crossterm::queue;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use dgxtop_core::event::timeline::Timeline;
 use dgxtop_core::ports::{InputGate, SessionPort, TerminalTransport};
 
 use super::clock::SystemClock;
@@ -80,6 +82,7 @@ pub fn run_tui(
     session: Box<dyn SessionPort>,
     transport: Box<dyn TerminalTransport>,
     input_gate: Box<dyn InputGate>,
+    timeline: Option<Arc<dyn Timeline>>,
 ) -> Result<TuiExit, TuiError> {
     // Asked once: a resize event carries the later sizes, and crossterm's
     // fallback may start `tput`, which has no place in a frame.
@@ -93,6 +96,7 @@ pub fn run_tui(
         is_remote(),
         size,
     );
+    tui.set_timeline(timeline);
     let result = tui.run();
     drop(tui);
     drop(raw_mode);

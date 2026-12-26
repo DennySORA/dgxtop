@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use crossterm::event::Event;
 use dgxtop_core::config::Motion;
+use dgxtop_core::event::timeline::Timeline;
 use dgxtop_core::ports::{SessionPort, TerminalTransport};
 use dgxtop_core::view::ViewModel;
 use ratatui::layout::Rect;
@@ -137,6 +138,10 @@ impl TuiLoop {
             due: None,
             sleep: Duration::ZERO,
         }
+    }
+
+    pub(super) fn set_timeline(&mut self, timeline: Option<Arc<dyn Timeline>>) {
+        self.controller.timeline = timeline;
     }
 
     /// Runs until the owner quits, the Manager stops or the terminal is
@@ -378,6 +383,10 @@ impl TuiLoop {
             now + LONGEST_SLEEP
         };
         let tick = self.opens_at.map_or(tick, |latest| latest.min(tick));
+        let tick = self
+            .controller
+            .timeline_due()
+            .map_or(tick, |due| due.min(tick));
         let wake_at = self.next_frame(now).map_or(tick, |due| due.min(tick));
         wake_at.saturating_sub(now).min(LONGEST_SLEEP)
     }

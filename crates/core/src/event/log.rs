@@ -3,11 +3,11 @@
 
 use std::collections::BTreeSet;
 
+use super::timeline::{DAY_MS, HOUR_MS, Window};
 use super::{Event, EventKind, Keep, Logged};
 
 /// The same thing within this is one event that happened again.
-const SAME_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 86_400_000;
+const SAME_MS: i64 = HOUR_MS;
 /// The latest that stay of a kind that is not kept for good.
 const MOST_OF_A_KIND: usize = 500;
 /// Of one that is, before a drive that fails for years fills the file.
@@ -103,15 +103,32 @@ impl EventLog {
         }
     }
 
+    /// The journal eventually confirmed a clean shutdown for a boot
+    /// previously seen only by the recorder.
+    pub fn dismiss_stop(&mut self, number: i64) {
+        let before = self.events.len();
+        self.events
+            .retain(|it| it.number != number || it.kind != EventKind::SuddenStop);
+        if self.events.len() != before {
+            self.changed.remove(&number);
+            self.gone.push(number);
+        }
+    }
+
     /// Lets go what was kept long enough at `now_ms`.
     pub fn prune(&mut self, now_ms: i64) {
         let mut kept_of = vec![0_usize; EventKind::ALL.len()];
         let mut gone = BTreeSet::new();
         for logged in self.events.iter().rev() {
+            // A burst of failures must not evict an incident while its
+            // recovery window is still being recorded.
+            if Window::of(logged).is_some_and(|window| window.to_ms >= now_ms) {
+                continue;
+            }
             let (is_old, most) = match logged.kind.keep() {
                 Keep::Forever => (false, MOST_FOR_GOOD),
                 Keep::Days(days) => {
-                    let age_ms = now_ms - logged.event.last_ms;
+                    let age_ms = now_ms.saturating_sub(logged.event.last_ms);
                     (age_ms > i64::from(days) * DAY_MS, MOST_OF_A_KIND)
                 }
             };
@@ -141,6 +158,14 @@ impl EventLog {
             put: put.cloned().collect(),
             gone: std::mem::take(&mut self.gone),
         })
+    }
+
+    /// A failed transaction did not advance the cursor or protect any of
+    /// these events. Retry their latest versions, including further repeats.
+    pub fn retry(&mut self, changes: LogChanges) {
+        self.changed
+            .extend(changes.put.into_iter().map(|it| it.number));
+        self.gone.extend(changes.gone);
     }
 }
 
@@ -211,6 +236,8 @@ mod tests {
             log.add(EventKind::ServiceFailure, Event::new(at_ms, service, "z"));
         }
         log.prune(1_000_000);
+        assert_eq!(log.events().len(), 600, "all are still recording");
+        log.prune(DAY_MS);
         assert_eq!(log.events().len(), MOST_OF_A_KIND);
         assert_eq!(log.events()[0].event.subject, "unit-100");
         let again = EventLog::new(log.events().to_vec());

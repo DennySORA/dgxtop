@@ -10,6 +10,8 @@ const FORMAT: Format = Format {
                  PRIMARY KEY (owner, tier, start_utc_ns)) STRICT, WITHOUT ROWID;",
     tables_version: 3,
     version: 7,
+    upgrade: None,
+    archive_catalog: None,
 };
 
 fn open(path: &Path, format: Format) -> (Database, Arc<MemoryLogger>) {

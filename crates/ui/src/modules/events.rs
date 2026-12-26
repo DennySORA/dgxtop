@@ -28,11 +28,12 @@ use crate::widgets::{
 
 /// The keys of the list and of an opened event, the fullest first.
 pub(super) const LIST_KEYS: &[&str] = &[
-    "h/l/←/→ page · j/k/↑/↓ select · Enter open · y copy",
-    "h/l page · j/k select · Enter open · y copy",
-    "Enter open · y copy",
+    "h/l/←/→ page · j/k/↑/↓ select · Enter open · t timeline · y copy",
+    "h/l page · j/k select · Enter open · t timeline · y copy",
+    "Enter open · t timeline · y copy",
+    "t timeline",
 ];
-pub(super) const OPENED_KEYS: &[&str] = &["Enter back · y copy"];
+pub(super) const OPENED_KEYS: &[&str] = &["Enter back · t timeline · y copy", "t timeline"];
 
 const COLUMNS: [Column; 5] = [
     Column::left("WHEN", 11, 250),
@@ -50,7 +51,7 @@ const FIGURE_NAME: u16 = 22;
 const FIGURE_VALUE: u16 = 24;
 
 /// What the record shows first, the rest is in what `y` copies.
-const FIGURES: [(Metric, Kept, &str); 18] = [
+pub(super) const FIGURES: [(Metric, Kept, &str); 18] = [
     (Metric::HostPowerTotal, Kept::Highest, "power"),
     (Metric::CpuPowerPackage, Kept::Highest, "power"),
     (Metric::GpuPowerPeak, Kept::Highest, "power peak"),
@@ -75,7 +76,7 @@ const FIGURES: [(Metric, Kept, &str); 18] = [
 pub(crate) fn events_of(events: &EventsView, page: SystemPage) -> Vec<&Logged> {
     let events = events.events.iter();
     let kept = events.filter(|logged| match page {
-        SystemPage::Machine => false,
+        SystemPage::Machine | SystemPage::Timeline => false,
         SystemPage::Serious => logged.kind.is_serious(),
         SystemPage::Class(class) => logged.kind.class() == class,
     });
@@ -201,7 +202,7 @@ const fn kind_color(logged: &Logged, theme: &ThemePalette) -> Color {
     }
 }
 
-const fn utc_ns(at_ms: i64) -> i64 {
+pub(super) const fn utc_ns(at_ms: i64) -> i64 {
     at_ms.saturating_mul(1_000_000)
 }
 
@@ -344,7 +345,7 @@ impl Details<'_> {
         let (theme, event) = (self.theme, &self.logged.event);
         let kind = self.logged.kind;
         let at = format_local_datetime(utc_ns(event.at_ms), self.offset_s);
-        let mut told = format!("  {at}");
+        let mut told = format!("  #{number}  {at}", number = self.logged.number);
         if event.last_ms != event.at_ms {
             let day = |ms: i64| (ms + i64::from(self.offset_s) * 1_000).div_euclid(86_400_000);
             let last = utc_ns(event.last_ms);
@@ -496,6 +497,7 @@ fn even(values: &[(i64, f64)], count: usize, kept: Kept) -> Vec<Option<f64>> {
 pub(super) fn page_name(page: SystemPage, events: &EventsView) -> String {
     let title = match page {
         SystemPage::Machine => return "Machine".to_owned(),
+        SystemPage::Timeline => return "Timeline".to_owned(),
         SystemPage::Serious => "Serious",
         SystemPage::Class(class) => class.title(),
     };

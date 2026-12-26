@@ -83,6 +83,22 @@ pub struct Cli {
     )]
     pub events_json: bool,
 
+    /// Stream a stored problem and all available readings from six hours before through six hours after it as JSON. Use the event number from --events-json. May include private log and program details.
+    #[arg(
+        long,
+        value_name = "NUMBER",
+        conflicts_with_all = [
+            "check_config",
+            "diagnostics_json",
+            "events_json",
+            "snapshot_json",
+            "replay",
+            "version",
+            "any_user",
+        ]
+    )]
+    pub incident_json: Option<i64>,
+
     /// With --snapshot-json: leave out what names the host, its hardware and its users, so the document can be shared: the host's name, GPU UUIDs and serial numbers, mount points and other paths, interface names, and the names and owners' login names of the GPU processes.
     #[arg(long, requires = "snapshot_json")]
     pub redact: bool,

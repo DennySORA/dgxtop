@@ -187,6 +187,8 @@ pub(crate) enum Hit {
     Bar(BarSize),
     /// Looks closer at the time of the bars clicked on in this plot.
     Chart(Rect),
+    /// Looks closer at the time of a recorded reading.
+    Timeline(Rect),
     /// Selects this run, or opens the selected one.
     Run(ProcessKey),
     /// Shows this page of the System view.

@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 
 use crossbeam_channel::Sender;
 use dgxtop_core::clock::{NANOS_PER_SECOND, ns_to_ms};
-use dgxtop_core::entity::{CPU, Entity, SCOPE_GPU, SCOPE_HOST, attributes};
+use dgxtop_core::entity::{
+    CPU, Entity, SCOPE_DEVICE, SCOPE_GPU, SCOPE_HOST, attributes, block_layer,
+};
 use dgxtop_core::event::figures::{Column, Kept, Moment};
 use dgxtop_core::metric::Metric;
 use dgxtop_core::num::{ToF64Lossy, sum_present};
@@ -31,7 +33,7 @@ const MOST_PROGRAMS: usize = 10;
 const GIB: f64 = 1_073_741_824.0;
 
 /// What every moment has, and which of its values since the one before.
-const FIGURES: [(Metric, Kept); 32] = [
+const FIGURES: [(Metric, Kept); 43] = [
     (Metric::CpuUtilizationTotal, Kept::Highest),
     (Metric::CpuPowerPackage, Kept::Highest),
     (Metric::CpuPowerPlatform, Kept::Highest),
@@ -40,9 +42,14 @@ const FIGURES: [(Metric, Kept); 32] = [
     (Metric::CpuTemperatureCluster, Kept::Highest),
     (Metric::SocTemperature, Kept::Highest),
     (Metric::CpuLoad1m, Kept::Last),
+    (Metric::CpuUtilizationIowait, Kept::Highest),
+    (Metric::CpuPressureSomeAvg10, Kept::Highest),
+    (Metric::IoPressureSomeAvg10, Kept::Highest),
+    (Metric::IoPressureFullAvg10, Kept::Highest),
     (Metric::HostPowerTotal, Kept::Highest),
     (Metric::MemoryAvailable, Kept::Lowest),
     (Metric::MemorySwapUsed, Kept::Highest),
+    (Metric::MemoryPressureSomeAvg10, Kept::Highest),
     (Metric::MemoryPressureFullAvg10, Kept::Highest),
     (Metric::BoardVoltage, Kept::Lowest),
     (Metric::BoardVoltage, Kept::Highest),
@@ -50,6 +57,12 @@ const FIGURES: [(Metric, Kept); 32] = [
     (Metric::FanSpeed, Kept::Lowest),
     (Metric::DiskTemperature, Kept::Highest),
     (Metric::DiskBusy, Kept::Highest),
+    (Metric::DiskReadBps, Kept::Highest),
+    (Metric::DiskWriteBps, Kept::Highest),
+    (Metric::DiskReadIops, Kept::Highest),
+    (Metric::DiskWriteIops, Kept::Highest),
+    (Metric::DiskAwait, Kept::Highest),
+    (Metric::DiskQueue, Kept::Highest),
     (Metric::GpuUtilizationCompute, Kept::Highest),
     (Metric::GpuPowerDraw, Kept::Highest),
     (Metric::GpuPowerPeak, Kept::Highest),
@@ -172,11 +185,31 @@ fn works_hard(held: &BTreeMap<Column, f64>) -> bool {
 /// another value tells whole, such as one CPU of all.
 fn part(snapshot: &Snapshot, entry: &Entry) -> Option<String> {
     let series = &entry.series;
-    if series.metric == Metric::CpuUtilizationTotal {
+    if matches!(
+        series.metric,
+        Metric::CpuUtilizationTotal | Metric::CpuUtilizationIowait
+    ) {
         let is_whole = series.entity.as_str() == CPU && series.scope.as_str() == SCOPE_HOST;
         return is_whole.then(|| "CPU".to_owned());
     }
     let entity = snapshot.entity(&series.entity)?;
+    // Keep traffic on the physical drive. A partition or a mapped volume
+    // can report that very same write again. Full snapshots keep all layers.
+    if matches!(
+        series.metric,
+        Metric::DiskReadBps
+            | Metric::DiskWriteBps
+            | Metric::DiskReadIops
+            | Metric::DiskWriteIops
+            | Metric::DiskAwait
+            | Metric::DiskQueue
+    ) && (series.scope.as_str() != SCOPE_DEVICE
+        || entity
+            .attribute(attributes::BLOCK_LAYER)
+            .is_some_and(|layer| layer != block_layer::DISK))
+    {
+        return None;
+    }
     let label = label(entity);
     let scope = series.scope.as_str();
     let is_one_of_many = matches!(

@@ -1,5 +1,8 @@
-//! The file of the events, `events.sqlite3` (D-177), apart from the
-//! history's: it is small, and what is in it is kept for years.
+//! The events and their shared timeline in `events.sqlite3`.
+
+mod moments;
+mod retention;
+mod usage;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,18 +11,22 @@ use dgxtop_core::errors::InfraError;
 use dgxtop_core::event::figures::Moment;
 use dgxtop_core::event::log::LogChanges;
 use dgxtop_core::event::system::{EventStore, Progress, StoredEvents};
+use dgxtop_core::event::timeline::Window;
 use dgxtop_core::event::{EventKind, Logged};
-use dgxtop_core::ports::Logger;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use dgxtop_core::ports::{LogLevel, Logger};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use self::retention::Retention;
 use crate::sqlite::{Database, Format, failure};
 
 const FORMAT: Format = Format {
-    tables: include_str!("schema.sql"),
-    tables_version: 1,
+    tables: concat!(include_str!("schema.sql"), include_str!("timeline.sql")),
+    tables_version: 2,
     version: 1,
+    upgrade: Some(upgrade),
+    archive_catalog: Some("events"),
 };
 const READING: &str = "reading the events";
 
@@ -27,6 +34,7 @@ const READING: &str = "reading the events";
 #[derive(Debug)]
 pub struct EventFile {
     database: Database,
+    retention: Retention,
 }
 
 impl EventFile {
@@ -34,6 +42,7 @@ impl EventFile {
     pub const fn new(path: PathBuf, logger: Arc<dyn Logger>) -> Self {
         Self {
             database: Database::new(path, FORMAT, logger),
+            retention: Retention::new(),
         }
     }
 
@@ -47,31 +56,83 @@ impl EventFile {
         if !path.exists() {
             return Ok(None);
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let connection = Connection::open_with_flags(path, flags).map_err(failure(READING))?;
-        let query_only = connection.pragma_update(None, "query_only", true);
-        query_only.map_err(failure(READING))?;
-        read(&connection).map(Some).map_err(failure(READING))
+        read(&reader(path)?, None)
+            .map(Some)
+            .map_err(failure(READING))
     }
+
+    /// Reads one event without loading the journal or the timeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` if the file cannot be read.
+    pub fn find(path: &Path, number: i64) -> Result<Option<Logged>, InfraError> {
+        reader(path)?
+            .query_row(
+                "SELECT number,kind,body FROM events WHERE number = ?1",
+                [number],
+                logged,
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(failure(READING))
+    }
+
+    /// Visits the complete samples in chronological order, both ends
+    /// inclusive. Return false to stop. No read lock spans a callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` if the file or a sample cannot be read.
+    pub fn visit(
+        path: &Path,
+        window: Window,
+        visit: impl FnMut(Moment) -> bool,
+    ) -> Result<(), InfraError> {
+        moments::visit(&reader(path)?, window, true, visit).map_err(failure(READING))
+    }
+
+    /// Like [`Self::visit`], without inflating the occasional full readings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` if the file or a sample cannot be read.
+    pub fn overview(
+        path: &Path,
+        window: Window,
+        visit: impl FnMut(Moment) -> bool,
+    ) -> Result<(), InfraError> {
+        moments::visit(&reader(path)?, window, false, visit).map_err(failure(READING))
+    }
+}
+
+fn reader(path: &Path) -> Result<Connection, InfraError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    Connection::open_with_flags(path, flags).map_err(failure(READING))
 }
 
 impl EventStore for EventFile {
     fn load(&mut self) -> Result<StoredEvents, InfraError> {
-        read(self.database.connection()?).map_err(failure(READING))
+        let mut skipped = 0;
+        let stored =
+            read(self.database.connection()?, Some(&mut skipped)).map_err(failure(READING))?;
+        if skipped > 0 {
+            self.database.log(
+                LogLevel::Warn,
+                &format!("skipped {skipped} unreadable black box samples on startup"),
+            );
+        }
+        Ok(stored)
     }
 
     fn keep(&mut self, moment: &Moment, from_ms: i64) -> Result<(), InfraError> {
-        let body = packed(moment)?;
-        self.database
-            .transaction("keeping the last minutes", |transaction| {
-                transaction
-                    .prepare_cached("DELETE FROM moments WHERE at_ms < ?1")?
-                    .execute([from_ms])?;
-                transaction
-                    .prepare_cached("INSERT OR REPLACE INTO moments VALUES (?1, ?2)")?
-                    .execute(params![moment.at_ms, body])?;
-                Ok(())
-            })
+        let retention = &mut self.retention;
+        let checked = self.database.transaction("keeping the black box", |tx| {
+            moments::write(tx, moment)?;
+            retention.prune(tx, from_ms)
+        })?;
+        retention.committed(checked, moment.at_ms);
+        Ok(())
     }
 
     fn save(&mut self, changes: &LogChanges, progress: &Progress) -> Result<(), InfraError> {
@@ -86,15 +147,29 @@ impl EventStore for EventFile {
                         .execute([number])?;
                 }
                 for (logged, body) in changes.put.iter().zip(&bodies) {
+                    let window = Window::of(logged);
                     transaction
-                        .prepare_cached("INSERT OR REPLACE INTO events VALUES (?1, ?2, ?3)")?
-                        .execute(params![logged.number, logged.kind.id(), body])?;
+                        .prepare_cached(
+                            "INSERT OR REPLACE INTO events(number,kind,body,from_ms,to_ms)
+                            VALUES (?1, ?2, ?3, ?4, ?5)",
+                        )?
+                        .execute(params![
+                            logged.number,
+                            logged.kind.id(),
+                            body,
+                            window.map(|span| span.from_ms),
+                            window.map(|span| span.to_ms)
+                        ])?;
                 }
                 transaction
                     .prepare_cached("INSERT OR REPLACE INTO progress VALUES (1, ?1)")?
                     .execute([progress])?;
                 Ok(())
-            })
+            })?;
+        if !changes.put.is_empty() || !changes.gone.is_empty() {
+            self.retention.changed(!changes.gone.is_empty());
+        }
+        Ok(())
     }
 }
 
@@ -108,94 +183,52 @@ fn unpacked<T: DeserializeOwned>(text: &str) -> Option<T> {
     serde_json::from_str(text).ok()
 }
 
-fn read(connection: &Connection) -> rusqlite::Result<StoredEvents> {
-    let mut stored = StoredEvents::default();
-    let mut statement = connection.prepare("SELECT number, kind, body FROM events")?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let (kind, body): (String, String) = (row.get(1)?, row.get(2)?);
-        if let (Some(kind), Some(event)) = (EventKind::from_id(&kind), unpacked(&body)) {
-            stored.events.push(Logged {
-                number: row.get(0)?,
-                kind,
-                event,
-            });
+fn logged(row: &Row<'_>) -> rusqlite::Result<Option<Logged>> {
+    let number = row.get(0)?;
+    let (kind, body): (String, String) = (row.get(1)?, row.get(2)?);
+    Ok(EventKind::from_id(&kind)
+        .zip(unpacked(&body))
+        .map(|(kind, event)| Logged {
+            number,
+            kind,
+            event,
+        }))
+}
+
+fn events(connection: &Connection) -> rusqlite::Result<Vec<Logged>> {
+    let mut statement = connection.prepare("SELECT number,kind,body FROM events")?;
+    let rows = statement.query_map([], logged)?;
+    let mut events = Vec::new();
+    for row in rows {
+        events.extend(row?);
+    }
+    Ok(events)
+}
+
+fn upgrade(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("timeline.sql"))?;
+    let mut pin =
+        transaction.prepare("UPDATE events SET from_ms = ?1, to_ms = ?2 WHERE number = ?3")?;
+    for logged in events(transaction)? {
+        if let Some(window) = Window::of(&logged) {
+            pin.execute(params![window.from_ms, window.to_ms, logged.number])?;
         }
     }
-    let progress = "SELECT body FROM progress";
+    Ok(())
+}
+
+fn read(connection: &Connection, skipped: Option<&mut usize>) -> rusqlite::Result<StoredEvents> {
     let progress: Option<String> = connection
-        .query_row(progress, [], |row| row.get(0))
+        .query_row("SELECT body FROM progress", [], |row| row.get(0))
         .optional()?;
-    let progress = progress.and_then(|body| unpacked(&body));
-    stored.progress = progress.unwrap_or_default();
-    let mut statement = connection.prepare("SELECT body FROM moments ORDER BY at_ms")?;
-    let moments = statement.query_map([], |row| row.get::<_, String>(0))?;
-    for body in moments {
-        stored.moments.extend(unpacked::<Moment>(&body?));
-    }
-    Ok(stored)
+    Ok(StoredEvents {
+        events: events(connection)?,
+        progress: progress
+            .and_then(|body| unpacked(&body))
+            .unwrap_or_default(),
+        moments: moments::recent(connection, skipped)?,
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use dgxtop_core::event::Event;
-    use dgxtop_core::event::figures::{Column, Kept};
-    use dgxtop_core::metric::Metric;
-    use dgxtop_core::ports::NullLogger;
-
-    use super::*;
-    use crate::scratch::Scratch;
-
-    fn moment(at_ms: i64) -> Moment {
-        let column = Column {
-            part: "+12 V".to_owned(),
-            metric: Metric::BoardVoltage,
-            kept: Kept::Lowest,
-        };
-        Moment {
-            at_ms,
-            boot: "b".to_owned(),
-            figures: vec![(column, 12.1)],
-            ..Moment::default()
-        }
-    }
-
-    #[test]
-    fn what_was_kept_is_there_after_a_sudden_end() {
-        let folder = Scratch::new();
-        let path = folder.path("events.sqlite3");
-        assert!(EventFile::look(&path).unwrap().is_none());
-        let mut file = EventFile::new(path.clone(), Arc::new(NullLogger));
-        assert_eq!(file.load().unwrap().events, []);
-        let logged = |number, kind| Logged {
-            number,
-            kind,
-            event: Event::new(number, "sdb", "no answer"),
-        };
-        let progress = Progress {
-            cursor: Some("s=1".to_owned()),
-            ..Progress::default()
-        };
-        let changes = LogChanges {
-            put: vec![
-                logged(1, EventKind::DriveError),
-                logged(2, EventKind::SuddenStop),
-            ],
-            gone: Vec::new(),
-        };
-        file.save(&changes, &progress).unwrap();
-        let gone = LogChanges {
-            put: Vec::new(),
-            gone: vec![1],
-        };
-        file.save(&gone, &progress).unwrap();
-        for at_ms in [10, 20, 30] {
-            file.keep(&moment(at_ms), 15).unwrap();
-        }
-        // The writer still has it open, as when the machine stops.
-        let stored = EventFile::look(&path).unwrap().unwrap();
-        assert_eq!(stored.events, [logged(2, EventKind::SuddenStop)]);
-        assert_eq!(stored.progress, progress);
-        assert_eq!(stored.moments, [moment(20), moment(30)]);
-    }
-}
+mod tests;
