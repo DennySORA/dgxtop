@@ -90,7 +90,8 @@ impl ProcfsProcessProbe {
         };
         let pid = target.key.pid;
         reading.io = self.text(pid, "io").and_then(|text| io_counters(&text));
-        reading.liveness = liveness_of(&stat, reading.io.is_some());
+        let was_open = matches!(self.open_files.get(&target.key), Some((Some(_), _)));
+        reading.liveness = liveness_of(&stat, was_open);
         if !is_running(&reading) {
             return reading;
         }
@@ -165,12 +166,13 @@ fn is_running(reading: &ProbeReading) -> bool {
 }
 
 /// The kernel shows the exit code zero to whom it does not tell the real
-/// one, so it counts only for a reader that may see the process's `io` too.
-fn liveness_of(stat: &Stat, is_permitted: bool) -> ProbeLiveness {
+/// one, so a zero counts only for a reader that saw the process's files
+/// while it ran.
+fn liveness_of(stat: &Stat, was_open: bool) -> ProbeLiveness {
     if stat.state != Some(ZOMBIE) {
         return ProbeLiveness::Running;
     }
-    let code = stat.exit_code.filter(|_| is_permitted);
+    let code = stat.exit_code.filter(|code| was_open || *code != 0);
     ProbeLiveness::Zombie(code.map(ExitStatus::from_wait_status))
 }
 
@@ -346,23 +348,35 @@ mod tests {
         assert_eq!(rig.probe.probe(&many).readings.len(), MAX_PROBED_PROCESSES);
     }
 
+    /// Once it ended, the kernel closes all it tells of a process to other
+    /// users than root, but for its exit code.
     #[test]
     fn a_zombie_tells_how_it_ended_to_whom_it_concerns() {
         let mut rig = Rig::new("zombie");
-        rig.zombie(42, 9);
-        rig.zombie(43, 0);
-        rig.zombie(44, 0);
-        rig.tree.write("/proc/42/io", IO);
-        rig.tree.write("/proc/43/io", IO);
-        rig.tree.write("/proc/42/cmdline", "python\0");
-        let killed = rig.one(42, true);
-        assert_eq!(killed.command, None);
-        for (reading, expected) in [
-            (killed, Some(ExitStatus::Signaled(9))),
-            (rig.one(43, true), Some(ExitStatus::Exited(0))),
-            (rig.one(44, true), None),
-        ] {
-            assert_eq!(reading.liveness, ProbeLiveness::Zombie(expected));
+        let ends = [
+            (42, 3 << 8, Some(ExitStatus::Exited(3))),
+            (43, 0, Some(ExitStatus::Exited(0))),
+            // Another user's.
+            (44, 0, None),
+            (45, 9, Some(ExitStatus::Signaled(9))),
+        ];
+        let targets = ends.map(|(pid, ..)| target(pid, 900, true));
+        for (pid, ..) in ends {
+            rig.start(pid, 1, &[]);
+        }
+        for pid in [42, 43] {
+            rig.tree.write(&format!("/proc/{pid}/fd/0"), "");
+        }
+        let running = rig.probe.probe(&targets).readings;
+        let open_files: Vec<_> = running.iter().map(|it| it.open_files).collect();
+        assert_eq!(open_files, [Some(1), Some(1), None, None]);
+        for (pid, exit_code, _) in ends {
+            rig.zombie(pid, exit_code);
+        }
+        let ended = rig.probe.probe(&targets).readings;
+        for (reading, (pid, _, expected)) in ended.iter().zip(ends) {
+            assert_eq!(reading.liveness, ProbeLiveness::Zombie(expected), "{pid}");
+            assert_eq!((&reading.command, reading.open_files), (&None, None));
         }
     }
 
