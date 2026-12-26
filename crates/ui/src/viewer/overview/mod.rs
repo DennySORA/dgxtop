@@ -2,34 +2,51 @@
 //!
 //! The CPU stands beside the memory and the disks beside the network; the
 //! GPUs and the processes have rows of their own. Every row first gets the
-//! least it can be read in, then what it wants, one after the other; the
-//! processes take what is left. A folded panel keeps one row (D-114). The
-//! open CPU panel shows all its cores: where that takes too many rows beside
-//! the memory it has a row to itself, and others give way to it (D-170).
+//! least it can be read in, then they grow in turns (D-172): the charts of
+//! the disks and the network come before a third process, for `z` shows all
+//! processes. What is left is theirs. A folded panel keeps one row (D-114).
+//! The open CPU panel shows all its cores: where that takes too many rows
+//! beside the memory it has a row to itself, and others give way to it
+//! (D-170).
 
 use dgxtop_core::config::OverviewPanel;
 use ratatui::layout::{Rect, Size};
 
 use super::isolation;
-use crate::modules::{Show, cpu, disk, gpu, memory, network, processes};
+use crate::modules::{CHARTED_RATE_ROWS, Show, cpu, disk, gpu, memory, network, processes};
 use crate::scene::Canvas;
 use crate::views::panel_title;
+
+/// How many rows a panel makes use of at a turn, out of a place of that size.
+type Grow = (u8, fn(&Show<'_>, Size) -> u16);
 
 /// A panel of the grid.
 struct Panel {
     id: OverviewPanel,
-    /// Rows with a lower rank get what they want first, and stay when the
-    /// screen has no room for all.
+    /// Rows with a lower rank stay when the screen has no room for all.
     rank: u8,
     /// Its share of a row it stands in with another, in percent.
     share: u16,
     /// The least it can be read in.
     columns: u16,
     rows: u16,
-    /// How many rows of a place it makes use of.
-    wants: fn(&Show<'_>, Size) -> u16,
+    grows: &'static [Grow],
     draw: fn(&mut Canvas<'_>, Rect, &Show<'_>),
 }
+
+/// Only the open CPU panel grows at the first turn: whoever opens it wants
+/// to see its cores.
+const OPENED: u8 = 0;
+const LAST_TURN: u8 = 7;
+/// The rows of two processes, and of six: these come before a second disk or
+/// interface (D-162).
+const TWO_PROCESSES: u16 = 6;
+const SIX_PROCESSES: u16 = 10;
+/// The rows of a panel with both charts of its rates and one line more, which
+/// it has however many processes there are: no panel moves for one more.
+const ROOMY_RATES: u16 = CHARTED_RATE_ROWS + 1;
+/// The rows a folded panel keeps.
+const FOLDED: u16 = 1;
 
 const PROCESSES: Panel = Panel {
     id: OverviewPanel::Processes,
@@ -37,7 +54,10 @@ const PROCESSES: Panel = Panel {
     share: 100,
     columns: 40,
     rows: 5,
-    wants: |show, _| processes::rows(show),
+    grows: &[
+        (2, |show, _| processes::rows(show).min(TWO_PROCESSES)),
+        (6, |show, _| processes::rows(show).min(SIX_PROCESSES)),
+    ],
     draw: processes::draw,
 };
 
@@ -50,7 +70,7 @@ const GRID: [&[Panel]; 4] = [
             share: 42,
             columns: 36,
             rows: 4,
-            wants: |show, place| cpu::rows(show, place.width),
+            grows: &[(4, |show, place| cpu::rows(show, place.width))],
             draw: cpu::draw,
         },
         // Wider than the CPU: on unified memory it carries the GPU's RAM
@@ -61,7 +81,7 @@ const GRID: [&[Panel]; 4] = [
             share: 58,
             columns: 30,
             rows: 3,
-            wants: |show, place| memory::rows(show, place.width),
+            grows: &[(4, |show, place| memory::rows(show, place.width))],
             draw: memory::draw,
         },
     ],
@@ -71,7 +91,7 @@ const GRID: [&[Panel]; 4] = [
         share: 100,
         columns: 36,
         rows: 4,
-        wants: |show, place| gpu::rows(show, place.height),
+        grows: &[(1, |show, place| gpu::rows(show, place.height))],
         draw: gpu::draw,
     }],
     &[
@@ -81,7 +101,11 @@ const GRID: [&[Panel]; 4] = [
             share: 50,
             columns: 36,
             rows: 4,
-            wants: |show, _| disk::rows(show),
+            grows: &[
+                (3, |show, place| charted(disk::rows(show), place)),
+                (5, |show, _| disk::rows(show).min(ROOMY_RATES)),
+                (LAST_TURN, |show, _| disk::rows(show)),
+            ],
             draw: disk::draw,
         },
         Panel {
@@ -90,20 +114,27 @@ const GRID: [&[Panel]; 4] = [
             share: 50,
             columns: 36,
             rows: 4,
-            wants: |show, _| network::rows(show),
+            grows: &[
+                (3, |show, place| charted(network::rows(show), place)),
+                (5, |show, _| network::rows(show).min(ROOMY_RATES)),
+                (LAST_TURN, |show, _| network::rows(show)),
+            ],
             draw: network::draw,
         },
     ],
     &[PROCESSES],
 ];
 
-/// The rank of the open CPU panel: whoever opens it wants to see its cores.
-const OPENED: u8 = 0;
-/// The most rows the processes take in their turn: the first six come
-/// before the disks and interfaces below their busiest (D-162).
-const PROCESSES_TURN: u16 = 10;
-/// The rows a folded panel keeps.
-const FOLDED: u16 = 1;
+/// The rows of a panel of `rows` with both its charts, where `place` has them.
+const fn charted(rows: u16, place: Size) -> u16 {
+    if rows < CHARTED_RATE_ROWS {
+        rows
+    } else if place.height < CHARTED_RATE_ROWS {
+        0
+    } else {
+        CHARTED_RATE_ROWS
+    }
+}
 
 /// Panels side by side, with their widths.
 struct Row {
@@ -142,19 +173,17 @@ impl Row {
         self.panels.iter().any(|(panel, _)| panel.id == id)
     }
 
-    /// The rows it makes use of when it is its turn and `room` are there.
-    fn wants(&self, show: &Show<'_>, room: u16) -> u16 {
+    /// The rows it makes use of at `turn` when `room` are there.
+    fn wants(&self, turn: u8, show: &Show<'_>, room: u16) -> u16 {
         if self.folded {
             return FOLDED;
         }
-        let room = if self.holds(PROCESSES.id) {
-            room.min(PROCESSES_TURN)
-        } else {
-            room
-        };
-        let wanted = self.panels.iter().map(|(panel, width)| {
-            let place = Size::new(*width, room);
-            (panel.wants)(show, place)
+        let wanted = self.panels.iter().flat_map(|(panel, width)| {
+            let at_turn = panel.grows.iter().filter(move |(its, _)| {
+                let its = if is_open(panel, show) { OPENED } else { *its };
+                its == turn
+            });
+            at_turn.map(|(_, rows)| rows(show, Size::new(*width, room)))
         });
         wanted.max().unwrap_or(0).min(room)
     }
@@ -253,13 +282,13 @@ fn side_by_side(panels: &[&'static Panel], width: u16) -> Vec<(&'static Panel, u
 fn heights(rows: &[Row], available: u16, show: &Show<'_>) -> Vec<u16> {
     let mut heights: Vec<u16> = rows.iter().map(|row| row.least(show, available)).collect();
     let mut spare = available - total(heights.iter().copied());
-    let mut turns: Vec<usize> = (0..rows.len()).collect();
-    turns.sort_by_key(|index| rows[*index].rank(show));
-    for index in turns {
-        let room = heights[index] + spare;
-        let more = rows[index].wants(show, room).saturating_sub(heights[index]);
-        heights[index] += more;
-        spare -= more;
+    for turn in OPENED..=LAST_TURN {
+        for (row, height) in rows.iter().zip(&mut heights) {
+            let wanted = row.wants(turn, show, *height + spare);
+            let more = wanted.saturating_sub(*height);
+            *height += more;
+            spare -= more;
+        }
     }
     let last = rows.len().saturating_sub(1);
     let rest = rows.iter().position(|row| row.holds(PROCESSES.id));

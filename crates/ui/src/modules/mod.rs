@@ -16,6 +16,8 @@ mod rates;
 pub(crate) mod settings;
 pub(crate) mod system;
 
+pub(crate) use self::rates::CHARTED_RATE_ROWS;
+
 use dgxtop_core::view::ViewModel;
 
 use crate::state::UiState;

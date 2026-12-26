@@ -26,6 +26,8 @@ const DEVICE_ROWS: u16 = 4;
 /// table's header and a device above them.
 const RATE_ROWS: u16 = 2;
 const LEAST_ROWS: u16 = 2 + RATE_ROWS;
+/// The rows of a panel with the busiest device and both its histories.
+pub(crate) const CHARTED_RATE_ROWS: u16 = 2 + LEAST_ROWS;
 /// Columns of a rate now (`1023.9 KiB/s`), and the fewest its history gets
 /// beside its peak.
 const VALUE_WIDTH: usize = 12;

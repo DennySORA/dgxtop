@@ -84,6 +84,31 @@ fn the_panels_stand_in_their_rows() {
     assert_eq!(processes.bottom(), 48);
 }
 
+/// Two GPUs, many processes and a banner or two (D-172): the disks and the
+/// network keep their charts, and at least two processes stay beside them,
+/// for `z` shows all of them.
+#[test]
+fn the_disks_and_the_network_keep_their_charts() {
+    let mut model = overview();
+    let rows = |model: &ViewModel, height| {
+        let places = places(model, &UiState::default(), (136, height));
+        assert_eq!(names(&places), ALL);
+        [0, 2, 3, 5].map(|index| of(&places, index).height)
+    };
+    let usual = rows(&model, 36);
+    for count in [2, 9, 40] {
+        model.modules.processes = Some(Arc::new(test_fixtures::processes_view(count)));
+        assert_eq!(rows(&model, 36), usual, "{count} processes move no panel");
+        for height in [34, 35, 36, 38, 60] {
+            let [_, gpu, disk, processes] = rows(&model, height);
+            assert!(gpu >= 12 && disk >= CHARTED_RATE_ROWS, "{height}: {disk}");
+            assert!(processes >= TWO_PROCESSES, "{height}: {processes}");
+        }
+    }
+    let [.., disk, processes] = rows(&model, 60);
+    assert!(processes > SIX_PROCESSES && disk > CHARTED_RATE_ROWS);
+}
+
 /// A screen too short for every row lets the network and the disks go
 /// first, the GPUs last.
 #[test]
