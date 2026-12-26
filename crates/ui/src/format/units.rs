@@ -38,6 +38,7 @@ pub fn format_value(value: f64, unit: Unit) -> String {
         Unit::Milliseconds => format!("{} ms", magnitude_fixed(value)),
         Unit::Joules => si_scaled(value, "J"),
         Unit::Rpm => format!("{} rpm", fixed(value, 0)),
+        Unit::Volts => format!("{} V", fixed(value, 2)),
     }
 }
 
@@ -297,6 +298,7 @@ mod tests {
     #[test]
     fn energy_uses_si_prefixes() {
         assert_eq!(value(1_187.0, Unit::Rpm), "1187 rpm");
+        assert_eq!(value(12.096, Unit::Volts), "12.10 V");
         assert_eq!(value(123.4, Unit::Joules), "123 J");
         assert_eq!(value(12.34, Unit::Joules), "12.3 J");
         assert_eq!(value(4_560_000.0, Unit::Joules), "4.6 MJ");

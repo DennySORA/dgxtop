@@ -217,8 +217,25 @@ back.
 
 The machine itself. On top, who holds its RAM, as one bar and as a chart of the last minutes, and a
 bar for the temperature of each of its parts. Below, in blocks: its fans, the kernel's work, the
-memory in detail, the network, the drives, and what the machine is. What it does not tell gets no
-row.
+memory in detail, the voltages of the mainboard, the network, the drives, and what the machine is.
+What it does not tell gets no row.
+
+`h` / `l` lead to what went wrong with it: `Serious` first, then all of it by class, `Power &
+crashes`, `Hardware`, `GPU` and `Programs`. dgxtop reads the system's journal for sudden stops,
+kernel crashes, CPU, memory, drive, file system and PCIe errors, GPU errors, programs out of memory
+or crashed, and failed services, also from before it was started. What is serious is kept for good,
+the rest for 7 to 365 days; each kind says how long.
+
+**The last minutes before a stop.** While it runs, dgxtop writes its figures to the disk every ten
+seconds, and every two while the CPU or a GPU works hard: power with its peaks and jumps, load,
+temperatures, voltages, clocks, limits, memory, fans and the busiest programs. After a sudden stop
+the event holds the five minutes before it, and names the part the traces speak for (power supply,
+wall power, mainboard, CPU, memory, GPU, drive, cooling or software) with each clue. These are hints
+and no proof: a swing shorter than about 20 ms, or a voltage that dips between two readings, is not
+seen. The drives' count of power losses needs root and `nvme-cli` or `smartmontools`.
+
+`Enter` opens an event, and `y` copies all of it as JSON that explains itself, to paste to a person
+or a language model. `dgxtop --events-json` prints all events that way.
 
 ### Process History
 
@@ -342,6 +359,7 @@ dgxtop --check-config        # list every setting, and what in the file does not
 dgxtop --diagnostics-json    # version, files, and what each source finds or misses here, as JSON
 dgxtop --snapshot-json       # every current metric and the GPU processes as JSON, then exit
 dgxtop --snapshot-json --redact   # the same, fit to share: no host, hardware or user names
+dgxtop --events-json         # what went wrong with this machine, as JSON that explains itself
 dgxtop --version --verbose   # version, commit, toolchain, target, SQLite runtime
 ```
 
@@ -357,6 +375,11 @@ the host's name and id, GPU UUIDs and serial numbers, mount points and other pat
 names, and the processes' names and login names are taken out, and every figure stays. A GPU is
 then `GPU-redacted-0` wherever it was named, so each metric and process still points at its GPU;
 the document says `"redacted": true`.
+
+**Events for a person or a language model:** `--events-json` prints every event with its last
+minutes, its clues and the system's own lines, and how to read them. It runs beside a running
+dgxtop, or reads the journal alone where dgxtop kept nothing yet. Those lines can name users,
+programs and addresses: read them before you share them.
 
 **CPU power and total power:** run dgxtop with `sudo` to read CPU power counters that require
 root access. Linux powercap/RAPL energy counters are usually root-only; without access, CPU
@@ -409,6 +432,7 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | `u`/`v`/`t`/`p`, `o` | Fold a GPU History panel to its title row (utilization, memory, temperature, power), or unfold them all (kept after a restart) |
 | `s` | Hide / show the pressure strips (`some`, `full`) of the Overview History's memory panel (kept after a restart) |
 | `Enter` | Open or close the selected run in Process History |
+| `h`/`l`, `j`/`k`, `Enter`, `y` | In System: previous / next page; select an event, open or close it, copy it as JSON |
 | `e` / `y` | Show the whole command line of the opened run / copy it (OSC 52) |
 | `Space` | Mark or unmark the selected run in Process History |
 | `h`/`l`, `←`/`→`, `Space` | In Settings: the value before / after the one the selected setting has; the next one, round and round |
@@ -421,6 +445,7 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 |---|---|
 | Configuration, and the folded panels | `$XDG_CONFIG_HOME/dgxtop/v2/config.json` (`~/.config/dgxtop/v2/config.json`) |
 | Overview History, GPU History and Process History (at most about 40 MB) | `$XDG_STATE_HOME/dgxtop/v2/recorded.sqlite3` (`~/.local/state/...`) |
+| What went wrong with the machine, and its last 15 minutes | `$XDG_STATE_HOME/dgxtop/v2/events.sqlite3` |
 | Log file and instance lock | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`, `instance.lock` |
 
 Directories are created `0700` and files `0600`. When the history is full, the oldest data gives way

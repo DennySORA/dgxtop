@@ -86,6 +86,7 @@ pub struct StatePaths {
     pub config_file: PathBuf,
     pub state_dir: PathBuf,
     pub history_file: PathBuf,
+    pub events_file: PathBuf,
     pub log_file: PathBuf,
     pub instance_lock: PathBuf,
     /// Diagnostics about ignored environment values.
@@ -119,6 +120,7 @@ impl StatePaths {
         };
         Ok(Self {
             history_file: state_dir.join("recorded.sqlite3"),
+            events_file: state_dir.join("events.sqlite3"),
             log_file: state_dir.join("dgxtop.log"),
             instance_lock: state_dir.join(INSTANCE_LOCK_NAME),
             config_file,

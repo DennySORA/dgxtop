@@ -13,6 +13,7 @@ pub mod process_action;
 pub mod procfs;
 pub mod replay;
 mod rows;
+pub mod system_log;
 pub mod thermal;
 mod told;
 

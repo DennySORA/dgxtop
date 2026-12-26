@@ -534,3 +534,64 @@ fn a_label_is_read_once() {
     let names: Vec<String> = parts(&mut hwmon).into_iter().map(|it| it.0).collect();
     assert_eq!(names, ["mainboard", "chipset"]);
 }
+
+/// The voltages by what they are called.
+fn voltages(tree: &Tree) -> Vec<(String, Answer)> {
+    let mut hwmon = hwmon(tree);
+    let catalog = hwmon.discover().unwrap();
+    let told = told_by(&mut hwmon, &catalog);
+    let volts = catalog.sources.iter().zip(told);
+    let volts = volts.filter(|(source, _)| source.series.metric == Metric::BoardVoltage);
+    let named = volts.map(|(source, (_, _, answer))| {
+        assert_eq!(source.group, ReadGroup::Board);
+        let mut entities = catalog.entities.iter();
+        let entity = entities.find(|it| it.id == source.series.entity).unwrap();
+        (entity.name.clone(), answer)
+    });
+    named.collect()
+}
+
+/// Only the maker of a board knows how it divides the rails of the power
+/// supply; what is not known is told as the pin measures it.
+#[test]
+fn the_rails_of_the_power_supply_are_named_where_the_wiring_is_known() {
+    let tree = Tree::new("hwmon-rails");
+    let pins = [
+        ("in0_input", "1144"),
+        ("in1_input", "1000"),
+        ("in1_alarm", "0"),
+        ("in3_input", "3344"),
+        ("in4_input", "1008"),
+        ("in6_input", "640"),
+    ];
+    chip(&tree, 1, BOARD, "nct6798", &pins);
+    let told = |name: &str, volts| (name.to_owned(), Ok(level(volts)));
+    let unknown = [
+        told("CPU core", 1.144),
+        told("voltage pin 1", 1.0),
+        told("+3.3 V", 3.344),
+        told("voltage pin 4", 1.008),
+        told("voltage pin 6", 0.64),
+    ];
+    assert_eq!(voltages(&tree), unknown);
+    tree.write(board::MAKER, "ASUSTeK COMPUTER INC.\n");
+    let rails = voltages(&tree);
+    assert_eq!(rails[1], told("+5 V", 5.0));
+    assert_eq!(rails[3], told("+12 V", 12.096));
+}
+
+#[test]
+fn a_voltage_with_a_label_is_called_by_it() {
+    let tree = Tree::new("hwmon-voltage-labels");
+    let labelled = [("in7_input", "3312"), ("in7_label", "3VSB")];
+    chip(&tree, 1, "platform/it87.2624", "it8689", &labelled);
+    // A drive's or a network card's voltages are not the board's.
+    chip(
+        &tree,
+        2,
+        "pci0000:00/0000:01:00.0",
+        "mlx5",
+        &[("in0_input", "3300")],
+    );
+    assert_eq!(voltages(&tree), [("3VSB".to_owned(), Ok(level(3.312)))]);
+}

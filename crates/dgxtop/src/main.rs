@@ -4,6 +4,7 @@
 //! |---|---|
 //! | by itself | the [`monitor`] |
 //! | with `--snapshot-json` | one look at everything ([`snapshot`]) |
+//! | with `--events-json` | what went wrong with the machine ([`events`]) |
 //! | with `--diagnostics-json` | what it finds to read here ([`diagnostics`]) |
 //! | with `--version`, `--check-config` | a short answer ([`modes`]) |
 //! | by a reader of its own | the process of one adapter ([`sources`]) |
@@ -13,6 +14,7 @@
 
 mod cli;
 mod diagnostics;
+mod events;
 mod failure;
 mod modes;
 mod monitor;
@@ -39,6 +41,8 @@ fn main() -> ExitCode {
         modes::check_config(&cli)
     } else if cli.diagnostics_json {
         diagnostics::print_document(&cli)
+    } else if cli.events_json {
+        events::print_document(&cli)
     } else if cli.snapshot_json {
         snapshot::print_document(&cli)
     } else {

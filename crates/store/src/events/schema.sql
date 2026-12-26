@@ -1,0 +1,13 @@
+CREATE TABLE events (
+    number INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL
+) STRICT;
+CREATE TABLE progress (
+    only INTEGER PRIMARY KEY CHECK (only = 1),
+    body TEXT NOT NULL
+) STRICT;
+CREATE TABLE moments (
+    at_ms INTEGER PRIMARY KEY,
+    body TEXT NOT NULL
+) STRICT;

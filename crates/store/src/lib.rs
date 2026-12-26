@@ -6,6 +6,7 @@
 //! decision.
 
 mod aside;
+pub mod events;
 pub mod history;
 pub mod lock;
 pub mod paths;

@@ -125,6 +125,7 @@ pub(super) enum Call {
     Utilization,
     Temperature,
     Power,
+    PowerSamples,
     PerformanceState,
     ThrottleReasons,
     Clocks,
@@ -230,6 +231,32 @@ pub(super) fn device<'nvml>(nvml: &'nvml Nvml, gpu: &Gpu) -> Result<Device<'nvml
     }
 }
 
+/// How far back the samples of the power count: more than from one reading
+/// to the next, so none is missed.
+const POWER_WINDOW_US: u64 = 2_500_000;
+/// Within this a rise is one jump.
+const JUMP_US: u64 = 100_000;
+
+/// The highest of the latest `samples`, by their time in µs, and their
+/// largest rise within [`JUMP_US`].
+fn power_swing(mut samples: Vec<(u64, u64)>) -> Option<[u64; 2]> {
+    samples.sort_unstable();
+    let newest_us = samples.last()?.0;
+    let from_us = newest_us.saturating_sub(POWER_WINDOW_US);
+    samples.retain(|(at_us, _)| *at_us >= from_us);
+    let peak = samples.iter().map(|(_, watts)| *watts).max()?;
+    let rises = samples
+        .iter()
+        .enumerate()
+        .flat_map(|(place, (at_us, watts))| {
+            let after = samples.iter().skip(place + 1);
+            after
+                .take_while(move |(later_us, _)| later_us - at_us <= JUMP_US)
+                .map(move |(_, later)| later.saturating_sub(*watts))
+        });
+    Some([peak, rises.max().unwrap_or(0)])
+}
+
 struct Library {
     clock: Arc<dyn TimeProvider>,
     /// Each since the first question to it; `None` where it does not start.
@@ -290,6 +317,23 @@ impl Library {
         values.collect()
     }
 
+    /// The highest and the largest rise among the driver's own samples of
+    /// the power.
+    fn power_samples(&self, device: &Device<'_>) -> Vec<Raw> {
+        let samples = match self.told(device.samples(Sampling::Power, None)) {
+            Ok(samples) => samples,
+            Err(why) => return vec![Err(why); 2],
+        };
+        let samples = samples.into_iter().filter_map(|sample| match sample.value {
+            SampleValue::U32(milliwatts) => Some((sample.timestamp, milliwatts.into())),
+            _ => None,
+        });
+        power_swing(samples.collect()).map_or_else(
+            || vec![Err(Missing::Unsupported); 2],
+            |swing| swing.map(Ok).to_vec(),
+        )
+    }
+
     fn answer(&self, device: &Device<'_>, call: Call) -> Vec<Raw> {
         match call {
             Call::Utilization => self.each(device.utilization_rates(), |rates| {
@@ -305,6 +349,7 @@ impl Library {
                 }
                 power
             }
+            Call::PowerSamples => self.power_samples(device),
             Call::PerformanceState => {
                 let state = self.told(device.performance_state());
                 vec![state.and_then(performance_state)]
@@ -672,6 +717,24 @@ const fn link(level: TopologyLevel) -> GpuLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jump_of_the_power_is_a_rise_within_a_tenth_of_a_second() {
+        let samples = |watts: &[u64]| -> Vec<(u64, u64)> {
+            (1..)
+                .zip(watts)
+                .map(|(nth, it)| (nth * 20_000, *it))
+                .collect()
+        };
+        assert_eq!(power_swing(Vec::new()), None);
+        assert_eq!(power_swing(samples(&[50])), Some([50, 0]));
+        let shaken = samples(&[52, 161, 60, 51, 152]);
+        assert_eq!(power_swing(shaken), Some([161, 109]));
+        let slow = vec![(1, 50), (200_001, 250), (400_001, 300)];
+        assert_eq!(power_swing(slow), Some([300, 0]), "it rose slowly");
+        let old = vec![(1, 400), (9_000_000, 20), (9_020_000, 25)];
+        assert_eq!(power_swing(old), Some([25, 5]), "long over");
+    }
 
     #[test]
     fn what_a_driver_cannot_do_is_no_failure() {

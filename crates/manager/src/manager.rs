@@ -14,6 +14,8 @@ use dgxtop_core::clock::{TimeProvider, ms_to_ns, until};
 use dgxtop_core::commands::{About, Command};
 use dgxtop_core::config::Settings;
 use dgxtop_core::entity::Entity;
+use dgxtop_core::event::EventsView;
+use dgxtop_core::event::figures::Moment as Figures;
 use dgxtop_core::ports::{ControlCompletion, LogLevel, Logger};
 use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::reading::AdapterId;
@@ -24,6 +26,7 @@ use dgxtop_core::view::Severity;
 use dgxtop_history::History;
 use dgxtop_state::{Drawn, Trends};
 
+use crate::black_box::{BlackBox, unix_ms};
 use crate::history::{HistoryCharts, Present};
 use crate::presentation::{Cells, Moment, charts, power_and_heat, run_request, view_model};
 use crate::session::{Session, SessionHandle};
@@ -100,6 +103,8 @@ pub struct ManagerPorts {
     pub settings: Option<Sender<Settings>>,
     /// Ends processes.
     pub stops: Sender<StopRequest>,
+    /// Writes down what the machine does; `None` for a recording.
+    pub black_box: Option<Sender<Figures>>,
 }
 
 impl std::fmt::Debug for ManagerPorts {
@@ -126,6 +131,8 @@ pub struct Manager {
     runs: Arc<ProcessHistoryModel>,
     charts: HistoryCharts,
     watches: Watches,
+    black_box: BlackBox,
+    events: Arc<EventsView>,
     users: UserNames,
     utc_offset_s: i32,
     pub(crate) session: Session,
@@ -181,6 +188,8 @@ impl Manager {
             runs: Arc::default(),
             charts,
             watches: Watches::default(),
+            black_box: BlackBox::new(ports.black_box),
+            events: Arc::default(),
             users: setup.users,
             utc_offset_s: setup.utc_offset_s,
             session,
@@ -284,6 +293,9 @@ impl Manager {
         let snapshot = self.telemetry.state().snapshot();
         self.trends.record(snapshot, now_ns);
         self.watches.observe(snapshot, now_ns);
+        let utc_ms = unix_ms(self.clock.now_utc_ns());
+        let schedule = self.telemetry.schedule();
+        self.black_box.observe(snapshot, schedule, now_ns, utc_ms);
         self.charts.outdate();
         if self.history.record(snapshot)
             && let Some(probe) = &self.probe
@@ -313,6 +325,11 @@ impl Manager {
     }
 
     // ----- the screen -------------------------------------------------------
+
+    pub(crate) fn take_events(&mut self, events: Arc<EventsView>) {
+        self.events = events;
+        self.frame.is_outdated = true;
+    }
 
     /// The screen shows something that is no longer so.
     pub(crate) const fn outdate_frame(&mut self) {
@@ -367,6 +384,7 @@ impl Manager {
             disk_history: &self.history.disk(),
             processes: &self.runs,
             opened_run,
+            events: &self.events,
             users: &self.users,
             utc_offset_s: self.utc_offset_s,
         });

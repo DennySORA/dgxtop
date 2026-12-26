@@ -15,17 +15,21 @@ use ratatui::text::Span;
 
 use super::Show;
 use super::entries::{dotted, fan, part_of, reading, share, words};
+use super::events;
 use super::figures::{NOT_READ, named, swatch};
 use crate::color::Rgb;
 use crate::format::{clean, format_bytes, format_duration_ms, format_link_speed, value_text};
 use crate::num::saturate_u16;
-use crate::scene::{Canvas, Curve};
+use crate::scene::{Canvas, Curve, Hit};
+use crate::state::SystemPage;
 use crate::theme::{LevelScale, ThemePalette};
 use crate::widgets::{
-    Block, BlockRow, Chart, Lead, Meter, RowCursor, Segment, blocks_height, crowds_out_the_pages,
-    draw_blocks, draw_blocks_alone, draw_empty_panel, draw_panel, split_columns,
+    Block, BlockRow, Chart, Choice, Lead, Meter, RowCursor, Segment, blocks_height,
+    crowds_out_the_pages, draw_blocks, draw_blocks_alone, draw_choices, draw_empty_panel,
+    draw_panel, split_columns,
 };
 
+const MACHINE_KEYS: &[&str] = &["h/l/←/→ page", "h/l page"];
 /// Columns before the RAM's names and its bar.
 const RAM_WIDTH: u16 = 4;
 /// The most rows of the chart under its bar.
@@ -46,6 +50,7 @@ const LEAST_HOLDER: u16 = 20;
 
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let theme = show.theme;
+    let state = &show.ui.system;
     let Some(system) = show.model.modules.system.as_deref() else {
         draw_empty_panel(canvas, area, "System", NOT_READ, theme);
         return;
@@ -56,7 +61,23 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         || "System".to_owned(),
         |product| format!("System · {product}"),
     );
-    let inner = draw_panel(canvas, area, &title, &[], theme);
+    let keys = match state.page {
+        SystemPage::Machine => MACHINE_KEYS,
+        _ if state.is_open => events::OPENED_KEYS,
+        _ if events::events_of(&show.model.events, state.page).is_empty() => MACHINE_KEYS,
+        _ => events::LIST_KEYS,
+    };
+    let mut inner = draw_panel(canvas, area, &title, keys, theme);
+    if inner.height > 0 {
+        let row = Rect { height: 1, ..inner };
+        draw_choices(canvas, row, "system", pages(show), theme);
+        inner.y += 1;
+        inner.height -= 1;
+    }
+    if state.page != SystemPage::Machine {
+        events::draw(canvas, inner, show);
+        return;
+    }
     let blocks = view.blocks(show.model.header.kernel.as_deref());
     let for_blocks = blocks_height(&blocks, inner.width);
     let grid = grid(saturate_u16(system.temperatures.len()), inner.width);
@@ -80,6 +101,17 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     if let Some(rest) = rows.take(rows.remaining().min(for_blocks)) {
         draw_blocks(canvas, rest, &blocks, show.ui.page(), theme);
     }
+}
+
+/// The pages of the view and how many events each holds.
+fn pages(show: &Show<'_>) -> impl Iterator<Item = Choice> {
+    let events = &show.model.events;
+    SystemPage::ALL.into_iter().map(|page| Choice {
+        text: events::page_name(page, events),
+        chosen: page == show.ui.system.page,
+        color: None,
+        hit: Hit::SystemPage(page),
+    })
 }
 
 /// What the view is drawn from.
@@ -263,6 +295,13 @@ impl Machine<'_> {
                     .fans
                     .iter()
                     .map(|one| fan(self.name(&one.label), one, self.theme)),
+            ),
+            Block::of(
+                "Voltages",
+                self.system
+                    .voltages
+                    .iter()
+                    .map(|(name, cell)| reading(clean(name), cell, self.theme)),
             ),
             Block::of("Kernel", self.kernel()),
             Block::of("Memory", self.memory()),
@@ -479,7 +518,7 @@ mod tests {
             let color = theme.memory_holder_color(holder);
             let named = shown.place_of(name).unwrap();
             assert_eq!(shown[named].fg, color, "{name}");
-            let is_there = (0..136).any(|x| shown[(x, 2)].fg == color);
+            let is_there = (0..136).any(|x| shown[(x, 3)].fg == color);
             assert!(is_there, "{name} has a part of the bar");
         }
         // Under the bar the last minutes, the kernel's part at the foot.
@@ -487,7 +526,7 @@ mod tests {
         let gpu = theme.memory_holder_color(MemoryHolder::Devices);
         let kernel = theme.memory_holder_color(MemoryHolder::Kernel);
         assert_eq!((shown[(50, foot)].fg, shown[(50, foot)].bg), (kernel, gpu));
-        assert!(shown.row(2).ends_with(" 128 GiB│"), "{}", shown.row(2));
+        assert!(shown.row(3).ends_with(" 128 GiB│"), "{}", shown.row(3));
 
         let of_its_own = SystemView {
             unified_memory: false,
@@ -500,7 +539,7 @@ mod tests {
     /// rows the blocks leave.
     #[test]
     fn each_part_shows_how_warm_it_is_and_was() {
-        let shown = screen(system_view(), (136, 38));
+        let shown = screen(system_view(), (136, 41));
         let place = |name| shown.place_of(name).unwrap();
         assert_eq!(place("CPU 0p").1, place("GPU 0 · GB10").1);
         assert_eq!(place("SoC").1, place("nvme0n1  ").1);

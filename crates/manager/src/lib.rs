@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod black_box;
 mod commands;
 mod history;
 mod manager;

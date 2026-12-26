@@ -74,6 +74,8 @@ pub enum Unit {
     Joules,
     #[serde(rename = "rpm")]
     Rpm,
+    #[serde(rename = "volts")]
+    Volts,
 }
 
 impl Unit {
@@ -91,6 +93,7 @@ impl Unit {
             Self::Milliseconds => "ms",
             Self::Joules => "J",
             Self::Rpm => "rpm",
+            Self::Volts => "V",
         }
     }
 }
@@ -157,11 +160,16 @@ metrics! {
     /// A sensor of the machine beside those of its CPU, its GPUs and its drives; the entity
     /// says what it sits on.
     BoardTemperature = "board.temperature", DegC, "Board temperature";
+    /// A voltage the mainboard's chip measures. The entity says which one where that is known;
+    /// otherwise it is the voltage at the chip's pin, which a divider may have made smaller.
+    BoardVoltage = "board.voltage", Volts, "Board voltage";
     /// A fan the machine turns itself, not one a GPU's driver tells of.
     FanSpeed = "fan.speed", Rpm, "Fan";
 
     CpuPowerPackage = "cpu.power.package", Watts, "CPU package power";
     CpuPowerPlatform = "cpu.power.platform", Watts, "Platform power";
+    /// What a package may draw for long.
+    CpuPowerLimit = "cpu.power.limit", Watts, "CPU power limit";
 
     /// What the CPU packages and every GPU draw together (D-106), only while each of
     /// them reports. Not the power at the wall socket: fans, drives, memory
@@ -246,6 +254,11 @@ metrics! {
     GpuUtilizationMemoryBusy = "gpu.utilization.memory_busy", Percent, "GPU memory busy";
     GpuTemperature = "gpu.temperature", DegC, "GPU temperature";
     GpuPowerDraw = "gpu.power.draw", Watts, "GPU power";
+    /// The highest of the samples the driver takes some fifty times a second, over the last
+    /// seconds: a mean hides what a power supply has to stand.
+    GpuPowerPeak = "gpu.power.peak", Watts, "GPU power peak";
+    /// The largest rise within a tenth of a second among the same samples.
+    GpuPowerJump = "gpu.power.jump", Watts, "GPU power jump";
     GpuPowerLimit = "gpu.power.limit", Watts, "GPU power limit";
     GpuClockGraphics = "gpu.clock.graphics", MHz, "Graphics clock";
     GpuClockMemory = "gpu.clock.memory", MHz, "Memory clock";

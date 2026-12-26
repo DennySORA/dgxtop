@@ -77,6 +77,10 @@ impl Telemetry {
         &self.state
     }
 
+    pub(crate) fn schedule(&self) -> &Schedule {
+        &self.schedule
+    }
+
     /// How each reader does.
     #[must_use]
     pub fn readers(&self) -> &[ReaderStatus] {

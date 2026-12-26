@@ -91,6 +91,7 @@ fn bench_with(start: StartSettings, time: Arc<dyn TimeProvider>, clock: Arc<Fake
             probe: Some(probe),
             settings: Some(writer),
             stops,
+            black_box: None,
         },
     );
     Bench {

@@ -6,6 +6,9 @@ use std::sync::Arc;
 use dgxtop_core::bars::{BarSize, SPARE_BARS, Window};
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::{HeldByCommandLine, Settings};
+use dgxtop_core::event::clues::{Clue, Part};
+use dgxtop_core::event::figures::{Column, Kept, Moment, Record};
+use dgxtop_core::event::{Event, EventKind, EventsView, Logged};
 use dgxtop_core::identity::{ProcessKey, Series};
 use dgxtop_core::metric::{Metric, Scalar, Unit};
 use dgxtop_core::num::ToF64Lossy;
@@ -515,6 +518,10 @@ pub(crate) fn system_view() -> SystemView {
             part("nvme0n1", 39.85),
         ],
         fans: vec![fan("fan 1", 2_142.0), fan("fan 2", 2_192.0)],
+        voltages: vec![
+            ("+12 V".to_owned(), ok(12.1, Unit::Volts)),
+            ("+5 V".to_owned(), ok(5.0, Unit::Volts)),
+        ],
         drives: vec![DriveView {
             entity_id: "disk:nvme0n1".into(),
             name: "nvme0n1".into(),
@@ -889,6 +896,92 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
         held: HeldByCommandLine::default(),
         settings_trouble: None,
         finished: Vec::new(),
+        events: Arc::new(events()),
+        utc_offset_s: 0,
+    }
+}
+
+/// A sudden stop with the minutes before it, and an event or two of each
+/// other class.
+pub(crate) fn events() -> EventsView {
+    const AT_MS: i64 = 1_760_000_000_000;
+    let figure = |part: &str, metric, kept, value| {
+        let column = Column {
+            part: part.to_owned(),
+            metric,
+            kept,
+        };
+        (column, value)
+    };
+    let moments: Vec<Moment> = (0..60)
+        .map(|at| {
+            let swing = f64::from(at % 6) * 30.0;
+            Moment {
+                at_ms: AT_MS - 5_000 * i64::from(60 - at),
+                figures: vec![
+                    figure(
+                        "machine",
+                        Metric::HostPowerTotal,
+                        Kept::Highest,
+                        320.0 + swing,
+                    ),
+                    figure("GPU 0", Metric::GpuPowerPeak, Kept::Highest, 200.0 + swing),
+                    figure("GPU 0", Metric::GpuPowerJump, Kept::Highest, swing),
+                    figure("CPU", Metric::CpuUtilizationTotal, Kept::Highest, 97.0),
+                    figure(
+                        "+12 V",
+                        Metric::BoardVoltage,
+                        Kept::Lowest,
+                        12.1 - swing / 600.0,
+                    ),
+                ],
+                everything: (0..40).map(|one| (format!("value {one}"), 1.5)).collect(),
+                programs: vec!["python 4242 · CPU 98 % · GPU 0 97 %".to_owned()],
+                ..Moment::default()
+            }
+        })
+        .collect();
+    let mut stop = Event::new(AT_MS, "machine", "no shutdown, back 47 s later");
+    stop.last_ms = AT_MS + 47_000;
+    stop.record = Record::of(&moments);
+    stop.clues = vec![
+        Clue {
+            seen: "the drives count a power loss without warning".to_owned(),
+            weighs: vec![(Part::PowerSupply, 3), (Part::WallPower, 2)],
+        },
+        Clue {
+            seen: "nothing was too warm".to_owned(),
+            weighs: vec![(Part::Cooling, -2)],
+        },
+    ];
+    let kinds = [
+        EventKind::DriveError,
+        EventKind::CpuError,
+        EventKind::GpuFailure,
+        EventKind::GpuHeldBack,
+        EventKind::OutOfMemory,
+        EventKind::ProgramCrash,
+        EventKind::Restart,
+    ];
+    let others = (1..).zip(kinds).map(|(number, kind)| {
+        let mut event = Event::new(AT_MS - number * 3_600_000, "part", "it went wrong");
+        event.times = u32::try_from(number).unwrap_or(1);
+        event.add_line("what the kernel wrote about it");
+        Logged {
+            number,
+            kind,
+            event,
+        }
+    });
+    let stop = Logged {
+        number: 99,
+        kind: EventKind::SuddenStop,
+        event: stop,
+    };
+    EventsView {
+        events: std::iter::once(stop).chain(others).collect(),
+        trouble: None,
+        is_ready: true,
     }
 }
 

@@ -15,6 +15,7 @@
 mod blocks;
 mod clock;
 mod earlier;
+pub mod events;
 mod history;
 mod keeper;
 mod pen;

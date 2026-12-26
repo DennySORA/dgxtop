@@ -69,6 +69,20 @@ pub struct Cli {
     )]
     pub snapshot_json: bool,
 
+    /// Print as one JSON document what went wrong with this machine (sudden stops, kernel, hardware and GPU errors, programs out of memory), with its last minutes before each and the parts to suspect, and exit. It explains itself, for a language model too, and runs beside a running dgxtop. It holds the system's own log lines: read it before you share it.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "check_config",
+            "diagnostics_json",
+            "snapshot_json",
+            "replay",
+            "version",
+            "any_user",
+        ]
+    )]
+    pub events_json: bool,
+
     /// With --snapshot-json: leave out what names the host, its hardware and its users, so the document can be shared: the host's name, GPU UUIDs and serial numbers, mount points and other paths, interface names, and the names and owners' login names of the GPU processes.
     #[arg(long, requires = "snapshot_json")]
     pub redact: bool,

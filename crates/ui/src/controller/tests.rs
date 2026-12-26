@@ -269,7 +269,7 @@ const NOTHING_SELECTED: &str = "no visible selected process: select one in the p
 #[test]
 fn every_key_a_screen_names_does_something() {
     type Prepare = fn(&mut Desk);
-    let screens: [(Tab, Prepare); 13] = [
+    let screens: [(Tab, Prepare); 15] = [
         (Tab::Overview, |desk| desk.keys("j")),
         (Tab::Overview, |desk| desk.keys("j z")),
         (Tab::Overview, |desk| desk.keys("i n")),
@@ -288,6 +288,8 @@ fn every_key_a_screen_names_does_something() {
             desk.keys("Enter");
         }),
         (Tab::ProcessHistory, |desk| desk.keys("Space d")),
+        (Tab::System, |desk| desk.keys("l")),
+        (Tab::System, |desk| desk.keys("l Enter")),
         // A setting with values on both sides of the one it has.
         (Tab::Settings, |desk| desk.keys("j j")),
     ];

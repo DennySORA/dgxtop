@@ -4,6 +4,7 @@
 pub(crate) mod cpu;
 pub(crate) mod disk;
 mod entries;
+pub(crate) mod events;
 pub(crate) mod figures;
 pub(crate) mod folds;
 pub(crate) mod gpu;

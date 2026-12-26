@@ -12,6 +12,7 @@
 //!    settings, stops, probe, history
 //! ```
 
+mod events;
 mod settings;
 mod stops;
 mod worker;
@@ -28,6 +29,7 @@ use dgxtop_adapters::files::Root;
 use dgxtop_adapters::procfs::ProcfsProcessProbe;
 use dgxtop_core::action::{Actor, StopRequest, acting_uid};
 use dgxtop_core::clock::{Grid, TimeProvider};
+use dgxtop_core::event::figures::Moment;
 use dgxtop_core::isolated::isolated;
 use dgxtop_core::ports::{
     ControlCompletion, HistoryStore, LogLevel, Logger, NullLogger, SessionPort,
@@ -42,6 +44,7 @@ use dgxtop_runtime::logger::FileLogger;
 use dgxtop_runtime::readers::Readers;
 use dgxtop_runtime::signals::on_termination;
 use dgxtop_runtime::terminal::{NonBlockingTerminal, TtyInputGate};
+use dgxtop_store::events::EventFile;
 use dgxtop_store::history::HistoryFile;
 use dgxtop_store::lock::InstanceLock;
 use dgxtop_store::paths::{StatePaths, ensure_private_dir};
@@ -64,6 +67,8 @@ const LOG_WITHIN: Duration = Duration::from_millis(250);
 const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 /// Processes to end that wait for their signal at most.
 const STOPS: usize = 8;
+/// Moments of the black box that wait for a slow drive: over a minute.
+const MOMENTS: usize = 32;
 
 /// Runs until the user quits, a signal arrives or the terminal goes away.
 pub fn run(cli: &Cli) -> Result<ExitCode, Failure> {
@@ -142,6 +147,7 @@ impl Monitor {
         let (history, keeper) = beside.history(&host, on_disk, inbox.completions())?;
         let probe = (!host.is_replay).then(|| beside.probe(history.clone()));
         let probe = probe.transpose()?;
+        let black_box = (!host.is_replay).then(|| beside.events(&host, on_disk, &inbox));
         let settings_writer = kept.map(|kept| beside.settings(kept, inbox.completions()));
         let stops = beside.stops(inbox.completions())?;
 
@@ -162,6 +168,7 @@ impl Monitor {
             probe,
             settings: settings_writer.transpose()?,
             stops,
+            black_box: black_box.transpose()?,
         };
         let manager = Manager::new(setup, ports);
         let (session, shutdown) = (manager.session(), manager.shutdown_trigger());
@@ -289,6 +296,24 @@ impl Beside {
             }
         })?;
         Ok(ask)
+    }
+
+    /// What goes wrong with the machine, kept `on_disk` or in memory alone.
+    fn events(
+        &mut self,
+        host: &Host,
+        on_disk: Option<&StatePaths>,
+        inbox: &Inbox,
+    ) -> Result<Sender<Moment>, Failure> {
+        let file = on_disk.map(|paths| paths.events_file.clone());
+        let file = file.map(|file| EventFile::new(file, Arc::clone(&self.logger)));
+        let boot = host.boot.as_str().to_owned();
+        let (completions, logger) = (inbox.completions(), Arc::clone(&self.logger));
+        let (send, moments) = bounded(MOMENTS);
+        self.helper("events", move || {
+            events::record(&boot, file, &moments, &completions, &logger);
+        })?;
+        Ok(send)
     }
 
     fn settings(

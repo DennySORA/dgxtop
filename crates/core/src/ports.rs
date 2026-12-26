@@ -15,6 +15,7 @@ use thiserror::Error;
 use crate::action::StopReport;
 use crate::commands::{Command, CommandResult};
 use crate::errors::InfraError;
+use crate::event::EventsView;
 use crate::recorded::{BlockId, Changes, Recorded};
 use crate::view::ViewModel;
 
@@ -51,6 +52,8 @@ pub enum ControlCompletion {
     Stop(StopReport),
     /// The history has read what a chart was waiting for.
     HistoryRead,
+    /// Something went wrong with the machine, or was found in its journal.
+    Events(Arc<EventsView>),
 }
 
 /// Ends a frontend's wait for input: something for it arrived.

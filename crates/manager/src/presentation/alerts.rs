@@ -4,6 +4,9 @@
 
 use std::cmp::Reverse;
 
+use dgxtop_core::clock::NANOS_PER_MILLI;
+use dgxtop_core::event::clues::suspects;
+use dgxtop_core::event::{EventKind, Logged};
 use dgxtop_core::gpu_error::{GpuError, ReportedError, gpu_error};
 use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::num::ToF64Lossy;
@@ -17,6 +20,8 @@ use crate::watch::{Brake, BrakeCause, Filling, Rest, Room};
 const MAX_ALERTS: usize = 8;
 /// What the driver reports of an error it has no number for.
 const UNKNOWN_ERROR: u16 = 999;
+/// An event is told for an hour after it, or after the machine was back.
+const EVENT_TOLD_MS: i64 = 3_600_000;
 const GIB: f64 = 1_073_741_824.0;
 /// With less time left it is urgent.
 const URGENT_MINUTES: f64 = 60.0;
@@ -37,6 +42,7 @@ pub(super) fn alerts(moment: &Moment<'_>) -> Vec<Alert> {
     alerts.extend(rests.map(|rest| rest_alert(moment, rest)));
     let filling = watched.filling.iter();
     alerts.extend(filling.map(|filling| filling_alert(moment, filling)));
+    alerts.extend(event_alerts(moment));
     alerts.sort_by_key(|alert| Reverse(alert.severity));
     alerts.truncate(MAX_ALERTS);
     alerts
@@ -49,6 +55,39 @@ const fn alert(severity: Severity, text: String, subject: String) -> Alert {
         subject,
         run: None,
     }
+}
+
+/// What went badly wrong with the machine within the last hour (D-177). The
+/// driver's errors of a GPU are told above.
+fn event_alerts(moment: &Moment<'_>) -> impl Iterator<Item = Alert> {
+    let now_ns = moment.present.utc_ns_of(moment.now_ns);
+    let since_ms = now_ns / NANOS_PER_MILLI.cast_signed() - EVENT_TOLD_MS;
+    let events = moment.events.events.iter();
+    let new = events.filter(move |logged| {
+        let kind = logged.kind;
+        kind.is_serious() && kind != EventKind::GpuFailure && logged.event.last_ms >= since_ms
+    });
+    new.map(|logged| event_alert(moment, logged))
+}
+
+/// `the machine stopped suddenly at 12:30 · suspect: power supply`
+fn event_alert(moment: &Moment<'_>, logged: &Logged) -> Alert {
+    let event = &logged.event;
+    let at = |ms: i64| moment.time_of_day(ms * NANOS_PER_MILLI.cast_signed());
+    let text = if logged.kind == EventKind::SuddenStop {
+        let suspect = suspects(&event.clues).first().map(|(part, _)| part.words());
+        let suspect = suspect.map(|part| format!(" · suspect: {part}"));
+        let suspect = suspect.unwrap_or_default();
+        format!(
+            "the machine stopped suddenly at {}{suspect}",
+            at(event.at_ms)
+        )
+    } else {
+        let (title, what) = (logged.kind.title(), label_text(&event.subject));
+        format!("{title}: {what} · {} · see System", at(event.last_ms))
+    };
+    let subject = format!("event:{}", logged.number);
+    alert(Severity::Error, text, subject)
 }
 
 /// `GPU 0: it is gone from the PCIe bus (Xid 79) · check the card and its
@@ -156,7 +195,11 @@ fn filling_alert(moment: &Moment<'_>, filling: &Filling) -> Alert {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use dgxtop_core::entity::{Entity, EntityKind, MEMORY, SCOPE_HOST, attributes};
+    use dgxtop_core::event::clues::{Clue, Part};
+    use dgxtop_core::event::{Event, EventsView};
     use dgxtop_core::identity::Series;
     use dgxtop_core::metric::Metric;
     use dgxtop_core::reading::AdapterId;
@@ -286,6 +329,36 @@ mod tests {
         assert_eq!(filling(Room::Ram, MEMORY, 131.0), (Severity::Warning, ram));
         let gpu = "the memory of GPU 0 is full in about 45 min at this pace".to_owned();
         assert_eq!(filling(Room::GpuMemory, GPU, 41.0), (Severity::Error, gpu));
+    }
+
+    #[test]
+    fn a_sudden_stop_is_told_for_an_hour_and_what_is_minor_never() {
+        let mut stage = stage();
+        let utc_ns = stage.moment().present.utc_ns_of(stage.moment().now_ns);
+        let present_ms = utc_ns / NANOS_PER_MILLI.cast_signed();
+        let logged = |kind, minutes: i64| {
+            let mut event = Event::new(present_ms - minutes * 60_000, "nvme0", "it");
+            event.clues = vec![Clue {
+                seen: String::new(),
+                weighs: vec![(Part::PowerSupply, 2)],
+            }];
+            Logged {
+                number: minutes,
+                kind,
+                event,
+            }
+        };
+        let events = vec![
+            logged(EventKind::ProgramCrash, 1),
+            logged(EventKind::SuddenStop, 12),
+            logged(EventKind::DriveError, 90),
+        ];
+        stage.events = Arc::new(EventsView {
+            events,
+            ..EventsView::default()
+        });
+        let text = "the machine stopped suddenly at 15:01 · suspect: power supply".to_owned();
+        assert_eq!(told(&stage), [(Severity::Error, text)]);
     }
 
     /// Whatever waits behind the first is the less serious.

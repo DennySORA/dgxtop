@@ -13,7 +13,7 @@ use ratatui::layout::Rect;
 use super::*;
 use crate::scene::Hit;
 use crate::stage::{Screen, at_rest};
-use crate::state::Question;
+use crate::state::{Question, SystemPage};
 use crate::test_fixtures::{self, on, process_key};
 
 /// The owner's pane, and the window it can grow to.
@@ -51,7 +51,7 @@ fn every_view_is_drawn_at_every_size() {
         WIDE,
         (300, 90),
     ];
-    let states: [(Tab, Change); 12] = [
+    let states: [(Tab, Change); 14] = [
         (Tab::Overview, |_| {}),
         (Tab::Overview, |ui| ui.zoomed = true),
         (Tab::Overview, |ui| ui.cpu_open = true),
@@ -63,6 +63,10 @@ fn every_view_is_drawn_at_every_size() {
         (Tab::OverviewHistory, |_| {}),
         (Tab::GpuHistory, |_| {}),
         (Tab::System, |_| {}),
+        (Tab::System, |ui| ui.system.page = SystemPage::Serious),
+        (Tab::System, |ui| {
+            (ui.system.page, ui.system.is_open) = (SystemPage::Serious, true);
+        }),
         (Tab::ProcessHistory, |_| {}),
         (Tab::ProcessHistory, |ui| {
             ui.history.opened_from = Some(ui.shown);

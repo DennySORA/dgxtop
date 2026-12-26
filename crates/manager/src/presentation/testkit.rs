@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use dgxtop_core::clock::NANOS_PER_SECOND;
+use dgxtop_core::event::EventsView;
 use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::snapshot::Snapshot;
 use dgxtop_core::testing::{self, FakeClock};
@@ -34,6 +35,7 @@ pub(crate) struct Stage {
     pub(crate) processes: ProcessHistoryModel,
     pub(crate) opened_run: Option<OpenedRun>,
     pub(crate) users: UserNames,
+    pub(crate) events: Arc<EventsView>,
 }
 
 impl Stage {
@@ -51,6 +53,7 @@ impl Stage {
             processes: ProcessHistoryModel::default(),
             opened_run: None,
             users: UserNames::default(),
+            events: Arc::default(),
         }
     }
 
@@ -71,6 +74,7 @@ impl Stage {
             processes: &self.processes,
             opened_run: self.opened_run.as_ref(),
             users: &self.users,
+            events: &self.events,
             utc_offset_s: 3_600,
         }
     }

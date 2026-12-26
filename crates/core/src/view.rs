@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::bars::{BarSize, SPARE_BARS, Stretch, Window};
 use crate::commands::ViewKind;
 use crate::config::{HeldByCommandLine, Settings};
+use crate::event::EventsView;
 use crate::identity::{EntityId, ProcessKey, Series};
 use crate::metric::{Scalar, Unit};
 use crate::process_history::{EndCause, RunEnd, RunInfo, RunMetric};
@@ -488,6 +489,8 @@ pub struct SystemView {
     pub memory: MemoryCounters,
     pub temperatures: Vec<PartTemperature>,
     pub fans: Vec<FanView>,
+    /// The rails of the power supply and what the board makes of them.
+    pub voltages: Vec<(String, MetricCell)>,
     pub drives: Vec<DriveView>,
     pub links: Vec<InterfaceView>,
     pub connections: ConnectionsView,
@@ -1193,6 +1196,10 @@ pub struct ViewModel {
     pub settings_trouble: Option<String>,
     /// The runs that finished last, at most eight, the latest at the end.
     pub finished: Vec<FinishedRun>,
+    /// What went wrong with the machine (D-177).
+    pub events: Arc<EventsView>,
+    /// Local time's offset from UTC, seconds east.
+    pub utc_offset_s: i32,
 }
 
 /// Holds the newest model for the screen; an older one nobody took is

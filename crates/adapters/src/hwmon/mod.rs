@@ -147,6 +147,7 @@ enum Kind {
     Fan,
     Power,
     Temperature,
+    Voltage,
 }
 
 impl Kind {
@@ -155,7 +156,7 @@ impl Kind {
         match self {
             Self::Fan => 1.0,
             Self::Power => 1e6,
-            Self::Temperature => 1e3,
+            Self::Temperature | Self::Voltage => 1e3,
         }
     }
 }
@@ -179,6 +180,7 @@ fn channel_of(file: &str) -> Option<(Kind, u32)> {
         ("fan", "input") => Kind::Fan,
         ("power", "input" | "average") => Kind::Power,
         ("temp", "input") => Kind::Temperature,
+        ("in", "input") => Kind::Voltage,
         _ => return None,
     };
     Some((kind, number.parse().ok()?))
@@ -203,6 +205,7 @@ impl Chip {
         let is_wanted = |kind| match kind {
             Kind::Fan => true,
             Kind::Power => driver == Driver::Other,
+            Kind::Voltage => board::is_monitor(&name),
             Kind::Temperature => driver != Driver::Other || board::knows(&name),
         };
         let same = known.iter().find(|chip| chip.folder == folder);
@@ -410,10 +413,11 @@ impl Hwmon {
                 }
             }
         }
-        for part in board::parts(&chips) {
+        for part in board::parts(&chips, self.root.label(board::MAKER).as_deref()) {
             let mut sensor = part
                 .chip
                 .sensor(&self.root, part.channel, part.source.group);
+            sensor.divisor /= part.divided_by;
             if turned.contains(&part.source.id) {
                 sensor.has_turned = Some(true);
             }

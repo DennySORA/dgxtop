@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use dgxtop_core::action::Signal;
 use dgxtop_core::bars::{BarSize, Stretch};
 use dgxtop_core::commands::{Command, ViewKind};
+use dgxtop_core::event::{EventClass, Logged};
 use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::view::{RunRowView, SessionState};
 
@@ -23,6 +24,7 @@ pub(crate) use messages::{Answer, Message, Messages};
 pub(crate) use processes::ProcessList;
 pub(crate) use settings::ShownSettings;
 
+use crate::num::beside;
 use crate::views::{Look, Tab};
 
 /// Everything of the screen that is not a reading.
@@ -47,6 +49,7 @@ pub(crate) struct UiState {
     pub memory_scroll: usize,
     pub processes: ProcessList,
     pub history: HistoryState,
+    pub system: SystemState,
     pub settings: ShownSettings,
     /// The row under the cursor of their form.
     pub setting: usize,
@@ -166,6 +169,57 @@ impl HistoryState {
     pub(crate) fn stand_on(&mut self, row: usize, runs: &[RunRowView]) {
         self.row = row;
         self.run = runs.get(row).map(|run| run.key.clone());
+    }
+}
+
+/// A page of the System view (D-177).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SystemPage {
+    /// The machine as it is.
+    #[default]
+    Machine,
+    /// What the owner should know of, then everything by its class.
+    Serious,
+    Class(EventClass),
+}
+
+impl SystemPage {
+    pub(crate) const ALL: [Self; 2 + EventClass::ALL.len()] = [
+        Self::Machine,
+        Self::Serious,
+        Self::Class(EventClass::Power),
+        Self::Class(EventClass::Hardware),
+        Self::Class(EventClass::Gpu),
+        Self::Class(EventClass::Programs),
+    ];
+
+    pub(crate) fn beside(self, forward: bool) -> Self {
+        let at = Self::ALL.iter().position(|page| *page == self);
+        Self::ALL[beside(at.unwrap_or(0), Self::ALL.len(), forward)]
+    }
+}
+
+/// What the System view shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SystemState {
+    pub page: SystemPage,
+    /// The number of the event under the cursor; the latest until one is
+    /// picked.
+    pub event: Option<i64>,
+    /// It has the view to itself.
+    pub is_open: bool,
+}
+
+impl SystemState {
+    /// Events are listed, rather than one of them or the machine shown.
+    pub(crate) fn shows_a_list(&self) -> bool {
+        self.page != SystemPage::Machine && !self.is_open
+    }
+
+    /// The row of the event under the cursor; `None` when there are none.
+    pub(crate) fn row_in(&self, events: &[&Logged]) -> Option<usize> {
+        let found = events.iter().position(|it| Some(it.number) == self.event);
+        (!events.is_empty()).then(|| found.unwrap_or(0))
     }
 }
 

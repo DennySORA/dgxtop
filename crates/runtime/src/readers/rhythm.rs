@@ -113,15 +113,16 @@ impl Rhythm {
         self.discovered_ns.map_or(0, |last| last + period_ns)
     }
 
-    /// The groups to read now, with those of `nudged`.
+    /// The groups to read now, with those of `nudged`, also where nobody
+    /// looks at them otherwise.
     pub(super) fn due(&self, now_ns: u64, wanted: &Wanted, nudged: &[ReadGroup]) -> Due {
         let mut due = Due {
             at_ns: 0,
             groups: Vec::new(),
         };
-        for (group, last) in self.wanted(wanted) {
+        for (group, last) in self.groups.iter().copied() {
             let next_ns = self.next_of(group, last, wanted.interval_ms);
-            if next_ns <= now_ns {
+            if next_ns <= now_ns && wanted.wants(group) {
                 // More moments may have passed since.
                 let step_ns = step_ns(group, wanted.interval_ms);
                 let latest_ns = last.map_or(0, |_| self.grid.latest(now_ns, step_ns));

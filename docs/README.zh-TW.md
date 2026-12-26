@@ -110,7 +110,13 @@ htop 以 CPU 為主，nvtop 和 nvidia-smi 只在你盯著的時候顯示 GPU。
 
 ### 系統
 
-機器本身。上方是誰佔用 RAM（一條長條與最近幾分鐘的圖），以及每個零件各一條溫度長條；下方分區塊列出風扇、核心的工作、記憶體細節、網路、硬碟，以及這台機器是什麼。機器沒有提供的資訊不會佔一行。
+機器本身。上方是誰佔用 RAM（一條長條與最近幾分鐘的圖），以及每個零件各一條溫度長條；下方分區塊列出風扇、核心的工作、記憶體細節、主機板電壓、網路、硬碟，以及這台機器是什麼。機器沒有提供的資訊不會佔一行。
+
+按 `h` / `l` 可以看這台機器出過什麼問題：最前面是 `Serious`（嚴重），接著依類別分成 `Power & crashes`（斷電與當機）、`Hardware`（硬體）、`GPU` 與 `Programs`（程式）。dgxtop 從系統日誌找出突然停機、核心當機、CPU／記憶體／硬碟／檔案系統／PCIe 錯誤、GPU 錯誤、記憶體不足、程式崩潰與服務失敗，啟動之前發生的也算。嚴重的永久保存，其餘保存 7 到 365 天，每一種都會標示。
+
+**停機前的最後幾分鐘。** 執行期間，dgxtop 每 10 秒把數值寫進硬碟，CPU 或 GPU 高負載時每 2 秒一次：功耗與它的尖峰和跳動、負載、溫度、電壓、時脈、功耗上限、記憶體、風扇，以及最忙的程式。突然停機後，事件裡會有停機前五分鐘的紀錄，並列出每條線索與它們指向的零件（電源供應器、市電、主機板、CPU、記憶體、GPU、硬碟、散熱或軟體）。這些是線索，不是證明：短於約 20 毫秒的跳動，或兩次讀取之間的電壓下陷看不到。硬碟的異常斷電次數需要 root，以及 `nvme-cli` 或 `smartmontools`。
+
+`Enter` 打開事件，`y` 把整個事件複製成附有說明的 JSON，可以直接貼給別人或語言模型；`dgxtop --events-json` 會以同樣方式印出所有事件。
 
 ### 程序歷史
 
@@ -200,12 +206,15 @@ dgxtop --check-config        # 列出每一項設定，以及設定檔中不合�
 dgxtop --diagnostics-json    # 以 JSON 輸出版本、檔案位置，以及每個來源在這台機器上找到或缺少什麼
 dgxtop --snapshot-json       # 以 JSON 輸出目前所有指標與 GPU 程序後結束
 dgxtop --snapshot-json --redact   # 同上，但可以分享：不含主機、硬體與使用者的名稱
+dgxtop --events-json         # 以附有說明的 JSON 輸出這台機器出過的問題
 dgxtop --version --verbose   # 版本、commit、工具鏈、target、SQLite runtime
 ```
 
 **給腳本用的快照：** `--snapshot-json` 會在三分之一秒內把所有東西讀兩次（讓速率有值），在標準輸出印出一份 JSON 後結束。它不寫任何檔案，可以和執行中的 dgxtop 同時跑，也不會動到任何程序。沒有數值的指標會印成 `null` 並附上原因，不會印成 0；程序的命令列不會輸出。例如：`dgxtop --snapshot-json | jq '.processes'`。
 
 快照裡有主機名稱、GPU 的 UUID、掛載點、網路介面，以及每個 GPU 程序的名稱與擁有者的登入名稱。要貼到 issue 或聊天室時，請加上 `--redact`：主機名稱與 id、GPU 的 UUID 與序號、掛載點與其他路徑、介面名稱、程序名稱與登入名稱都會被拿掉，所有數值照舊。GPU 在每個出現的地方都改寫成 `GPU-redacted-0`，所以每項指標與每個程序仍然對得上自己的 GPU；文件會標示 `"redacted": true`。
+
+**給人或語言模型看的事件：** `--events-json` 會印出每個事件、停機前的最後幾分鐘、線索、系統原本的日誌，以及閱讀方式。它可以和執行中的 dgxtop 同時跑；dgxtop 還沒有留下紀錄時，只讀系統日誌。日誌內容可能含有使用者、程式名稱與位址，分享前請先看過。
 
 **CPU 功率與總功率：** 請以 `sudo` 啟動 dgxtop，以讀取需要 root 權限的 CPU 功率資料。Linux 的 powercap/RAPL 能量計數器通常只允許 root 讀取；缺少權限時，即使 GPU 功率正常，CPU 功率與 CPU＋GPU 總功率仍會隱藏。
 
@@ -246,6 +255,7 @@ sudo -H ./target/release/dgxtop   # 從原始碼建置；在專案目錄執行
 | `u`/`v`/`t`/`p`、`o` | 把 GPU 歷史的面板折疊成標題列（使用率、記憶體、溫度、功耗），或全部展開（重啟後保留） |
 | `s` | 收起／顯示總覽歷史記憶體面板的壓力圖（`some`、`full`）（重啟後保留） |
 | `Enter` | 在程序歷史中打開或關閉選取的執行 |
+| `h`/`l`、`j`/`k`、`Enter`、`y` | 在系統頁：上一頁／下一頁；選取事件、打開或關閉、複製成 JSON |
 | `e` / `y` | 顯示打開的執行的完整命令列／複製（OSC 52） |
 | `Space` | 在程序歷史中勾選／取消勾選選取的執行 |
 | `h`/`l`、`←`/`→`、`Space` | 在設定頁：選取項目的前一個／後一個值；`Space` 依序輪換 |
@@ -258,6 +268,7 @@ sudo -H ./target/release/dgxtop   # 從原始碼建置；在專案目錄執行
 |---|---|
 | 設定與折疊的面板 | `$XDG_CONFIG_HOME/dgxtop/v2/config.json`（`~/.config/dgxtop/v2/config.json`） |
 | 總覽歷史、GPU 歷史與程序歷史（最多約 40 MB） | `$XDG_STATE_HOME/dgxtop/v2/recorded.sqlite3`（`~/.local/state/...`） |
+| 機器出過的問題，以及它最近 15 分鐘的狀態 | `$XDG_STATE_HOME/dgxtop/v2/events.sqlite3` |
 | 日誌與執行個體鎖 | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`、`instance.lock` |
 
 目錄以 `0700`、檔案以 `0600` 建立。歷史滿了時，最舊的資料先讓出空間：一週前的秒紀錄先走，分鐘紀錄留下；程序歷史中則是最久沒出現的已結束執行。dgxtop 不會刪除這些檔案：損壞或格式不同而不能用的資料庫會改名為 `<檔名>.unusable`（只留最近一個），再建立新的。2.7 以前版本的紀錄（`history_tiers.sqlite3`、`process_history.sqlite3`、`history.sqlite3` 與 `process_recent.json`）會轉進新檔案一次，之後檔名加上 `.before-3`；`audit.sqlite3` 是 2.7.0 以前的程序操作紀錄，已不再使用，會留在原處。

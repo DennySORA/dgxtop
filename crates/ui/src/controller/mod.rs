@@ -8,6 +8,7 @@
 
 mod runs;
 mod steps;
+mod system;
 
 use std::time::Duration;
 
@@ -191,6 +192,7 @@ impl Controller {
             (Tab::Overview, _) => self.key_on_overview(key, seen),
             (Tab::ProcessHistory, _) => self.key_on_runs(key, seen),
             (Tab::Settings, _) => self.key_on_settings(key, seen),
+            (Tab::System, _) => self.key_on_system(key, seen),
             (Tab::Gpu, _) if let Some(forward) = sideways(key) => self.pick_gpu(forward, seen),
             (Tab::GpuHistory, Some(step @ (Step::Up | Step::Down))) => {
                 self.pick_gpu(step == Step::Down, seen);
@@ -269,6 +271,7 @@ impl Controller {
             Tab::ProcessHistory if self.ui.history.opened_from.is_none() => {
                 self.step_to_run(step, seen);
             }
+            Tab::System if self.ui.system.shows_a_list() => self.step_to_event(step, seen),
             Tab::Settings => {
                 let count = Field::all().count();
                 let row = step.row(Some(self.ui.setting), count, count);
@@ -385,6 +388,8 @@ impl Controller {
             Hit::Bar(size) => self.take_bar(*size, seen),
             Hit::Chart(plot) => self.look_closer(*plot, column, seen),
             Hit::Run(key) => self.click_run(key, seen),
+            Hit::SystemPage(page) => self.show_system(*page),
+            Hit::Event(number) => self.click_event(*number),
             Hit::Cpu => self.ui.cpu_open = !self.ui.cpu_open,
             Hit::MemoryProcesses => {}
             Hit::Unfold(panel) => self.toggle_fold(panel, seen),
@@ -426,6 +431,7 @@ impl Controller {
             _ if gone => {}
             _ if self.look_at_the_present(seen) => {}
             Tab::ProcessHistory if self.ui.history.opened_from.is_some() => self.close_run(seen),
+            Tab::System if self.ui.system.is_open => self.ui.system.is_open = false,
             Tab::Overview if self.ui.zoomed => self.ui.zoomed = false,
             Tab::Overview | Tab::ProcessHistory => self.clear_filter(),
             _ => {}

@@ -29,6 +29,7 @@ use dgxtop_core::clock::NANOS_PER_SECOND;
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::OverviewPanel;
 use dgxtop_core::entity::HOST;
+use dgxtop_core::event::EventsView;
 use dgxtop_core::metric::Metric;
 use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::reading::AdapterId;
@@ -69,6 +70,8 @@ pub(crate) struct Moment<'a> {
     pub(crate) disk_history: &'a DiskHistory,
     pub(crate) processes: &'a ProcessHistoryModel,
     pub(crate) opened_run: Option<&'a OpenedRun>,
+    /// What went wrong with the machine.
+    pub(crate) events: &'a Arc<EventsView>,
     /// Who owns a process (D-138).
     pub(crate) users: &'a UserNames,
     /// Local time's offset from UTC, seconds east.
@@ -112,6 +115,8 @@ pub(crate) fn view_model(moment: &Moment<'_>) -> ViewModel {
         held: moment.settings.held(),
         settings_trouble: moment.settings.trouble().map(note_text),
         finished: runs::finished_runs(moment),
+        events: Arc::clone(moment.events),
+        utc_offset_s: moment.utc_offset_s,
     }
 }
 

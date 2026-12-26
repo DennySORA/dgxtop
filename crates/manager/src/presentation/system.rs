@@ -12,7 +12,7 @@ use dgxtop_core::reading::SampleKind;
 use dgxtop_core::snapshot::Entry;
 use dgxtop_core::view::{
     DriveView, FanView, InterfaceView, KernelView, MemoryCounters, MemoryHolder, MemoryPart,
-    PartTemperature, SystemView,
+    MetricCell, PartTemperature, SystemView,
 };
 
 use super::cells::Cells;
@@ -23,6 +23,8 @@ use super::gpus::{gpus, unified_gpus};
 use super::labels::label_text;
 use super::network::{connections, interface_view, ranked_interfaces};
 
+/// What an adapter calls a pin of the board that nobody names.
+const UNNAMED_PIN: &str = "voltage pin";
 /// Rows kept of each list.
 const MAX_ROWS: usize = 32;
 /// Who holds the RAM, in the order they are drawn in: together all of it.
@@ -64,6 +66,7 @@ pub(crate) fn system_view(cells: &Cells<'_>, points: usize) -> SystemView {
         },
         temperatures: part_temperatures(cells, points),
         fans: fans(cells),
+        voltages: voltages(cells),
         drives: drives(cells),
         links: links(cells),
         connections: connections(cells),
@@ -79,6 +82,17 @@ pub(crate) fn system_view(cells: &Cells<'_>, points: usize) -> SystemView {
         },
         attributes: attributes(cells),
     }
+}
+
+/// The rails that have a name: what a pin without one measures only its
+/// maker knows.
+fn voltages(cells: &Cells<'_>) -> Vec<(String, MetricCell)> {
+    let rails = cells.each(EntityKind::Sensor, Metric::BoardVoltage);
+    let rails = rails.into_iter();
+    let named = rails.filter(|(label, _)| !label.starts_with(UNNAMED_PIN));
+    named
+        .map(|(label, entry)| (label, cells.cell_of(entry)))
+        .collect()
 }
 
 /// Who holds the RAM; nobody while one of the parts is not known.

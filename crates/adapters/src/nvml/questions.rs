@@ -130,6 +130,14 @@ pub(super) const QUESTIONS: &[Question] = &[
     ),
     ask(
         ReadGroup::Gpu,
+        Call::PowerSamples,
+        &[
+            Value::of("power.peak", Metric::GpuPowerPeak).unit(THOUSANDTHS),
+            Value::of("power.jump", Metric::GpuPowerJump).unit(THOUSANDTHS),
+        ],
+    ),
+    ask(
+        ReadGroup::Gpu,
         Call::PerformanceState,
         &[Value::of("performance_state", Metric::GpuPerformanceState)],
     ),

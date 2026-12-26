@@ -31,6 +31,7 @@ impl Grain {
             | Unit::Percent
             | Unit::CountPerSecond
             | Unit::Milliseconds
+            | Unit::Volts
             | Unit::Joules => Self::Tenths,
         }
     }
