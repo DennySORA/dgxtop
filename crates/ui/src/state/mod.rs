@@ -70,6 +70,13 @@ impl UiState {
         }
     }
 
+    /// Shows `gpu` from now on, on the GPU view and the GPU History; without
+    /// one the GPU History shows all of them.
+    pub(crate) fn pick_gpu(&mut self, gpu: Option<EntityId>) {
+        self.history.one_gpu = gpu.is_some();
+        self.gpu = gpu.or_else(|| self.gpu.take());
+    }
+
     /// The page of the tab shown.
     pub(crate) const fn page(&self) -> usize {
         self.pages[self.shown.tab as usize]
@@ -115,6 +122,9 @@ pub(crate) struct HistoryState {
     /// The time that the chart pages show, and an opened run (D-78, D-80).
     pub charts: Stretch,
     pub run_charts: Stretch,
+    /// The GPU History shows one GPU, the picked one; else all of them side
+    /// by side (D-173).
+    pub one_gpu: bool,
     /// The run under the cursor, and its row in the list, which the next
     /// one takes when it goes.
     pub run: Option<ProcessKey>,
@@ -138,6 +148,7 @@ impl Default for HistoryState {
                 until_s: None,
             },
             run_charts: Stretch::default(),
+            one_gpu: false,
             run: None,
             row: 0,
             opened_from: None,

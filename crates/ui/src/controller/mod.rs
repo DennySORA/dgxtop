@@ -373,11 +373,12 @@ impl Controller {
             }
             Hit::Process(key) => self.ui.processes.selected = Some(key.clone()),
             Hit::Gpu(gpu) => {
-                self.ui.gpu = Some(gpu.clone());
+                self.ui.pick_gpu(Some(gpu.clone()));
                 if self.ui.asked.tab == Tab::Overview {
                     self.show(Tab::Gpu, seen);
                 }
             }
+            Hit::EveryGpu => self.ui.pick_gpu(None),
             Hit::Bar(size) => self.take_bar(*size, seen),
             Hit::Chart(plot) => self.look_closer(*plot, column, seen),
             Hit::Run(key) => self.click_run(key, seen),
@@ -466,24 +467,34 @@ impl Controller {
     }
 
     /// Goes to the GPU beside the one picked, which is the first until
-    /// another is.
+    /// another is. On the GPU History all of several GPUs come before the
+    /// first.
     fn pick_gpu(&mut self, forward: bool, seen: &Seen<'_>) {
         let Some(modules) = seen.model.map(|model| &model.modules) else {
             return;
         };
-        let gpus: Vec<EntityId> = if self.ui.asked.tab == Tab::GpuHistory {
+        let of_history = self.ui.asked.tab == Tab::GpuHistory;
+        let mut choices: Vec<Option<EntityId>> = if of_history {
             let history = modules.history.as_deref();
-            let gpus = history.map_or_else(Vec::new, history_gpus);
-            gpus.into_iter().map(|gpu| gpu.entity_id).collect()
+            let gpus = history.map_or_else(Vec::new, history_gpus).into_iter();
+            gpus.map(|gpu| Some(gpu.entity_id)).collect()
         } else {
             let cards = modules.gpu.iter().flat_map(|gpu| &gpu.cards);
-            cards.map(|card| card.entity_id.clone()).collect()
+            cards.map(|card| Some(card.entity_id.clone())).collect()
         };
-        let picked = self.ui.gpu.as_ref();
-        let picked = gpus.iter().position(|gpu| Some(gpu) == picked);
-        let next = beside(picked.unwrap_or(0), gpus.len(), forward);
-        if let Some(gpu) = gpus.into_iter().nth(next) {
-            self.ui.gpu = Some(gpu);
+        let picked = choices.iter().position(|gpu| *gpu == self.ui.gpu);
+        let mut picked = picked.unwrap_or(0);
+        if of_history && choices.len() > 1 {
+            choices.insert(0, None);
+            picked = if self.ui.history.one_gpu {
+                picked + 1
+            } else {
+                0
+            };
+        }
+        let next = beside(picked, choices.len(), forward);
+        if let Some(gpu) = choices.into_iter().nth(next) {
+            self.ui.pick_gpu(gpu);
         }
     }
 

@@ -180,6 +180,8 @@ pub(crate) enum Hit {
     Process(ProcessKey),
     /// Picks this GPU; on the Overview it shows in the GPU view.
     Gpu(EntityId),
+    /// Shows all GPUs on the GPU History.
+    EveryGpu,
     /// Lets a bar of the history cover so much.
     Bar(BarSize),
     /// Looks closer at the time of the bars clicked on in this plot.

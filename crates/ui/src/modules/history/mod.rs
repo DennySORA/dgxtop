@@ -1,16 +1,17 @@
 //! History module (D-46, D-48, D-50, D-148): the overview's resources over
 //! a longer span, laid out like a monitoring dashboard ([`layout`]), on
 //! two pages of charts, each its own tab: the Overview History, the whole
-//! machine, and the GPU History, one GPU. Whatever is the same whichever
-//! GPU is looked at is on the first, so switching the GPU changes every
-//! chart of the second.
+//! machine, and the GPU History, one GPU or all of them compared. Whatever
+//! is the same whichever GPU is looked at is on the first, so switching the
+//! GPU changes every chart of the second.
 //!
 //! - the title, with the time shown while that is an earlier one: `[` and
 //!   `]` go half of it back and on, `Esc` goes to the present;
 //! - the bar row: the sizes of a bar `←`/`→` (and `w`/`W`) step through
-//!   (D-78), on the GPU History of a host of several GPUs the GPU its
-//!   panels show, `↑`/`↓` (D-107), and how much of the charts' span is
-//!   recorded (history starts with dgxtop);
+//!   (D-78), on the GPU History of a host of several GPUs what its panels
+//!   show, all GPUs side by side (D-173) or one of them, `↑`/`↓` (D-107),
+//!   and how much of the charts' span is recorded (history starts with
+//!   dgxtop);
 //! - while the panels do not all fit, a divider joined to the panel's
 //!   borders (D-116) that says at its right the panels above and below the
 //!   ones shown and the keys scrolling to them;
@@ -37,6 +38,7 @@ mod strip;
 
 pub(crate) use self::panels::history_gpus;
 
+use std::slice::from_ref;
 use std::time::Duration;
 
 use dgxtop_core::bars::BarSize;
@@ -46,7 +48,7 @@ use ratatui::layout::Rect;
 
 use self::axis::{clock_ticks, draw_axis, earlier_time, with_time_keys};
 use self::layout::{AXIS_ROWS, HistoryLayout, plan};
-use self::panels::{Panel, cut_to_fit, gpu_panels, machine_panels};
+use self::panels::{HistoryGpu, Panel, cut_to_fit, gpu_panels, machine_panels};
 use self::runs::draw_runs;
 use self::strip::{draw_strips, plot_width};
 use super::Show;
@@ -59,13 +61,15 @@ use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
 use crate::views::Tab;
 use crate::widgets::{
-    Choice, RowCursor, Tail, draw_choices, draw_divider, draw_panel, draw_rule, say,
+    Choice, RowCursor, Tail, choices_width, draw_choices, draw_divider, draw_panel, draw_rule, say,
 };
 
 /// The share of the time shown from which on it counts as all recorded.
 const ALL_RECORDED: f64 = 0.99;
 /// Between the bar sizes, the GPUs and the note.
 const CHOICES_GAP: u16 = 4;
+/// Stands before the GPUs to pick from, for all of them.
+const EVERY_GPU: &str = "GPU Overview";
 
 /// The keys acting on a chart page, at the right of its title (D-70), the
 /// fullest that fits first: the letters stand in for the arrows on a
@@ -103,14 +107,27 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
     let picked = gpus
         .iter()
         .find(|gpu| Some(&gpu.entity_id) == show.ui.gpu.as_ref())
-        .or_else(|| gpus.first());
+        .or_else(|| gpus.first())
+        .filter(|_| gpus.len() == 1 || show.ui.history.one_gpu);
     let keys = if gpus.len() > 1 {
         BAR_SIZE_AND_GPU_KEYS
     } else {
         BAR_SIZE_KEYS
     };
+    // Every size but `auto` (D-78).
+    let sizes = size_choices(&BarSize::ALL[1..], show.ui.history.charts.bar);
+    let picks = gpu_choices(&gpus, picked, theme);
     let axis = history.map(|history| &history.axis);
-    let title = format!("{}{}", tab.title(), axis.map_or_default(earlier_time));
+    let earlier = axis.map_or_default(earlier_time);
+    let title = tab.title();
+    let taken = choices_width(&sizes) + CHOICES_GAP + 2;
+    let title = match picks.iter().find(|choice| choice.chosen) {
+        // Where its choice has no room, the title says what the page shows.
+        Some(chosen) if taken + choices_width(from_ref(chosen)) > area.width => {
+            format!("{title} · {}{earlier}", chosen.text)
+        }
+        _ => format!("{title}{earlier}"),
+    };
     let keys = with_time_keys(keys, axis);
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let inner = draw_panel(canvas, area, &title, &keys, theme);
@@ -120,20 +137,13 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
     };
     let mut rows = RowCursor::new(inner);
     if let Some(row) = rows.next_row() {
-        let gpus = gpus.iter().filter(|_| gpus.len() > 1).map(|gpu| Choice {
-            text: gpu.name.clone(),
-            chosen: Some(gpu) == picked,
-            color: theme.gpu_label_color(&gpu.name),
-            hit: Hit::Gpu(gpu.entity_id.clone()),
-        });
-        // Every size but `auto` (D-78).
-        let sizes = (&BarSize::ALL[1..], show.ui.history.charts.bar);
-        draw_bar_row(canvas, row, sizes, gpus, &recorded_notes(history), theme);
+        draw_bar_row(canvas, row, (sizes, picks), &recorded_notes(history), theme);
     }
-    let panels = match picked {
-        Some(gpu) => gpu_panels(history, &gpu.entity_id, settings, theme),
-        None if of_gpu => Vec::new(),
-        None => machine_panels(history, settings, theme),
+    let panels = if of_gpu {
+        let gpu = picked.map(|gpu| &gpu.entity_id);
+        gpu_panels(history, gpu, settings, theme)
+    } else {
+        machine_panels(history, settings, theme)
     };
     if panels.is_empty() {
         let nothing = if of_gpu {
@@ -262,30 +272,58 @@ fn scroll_tails(above: usize, below: usize, [full, short]: [&'static str; 2]) ->
     ]
 }
 
-/// ` 1s  5s  15s … 24h `, the size a bar has lit, then the GPUs to pick
-/// from, and at the right end the first of `notes` that fits.
-fn draw_bar_row(
-    canvas: &mut Canvas<'_>,
-    row: Rect,
-    (sizes, chosen): (&[BarSize], BarSize),
-    gpus: impl Iterator<Item = Choice>,
-    notes: &[String],
-    theme: &ThemePalette,
-) {
+/// The `sizes` a bar can have, which is `chosen`.
+fn size_choices(sizes: &[BarSize], chosen: BarSize) -> Vec<Choice> {
     let sizes = sizes.iter().map(|size| Choice {
         text: size.token().to_owned(),
         chosen: *size == chosen,
         color: None,
         hit: Hit::Bar(*size),
     });
+    sizes.collect()
+}
+
+/// All `gpus` together, which show while none is `picked`, then each of them;
+/// nothing where there is no choice.
+fn gpu_choices(
+    gpus: &[HistoryGpu],
+    picked: Option<&HistoryGpu>,
+    theme: &ThemePalette,
+) -> Vec<Choice> {
+    if gpus.len() < 2 {
+        return Vec::new();
+    }
+    let every = Choice {
+        text: EVERY_GPU.to_owned(),
+        chosen: picked.is_none(),
+        color: None,
+        hit: Hit::EveryGpu,
+    };
+    let each = gpus.iter().map(|gpu| Choice {
+        text: gpu.name.clone(),
+        chosen: Some(gpu) == picked,
+        color: theme.gpu_label_color(&gpu.name),
+        hit: Hit::Gpu(gpu.entity_id.clone()),
+    });
+    std::iter::once(every).chain(each).collect()
+}
+
+/// ` 1s  5s  15s … 24h `, the size a bar has lit, then the GPUs to pick
+/// from, and at the right end the first of `notes` that fits.
+fn draw_bar_row(
+    canvas: &mut Canvas<'_>,
+    row: Rect,
+    (sizes, gpus): (Vec<Choice>, Vec<Choice>),
+    notes: &[String],
+    theme: &ThemePalette,
+) {
     let beside = |rest: Rect| Rect {
         x: rest.right().min(rest.x + CHOICES_GAP),
         width: rest.width.saturating_sub(CHOICES_GAP),
         ..rest
     };
     let mut rest = beside(draw_choices(canvas, row, "bar", sizes, theme));
-    let mut gpus = gpus.peekable();
-    if gpus.peek().is_some() {
+    if !gpus.is_empty() {
         rest = beside(draw_choices(canvas, rest, "gpu", gpus, theme));
     }
     let width = |note: &str| saturate_u16(display_width(note));

@@ -78,7 +78,7 @@ of the whole machine.
   Overview History is the whole machine: CPU, memory and its stall pressure, every temperature it
   reports (CPU, SoC, each GPU, the drive), its power, the disk and the network. The GPU History is
   one GPU: its utilization and memory activity, memory, temperature and fan, and power; with
-  several GPUs you pick the one shown, and every chart on the page changes with it. Where the
+  several GPUs you pick the one shown, or `GPU Overview` for all of them side by side. Where the
   CPU's power can be read, the machine's power is the total of the CPU and the GPUs and the CPU's
   own, each with its energy.
 - **Full GPU details.** One GPU at a time:
@@ -143,8 +143,9 @@ and the GPU processes in their colors. `c` expands the CPU into its sensors and 
 a bar, its share, its own temperature and its clock where the machine tells them. `i` / `n`
 fold the disk I/O and network panels to one row so the processes get the rest, and `o` unfolds them
 (a click on a folded row does too); each foldable panel names its key on its title, and folded
-panels stay folded after a restart. `z` shows the GPU processes alone on the whole Overview for a
-moment, to look through them and act on them; `z` again, `Esc` or another view brings the rest back.
+panels stay folded after a restart. The disk and network panels keep their charts however many
+processes there are: `z` shows the GPU processes alone on the whole Overview for a moment, to look
+through them and act on them; `z` again, `Esc` or another view brings the rest back.
 
 <img src="docs/images/screenshots/workstation-overview.png" alt="dgxtop Overview on a workstation with an RTX 5080 at 97 % and an RTX 3060, the disk and network tables, and four GPU processes, each with its color" width="100%">
 
@@ -187,10 +188,11 @@ power (the total and the CPU's where they can be read, each GPU's otherwise), th
 network.
 
 **GPU History** (`4`) is one GPU: its utilization, with the share of time its memory was read or
-written under it, its memory, its temperature, with its fan's speed under it, and its power. With
-several GPUs, `↑` / `↓` or a click on its name pick the GPU, and every chart on the page is that
-GPU's. A fan that never turned, or a memory activity that stayed at zero, has no chart. The GPU
-picked here and the one the GPU view shows are the same.
+written under it, its memory, its temperature, with its fan's speed under it, and its power. A fan
+that never turned, or a memory activity that stayed at zero, has no chart. With several GPUs the
+page opens on `GPU Overview`, which sets their utilization, memory, temperature and power side by
+side, each GPU in its color; `↑` / `↓` or a click on a name go from there to one GPU, and every
+chart on the page is that GPU's. The GPU picked here and the one the GPU view shows are the same.
 
 When a tab's charts do not all fit, a line under the bar sizes says how many are above and below;
 `PgUp` / `PgDn` scroll them, and on the Overview History `↑` / `↓` do too. To give the charts you
@@ -390,7 +392,7 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | `K` / `F9` | Stop the selected process with SIGTERM / SIGKILL (asks for confirmation) |
 | `y`/`Enter`, `n`/`Esc` | Answer the question: do it / leave it |
 | `h`/`l`, `←`/`→` | Previous / next GPU in the GPU view; previous / next bar size in the history views (also `W` / `w`) |
-| `k`/`j`, `↑`/`↓` | Previous / next page in the GPU view and of an opened run's charts; previous / next run in the Process History list; previous / next GPU in the GPU History; scroll the Overview History's charts when they do not all fit |
+| `k`/`j`, `↑`/`↓` | Previous / next page in the GPU view and of an opened run's charts; previous / next run in the Process History list; `GPU Overview` and each GPU in the GPU History; scroll the Overview History's charts when they do not all fit |
 | `PgUp`/`PgDn`, `Ctrl-U`/`Ctrl-D` | Previous / next page in the GPU view and of an opened run's charts; scroll the Overview History's or the GPU History's charts when they do not all fit |
 | `g`/`Home`/`<`, `G`/`End`/`>` | Top / end of the Process History list; first / last page of an opened run's charts and in the GPU view; first / last charts in the Overview History and the GPU History |
 | `c`/`m`/`t`/`p`/`i`/`n`, `o` | Fold an Overview History panel to its title row (CPU, memory, temperature, power, disk, network), or unfold them all (kept after a restart) |

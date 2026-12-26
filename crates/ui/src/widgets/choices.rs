@@ -27,6 +27,14 @@ impl Choice {
     }
 }
 
+/// The columns that all of `choices` take.
+pub(crate) fn choices_width(choices: &[Choice]) -> u16 {
+    choices
+        .iter()
+        .map(Choice::width)
+        .fold(0, u16::saturating_add)
+}
+
 /// Stands where choices are left out.
 const MORE: &str = "…";
 

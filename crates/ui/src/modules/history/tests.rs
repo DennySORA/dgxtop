@@ -449,13 +449,14 @@ fn the_gpu_history_shows_the_gpu_picked_from_the_band_scrolled_to() {
     let history = history_view();
     let gpus = history_gpus(&history);
     let mut ui = on(Tab::GpuHistory);
-    ui.gpu = Some(gpus[1].entity_id.clone());
+    ui.pick_gpu(Some(gpus[1].entity_id.clone()));
     ui.pages[Tab::GpuHistory as usize] = 1;
     // Rows for two of the GPU's four panels.
-    let screen = drawn(&model_of(Some(history), None), &ui, (100, 10), draw);
+    let screen = drawn(&model_of(Some(history), None), &ui, (116, 10), draw);
     let (rows, text) = (screen.rows(), screen.text());
     assert!(rows[0].contains("↑/↓ GPU"), "{text}");
-    assert!(rows[1].contains(" GPU 0 · GB10  GPU 1 · GB10 "), "{text}");
+    let choices = " GPU Overview  GPU 0 · GB10  GPU 1 · GB10 ";
+    assert!(rows[1].contains(choices), "{text}");
     assert!(!rows[1].contains("panel"), "{text}");
     // Its panels scroll: a divider says what is above and below (D-116).
     assert!(rows[2].starts_with('├') && rows[2].ends_with('┤'), "{text}");
@@ -479,31 +480,42 @@ fn the_gpu_history_shows_the_gpu_picked_from_the_band_scrolled_to() {
     assert!(screen.scene.pages.below > 0, "{text}");
 }
 
-/// Until a GPU is picked, or once the picked one is gone, the page shows the
-/// first; a host of one GPU has nothing to pick, and one without a GPU says
-/// so.
+/// Until a GPU is picked the page shows all of them side by side (D-173),
+/// and once the picked one is gone the first; a host of one GPU has nothing
+/// to pick, and one without a GPU says so. A narrow page names in its title
+/// what it shows.
 #[test]
-fn the_gpu_history_shows_the_first_gpu_until_another_is_picked() {
+fn the_gpu_history_shows_every_gpu_until_one_is_picked() {
     let history = history_view();
     let gpus = history_gpus(&history);
-    let page = |history: &HistoryView, picked: Option<&str>| {
+    let sized = |history: &HistoryView, picked: Option<&str>, size| {
         let mut ui = on(Tab::GpuHistory);
-        ui.gpu = picked.map(Into::into);
-        drawn(&model_of(Some(history.clone()), None), &ui, (120, 40), draw)
+        ui.pick_gpu(picked.map(Into::into));
+        drawn(&model_of(Some(history.clone()), None), &ui, size, draw)
     };
+    let page = |history: &HistoryView, picked| sized(history, picked, (120, 40));
     let lit = |screen: &Screen| {
         let mut lights = screen.scene.lights.iter();
         lights
             .find(|light| light.of == "gpu")
             .map(|light| light.area)
     };
-    for picked in [None, Some("gpu:gone")] {
-        let screen = page(&history, picked);
-        assert_eq!(
-            lit(&screen),
-            screen.area_of(&Hit::Gpu(gpus[0].entity_id.clone()))
-        );
-        assert!(screen.contains("80G┤"), "GPU 0's memory");
+    let screen = page(&history, None);
+    assert_eq!(lit(&screen), screen.area_of(&Hit::EveryGpu));
+    let memories = ["80G┤", "64G┤"].map(|scale| screen.contains(scale));
+    assert_eq!(memories, [true; 2], "{}", screen.text());
+    let screen = page(&history, Some("gpu:gone"));
+    let first = Hit::Gpu(gpus[0].entity_id.clone());
+    assert_eq!(lit(&screen), screen.area_of(&first));
+    assert!(screen.contains("80G┤") && !screen.contains("64G┤"));
+    let second = gpus[1].entity_id.as_str();
+    for (picked, title) in [
+        (None, "GPU History · GPU Overview ─"),
+        (Some(second), "GPU History · GPU 1 · GB10 ─"),
+    ] {
+        let narrow = sized(&history, picked, (80, 22));
+        assert!(narrow.row(0).contains(title), "{}", narrow.row(0));
+        assert!(!page(&history, picked).row(0).contains(title));
     }
     let mut one = history;
     one.charts

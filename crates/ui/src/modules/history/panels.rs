@@ -17,7 +17,8 @@
 //! fan's speed under it, and its power, each against its own scale. A
 //! companion strip that stayed at zero over the whole window (a fan that
 //! never turned, GB10's memory activity) is left out: no chart stands
-//! empty.
+//! empty. All GPUs together are compared (D-173): the same four panels, each
+//! with a strip for every GPU and without companions.
 
 use dgxtop_core::config::Settings;
 use dgxtop_core::entity::gpu_with_model;
@@ -174,20 +175,21 @@ pub(super) fn machine_panels<'a>(
     )
 }
 
-/// The GPU History's panels: everything on the page is `gpu`'s (D-148).
+/// The GPU History's panels: everything on the page is `gpu`'s (D-148), or
+/// of every GPU (D-173).
 pub(super) fn gpu_panels<'a>(
     history: &'a HistoryView,
-    gpu: &EntityId,
+    gpu: Option<&EntityId>,
     settings: &Settings,
     theme: &ThemePalette,
 ) -> Vec<Panel<'a>> {
-    let charts = history.charts.iter();
-    let charts: Vec<_> = charts.filter(|chart| chart.series.entity == *gpu).collect();
+    let is_shown = |chart: &&HistoryChartView| gpu.is_none_or(|gpu| chart.series.entity == *gpu);
+    let charts: Vec<_> = history.charts.iter().filter(is_shown).collect();
     let panel = |title, kind, label| Panel::new(title, strips_of(&charts, &[(kind, label)], theme));
     // What never left zero is left out (module docs).
     let companion = |kind, label| {
         let mut strips = strips_of(&charts, &[(kind, label)], theme);
-        strips.retain(|strip| strip.peak.is_some_and(|peak| peak > 0.0));
+        strips.retain(|strip| gpu.is_some() && strip.peak.is_some_and(|peak| peak > 0.0));
         strips
     };
     shown(
@@ -353,7 +355,7 @@ mod tests {
     /// The GPU History's of the GPU `index`, all open.
     fn of_gpu(history: &HistoryView, index: usize) -> Vec<Panel<'_>> {
         let gpu = &history_gpus(history)[index].entity_id;
-        gpu_panels(history, gpu, &folded(&[]), ThemePalette::dark())
+        gpu_panels(history, Some(gpu), &folded(&[]), ThemePalette::dark())
     }
 
     fn titles<'a>(panels: &'a [Panel<'_>]) -> Vec<&'a str> {
@@ -488,6 +490,37 @@ mod tests {
         let memory = |index| of_gpu(&history, index)[1].strips[0].scale;
         assert_eq!(memory(0), Some(80.0 * GIB));
         assert_eq!(memory(1), Some(64.0 * GIB));
+    }
+
+    /// All GPUs side by side (D-173): the panels one GPU has, each with a
+    /// strip for every GPU in its name and color and against its own scale.
+    #[test]
+    fn the_gpu_overview_compares_the_gpus() {
+        let theme = ThemePalette::dark();
+        let mut history = history_view();
+        let busy = charts_of(&mut history, Kind::GpuUtilization)[0].clone();
+        let subject = busy.subject.clone();
+        let companion = (Some(100.0), 40.0);
+        let companion = chart_of(
+            &busy,
+            Kind::GpuMemoryActivity,
+            &subject,
+            Unit::Percent,
+            companion,
+        );
+        history.charts.push(companion);
+        let panels = gpu_panels(&history, None, &folded(&[]), theme);
+        assert_eq!(folds(&panels), folds(&of_gpu(&history, 0)));
+        assert_eq!(titles(&panels)[0], "GPU utilization", "no companions");
+        for panel in &panels {
+            assert_eq!(labels(panel), ["GPU 0", "GPU 1"], "{}", panel.title);
+            let colors = panel.strips.iter().map(|strip| strip.label.style.fg);
+            let own = [0, 1].map(|gpu| Some(theme.gpu_color(gpu)));
+            assert_eq!(colors.collect::<Vec<_>>(), own);
+        }
+        let memory = panels[1].strips.iter().map(|strip| strip.scale);
+        let totals = [Some(80.0 * GIB), Some(64.0 * GIB)];
+        assert_eq!(memory.collect::<Vec<_>>(), totals);
     }
 
     /// A GPU's memory activity goes under its utilization and its fan under

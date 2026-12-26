@@ -28,7 +28,7 @@ use super::layout::{AXIS_ROWS, paginate, plan};
 use super::panels::{Panel, cut_to_fit};
 use super::run_header::header_lines;
 use super::strip::{Paint, Strip};
-use super::{draw_bands, draw_bar_row, strip_counts};
+use super::{draw_bands, draw_bar_row, size_choices, strip_counts};
 use crate::format::{
     NOT_AVAILABLE, clean, counted, display_width, format_local_short, format_optional, format_span,
     format_span_seconds, format_value, gpu_number,
@@ -251,9 +251,9 @@ fn draw_run(
     let layout = plan(area.width, band_rows, &strips[shown.clone()], 0);
 
     let chosen = history.run_charts.bar;
-    let sizes = (BarSize::ALL.as_slice(), chosen);
+    let sizes = size_choices(&BarSize::ALL, chosen);
     let notes = bar_notes(detail, chosen, layout.below.panels);
-    draw_bar_row(canvas, bar_row, sizes, std::iter::empty(), &notes, theme);
+    draw_bar_row(canvas, bar_row, (sizes, Vec::new()), &notes, theme);
     let next = panels[panels_of(page + 1)].iter();
     let mut next: Vec<String> = next.map(|panel| panel.title.clone()).collect();
     if next.is_empty() {

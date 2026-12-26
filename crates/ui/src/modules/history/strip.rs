@@ -265,7 +265,7 @@ mod tests {
         };
         let theme = ThemePalette::dark();
         let gpu = &history_gpus(history)[0].entity_id;
-        let of_gpu = gpu_panels(history, gpu, &settings, theme);
+        let of_gpu = gpu_panels(history, Some(gpu), &settings, theme);
         let machine = machine_panels(history, &settings, theme).into_iter();
         machine.chain(of_gpu).collect()
     }
