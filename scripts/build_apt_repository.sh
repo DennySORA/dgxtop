@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Turns published release archives into a signed apt repository.
 #
-#   APT_SIGNING_KEY_ID=<fingerprint> scripts/build_apt_repository.sh RELEASES OUTPUT
+#   SIGNING_KEY_ID=<fingerprint> scripts/build_apt_repository.sh RELEASES OUTPUT
 #
 # RELEASES holds one directory per release tag (v2.7.0/, ...), each with the
 # release's two .tar.gz archives and its SHA256SUMS. OUTPUT must not exist; it
@@ -23,36 +23,14 @@ LICENSE_FILE="$(cd "$(dirname "$0")/.." && pwd)/LICENSE"
 # A published file must be readable by the web server whatever the umask.
 umask 022
 
-fail() { printf '[error] %s\n' "$1" >&2; exit 1; }
-
-rust_target() {
-    case "$1" in
-        amd64) echo x86_64-unknown-linux-gnu ;;
-        arm64) echo aarch64-unknown-linux-gnu ;;
-        *) fail "no build for architecture $1" ;;
-    esac
-}
-
-# Prints the archive's path once its checksum and its single entry are right.
-verified_archive() {
-    local release="$1" name="$2" expected actual listing
-    [ -f "${release}/${name}" ] || fail "missing ${release}/${name}"
-    expected="$(awk -v file="$name" '$2 == file || $2 == "*" file { print $1 }' "${release}/SHA256SUMS")"
-    [ -n "$expected" ] || fail "SHA256SUMS has no entry for ${name}"
-    actual="$(sha256sum "${release}/${name}" | awk '{ print $1 }')"
-    [ "$expected" = "$actual" ] || fail "checksum mismatch for ${name}"
-    listing="$(tar -tzvf "${release}/${name}")" || fail "${name} is unreadable"
-    [[ "$listing" != *$'\n'* && "$listing" == -* && "$listing" == *" dgxtop" ]] \
-        || fail "${name} must hold exactly one regular file named dgxtop"
-    echo "${release}/${name}"
-}
+# shellcheck source=scripts/release_archives.sh
+source "$(dirname "$0")/release_archives.sh"
 
 build_package() {
     local release="$1" architecture="$2" tag version archive root documentation
     tag="$(basename "$release")"
-    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "not a release tag: ${tag}"
-    version="${tag#v}"
-    archive="$(verified_archive "$release" "dgxtop-${tag}-$(rust_target "$architecture").tar.gz")"
+    version="$(version_of "$tag")"
+    archive="$(verified_archive "$release" "$architecture")"
 
     root="${STAGING}/${version}_${architecture}"
     documentation="${root}/usr/share/doc/dgxtop"
@@ -114,12 +92,12 @@ write_indexes() {
 
 sign() {
     local release="${OUTPUT}/dists/${SUITE}/Release"
-    gpg --batch --yes --local-user "$APT_SIGNING_KEY_ID" --digest-algo SHA512 \
+    gpg --batch --yes --local-user "$SIGNING_KEY_ID" --digest-algo SHA512 \
         --clearsign --output "$(dirname "$release")/InRelease" "$release"
-    gpg --batch --yes --local-user "$APT_SIGNING_KEY_ID" --digest-algo SHA512 \
+    gpg --batch --yes --local-user "$SIGNING_KEY_ID" --digest-algo SHA512 \
         --armor --detach-sign --output "${release}.gpg" "$release"
-    gpg --batch --export "$APT_SIGNING_KEY_ID" > "${OUTPUT}/${KEYRING}"
-    [ -s "${OUTPUT}/${KEYRING}" ] || fail "no public key for ${APT_SIGNING_KEY_ID}"
+    gpg --batch --export "$SIGNING_KEY_ID" > "${OUTPUT}/${KEYRING}"
+    [ -s "${OUTPUT}/${KEYRING}" ] || fail "no public key for ${SIGNING_KEY_ID}"
 }
 
 write_source_entry() {
@@ -134,7 +112,7 @@ SOURCES
 }
 
 [ $# -eq 2 ] || fail "usage: build_apt_repository.sh RELEASES OUTPUT"
-: "${APT_SIGNING_KEY_ID:?set it to the fingerprint of the signing key}"
+: "${SIGNING_KEY_ID:?set it to the fingerprint of the signing key}"
 [ -s "$LICENSE_FILE" ] || fail "missing ${LICENSE_FILE}"
 RELEASES="$(cd "$1" && pwd)"
 [ ! -e "$2" ] || fail "$2 exists already"

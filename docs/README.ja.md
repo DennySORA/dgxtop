@@ -34,6 +34,20 @@ sudo curl -fsSL https://dennysora.github.io/dgxtop/dgxtop.sources -o /etc/apt/so
 sudo apt update && sudo apt install dgxtop
 ```
 
+**Fedora、RHEL、Rocky、AlmaLinux**（`yum` でも同じ）：
+
+```bash
+sudo curl -fsSL https://dennysora.github.io/dgxtop/dgxtop.repo -o /etc/yum.repos.d/dgxtop.repo
+sudo dnf install dgxtop
+```
+
+**openSUSE：**
+
+```bash
+sudo zypper addrepo https://dennysora.github.io/dgxtop/dgxtop.repo
+sudo zypper install dgxtop
+```
+
 **その他の Linux**（root 不要）：
 
 ```bash
@@ -42,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/DennySORA/dgxtop/main/install.sh | 
 
 あとは `dgxtop` と入力するだけです。
 
-glibc 2.34 以降の x86_64 と aarch64 で動きます：Ubuntu 22.04、Debian 12、RHEL 9 以降と WSL 2。GPU の値には NVIDIA ドライバーが必要です。なくても CPU、メモリ、ディスク、ネットワークは表示します。インストーラーはダウンロードを検証し、前の版を残します。`./install.sh --rollback` で戻せ、`bash -s -- --version v3.0.0` で版を選べます。インストーラーから `apt` に替えるときは `~/.local/bin/dgxtop` を削除してください。残すと古いほうが起動することがあります。
+glibc 2.34 以降の x86_64 と aarch64 で動きます：Ubuntu 22.04、Debian 12、RHEL 9 以降と WSL 2。GPU の値には NVIDIA ドライバーが必要です。なくても CPU、メモリ、ディスク、ネットワークは表示します。インストーラーはダウンロードを検証し、前の版を残します。`./install.sh --rollback` で戻せ、`bash -s -- --version v3.0.0` で版を選べます。インストーラーからパッケージに替えるときは `~/.local/bin/dgxtop` を削除してください。残すと古いほうが起動することがあります。
 
 <details>
 <summary>自分でビルドする</summary>

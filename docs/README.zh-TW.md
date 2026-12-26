@@ -34,6 +34,20 @@ sudo curl -fsSL https://dennysora.github.io/dgxtop/dgxtop.sources -o /etc/apt/so
 sudo apt update && sudo apt install dgxtop
 ```
 
+**Fedora、RHEL、Rocky 與 AlmaLinux**（用 `yum` 也一樣）：
+
+```bash
+sudo curl -fsSL https://dennysora.github.io/dgxtop/dgxtop.repo -o /etc/yum.repos.d/dgxtop.repo
+sudo dnf install dgxtop
+```
+
+**openSUSE：**
+
+```bash
+sudo zypper addrepo https://dennysora.github.io/dgxtop/dgxtop.repo
+sudo zypper install dgxtop
+```
+
 **其他 Linux**，不需要 root：
 
 ```bash
@@ -42,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/DennySORA/dgxtop/main/install.sh | 
 
 裝好後輸入 `dgxtop`。
 
-支援 x86_64 與 aarch64，glibc 2.34 以上：Ubuntu 22.04、Debian 12、RHEL 9 之後的版本，以及 WSL 2。GPU 數值需要 NVIDIA 驅動程式；沒有的話，CPU、記憶體、硬碟與網路仍會顯示。安裝程式會驗證下載的檔案並保留前一版：`./install.sh --rollback` 可以換回去，`bash -s -- --version v3.0.0` 可以指定版本。從安裝程式改用 `apt` 時，請刪除 `~/.local/bin/dgxtop`，否則可能還是啟動舊的那個。
+支援 x86_64 與 aarch64，glibc 2.34 以上：Ubuntu 22.04、Debian 12、RHEL 9 之後的版本，以及 WSL 2。GPU 數值需要 NVIDIA 驅動程式；沒有的話，CPU、記憶體、硬碟與網路仍會顯示。安裝程式會驗證下載的檔案並保留前一版：`./install.sh --rollback` 可以換回去，`bash -s -- --version v3.0.0` 可以指定版本。從安裝程式改用套件時，請刪除 `~/.local/bin/dgxtop`，否則可能還是啟動舊的那個。
 
 <details>
 <summary>自己編譯</summary>

@@ -1,13 +1,14 @@
-name: Apt repository
+name: Package repositories
 
-# Rebuilds the signed apt repository on GitHub Pages from the newest published
-# releases, then installs dgxtop from it with apt. release.yml calls it after
-# publishing; on request it also publishes the repository without a release.
+# Rebuilds the signed repositories for apt and for dnf, yum and zypper on
+# GitHub Pages from the newest published releases, then installs dgxtop from
+# them. release.yml calls it after publishing; on request it also publishes
+# them without a release.
 on:
   workflow_call:
     inputs:
       version:
-        description: "Release tag that apt must offer"
+        description: "Release tag the repositories must offer"
         type: string
         required: true
     secrets:
@@ -16,30 +17,30 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag that apt must offer, such as v2.7.0"
+        description: "Release tag the repositories must offer, such as v3.0.0"
         required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: apt-repository
+  group: package-repositories
   cancel-in-progress: false
 
 env:
   VERSION: ${{ inputs.version }}
   # Redirects to the owner's custom domain while there is one.
   REPOSITORY_URL: https://dennysora.github.io/dgxtop
-  # About 10 MB a release; a Pages site may hold 1 GB.
+  # About 20 MB a release; a Pages site may hold 1 GB.
   KEPT_RELEASES: "10"
 
 jobs:
   build:
-    name: build and sign the repository
+    name: build and sign the repositories
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apt-utils
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apt-utils rpm createrepo-c
       # v0.x archives are named and packaged differently.
       - name: Download the newest releases
         env:
@@ -58,16 +59,17 @@ jobs:
           export GNUPGHOME="${RUNNER_TEMP}/gnupg"
           install -d -m 0700 "$GNUPGHOME"
           gpg --batch --import <<<"$APT_SIGNING_KEY"
-          APT_SIGNING_KEY_ID="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')"
-          export APT_SIGNING_KEY_ID
-          BASE_URL="$REPOSITORY_URL" scripts/build_apt_repository.sh releases site
+          SIGNING_KEY_ID="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')"
+          export SIGNING_KEY_ID BASE_URL="$REPOSITORY_URL"
+          scripts/build_apt_repository.sh releases site
+          scripts/build_rpm_repository.sh releases site
           rm -rf "${RUNNER_TEMP:?}/gnupg"
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
 
   deploy:
-    name: publish the repository
+    name: publish the repositories
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -80,7 +82,7 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
-  install:
+  apt:
     name: apt install on ${{ matrix.image }} (${{ matrix.runner }})
     needs: deploy
     strategy:
@@ -109,3 +111,56 @@ jobs:
           apt-get install -y "dgxtop=${VERSION#v}"
           dgxtop --version --verbose | tee version.txt
           grep -qxF "dgxtop ${VERSION#v}" version.txt
+
+  rpm:
+    name: ${{ matrix.tool }} install on ${{ matrix.image }} (${{ matrix.runner }})
+    needs: deploy
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["rockylinux:9", "almalinux:10", "fedora:latest"]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        tool: [dnf]
+        include:
+          - { image: "rockylinux:9", runner: ubuntu-24.04, tool: yum }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    env:
+      TOOL: ${{ matrix.tool }}
+    steps:
+      - name: Install with the README commands and run the binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "${REPOSITORY_URL}/dgxtop.repo" -o /etc/yum.repos.d/dgxtop.repo
+          # GitHub Pages may serve the previous index for up to ten minutes.
+          for attempt in $(seq 1 13); do
+            if "$TOOL" install -y --refresh "dgxtop-${VERSION#v}"; then break; fi
+            test "$attempt" -lt 13 || { echo "${TOOL} does not offer ${VERSION}"; exit 1; }
+            sleep 60
+          done
+          dgxtop --version --verbose | tee version.txt
+          grep -qxF "dgxtop ${VERSION#v}" version.txt
+
+  zypper:
+    name: zypper install on opensuse/leap:15.6 (${{ matrix.runner }})
+    needs: deploy
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      # In a container by hand: the image has no tar, which a job container needs.
+      - name: Install with the README commands and run the binary
+        run: |
+          docker run --rm -e VERSION -e REPOSITORY_URL opensuse/leap:15.6 bash -euo pipefail -c '
+            zypper --non-interactive addrepo "${REPOSITORY_URL}/dgxtop.repo"
+            for attempt in $(seq 1 13); do
+              if zypper --non-interactive --gpg-auto-import-keys refresh dgxtop \
+                && zypper --non-interactive install "dgxtop=${VERSION#v}"; then break; fi
+              test "$attempt" -lt 13 || exit 1
+              sleep 60
+            done
+            dgxtop --version --verbose | tee version.txt
+            grep -qxF "dgxtop ${VERSION#v}" version.txt'

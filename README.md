@@ -43,6 +43,20 @@ sudo curl -fsSL https://dennysora.github.io/dgxtop/dgxtop.sources -o /etc/apt/so
 sudo apt update && sudo apt install dgxtop
 ```
 
+**Fedora, RHEL, Rocky and AlmaLinux** (`yum` works the same):
+
+```bash
+sudo curl -fsSL https://dennysora.github.io/dgxtop/dgxtop.repo -o /etc/yum.repos.d/dgxtop.repo
+sudo dnf install dgxtop
+```
+
+**openSUSE:**
+
+```bash
+sudo zypper addrepo https://dennysora.github.io/dgxtop/dgxtop.repo
+sudo zypper install dgxtop
+```
+
 **Any other Linux**, without root:
 
 ```bash
@@ -55,7 +69,7 @@ It runs on x86_64 and aarch64 with glibc 2.34 or newer: Ubuntu 22.04, Debian 12,
 and WSL 2. GPU values need the NVIDIA driver; without one, the CPU, memory, disks and network still
 show. The script checks what it downloads and keeps the version before: `./install.sh --rollback`
 brings it back, and `bash -s -- --version v3.0.0` takes a certain one. If you change from the script
-to `apt`, delete `~/.local/bin/dgxtop`, or that one may still start.
+to a package, delete `~/.local/bin/dgxtop`, or that one may still start.
 
 <details>
 <summary>Build it yourself</summary>

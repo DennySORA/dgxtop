@@ -129,15 +129,15 @@ jobs:
     with:
       version: ${{ github.ref_name }}
 
-  # Last, so that a fault in the apt repository never holds back the release.
-  apt:
-    name: publish the apt repository
+  # Last, so that a fault in the repositories never holds back the release.
+  packages:
+    name: publish the package repositories
     needs: publish
     permissions:
       contents: read
       pages: write
       id-token: write
-    uses: ./.github/workflows/apt.yml
+    uses: ./.github/workflows/packages.yml
     with:
       version: ${{ github.ref_name }}
     secrets:
