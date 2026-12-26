@@ -96,6 +96,29 @@ impl Tab {
         }
     }
 
+    /// Its name where the row has no room for every title.
+    pub(crate) const fn short(self) -> &'static str {
+        match self {
+            Self::OverviewHistory => "Over Hist",
+            Self::GpuHistory => "GPU Hist",
+            Self::ProcessHistory => "Proc Hist",
+            Self::Overview | Self::Gpu | Self::System | Self::Settings => self.title(),
+        }
+    }
+
+    /// Its name in the narrowest rows.
+    pub(crate) const fn letters(self) -> &'static str {
+        match self {
+            Self::Overview => "Ovr",
+            Self::Gpu => "GPU",
+            Self::OverviewHistory => "OvH",
+            Self::GpuHistory => "GpH",
+            Self::System => "Sys",
+            Self::ProcessHistory => "PrH",
+            Self::Settings => "Set",
+        }
+    }
+
     /// Its place in the header, from 1.
     pub(crate) const fn number(self) -> usize {
         self as usize + 1

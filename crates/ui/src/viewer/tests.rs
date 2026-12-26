@@ -293,6 +293,25 @@ fn the_header_shows_the_total_power_only_while_it_is_read() {
     }
 }
 
+/// A digit alone tells nobody where it leads (D-179).
+#[test]
+fn every_tab_has_a_name_at_every_width() {
+    let model = test_fixtures::view_model(ViewKind::Overview, 1);
+    for width in 40..=220 {
+        for tab in Tab::ALL {
+            let mut ui = UiState::default();
+            ui.shown.tab = tab;
+            let row = screen(&model, &ui, (width, 24)).row(0);
+            for named in Tab::ALL {
+                let is_named = [named.title(), named.short(), named.letters()]
+                    .iter()
+                    .any(|name| row.contains(name));
+                assert!(is_named, "{width}: {named:?} in {row}");
+            }
+        }
+    }
+}
+
 /// What is not as usual stands in the header: a reader that does not answer
 /// by what it reads, and readings that are old.
 #[test]

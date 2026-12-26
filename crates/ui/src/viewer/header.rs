@@ -27,8 +27,9 @@ const GAP: &str = "  ";
 const OLD_INTERVALS: u64 = 3;
 const OLD_MS: u64 = 5_000;
 
-/// The host keeps its room beside the names of the tabs, and so does what
-/// ranks higher; beside their digits only while there is any.
+/// What is not as usual keeps its room beside the tabs. The host and all
+/// below it only take what the names of the tabs leave.
+const UNUSUAL_RANK: u8 = 96;
 const HOST_RANK: u8 = 95;
 const TOTAL_POWER_RANK: u8 = 90;
 
@@ -42,30 +43,59 @@ pub(super) struct Header<'a> {
     pub age_ms: u64,
 }
 
-/// Which tabs have their name beside their digit.
+/// How the tabs are called. A tab always has a name (D-179): a narrow row
+/// shortens the names, and the narrowest leaves out the digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Named {
-    All,
-    Shown,
-    None,
+    /// ` 3 Overview History `
+    Titles,
+    /// ` 3 Over Hist `, the tab shown with its title.
+    ShortBesideTitle,
+    Short,
+    /// ` 3 OvH `, the tab shown with its title.
+    LettersBesideTitle,
+    Letters,
+    /// `OvH`
+    LettersAlone,
 }
 
 impl Named {
-    const WIDEST_FIRST: [Self; 3] = [Self::All, Self::Shown, Self::None];
+    const WIDEST_FIRST: [Self; 6] = [
+        Self::Titles,
+        Self::ShortBesideTitle,
+        Self::Short,
+        Self::LettersBesideTitle,
+        Self::Letters,
+        Self::LettersAlone,
+    ];
+
+    const fn name(self, tab: Tab, is_shown: bool) -> &'static str {
+        match self {
+            Self::Titles => tab.title(),
+            Self::ShortBesideTitle | Self::LettersBesideTitle if is_shown => tab.title(),
+            Self::ShortBesideTitle | Self::Short => tab.short(),
+            Self::LettersBesideTitle | Self::Letters | Self::LettersAlone => tab.letters(),
+        }
+    }
+
+    const fn has_digits(self) -> bool {
+        !matches!(self, Self::LettersAlone)
+    }
 
     fn label(self, tab: Tab, shown: Tab) -> String {
-        match self {
-            Self::All => format!(" {} {} ", tab.number(), tab.title()),
-            Self::Shown if tab == shown => Self::All.label(tab, shown),
-            Self::Shown | Self::None => format!(" {} ", tab.number()),
+        let name = self.name(tab, tab == shown);
+        if self.has_digits() {
+            format!(" {} {name} ", tab.number())
+        } else {
+            name.to_owned()
         }
     }
 
     /// Columns between two tabs.
     const fn gap(self) -> u16 {
         match self {
-            Self::All | Self::Shown => 1,
-            Self::None => 0,
+            Self::LettersBesideTitle | Self::Letters => 0,
+            Self::Titles | Self::ShortBesideTitle | Self::Short | Self::LettersAlone => 1,
         }
     }
 
@@ -83,7 +113,7 @@ impl Header<'_> {
         let facts = self.facts(theme);
         let kept: usize = facts
             .iter()
-            .filter(|fact| fact.rank >= HOST_RANK)
+            .filter(|fact| fact.rank >= UNUSUAL_RANK)
             .map(|fact| fact.width() + GAP.len())
             .sum();
         let left = area.right().saturating_sub(after_brand);
@@ -91,7 +121,7 @@ impl Header<'_> {
         let named = Named::WIDEST_FIRST
             .into_iter()
             .find(|named| named.width(self.tab) <= beside)
-            .unwrap_or(Named::None);
+            .unwrap_or(Named::LettersAlone);
         let tabs = Rect::new(after_brand, area.y, left, 1);
         let after_tabs = self.draw_tabs(canvas, tabs, named, theme);
         let room = usize::from(area.right().saturating_sub(after_tabs).saturating_sub(1));
@@ -117,11 +147,13 @@ impl Header<'_> {
             canvas
                 .buffer_mut()
                 .set_string(x, area.y, &label, theme.label_style());
-            let number = Rect::new(x + 1, area.y, 1, 1);
-            canvas
-                .buffer_mut()
-                .set_style(number, Style::new().fg(theme.accent));
-            canvas.key(number, tab.key(), theme.accent.into());
+            if named.has_digits() {
+                let number = Rect::new(x + 1, area.y, 1, 1);
+                canvas
+                    .buffer_mut()
+                    .set_style(number, Style::new().fg(theme.accent));
+                canvas.key(number, tab.key(), theme.accent.into());
+            }
             if shown {
                 let [_, middle, last] = theme.brand;
                 canvas.light(Light {
