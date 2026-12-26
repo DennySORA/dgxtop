@@ -101,7 +101,8 @@ jobs:
           # GitHub Pages may serve the previous index for up to ten minutes.
           for attempt in $(seq 1 13); do
             apt-get update
-            if apt-cache madison dgxtop | grep -qF " ${VERSION#v} "; then break; fi
+            # Not `grep -q`: it leaves early, and pipefail then fails on apt-cache.
+            if apt-cache madison dgxtop | grep -F " ${VERSION#v} "; then break; fi
             test "$attempt" -lt 13 || { echo "apt does not offer ${VERSION}"; exit 1; }
             sleep 60
           done
