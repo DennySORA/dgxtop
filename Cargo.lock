@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "dgxtop"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "dgxtop-adapters"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "dgxtop-core",
  "libc",
@@ -580,21 +580,21 @@ dependencies = [
 
 [[package]]
 name = "dgxtop-collectors"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "dgxtop-core",
 ]
 
 [[package]]
 name = "dgxtop-compression"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "dgxtop-core",
 ]
 
 [[package]]
 name = "dgxtop-core"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "proptest",
  "serde",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "dgxtop-history"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "dgxtop-collectors",
  "dgxtop-compression",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "dgxtop-manager"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "crossbeam-channel",
  "dgxtop-core",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "dgxtop-runtime"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "crossbeam-channel",
  "dgxtop-core",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "dgxtop-state"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "dgxtop-collectors",
  "dgxtop-core",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "dgxtop-store"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "dgxtop-core",
  "libc",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "dgxtop-ui"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "crossterm",
  "dgxtop-core",
