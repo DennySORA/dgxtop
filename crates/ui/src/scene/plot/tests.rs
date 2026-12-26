@@ -6,6 +6,7 @@ use super::*;
 
 const RED: Rgb = Rgb(200, 0, 0);
 const BLUE: Rgb = Rgb(0, 0, 200);
+const BARS: Pace = Pace::Bars { came_ns: None };
 const FLOWING: Pace = Pace::Flowing {
     end_ns: 0,
     step_ns: 1,
@@ -51,11 +52,11 @@ fn held(level: f64, count: usize) -> Vec<Option<f64>> {
 #[test]
 fn a_cell_shows_two_values() {
     let halves = [0.0, 100.0, 100.0, 0.0, 50.0, 50.0].map(Some);
-    let two_rows = plot(&halves, Pace::Still, Rect::new(0, 0, 3, 2));
+    let two_rows = plot(&halves, BARS, Rect::new(0, 0, 3, 2));
     assert_eq!(rows(&painted(&two_rows, 0.0)), ["▗▖ ", "▐▌▇"]);
     // What nothing is known of is blank, or marked where the chart says so.
     let gaps = [Some(100.0), None, None, None, Some(100.0), Some(100.0)];
-    let mut one_row = plot(&gaps, Pace::Still, Rect::new(0, 0, 3, 1));
+    let mut one_row = plot(&gaps, BARS, Rect::new(0, 0, 3, 1));
     assert_eq!(rows(&painted(&one_row, 0.0)), ["▖ ▆"]);
     one_row.gap = Some(("┈", Color::Gray));
     assert_eq!(rows(&painted(&one_row, 0.0)), ["▖┈▆"]);
@@ -109,6 +110,8 @@ fn a_time_half_unknown_is_a_gap() {
     assert_eq!(curve.mean(8.0, 4.0), None);
     assert_eq!(curve.mean(40.0, 20.0), None, "before the first");
     assert_eq!(curve.peak(FLOWING, 9), Some(80.0));
+    let left = Curve::of([90.0, 10.0, 20.0].map(Some));
+    assert_eq!(left.peak(BARS, 1), Some(20.0), "only what shows");
     assert_eq!(Curve::of([None, Some(f64::NAN)]).peak(FLOWING, 9), None);
 }
 
@@ -119,7 +122,7 @@ fn a_body_takes_the_color_of_the_time_around_it() {
     let steps: Vec<_> = (0..64)
         .map(|half| Some(if half % 2 == 0 { 50.0 } else { 100.0 }))
         .collect();
-    let mut chart = plot(&steps, Pace::Still, Rect::new(0, 0, 20, 4));
+    let mut chart = plot(&steps, BARS, Rect::new(0, 0, 20, 4));
     let colors = std::sync::Arc::from([BLUE, RED]);
     chart.color = Ramp::new(colors, 0.0, 100.0);
     let feet = painted(&chart, 0.0);
@@ -136,7 +139,7 @@ fn a_body_takes_the_color_of_the_time_around_it() {
 /// the least of it wrong, and nothing of either half is lost.
 #[test]
 fn halves_with_different_parts_share_a_cell() {
-    let mut chart = plot(&held(100.0, 2), Pace::Still, Rect::new(0, 0, 1, 2));
+    let mut chart = plot(&held(100.0, 2), BARS, Rect::new(0, 0, 1, 2));
     let look = |chart: &Plot| {
         let cells = painted(chart, 0.0);
         let cells = cells.content.into_iter();

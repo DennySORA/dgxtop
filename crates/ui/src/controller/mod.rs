@@ -15,10 +15,13 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use dgxtop_core::action::Signal;
+use dgxtop_core::bars::{BarSize, Stretch};
 use dgxtop_core::commands::{About, Command, CommandResult, Setting};
 use dgxtop_core::identity::{EntityId, ProcessKey};
-use dgxtop_core::tiers::BarSize;
-use dgxtop_core::view::{BannerLevel, ProcessHistoryView, ProcessesView, SessionState, ViewModel};
+use dgxtop_core::view::{
+    BannerLevel, ProcessHistoryView, ProcessesView, SessionState, TimeAxis, ViewModel,
+};
+use ratatui::layout::Rect;
 
 use crate::modules::folds::{fold_at, fold_of};
 use crate::modules::history::history_gpus;
@@ -189,8 +192,24 @@ impl Controller {
             (Tab::GpuHistory, Some(step @ (Step::Up | Step::Down))) => {
                 self.pick_gpu(step == Step::Down, seen);
             }
-            (Tab::OverviewHistory | Tab::GpuHistory, _) if let Some(longer) = longer_bar(key) => {
-                self.change_bar(longer);
+            (Tab::OverviewHistory | Tab::GpuHistory, _) => self.key_on_charts(key, seen),
+            _ => self.step_or_fold(key, seen),
+        }
+    }
+
+    /// The keys that change what time recorded charts show.
+    fn key_on_charts(&mut self, key: KeyCode, seen: &Seen<'_>) {
+        match key {
+            KeyCode::Char('[') => self.look_beside(false, seen),
+            KeyCode::Char(']') => self.look_beside(true, seen),
+            _ if let Some(longer) = longer_bar(key) => {
+                let bar = self.stretch_mut().bar;
+                let bar = if self.ui.asked.tab == Tab::ProcessHistory {
+                    bar.step(longer)
+                } else {
+                    bar.step_of_the_machine(longer)
+                };
+                self.take_bar(bar, seen);
             }
             _ => self.step_or_fold(key, seen),
         }
@@ -316,7 +335,11 @@ impl Controller {
         }
         let hit = seen.scene.hit(mouse.column, mouse.row);
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => return self.click(hit?, seen),
+            MouseEventKind::Down(MouseButton::Left) => {
+                return self.click(hit?, mouse.column, seen);
+            }
+            MouseEventKind::ScrollLeft => self.look_beside(false, seen),
+            MouseEventKind::ScrollRight => self.look_beside(true, seen),
             MouseEventKind::ScrollUp => self.wheel(Step::Up, hit, seen),
             MouseEventKind::ScrollDown => self.wheel(Step::Down, hit, seen),
             _ => {}
@@ -335,7 +358,7 @@ impl Controller {
         }
     }
 
-    fn click(&mut self, hit: &Hit, seen: &Seen<'_>) -> Option<KeyCode> {
+    fn click(&mut self, hit: &Hit, column: u16, seen: &Seen<'_>) -> Option<KeyCode> {
         if self.ui.mode == Mode::Filter && !matches!(hit, Hit::Key(KeyCode::Enter | KeyCode::Esc)) {
             self.ui.mode = Mode::Normal;
         }
@@ -355,7 +378,8 @@ impl Controller {
                     self.show(Tab::Gpu, seen);
                 }
             }
-            Hit::Bar(size) => *self.bar_mut() = *size,
+            Hit::Bar(size) => self.take_bar(*size, seen),
+            Hit::Chart(plot) => self.look_closer(*plot, column, seen),
             Hit::Run(key) => self.click_run(key, seen),
             Hit::Finished(run) => self.open_finished(run, seen),
             Hit::Cpu => self.ui.cpu_open = !self.ui.cpu_open,
@@ -404,6 +428,7 @@ impl Controller {
         gone |= self.forget_marks();
         match tab {
             _ if gone => {}
+            _ if self.look_at_the_present(seen) => {}
             Tab::ProcessHistory if self.ui.history.opened_from.is_some() => self.close_run(seen),
             Tab::Overview if self.ui.zoomed => self.ui.zoomed = false,
             Tab::Overview | Tab::ProcessHistory => self.clear_filter(),
@@ -462,23 +487,62 @@ impl Controller {
         }
     }
 
-    /// How much one bar of the page covers (D-77, D-78).
-    fn change_bar(&mut self, longer: bool) {
-        let of_run = self.ui.asked.tab == Tab::ProcessHistory;
-        let bar = self.bar_mut();
-        *bar = if of_run {
-            bar.step(longer)
-        } else {
-            bar.step_overview(longer)
-        };
+    /// The time that the recorded charts of the tab show: the chart pages
+    /// share one, the runs have their own (D-80).
+    const fn stretch_mut(&mut self) -> &mut Stretch {
+        match self.ui.asked.tab {
+            Tab::ProcessHistory => &mut self.ui.history.run_charts,
+            _ => &mut self.ui.history.charts,
+        }
     }
 
-    /// The chart pages share a bar size, the runs have their own (D-80).
-    const fn bar_mut(&mut self) -> &mut BarSize {
+    /// The axis of those charts; `None` on a tab without any.
+    fn axis<'a>(&self, seen: &Seen<'a>) -> Option<&'a TimeAxis> {
+        let modules = &seen.model?.modules;
+        let history = &self.ui.history;
         match self.ui.asked.tab {
-            Tab::ProcessHistory => &mut self.ui.history.run_bar,
-            _ => &mut self.ui.history.charts_bar,
+            Tab::OverviewHistory | Tab::GpuHistory => Some(&modules.history.as_deref()?.axis),
+            Tab::ProcessHistory if history.opened_from.is_some() => {
+                let opened = modules.process_history.as_deref()?.opened.as_ref();
+                let opened = opened.filter(|run| Some(&run.info.key) == history.run.as_ref());
+                opened.map(|run| &run.axis)
+            }
+            _ => None,
         }
+    }
+
+    /// How much one bar covers (D-77, D-78); the time in the middle stays.
+    fn take_bar(&mut self, bar: BarSize, seen: &Seen<'_>) {
+        let axis = self.axis(seen);
+        let shown = self.stretch_mut();
+        *shown = axis.map_or(Stretch { bar, until_s: None }, |axis| {
+            axis.in_bars_of(*shown, bar)
+        });
+    }
+
+    /// `[`/`]` and the wheel sideways: half of what shows back, or on, where
+    /// there is something.
+    fn look_beside(&mut self, later: bool, seen: &Seen<'_>) {
+        let axis = self.axis(seen);
+        if let Some(axis) = axis.filter(|axis| later || axis.has_earlier()) {
+            let shown = self.stretch_mut();
+            *shown = axis.beside(*shown, later);
+        }
+    }
+
+    /// A click in `column` of a `plot`: finer bars around the time there.
+    fn look_closer(&mut self, plot: Rect, column: u16, seen: &Seen<'_>) {
+        if let Some(axis) = self.axis(seen) {
+            // From the middle of the column, which holds two bars.
+            let bars = i64::from(plot.right().saturating_sub(column)) * 2 - 1;
+            let time_s = axis.end_s() - bars * axis.window.step_s;
+            *self.stretch_mut() = axis.around(axis.bar.finer(), time_s);
+        }
+    }
+
+    /// Whether the charts of the tab showed an earlier time until now.
+    fn look_at_the_present(&mut self, seen: &Seen<'_>) -> bool {
+        self.axis(seen).is_some() && self.stretch_mut().until_s.take().is_some()
     }
 
     /// Folds `panel` away, or unfolds it (D-114).

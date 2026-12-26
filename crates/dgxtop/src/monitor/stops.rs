@@ -206,7 +206,7 @@ mod tests {
         stop.send(stubborn.request()).unwrap();
         let outcomes = told.iter().take(2).map(|told| match told {
             ControlCompletion::Stop(report) => report.outcome,
-            other @ ControlCompletion::SettingsSaved(_) => panic!("{other:?}"),
+            other => panic!("{other:?}"),
         });
         let outcomes: Vec<StopOutcome> = outcomes.collect();
         assert_eq!(outcomes, [StopOutcome::Sent, StopOutcome::StillRunning]);

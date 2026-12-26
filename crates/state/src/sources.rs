@@ -8,8 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use dgxtop_collectors::change::{self, Timed};
 use dgxtop_core::identity::{Series, SourceId};
-use dgxtop_core::overview_history::is_overview_series;
 use dgxtop_core::reading::{AdapterId, Answer, Missing, ReadGroup, Sample, Source};
+use dgxtop_core::recorded::is_charted;
 use dgxtop_core::snapshot::{LastGood, Piece, Value, Values};
 
 use crate::trends::is_drawn;
@@ -48,7 +48,7 @@ pub(crate) fn carried_over(before: &mut Vec<KnownSource>, now: Vec<Source>) -> V
                 looked: known.as_ref().and_then(|known| known.looked),
                 counted: known.and_then(|known| known.counted),
                 pieces: Vec::new(),
-                is_charted: is_drawn(&source.series) || is_overview_series(&source.series),
+                is_charted: is_drawn(&source.series) || is_charted(&source.series),
                 source,
                 is_fallback: false,
             }

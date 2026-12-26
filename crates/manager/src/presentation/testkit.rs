@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use dgxtop_core::clock::NANOS_PER_SECOND;
-use dgxtop_core::process_model::{ProcessHistoryModel, RunDetail};
+use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::snapshot::Snapshot;
 use dgxtop_core::testing;
 use dgxtop_core::users::UserNames;
@@ -11,6 +11,7 @@ use dgxtop_core::view::{DiskHistory, HistoryView, ReaderStatus, SessionState};
 use dgxtop_state::Trends;
 
 use super::Moment;
+use crate::history::OpenedRun;
 use crate::settings::{RunSettings, StartSettings};
 use crate::slowdown::GpuSlowdown;
 
@@ -31,7 +32,7 @@ pub(crate) struct Stage {
     pub(crate) history: Option<Arc<HistoryView>>,
     pub(crate) disk_history: DiskHistory,
     pub(crate) processes: ProcessHistoryModel,
-    pub(crate) opened_run: Option<RunDetail>,
+    pub(crate) opened_run: Option<OpenedRun>,
     pub(crate) users: UserNames,
 }
 

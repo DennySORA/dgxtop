@@ -856,13 +856,16 @@ fn the_gpu_view_switches_the_gpu_and_turns_its_pages() {
 fn the_chart_pages_step_bars_scroll_and_pick_the_gpu() {
     let mut desk = Desk::on(Tab::OverviewHistory);
     desk.size = (120, 20);
-    let first = desk.ui().history.charts_bar;
+    let first = desk.ui().history.charts.bar;
     desk.keys("l");
-    assert_eq!(desk.ui().history.charts_bar, first.step_overview(true));
+    assert_eq!(
+        desk.ui().history.charts.bar,
+        first.step_of_the_machine(true)
+    );
     desk.keys("W h w");
-    assert_eq!(desk.ui().history.charts_bar, first);
+    assert_eq!(desk.ui().history.charts.bar, first);
     desk.click_on(&Hit::Bar(BarSize::OneHour));
-    assert_eq!(desk.model.session.overview_bar.token(), "1h");
+    assert_eq!(desk.model.session.charts.bar.token(), "1h");
     desk.keys("Down Down Up");
     assert_eq!(desk.ui().page(), 1);
     desk.keys("PgDn PgDn PgDn PgDn PgDn PgDn PgDn PgDn ^U");
@@ -870,7 +873,7 @@ fn the_chart_pages_step_bars_scroll_and_pick_the_gpu() {
     assert_eq!(screen.scene.pages.below, 1, "{}", screen.text());
     desk.keys("4");
     assert_eq!(desk.ui().page(), 0, "every tab has a page of its own");
-    assert_eq!(desk.ui().history.charts_bar.token(), "1h");
+    assert_eq!(desk.ui().history.charts.bar.token(), "1h");
     desk.keys("Down");
     assert_eq!(desk.ui().gpu, Some("gpu:GPU-1".into()));
     desk.keys("Down");
@@ -886,6 +889,61 @@ fn the_chart_pages_step_bars_scroll_and_pick_the_gpu() {
         desk.screen().contains(" GPU 1 · NVIDIA GB10 ─"),
         "the same GPU"
     );
+}
+
+/// `[`/`]` go back and on by half of what the charts show, on both chart
+/// pages alike; other bars keep the time in the middle, a click looks closer
+/// where it is made, and `Esc` returns to the present.
+#[test]
+fn the_chart_pages_look_back_in_time() {
+    let mut desk = Desk::on(Tab::OverviewHistory);
+    let axis = desk.model.modules.history.as_ref().unwrap().axis;
+    let half_s = axis.span_s() / 2;
+    let until = |desk: &Desk| desk.model.session.charts.until_s;
+    desk.keys("]");
+    assert_eq!(until(&desk), None, "nothing is known of later");
+    desk.keys("[ [ [ ]");
+    assert_eq!(until(&desk), Some(axis.recorded.1 - 2 * half_s));
+    desk.keys("4 W w");
+    assert_eq!(until(&desk), Some(axis.recorded.1 - 2 * half_s));
+    desk.mouse(MouseEventKind::ScrollRight, (5, 5));
+    desk.mouse(MouseEventKind::ScrollRight, (5, 5));
+    assert_eq!(until(&desk), None);
+
+    let screen = desk.screen();
+    let plots = screen.scene.hits.iter();
+    let mut plots = plots.filter(|(_, hit)| matches!(hit, Hit::Chart(_)));
+    let (plot, _) = plots.next().unwrap();
+    let place = (plot.right() - 10, plot.y);
+    desk.mouse(MouseEventKind::Down(MouseButton::Left), place);
+    let closer = desk.model.session.charts;
+    assert_eq!(closer.bar, BarSize::FifteenSeconds);
+    let middle_s = closer.until_s.unwrap() - half_s / 4;
+    assert_eq!(middle_s, axis.end_s() - 19 * 60, "that column's");
+    desk.keys("Esc");
+    assert_eq!(until(&desk), None);
+    assert_eq!(desk.tab(), Tab::GpuHistory);
+}
+
+/// A run opens as a whole; `Esc` goes to its end before it closes the run.
+#[test]
+fn an_opened_run_looks_back_in_time() {
+    let mut desk = Desk::on(Tab::ProcessHistory);
+    desk.keys("Enter [");
+    let whole = desk.model.session.run;
+    assert_eq!(whole, Stretch::default(), "all of it shows");
+    let run = desk.runs().opened.as_mut().unwrap();
+    run.axis.recorded.0 -= 86_400;
+    desk.keys("[");
+    assert!(desk.model.session.run.until_s.is_some());
+    desk.keys("Esc");
+    assert_eq!(desk.model.session.run.until_s, None);
+    assert_eq!(desk.opened(), Some(42));
+    desk.keys("[ Enter");
+    assert_eq!(desk.opened(), None);
+    assert_eq!(desk.model.session.run.until_s, None, "read as a whole");
+    desk.keys("Enter");
+    assert_eq!(desk.model.session.run.until_s, None);
 }
 
 /// The cursor of the run list is on a run, wherever new readings move it;
@@ -924,7 +982,7 @@ fn an_opened_run_has_keys_of_its_own() {
     assert!(desk.screen().contains("page 2 of"));
     assert_eq!(desk.run(), Some(42));
     desk.keys("w");
-    assert_eq!(desk.ui().history.run_bar, BarSize::Auto.step(true));
+    assert_eq!(desk.ui().history.run_charts.bar, BarSize::Auto.step(true));
     desk.size = (120, 30);
     assert!(!desk.screen().contains("--preview-method"));
     desk.keys("e");

@@ -1,25 +1,27 @@
 //! # dgxtop-history
 //!
-//! The history of dgxtop (D-79): it takes what the state knows after each
-//! beat, decides what is kept and for how long, and answers the Manager's
-//! reads. The bars of every size are `dgxtop-compression`'s; the files are
-//! the store's.
+//! The history of dgxtop (D-79, D-171): it takes what the state knows after
+//! each beat, records the series the charts show and the GPU processes' runs
+//! by the second, and answers the Manager's reads.
 //!
-//! * [`OverviewHistory`] (D-82): the series of the history charts.
-//! * [`ProcessHistory`] (D-76): the GPU processes' runs, and what each
-//!   process held.
-//!
-//! Both record straight into their bars, answer from memory, and write what
-//! ended to their file once a minute, on a thread the composition root lends
-//! them ([`OverviewHistory::keep`], [`ProcessHistory::keep`]).
+//! What is recorded lies in blocks of time: seconds, which are made into
+//! minutes, which are made into quarters of an hour. Packed by
+//! `dgxtop-compression`, a day of seconds takes a megabyte or two. The
+//! [`Keeper`] works on a thread the composition root lends it: it closes the
+//! blocks whose time is over and keeps them in the store's file.
 
 #![forbid(unsafe_code)]
 
+mod blocks;
 mod clock;
-mod held;
+mod earlier;
+mod history;
 mod keeper;
-mod overview;
+mod pen;
 mod process;
+mod series;
+#[cfg(test)]
+mod tests;
 
-pub use overview::OverviewHistory;
-pub use process::ProcessHistory;
+pub use history::{History, Pages};
+pub use keeper::Keeper;

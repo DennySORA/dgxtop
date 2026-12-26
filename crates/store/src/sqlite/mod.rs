@@ -19,7 +19,6 @@ use std::time::Duration;
 use dgxtop_core::errors::InfraError;
 use dgxtop_core::ports::{LogLevel, Logger};
 use dgxtop_core::text::sanitize_message;
-use dgxtop_core::tiers::TIER_BUCKETS;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::PRIVATE_FILE_MODE;
@@ -31,8 +30,8 @@ const _: () = assert!(rusqlite::ffi::SQLITE_VERSION_NUMBER >= 3_051_003);
 /// "DG", the high half of the `application_id` of dgxtop's files; the low
 /// half is the version of the file's format.
 const FORMAT_MAGIC: i32 = 0x4447_0000;
-/// The most room a database takes on the disk; past it writes fail. Full to
-/// their last bar the two histories take 55 and 60 MiB.
+/// The most room a database takes on the disk; past it writes fail. The
+/// history keeps itself to little more than half of it.
 const MAX_PAGES: i64 = 64 * 1024 * 1024 / 4096;
 /// What the journal keeps after its pages went into the database.
 const MAX_JOURNAL_BYTES: i64 = 4 * 1024 * 1024;
@@ -135,28 +134,8 @@ pub(crate) fn failure(operation: &'static str) -> impl Fn(rusqlite::Error) -> In
     }
 }
 
-/// Cuts a table of bars to the latest [`TIER_BUCKETS`] of each `owner` and
-/// size: the older ones are in the coarser sizes already.
-pub(crate) fn keep_newest_bars(
-    transaction: &Transaction<'_>,
-    table: &str,
-    owner: &str,
-) -> rusqlite::Result<usize> {
-    transaction.execute(
-        &format!(
-            "DELETE FROM {table} WHERE ({owner}, tier, start_utc_ns) IN (
-                SELECT {owner}, tier, start_utc_ns FROM (
-                    SELECT {owner}, tier, start_utc_ns, row_number() OVER (
-                        PARTITION BY {owner}, tier ORDER BY start_utc_ns DESC) AS place
-                    FROM {table})
-                WHERE place > ?1)"
-        ),
-        [i64::try_from(TIER_BUCKETS).unwrap_or(i64::MAX)],
-    )
-}
-
 /// Why a file cannot be used.
-enum Unusable {
+pub(crate) enum Unusable {
     /// What is wrong with the file itself: it starts over.
     File(String),
     Else(InfraError),

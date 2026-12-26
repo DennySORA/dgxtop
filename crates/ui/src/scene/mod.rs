@@ -15,9 +15,9 @@ mod bar;
 mod plot;
 
 use crossterm::event::KeyCode;
+use dgxtop_core::bars::BarSize;
 use dgxtop_core::commands::Setting;
 use dgxtop_core::identity::{EntityId, ProcessKey};
-use dgxtop_core::tiers::BarSize;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
@@ -182,6 +182,8 @@ pub(crate) enum Hit {
     Gpu(EntityId),
     /// Lets a bar of the history cover so much.
     Bar(BarSize),
+    /// Looks closer at the time of the bars clicked on in this plot.
+    Chart(Rect),
     /// Selects this run, or opens the selected one.
     Run(ProcessKey),
     /// Opens this run, which just finished.

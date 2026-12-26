@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use dgxtop_core::bars::BarSize;
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::process_history::{GpuFigure, RunMetric};
-use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{
     DiskHistory, HISTORY_PANEL_GAP, HistoryView, ProcessHistoryView, ViewModel,
 };
@@ -18,8 +18,6 @@ use crate::state::UiState;
 use crate::test_fixtures::{self, drawn, history_view, process_history_view, view_model};
 use crate::theme::ThemePalette;
 use crate::views::{Look, Tab};
-
-const SECOND: u64 = 1_000_000_000;
 
 fn on(tab: Tab) -> UiState {
     test_fixtures::on(tab).1
@@ -149,7 +147,8 @@ fn a_tall_run_page_has_full_legends_and_level_colors() {
         .map(|cell| screen[cell].fg)
         .collect();
     assert!(colors.contains(&theme.level_color(1.0)), "{text}");
-    assert!(colors.contains(&theme.level_color(0.1)), "{text}");
+    let mut low = (0..30).map(|percent| theme.level_color(f64::from(percent) / 100.0));
+    assert!(low.any(|low| colors.contains(&low)), "{text}");
 }
 
 /// The Process History list (D-76): the runs in the order the history
@@ -301,8 +300,8 @@ fn a_run_without_open_files_shows_no_empty_chart() {
     let mut charts = detail.charts.iter_mut();
     let files = charts.find(|chart| chart.metric == RunMetric::OpenFiles);
     let files = files.unwrap();
-    files.points.clear();
-    (files.latest, files.mean, files.peak) = (None, None, None);
+    files.means.clear();
+    (files.mean, files.peak) = (None, None);
     for size in [(213, 39), (160, 37), (120, 30)] {
         for (index, page) in run_pages_of(&view, size).iter().enumerate() {
             let place = format!("{size:?} page {}: {}", index + 1, page.text());
@@ -332,11 +331,11 @@ fn a_runs_gpu_panel_shows_each_gpu_it_used() {
     detail.info.gpus = gpus;
     let mut charts = detail.charts.iter();
     let recorded = charts.find(|chart| chart.metric == RunMetric::Gpu0Memory);
-    let recorded = recorded.unwrap().points.clone();
+    let recorded = recorded.unwrap().means.clone();
     for chart in &mut detail.charts {
         match chart.metric.gpu_slot() {
-            Some((1, GpuFigure::Utilization)) => chart.points.clear(),
-            Some((1, _)) => chart.points.clone_from(&recorded),
+            Some((1, GpuFigure::Utilization)) => chart.means.clear(),
+            Some((1, _)) => chart.means.clone_from(&recorded),
             _ => {}
         }
     }
@@ -353,7 +352,7 @@ fn a_runs_gpu_panel_shows_each_gpu_it_used() {
     let mut older = process_history_view();
     for chart in &mut older.opened.as_mut().unwrap().charts {
         if chart.metric.gpu_slot().is_some() {
-            chart.points.clear();
+            chart.means.clear();
         }
     }
     let text = run_page_of(&older, 0, (213, 60)).text();
@@ -367,7 +366,7 @@ fn a_runs_gpu_panel_shows_each_gpu_it_used() {
     let detail = wide.opened.as_mut().unwrap();
     for chart in &mut detail.charts {
         if chart.metric.gpu_slot().is_some() {
-            chart.points.clone_from(&recorded);
+            chart.means.clone_from(&recorded);
         }
     }
     let text = run_page_of(&wide, 0, (213, 90)).text();
@@ -613,17 +612,15 @@ fn the_run_page_is_the_opened_runs() {
     assert!(unknown.contains("nothing is recorded of this run yet"));
 }
 
-/// How much of the window is recorded, and why not all of it (D-51): in
+/// How much of the time shown is recorded, and why not all of it (D-51): in
 /// memory only the history starts with dgxtop, on disk only the times it was
 /// not running are missing, and a file that cannot be used is said so.
 #[test]
-fn a_partly_recorded_window_says_how_much_it_holds() {
+fn a_partly_recorded_time_says_how_much_of_it_is_known() {
     let mut history = history_view();
     for chart in &mut history.charts {
-        chart.covered_ns = Some(312 * 60 * SECOND);
+        chart.held_s = 1_512.0;
     }
-    // 80 columns of 5 minutes each.
-    history.end_utc_ns = history.start_utc_ns + 400 * 60 * SECOND;
     for (disk, why) in [
         (DiskHistory::Off, "history starts with dgxtop"),
         (DiskHistory::On, "only while dgxtop runs"),
@@ -633,14 +630,43 @@ fn a_partly_recorded_window_says_how_much_it_holds() {
         ),
     ] {
         history.disk = disk;
-        let recorded = "recorded 5h 12m of 6h 40m";
+        let recorded = "recorded 25m 12s of 1h";
         assert_eq!(
             recorded_notes(&history),
             [format!("{recorded} · {why}"), recorded.to_owned()]
         );
     }
-    history.charts[0].covered_ns = Some(400 * 60 * SECOND);
+    history.charts[0].held_s = 3_600.0;
     assert_eq!(recorded_notes(&history), [""; 0], "one chart is whole");
+    // The last bar began 12 s ago.
+    history.charts[0].held_s = 3_552.0;
+    assert_eq!(recorded_notes(&history).len(), 2);
+    history.axis.recorded.1 -= 48;
+    assert_eq!(recorded_notes(&history), [""; 0], "all that has passed");
+}
+
+/// The title names the time while it is an earlier one.
+#[test]
+fn an_earlier_time_shows_in_the_title() {
+    let mut history = history_view();
+    let mut runs = process_history_view();
+    let titles = |history: &HistoryView, runs: &ProcessHistoryView| {
+        let model = model_of(Some(history.clone()), Some(runs.clone()));
+        let row = |ui: &UiState| drawn(&model, ui, (120, 30), draw).row(0);
+        [row(&on(Tab::GpuHistory)), row(&on_the_run())]
+    };
+    for title in titles(&history, &runs) {
+        assert!(!title.contains(" – "), "{title}");
+    }
+    history.axis.recorded.1 += 60;
+    let run = runs.opened.as_mut().unwrap();
+    run.axis.recorded.1 += 60;
+    let [charts, run] = titles(&history, &runs);
+    assert!(
+        charts.contains("GPU History · 01-01 01:47 – 02:47"),
+        "{charts}"
+    );
+    assert!(run.contains("run · 10-04 08:10 – 09:30"), "{run}");
 }
 
 /// While a chart page's panels scroll its divider says what is above and
@@ -682,9 +708,9 @@ fn every_bar_size_is_a_button() {
     let view = process_history_view();
     let charts = shown_runs(&view, &on(Tab::OverviewHistory), (213, 40));
     let run = run_page_of(&view, 0, (213, 40));
-    for size in BarSize::fixed() {
-        assert!(charts.area_of(&Hit::Bar(size)).is_some(), "{size:?}");
-        assert!(run.area_of(&Hit::Bar(size)).is_some(), "{size:?}");
+    for size in &BarSize::ALL[1..] {
+        assert!(charts.area_of(&Hit::Bar(*size)).is_some(), "{size:?}");
+        assert!(run.area_of(&Hit::Bar(*size)).is_some(), "{size:?}");
     }
     assert!(charts.area_of(&Hit::Bar(BarSize::Auto)).is_none());
     assert!(run.area_of(&Hit::Bar(BarSize::Auto)).is_some());

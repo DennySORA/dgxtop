@@ -1,194 +1,214 @@
-//! Keeps a history in its file, on a thread of its own.
+//! Keeps the history on a thread of its own: in its file, or without one in
+//! memory alone.
 //!
-//! The file is read once at the start; the coarser bars it lacks are made of
-//! the finer ones. Then, a little after each full minute, the bars that
-//! ended since the last time are written in one transaction, the first time
-//! with the ones that had to be made; what a failed write left out goes with
-//! the next one, since the bars are all still in memory. At the end the
-//! unfinished minute goes too.
+//! The file is read once at the start. A little after each full minute the
+//! blocks whose time is over are closed, and everything that changed is
+//! written in one transaction; what a failed write left out goes with the
+//! next one. In between the keeper brings back what a chart waits for. At
+//! the end it writes the rest.
 
-use std::sync::Arc;
+use std::fmt;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use dgxtop_compression::{BarSeries, Bucket};
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::errors::InfraError;
-use dgxtop_core::ports::{LogLevel, Logger};
-use dgxtop_core::tiers::Tier;
+use dgxtop_core::ports::{HistoryStore, LogLevel, Logger};
+use dgxtop_core::recorded::{Level, Recorded};
 use dgxtop_core::view::DiskHistory;
 
 use crate::clock::Now;
+use crate::earlier;
+use crate::history::{Book, Saved, lock};
 
+const LOG: &str = "history";
+const MINUTE_NS: i64 = 60_000_000_000;
 /// The last readings of a minute have come in this long after it.
 const GRACE_NS: i64 = 3_000_000_000;
 
-/// A history and its file.
-pub(crate) trait Kept {
-    /// The target of its log lines.
-    const TARGET: &'static str;
-
-    /// Reads the file and starts recording on top of it, or without it when
-    /// it cannot be read.
-    fn open(&mut self, now: Now) -> Result<(), InfraError>;
-    fn save(&mut self, lacking: Lacking) -> Result<(), InfraError>;
-    fn prune(&mut self) -> Result<(), InfraError>;
-    fn set_disk(&self, disk: DiskHistory);
-}
-
-/// The bars a file lacks.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Lacking {
-    /// Nothing was written since it was read: the bars made then go too.
-    first: bool,
-    /// It holds every other bar that ended by then.
-    after: i64,
-    pub(crate) until: i64,
-    /// The recording ends here: the minute being filled goes too.
-    closing: bool,
-}
-
-impl Lacking {
-    pub(crate) fn of<B: Bucket>(self, bars: &mut BarSeries<B>) -> Vec<(Tier, B)> {
-        if !self.first {
-            bars.forget_made();
-        }
-        let is_over = |(tier, bucket): &(Tier, B)| end_of(*tier, bucket) <= self.after;
-        let made = bars.made().iter().copied().filter(is_over);
-        let unfinished = bars
-            .buckets(Tier::OneMinute)
-            .back()
-            .filter(|minute| self.closing && end_of(Tier::OneMinute, *minute) > self.until);
-        made.chain(bars.ended((self.after, self.until)))
-            .chain(unfinished.map(|minute| (Tier::OneMinute, *minute)))
-            .collect()
-    }
-}
-
 /// See the module documentation.
-pub(crate) struct Keeper<H> {
-    history: H,
+pub struct Keeper {
+    book: Arc<Mutex<Book>>,
     clock: Arc<dyn TimeProvider>,
-    logger: Arc<dyn Logger>,
-    /// Every bar that ended by then is in the file, but for the ones made
-    /// when it was read while `first` holds.
-    saved_until: i64,
-    /// Nothing was written since the file was read.
-    first: bool,
-    /// The file was read or written the last time.
-    keeps_up: bool,
+    woken: Receiver<()>,
 }
 
-impl<H: Kept> Keeper<H> {
+impl fmt::Debug for Keeper {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Keeper").finish_non_exhaustive()
+    }
+}
+
+/// The file and what it holds.
+pub(crate) struct File {
+    store: Box<dyn HistoryStore>,
+    /// `None` while it holds nothing.
+    saved: Option<Saved>,
+    /// It took or gave the last time what it was asked to.
+    works: bool,
+}
+
+impl Keeper {
     pub(crate) const fn new(
-        history: H,
+        book: Arc<Mutex<Book>>,
         clock: Arc<dyn TimeProvider>,
-        logger: Arc<dyn Logger>,
+        woken: Receiver<()>,
     ) -> Self {
-        Self {
-            history,
-            clock,
-            logger,
-            saved_until: i64::MIN,
-            first: true,
-            keeps_up: true,
-        }
+        Self { book, clock, woken }
     }
 
-    /// Reads the file and keeps it until `stop` says so or its sender is
-    /// gone. A file that cannot be read is left alone: the history goes on
-    /// in memory.
-    pub(crate) fn run(mut self, stop: &Receiver<()>) {
-        if !self.load() {
-            return;
-        }
-        while matches!(
-            stop.recv_timeout(self.until_next_minute()),
-            Err(RecvTimeoutError::Timeout)
-        ) {
-            self.save_ended_minutes();
-        }
-        self.save_the_rest();
+    fn book(&self) -> MutexGuard<'_, Book> {
+        lock(&self.book)
     }
 
-    pub(crate) fn load(&mut self) -> bool {
-        let now = Now::of(&*self.clock);
-        self.saved_until = now.utc_ns;
-        let opened = self.history.open(now);
-        let is_open = opened.is_ok();
-        self.show(opened);
-        is_open
-    }
-
-    fn now_utc_ns(&self) -> i64 {
-        Now::of(&*self.clock).utc_ns
-    }
-
-    fn until_next_minute(&self) -> Duration {
-        let now = self.now_utc_ns();
-        let due = last_minute(now)
-            .saturating_add(Tier::OneMinute.step_i64())
-            .saturating_add(GRACE_NS);
-        Duration::from_nanos(u64::try_from(due.saturating_sub(now)).unwrap_or(0))
-    }
-
-    pub(crate) fn save_ended_minutes(&mut self) {
-        let until = last_minute(self.now_utc_ns());
-        // Set back, the clock runs over minutes that were written before.
-        let before = until.saturating_sub(Tier::OneMinute.step_i64());
-        let mut written = self.history.save(Lacking {
-            first: self.first,
-            after: self.saved_until.min(before),
-            until,
-            closing: false,
-        });
-        if written.is_ok() {
-            self.first = false;
-            self.saved_until = until;
-            if until.rem_euclid(Tier::OneHour.step_i64()) == 0 {
-                written = self.history.prune();
+    /// Works until the history is closed. `told` is called when something a
+    /// chart waited for is back.
+    pub fn run(self, store: Option<Box<dyn HistoryStore>>, logger: &dyn Logger, told: impl Fn()) {
+        let mut file = store.and_then(|store| self.open(store, logger));
+        let mut due_ns = next_tick_ns(self.now());
+        loop {
+            let left = Duration::from_nanos(due_ns.saturating_sub(self.now().boot_ns));
+            let woken = self.woken.recv_timeout(left);
+            if self.book().is_closing || woken == Err(RecvTimeoutError::Disconnected) {
+                break;
+            }
+            if let Some(file) = &mut file
+                && self.bring_back(file, logger)
+            {
+                told();
+            }
+            if self.now().boot_ns >= due_ns {
+                self.tick(file.as_mut(), logger);
+                due_ns = next_tick_ns(self.now());
             }
         }
-        self.show(written);
+        self.tick(file.as_mut(), logger);
     }
 
-    pub(crate) fn save_the_rest(&mut self) {
-        let written = self.history.save(Lacking {
-            first: self.first,
-            after: self.saved_until,
-            until: self.now_utc_ns(),
-            closing: true,
-        });
-        self.show(written);
+    fn now(&self) -> Now {
+        Now::of(&*self.clock)
     }
 
-    /// Shows whether the file keeps up, and logs when that changes.
-    fn show(&mut self, done: Result<(), InfraError>) {
-        let kept_up = std::mem::replace(&mut self.keeps_up, done.is_ok());
-        match done {
-            Ok(()) if kept_up => {}
-            Ok(()) => {
-                self.history.set_disk(DiskHistory::On);
-                self.logger
-                    .log(LogLevel::Info, H::TARGET, "the history is kept again");
-            }
+    /// Reads the file and starts the recording on top of it. One that
+    /// cannot be read is left alone: the history goes on in memory.
+    pub(crate) fn open(
+        &self,
+        mut store: Box<dyn HistoryStore>,
+        logger: &dyn Logger,
+    ) -> Option<File> {
+        let loaded = store.load();
+        let now = self.now();
+        let mut recorded = match loaded {
+            Ok(recorded) => recorded,
             Err(error) => {
-                if kept_up {
-                    let line = format!("HISTORY_NOT_KEPT: only this run is shown: {error}");
-                    self.logger.log(LogLevel::Warn, H::TARGET, &line);
-                }
-                self.history
-                    .set_disk(DiskHistory::Failed(error.to_string()));
+                let mut book = self.book();
+                book.open(Recorded::default(), now);
+                book.set_disk(DiskHistory::Failed(error.to_string()));
+                drop(book);
+                logger.log(LogLevel::Warn, LOG, &not_kept(&error));
+                return None;
             }
+        };
+        let earlier = std::mem::take(&mut recorded.earlier);
+        let takes_over = !(earlier.series.is_empty() && earlier.runs.is_empty());
+        let saved = Saved {
+            series: recorded.last_number,
+            runs: 0,
+        };
+        let blocks = earlier::take_over(earlier, &mut recorded, now.utc_s());
+        let mut book = self.book();
+        book.open(recorded, now);
+        for (id, strips) in blocks {
+            book.blocks.lay(id, strips, now.utc_s());
+        }
+        drop(book);
+        let mut file = File {
+            store,
+            saved: (!takes_over).then_some(saved),
+            works: true,
+        };
+        if takes_over {
+            self.tick(Some(&mut file), logger);
+        }
+        Some(file)
+    }
+
+    /// Reads the blocks that charts wait for; whether there were any.
+    pub(crate) fn bring_back(&self, file: &mut File, logger: &dyn Logger) -> bool {
+        let wanted = self.book().blocks.take_wanted();
+        for id in &wanted {
+            let found = file.store.read(*id);
+            self.note(file, found.as_ref().map(|_| ()), logger);
+            // Where the file could not be read the chart asks again.
+            if let Ok(bytes) = found {
+                self.book().blocks.take_back(*id, bytes);
+            }
+        }
+        !wanted.is_empty()
+    }
+
+    /// Closes what is over and writes what changed.
+    pub(crate) fn tick(&self, file: Option<&mut File>, logger: &dyn Logger) {
+        let now_s = self.now().utc_s();
+        let mut book = self.book();
+        book.blocks.close_ended(now_s);
+        book.blocks.rest();
+        let on_disk = file.is_some();
+        book.blocks.prune(|level| budget(level, on_disk));
+        let Some(file) = file else {
+            return;
+        };
+        let (changes, after) = book.unsaved(file.saved);
+        drop(book);
+        let written = file.store.save(&changes);
+        if written.is_ok() {
+            self.book().saved(&changes);
+            file.saved = Some(after);
+        } else {
+            self.book().not_saved(changes);
+        }
+        self.note(file, written.as_ref().copied(), logger);
+    }
+
+    /// Tells the owner when the file stops working, and when it works again.
+    fn note(&self, file: &mut File, done: Result<(), &InfraError>, logger: &dyn Logger) {
+        let worked = std::mem::replace(&mut file.works, done.is_ok());
+        match done {
+            Ok(()) if !worked => {
+                self.book().set_disk(DiskHistory::On);
+                logger.log(LogLevel::Info, LOG, "the history is kept again");
+            }
+            Err(error) if worked => {
+                self.book().set_disk(DiskHistory::Failed(error.to_string()));
+                logger.log(LogLevel::Warn, LOG, &not_kept(error));
+            }
+            Ok(()) | Err(_) => {}
         }
     }
 }
 
-/// The last full minute whose readings have all come in at `now`.
-fn last_minute(now: i64) -> i64 {
-    Tier::OneMinute.align(now.saturating_sub(GRACE_NS), 0)
+/// A little after the next full minute, on the boot clock: the wall clock may
+/// be set back.
+fn next_tick_ns(now: Now) -> u64 {
+    let into_minute = now.utc_ns.saturating_sub(GRACE_NS).rem_euclid(MINUTE_NS);
+    let left = u64::try_from(MINUTE_NS - into_minute).unwrap_or(0);
+    now.boot_ns.saturating_add(left)
 }
 
-fn end_of(tier: Tier, bucket: &impl Bucket) -> i64 {
-    bucket.start_utc_ns().saturating_add(tier.step_i64())
+fn not_kept(error: &InfraError) -> String {
+    format!("HISTORY_NOT_KEPT: only this run is shown: {error}")
+}
+
+/// The bytes of the closed blocks of a level that are kept: with a file days
+/// of seconds even of a busy machine, months of minutes and years of
+/// quarters, 32 MiB in all.
+const fn budget(level: Level, on_disk: bool) -> usize {
+    const MIB: usize = 1 << 20;
+    match (level, on_disk) {
+        (Level::Second | Level::Quarter, true) => 12 * MIB,
+        (Level::Minute, true) => 8 * MIB,
+        (Level::Second, false) => 4 * MIB,
+        (Level::Minute | Level::Quarter, false) => 2 * MIB,
+    }
 }

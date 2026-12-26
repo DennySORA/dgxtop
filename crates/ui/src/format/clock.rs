@@ -30,6 +30,13 @@ pub fn format_local_clock(utc_ns: i64, offset_s: i32) -> String {
     format!("{:02}:{:02}", time.0, time.1)
 }
 
+/// `14:03:22`.
+#[must_use]
+pub fn format_local_second(utc_ns: i64, offset_s: i32) -> String {
+    let (_, time) = parts(utc_ns, offset_s);
+    format!("{:02}:{:02}:{:02}", time.0, time.1, time.2)
+}
+
 /// `10-11`.
 #[must_use]
 pub fn format_local_date(utc_ns: i64, offset_s: i32) -> String {

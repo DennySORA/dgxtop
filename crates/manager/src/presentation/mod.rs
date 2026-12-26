@@ -31,7 +31,7 @@ use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::OverviewPanel;
 use dgxtop_core::entity::HOST;
 use dgxtop_core::metric::Metric;
-use dgxtop_core::process_model::{ProcessHistoryModel, RunDetail};
+use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::reading::AdapterId;
 use dgxtop_core::snapshot::Snapshot;
 use dgxtop_core::users::UserNames;
@@ -45,7 +45,7 @@ use self::cells::Cells;
 use self::gpu::Depth;
 use self::labels::{label_text, note_text};
 pub(crate) use self::runs::{ended_runs, run_request};
-use crate::history::ChartSpec;
+use crate::history::{ChartSpec, OpenedRun};
 use crate::settings::RunSettings;
 use crate::slowdown::GpuSlowdown;
 
@@ -68,7 +68,7 @@ pub(crate) struct Moment<'a> {
     pub(crate) history: Option<&'a Arc<HistoryView>>,
     pub(crate) disk_history: &'a DiskHistory,
     pub(crate) processes: &'a ProcessHistoryModel,
-    pub(crate) opened_run: Option<&'a RunDetail>,
+    pub(crate) opened_run: Option<&'a OpenedRun>,
     /// Who owns a process (D-138).
     pub(crate) users: &'a UserNames,
     /// Local time's offset from UTC, seconds east.

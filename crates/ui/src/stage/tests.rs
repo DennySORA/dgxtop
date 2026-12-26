@@ -132,6 +132,33 @@ fn a_chart_flows_from_beat_to_beat() {
     assert_eq!(edge(&mut stage, 0), ("▗█".into(), Need::Rest));
 }
 
+/// The bars of a chart make room for a new one within a second, then rest;
+/// those of an earlier time stand still.
+#[test]
+fn a_new_bar_moves_in_within_a_second() {
+    const NOW_NS: u64 = 5_000_000_000;
+    let edge = |came_ns, at| {
+        let mut stage = Stage::new(Motion::Full);
+        stage.set_watched(false);
+        stage.beat(ms(0), NOW_NS, ms(1000));
+        let bars = [0.0, 0.0, 0.0, 100.0].map(Some);
+        stage.draw(AREA, ms(0), |canvas| {
+            let chart = Chart::of_bars(&bars, came_ns, FILL).max(Some(100.0));
+            chart.draw(canvas, Rect::new(0, 3, 1, 1));
+            None
+        });
+        stage.frame(ms(0));
+        let (frame, need) = stage.frame(ms(at));
+        (frame.cells()[(0, 3)].symbol().to_owned(), need)
+    };
+    let came = Some(NOW_NS);
+    assert_eq!(edge(came, 50), ("▁".into(), Need::Drift));
+    assert_eq!(edge(came, 900), ("▗".into(), Need::Drift));
+    assert_eq!(edge(came, 1100), ("▗".into(), Need::Rest));
+    assert_eq!(edge(Some(1), 50), ("▗".into(), Need::Rest), "long there");
+    assert_eq!(edge(None, 50), ("▗".into(), Need::Rest));
+}
+
 /// A chart that scales itself to its peak glides to the scale of a new one.
 #[test]
 fn a_new_peak_changes_the_scale_little_by_little() {
@@ -139,7 +166,7 @@ fn a_new_peak_changes_the_scale_little_by_little() {
     let mut height = |peak: f64, at| {
         let halves = [10.0, 10.0, 10.0, 10.0, peak, peak].map(Some);
         stage.draw(AREA, ms(at), |canvas| {
-            Chart::of_halves(&halves, FILL).draw(canvas, Rect::new(0, 3, 3, 1));
+            Chart::of_bars(&halves, None, FILL).draw(canvas, Rect::new(0, 3, 3, 1));
             None
         });
         [at, at + 200, at + 3000].map(|at| {

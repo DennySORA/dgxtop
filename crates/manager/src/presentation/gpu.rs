@@ -143,9 +143,10 @@ pub(crate) fn add_recorded_power(view: &mut GpuView, history: &HistoryView) {
     if history.disk != DiskHistory::On {
         return;
     }
-    let charts = history.charts.iter();
-    let recorded =
-        charts.filter(|chart| chart.kind == HistoryChartKind::GpuPower && chart.points.len() > 1);
+    let recorded = history.charts.iter().filter(|chart| {
+        let days = chart.means.iter().flatten().count();
+        chart.kind == HistoryChartKind::GpuPower && days > 1
+    });
     for chart in recorded {
         let mut cards = view.cards.iter_mut();
         if let Some(card) = cards.find(|card| card.entity_id == chart.series.entity) {
@@ -345,12 +346,13 @@ fn pcie_bandwidth(generation: &MetricCell, width: &MetricCell) -> MetricCell {
 #[cfg(test)]
 mod tests {
     use crate::presentation::testkit::a_second_of;
+    use dgxtop_core::bars::{BarSize, Window};
     use dgxtop_core::entity::{EntityKind, SCOPE_GPU, SCOPE_SYSTEM};
     use dgxtop_core::identity::Series;
     use dgxtop_core::reading::{AdapterId, Missing};
     use dgxtop_core::snapshot::{Snapshot, Value};
     use dgxtop_core::testing::{add, counted, measured, missing, put, snapshot};
-    use dgxtop_core::view::{HistoryChartView, HistoryPointView};
+    use dgxtop_core::view::{HistoryChartView, TimeAxis};
 
     use super::*;
 
@@ -575,32 +577,29 @@ mod tests {
     /// the minutes since the start.
     #[test]
     fn a_bar_without_a_limit_gets_the_peak_of_a_record_of_days() {
-        const DAY: u64 = 86_400_000_000_000;
-        let chart = |gpu: &str, days: u64| HistoryChartView {
+        const DAY_S: i64 = 86_400;
+        let chart = |gpu: &str, days: usize| HistoryChartView {
             kind: HistoryChartKind::GpuPower,
             subject: String::new(),
             series: Series::new(Metric::GpuPowerDraw, gpu, SCOPE_GPU),
             unit: Unit::Watts,
             scale_max: None,
-            points: (0..days)
-                .map(|day| HistoryPointView {
-                    start_utc_ns: day * DAY,
-                    end_utc_ns: (day + 1) * DAY,
-                    mean: Some(10.0),
-                    max: Some(20.0),
-                })
-                .collect(),
+            means: [vec![None], vec![Some(10.0); days]].concat(),
             mean: None,
             peak: Some(80.0),
-            covered_ns: None,
+            held_s: 0.0,
             parts: Vec::new(),
         };
         let peaks = |disk| {
             let mut view = view(&two_gpus(), None, EVERYTHING);
             let history = HistoryView {
-                start_utc_ns: 0,
-                end_utc_ns: 0,
-                utc_offset_s: 0,
+                axis: TimeAxis {
+                    bar: BarSize::OneDay,
+                    window: Window::ending_at(0, DAY_S, 4, 0),
+                    utc_offset_s: 0,
+                    recorded: (0, 0),
+                    came_ns: None,
+                },
                 charts: vec![chart(GB10, 3), chart(RTX, 1)],
                 disk,
             };

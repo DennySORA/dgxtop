@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use dgxtop_core::bars::Stretch;
 use dgxtop_core::commands::{Command, CommandResult, MAX_FILTER_BYTES};
 use dgxtop_core::ports::{Refused, SessionPort, Wake};
 use dgxtop_core::text::sanitize_display;
@@ -72,7 +73,10 @@ impl Session {
     pub(crate) fn show(&mut self, asked: SessionState) {
         self.state = SessionState {
             filter: sanitize_display(&asked.filter, MAX_FILTER_BYTES),
-            overview_bar: asked.overview_bar.for_overview(),
+            charts: Stretch {
+                bar: asked.charts.bar.of_the_machine(),
+                ..asked.charts
+            },
             ..asked
         };
     }
@@ -168,8 +172,8 @@ impl SessionPort for SessionHandle {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use dgxtop_core::bars::BarSize;
     use dgxtop_core::commands::{About, ViewKind};
-    use dgxtop_core::tiers::BarSize;
     use dgxtop_core::view::BannerLevel;
 
     use super::*;
@@ -249,16 +253,20 @@ mod tests {
     fn what_was_asked_for_shows() {
         let (shutdown, _woken) = ShutdownTrigger::new();
         let (mut session, _handle, _commands) = Session::open(shutdown);
+        let of = |bar| Stretch {
+            bar,
+            until_s: Some(7),
+        };
         session.show(SessionState {
             view: ViewKind::History,
             filter: "Comfy\u{1b}[31m".to_owned(),
-            overview_bar: BarSize::Auto,
-            process_bar: BarSize::EighteenHours,
+            charts: of(BarSize::Auto),
+            run: of(BarSize::EighteenHours),
             ..SessionState::default()
         });
         let state = session.state();
         assert_eq!((state.view, &*state.filter), (ViewKind::History, "Comfy"));
-        assert_eq!(state.overview_bar, BarSize::OneMinute, "never auto");
-        assert_eq!(state.process_bar, BarSize::EighteenHours);
+        assert_eq!(state.charts, of(BarSize::OneMinute), "never auto");
+        assert_eq!(state.run, of(BarSize::EighteenHours));
     }
 }

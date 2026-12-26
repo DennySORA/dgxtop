@@ -1,57 +1,51 @@
 //! The history views' time axis (D-50, D-77, D-82): under each column of
-//! panels, a label at every tick of the window on the local clock the bars
-//! follow ([`clock_ticks`]): `14:00`, a day's first tick `10-11`, or for
-//! day steps the dates, at a step that gives the window about six ticks.
-//! The Overview's bars end with the one being filled now and a run's with
-//! its latest, maybe days ago, so both read the clock rather than "ago".
-//! A label that would touch its right neighbour is left out.
+//! panels, a label at every tick of the time shown, on the local clock its
+//! bars follow ([`clock_ticks`]): `14:00`, or `14:00:15` where ticks are
+//! closer than minutes, a day's first tick `10-11`, or for day steps the
+//! dates, at a step that gives about six ticks. The middle of a label stands
+//! at its time. The bars may end days ago, so they read the clock rather
+//! than "ago". A label that would touch its right neighbour is left out.
 
+use dgxtop_core::view::TimeAxis;
 use ratatui::layout::Rect;
 
-use crate::format::{display_width, format_local_clock, format_local_date};
+use crate::format::{
+    display_width, format_local_clock, format_local_date, format_local_second, format_local_short,
+};
 use crate::num::saturate_u16;
 use crate::scene::Canvas;
 use crate::theme::ThemePalette;
 
-/// Most ticks a window gets besides its latest.
+/// Most ticks a chart gets besides its latest.
 const MAX_TICKS: i64 = 6;
+const MINUTE: i64 = 60;
 const DAY: i64 = 86_400;
 /// Steps between two ticks in seconds, the finest first, and the longest,
 /// for the 300 days of day bars.
-const STEPS: [i64; 17] = [
-    60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 14_400, 21_600, 43_200, DAY, 172_800,
-    604_800, 1_209_600, 2_592_000,
+const STEPS: [i64; 21] = [
+    5, 10, 15, 30, MINUTE, 120, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 14_400, 21_600, 43_200,
+    DAY, 172_800, 604_800, 1_209_600, 2_592_000,
 ];
 const LONGEST_STEP: i64 = 90 * DAY;
-const NANOS_PER_SECOND: u64 = 1_000_000_000;
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
-/// The time a page's charts draw, on the wall clock, whole bars of it, and
-/// how far east of UTC the local clock is, in seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Window {
-    pub(super) start_ns: u64,
-    pub(super) end_ns: u64,
-    pub(super) utc_offset_s: i32,
-}
-
-/// A tick: its column in the plot and its label.
+/// A tick: the bars left of it, two a column, and its label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Tick {
-    column: u16,
+    bars: u16,
     label: String,
 }
 
-/// The ticks of `window` over `width` columns at local times on round
-/// steps, the latest first.
-pub(super) fn clock_ticks(window: &Window, width: u16) -> Vec<Tick> {
+/// The ticks of `axis` under `width` columns of its bars at local times on
+/// round steps, the latest first.
+pub(super) fn clock_ticks(axis: &TimeAxis, width: u16) -> Vec<Tick> {
     // Seconds on the local clock from here on.
-    let local =
-        |utc_ns: u64| (utc_ns / NANOS_PER_SECOND).cast_signed() + i64::from(window.utc_offset_s);
-    let (start, end) = (local(window.start_ns), local(window.end_ns));
-    let span = end - start;
-    if width < 2 || span <= 0 {
+    let end = axis.end_s() + i64::from(axis.utc_offset_s);
+    let span = axis.window.step_s * 2 * i64::from(width);
+    if span <= 0 {
         return Vec::new();
     }
+    let start = end - span;
     let mut steps = STEPS.into_iter();
     let step = steps.find(|step| span / step <= MAX_TICKS);
     let step = step.unwrap_or(LONGEST_STEP);
@@ -59,15 +53,17 @@ pub(super) fn clock_ticks(window: &Window, width: u16) -> Vec<Tick> {
     std::iter::successors(Some(latest), |tick| Some(tick - step))
         .take_while(|tick| *tick >= start)
         .map(|tick| {
-            let column = (tick - start) * i64::from(width - 1) / span;
-            let of_day = if tick.rem_euclid(DAY) == 0 {
+            let label = if tick.rem_euclid(DAY) == 0 {
                 format_local_date
+            } else if step < MINUTE {
+                format_local_second
             } else {
                 format_local_clock
             };
+            let bars = (tick - start) / axis.window.step_s;
             Tick {
-                column: u16::try_from(column).unwrap_or(u16::MAX),
-                label: of_day(tick * NANOS_PER_SECOND.cast_signed(), 0),
+                bars: u16::try_from(bars).unwrap_or(u16::MAX),
+                label: label(tick * NANOS_PER_SECOND, 0),
             }
         })
         .collect()
@@ -79,8 +75,8 @@ pub(super) fn draw_axis(canvas: &mut Canvas<'_>, plot: Rect, ticks: &[Tick], the
     let mut free_until = plot.right();
     for tick in ticks {
         let width = saturate_u16(display_width(&tick.label));
-        let centered = (plot.x + tick.column).saturating_sub(width / 2);
-        let x = centered.min(plot.right().saturating_sub(width)).max(plot.x);
+        let left = tick.bars.saturating_sub(width) / 2;
+        let x = plot.x + left.min(plot.width.saturating_sub(width));
         if x + width <= free_until {
             let cells = canvas.buffer_mut();
             cells.set_string(x, plot.y, &tick.label, theme.muted_style());
@@ -89,47 +85,120 @@ pub(super) fn draw_axis(canvas: &mut Canvas<'_>, plot: Rect, ticks: &[Tick], the
     }
 }
 
+/// `keys`, the fullest first, each after those that move the time `axis`
+/// shows, then these alone.
+pub(super) fn with_time_keys(keys: &[&str], axis: Option<&TimeAxis>) -> Vec<String> {
+    let time = axis.map(|axis| match (axis.has_earlier(), axis.is_earlier()) {
+        (true, true) => "[/] time · Esc now",
+        (false, true) => "] later · Esc now",
+        (true, false) => "[ earlier",
+        (false, false) => "",
+    });
+    let Some(time) = time.filter(|time| !time.is_empty()) else {
+        return keys.iter().map(|keys| (*keys).to_owned()).collect();
+    };
+    let keys = keys.iter().map(|keys| format!("{time} · {keys}"));
+    keys.chain([time.to_owned()]).collect()
+}
+
+/// ` · 12-25 22:14 – 23:44` for a title while `axis` shows an earlier time.
+pub(super) fn earlier_time(axis: &TimeAxis) -> String {
+    if !axis.is_earlier() {
+        return String::new();
+    }
+    let [start, end] = [axis.start_s(), axis.end_s()].map(|time| time * NANOS_PER_SECOND);
+    let offset = axis.utc_offset_s;
+    let is_one_day = format_local_date(start, offset) == format_local_date(end, offset);
+    let until = if is_one_day {
+        format_local_clock
+    } else {
+        format_local_short
+    };
+    let from = format_local_short(start, offset);
+    format!(" · {from} – {}", until(end, offset))
+}
+
 #[cfg(test)]
 mod tests {
+    use dgxtop_core::bars::{BarSize, SPARE_BARS, Window};
+
     use super::*;
 
-    const MINUTE: u64 = 60 * NANOS_PER_SECOND;
+    const HOUR: i64 = 3_600;
     /// 2026-10-04T00:00:00Z.
-    const MIDNIGHT: u64 = 1_791_072_000_000_000_000;
+    const MIDNIGHT: i64 = 1_791_072_000;
+    const WIDTH: u16 = 80;
 
-    fn clock_labels((start_ns, end_ns): (u64, u64), utc_offset_s: i32) -> Vec<(u16, String)> {
-        let window = Window {
-            start_ns,
-            end_ns,
+    /// 160 bars of `step_s` that end at `end_s`.
+    fn axis(step_s: i64, end_s: i64, utc_offset_s: i32) -> TimeAxis {
+        TimeAxis {
+            bar: BarSize::OneMinute,
+            window: Window {
+                start_s: end_s - (160 + 2) * step_s,
+                step_s,
+                count: 160 + SPARE_BARS,
+            },
             utc_offset_s,
-        };
-        let ticks = clock_ticks(&window, 81).into_iter();
-        ticks.map(|tick| (tick.column, tick.label)).collect()
+            recorded: (0, end_s - 1),
+            came_ns: None,
+        }
     }
 
-    /// A run's axis reads the local clock, a day's first tick its date.
+    fn labels(axis: &TimeAxis) -> Vec<(u16, String)> {
+        let ticks = clock_ticks(axis, WIDTH).into_iter();
+        ticks.map(|tick| (tick.bars, tick.label)).collect()
+    }
+
+    /// A tick stands at a round local time, a day's first is its date, and
+    /// closer than minutes they tell the seconds.
     #[test]
-    fn a_run_axis_reads_the_local_clock() {
-        // 80 minutes to 09:30 at UTC+8: every 15 minutes.
-        let end = MIDNIGHT + 90 * MINUTE;
-        let labels = clock_labels((end - 80 * MINUTE, end), 8 * 3_600);
-        assert_eq!(labels[0], (80, "09:30".to_owned()));
-        assert_eq!(labels[1], (65, "09:15".to_owned()));
-        assert_eq!(labels.last().unwrap().1, "08:15");
-        // Two days: every 12 hours; midnights as dates.
-        let days = clock_labels((MIDNIGHT - 2 * 24 * 60 * MINUTE, MIDNIGHT), 0);
-        let texts: Vec<&str> = days.iter().map(|(_, label)| label.as_str()).collect();
-        assert_eq!(texts, vec!["10-04", "12:00", "10-03", "12:00", "10-02"]);
-        // Twenty days of day bars: weekly dates.
-        let weeks = clock_labels((MIDNIGHT - 20 * 24 * 60 * MINUTE, MIDNIGHT), 0);
-        assert!(
-            weeks.iter().all(|(_, label)| label.contains('-')),
-            "{weeks:?}"
+    fn the_axis_reads_the_local_clock() {
+        // 80 minutes in bars of 30 s to 09:30 at UTC+8.
+        let end = MIDNIGHT + HOUR + 1_800;
+        let ticks = labels(&axis(30, end, 8 * 3_600));
+        assert_eq!(ticks[0], (160, "09:30".to_owned()));
+        assert_eq!(ticks[1], (130, "09:15".to_owned()));
+        assert_eq!(ticks.last().unwrap().1, "08:15");
+        let seconds = labels(&axis(1, MIDNIGHT + 30, 0));
+        let texts = seconds.iter().map(|(_, label)| label.as_str());
+        let texts: Vec<&str> = texts.collect();
+        assert_eq!(
+            texts,
+            [
+                "00:00:30", "10-04", "23:59:30", "23:59:00", "23:58:30", "23:58:00"
+            ]
         );
-        // Sixty days of day bars (D-82): about six date ticks.
-        let months = clock_labels((MIDNIGHT - 60 * 24 * 60 * MINUTE, MIDNIGHT), 0);
+        // Months of day bars: about six dates.
+        let months = labels(&axis(DAY, MIDNIGHT, 0));
         assert!((4..=7).contains(&months.len()), "{months:?}");
-        // A run whose bars are not read yet has no time to show.
-        assert_eq!(clock_labels((0, 0), 0), []);
+        assert!(months.iter().all(|(_, label)| label.contains('-')));
+        assert_eq!(clock_ticks(&axis(1, MIDNIGHT, 0), 0), []);
+    }
+
+    /// The title names an earlier time, its day once unless it ends on
+    /// another.
+    #[test]
+    fn a_title_names_an_earlier_time() {
+        let mut shown = axis(60, MIDNIGHT + 5 * HOUR, 0);
+        assert_eq!(earlier_time(&shown), "", "up to the present");
+        shown.recorded.1 = MIDNIGHT + 9 * HOUR;
+        assert_eq!(earlier_time(&shown), " · 10-04 02:20 – 05:00");
+        shown.utc_offset_s = -4 * 3_600;
+        assert_eq!(earlier_time(&shown), " · 10-03 22:20 – 10-04 01:00");
+    }
+
+    /// Only the keys that lead somewhere are named.
+    #[test]
+    fn the_keys_of_the_time_lead_somewhere() {
+        let mut shown = axis(60, MIDNIGHT, 0);
+        let named = |axis: &TimeAxis| with_time_keys(&["w bar"], Some(axis));
+        assert_eq!(named(&shown), ["[ earlier · w bar", "[ earlier"]);
+        shown.recorded.1 = MIDNIGHT;
+        assert_eq!(named(&shown)[0], "[/] time · Esc now · w bar");
+        shown.recorded.0 = shown.start_s();
+        assert_eq!(named(&shown)[0], "] later · Esc now · w bar");
+        shown.recorded.1 -= 1;
+        assert_eq!(named(&shown), ["w bar"], "all of it shows");
+        assert_eq!(with_time_keys(&["w bar"], None), ["w bar"]);
     }
 }

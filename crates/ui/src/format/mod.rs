@@ -10,12 +10,15 @@ mod text;
 mod units;
 
 pub use age::{
-    format_age, format_countdown_ms, format_interval_ms, format_span_ns, format_span_seconds,
+    format_age, format_countdown_ms, format_interval_ms, format_span, format_span_seconds,
 };
 pub use cell::{
     CellTone, cell_tone, describe_cell, fitting_text, state_label_for_width, value_text,
 };
-pub use clock::{format_local_clock, format_local_date, format_local_datetime, format_local_short};
+pub use clock::{
+    format_local_clock, format_local_date, format_local_datetime, format_local_second,
+    format_local_short,
+};
 pub use text::{
     clean, counted, display_width, gpu_number, pad_left, pad_right, truncate_middle,
     truncate_to_width, wrap_words,

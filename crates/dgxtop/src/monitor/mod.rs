@@ -2,14 +2,14 @@
 //!
 //! The readers hand what they read to the Manager, which gives the screen
 //! what it shows. A few threads beside it do what takes time: they keep the
-//! histories in their files, save the settings, look at the followed
-//! processes and end those the user asks to end.
+//! history in its file, save the settings, look at the followed processes
+//! and end those the user asks to end.
 //!
 //! ```text
 //! readers ──> Manager <──> screen
 //!               │ ▲
 //!               ▼ │
-//!    settings, stops, probe, histories
+//!    settings, stops, probe, history
 //! ```
 
 mod settings;
@@ -19,7 +19,7 @@ mod worker;
 use std::convert::Infallible;
 use std::io::stdout;
 use std::process::ExitCode;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,10 +29,12 @@ use dgxtop_adapters::procfs::ProcfsProcessProbe;
 use dgxtop_core::action::{Actor, StopRequest, acting_uid};
 use dgxtop_core::clock::{Grid, TimeProvider};
 use dgxtop_core::isolated::isolated;
-use dgxtop_core::ports::{ControlCompletion, LogLevel, Logger, NullLogger, SessionPort};
+use dgxtop_core::ports::{
+    ControlCompletion, HistoryStore, LogLevel, Logger, NullLogger, SessionPort,
+};
 use dgxtop_core::schedule::{Schedule, Wanted};
 use dgxtop_core::snapshot::Host;
-use dgxtop_history::{OverviewHistory, ProcessHistory};
+use dgxtop_history::History;
 use dgxtop_manager::{Inbox, Manager, ManagerPorts, ManagerSetup, SessionHandle, ShutdownTrigger};
 use dgxtop_runtime::clock::{BootClock, local_utc_offset_s};
 use dgxtop_runtime::host::{effective_uid, sudo_uid};
@@ -40,10 +42,9 @@ use dgxtop_runtime::logger::FileLogger;
 use dgxtop_runtime::readers::Readers;
 use dgxtop_runtime::signals::on_termination;
 use dgxtop_runtime::terminal::{NonBlockingTerminal, TtyInputGate};
+use dgxtop_store::history::HistoryFile;
 use dgxtop_store::lock::InstanceLock;
-use dgxtop_store::overview_history::OverviewDatabase;
 use dgxtop_store::paths::{StatePaths, ensure_private_dir};
-use dgxtop_store::process_history::ProcessDatabase;
 
 use crate::cli::Cli;
 use crate::failure::{Failure, warn};
@@ -81,9 +82,9 @@ struct Monitor {
     broken: Receiver<String>,
     /// They end after the Manager, when they have done what it asked for.
     helpers: Vec<Worker>,
-    /// They write until the other end of their channel is dropped, and once
-    /// more then.
-    keepers: Vec<(mpsc::Sender<()>, Worker)>,
+    /// What was recorded, and who keeps it until it is closed.
+    history: History,
+    keeper: Worker,
     files: Option<Files>,
     /// Open as long as the screen is.
     screen: Sender<Infallible>,
@@ -138,10 +139,8 @@ impl Monitor {
         let mut beside = Beside::new(Arc::clone(&clock), Arc::clone(&logger));
         let on_disk = kept.as_ref().filter(|_| in_force.archive_enabled);
         let on_disk = on_disk.map(|kept| &kept.paths);
-        let utc_offset_s = local_utc_offset_s();
-        let overview = beside.overview(&host, utc_offset_s, on_disk)?;
-        let processes = beside.processes(&host, utc_offset_s, on_disk)?;
-        let probe = (!host.is_replay).then(|| beside.probe(processes.clone()));
+        let (history, keeper) = beside.history(&host, on_disk, inbox.completions())?;
+        let probe = (!host.is_replay).then(|| beside.probe(history.clone()));
         let probe = probe.transpose()?;
         let settings_writer = kept.map(|kept| beside.settings(kept, inbox.completions()));
         let stops = beside.stops(inbox.completions())?;
@@ -152,15 +151,14 @@ impl Monitor {
             adapters,
             settings,
             users,
-            utc_offset_s,
+            utc_offset_s: local_utc_offset_s(),
         };
         let ports = ManagerPorts {
             clock,
             logger: Arc::clone(&logger),
             inbox,
             schedule,
-            overview,
-            processes,
+            history: history.clone(),
             probe,
             settings: settings_writer.transpose()?,
             stops,
@@ -183,7 +181,8 @@ impl Monitor {
             manager,
             broken,
             helpers: beside.helpers,
-            keepers: beside.keepers,
+            history,
+            keeper,
             files,
             screen,
         })
@@ -225,12 +224,9 @@ impl Monitor {
         for helper in &self.helpers {
             wait(helper, finished);
         }
-        // Now that nothing more is recorded, they write the last of it.
-        let (keep_on, keepers): (Vec<_>, Vec<_>) = self.keepers.into_iter().unzip();
-        drop(keep_on);
-        for keeper in &keepers {
-            wait(keeper, until);
-        }
+        // Now that nothing more is recorded, the last of it is written.
+        self.history.close();
+        wait(&self.keeper, until);
         for name in late {
             warn(&format!("{name} was still busy at the end"));
         }
@@ -247,7 +243,6 @@ struct Beside {
     clock: Arc<dyn TimeProvider>,
     logger: Arc<dyn Logger>,
     helpers: Vec<Worker>,
-    keepers: Vec<(mpsc::Sender<()>, Worker)>,
 }
 
 impl Beside {
@@ -256,52 +251,35 @@ impl Beside {
             clock,
             logger,
             helpers: Vec::new(),
-            keepers: Vec::new(),
         }
     }
 
-    fn overview(
-        &mut self,
+    /// The history, kept `on_disk` or in memory alone, and the thread that
+    /// keeps it.
+    fn history(
+        &self,
         host: &Host,
-        utc_offset_s: i32,
         on_disk: Option<&StatePaths>,
-    ) -> Result<OverviewHistory, Failure> {
-        let clock = Arc::clone(&self.clock);
-        let history = OverviewHistory::new(clock, utc_offset_s, on_disk.is_some());
-        if let Some(paths) = on_disk {
-            let logger = Arc::clone(&self.logger);
-            let file = paths.history_tiers_database.clone();
-            let file = OverviewDatabase::new(file, host.id.clone(), Arc::clone(&logger));
-            let kept = history.clone();
-            self.keeper("history", move |stop| {
-                kept.keep(Box::new(file), logger, stop);
-            })?;
-        }
-        Ok(history)
-    }
-
-    fn processes(
-        &mut self,
-        host: &Host,
-        utc_offset_s: i32,
-        on_disk: Option<&StatePaths>,
-    ) -> Result<ProcessHistory, Failure> {
-        let (clock, boot) = (Arc::clone(&self.clock), host.boot.clone());
-        let history = ProcessHistory::new(clock, boot, utc_offset_s, on_disk.is_some());
-        if let Some(paths) = on_disk {
-            let logger = Arc::clone(&self.logger);
-            let file = paths.process_history_database.clone();
-            let file = ProcessDatabase::new(file, Arc::clone(&logger));
-            let kept = history.clone();
-            self.keeper("process-history", move |stop| {
-                kept.keep(Box::new(file), logger, stop);
-            })?;
-        }
-        Ok(history)
+        completions: Sender<ControlCompletion>,
+    ) -> Result<(History, Worker), Failure> {
+        let (clock, logger) = (Arc::clone(&self.clock), Arc::clone(&self.logger));
+        let file = on_disk.map(|paths| -> Box<dyn HistoryStore> {
+            let file = paths.history_file.clone();
+            Box::new(HistoryFile::new(file, host.id.clone(), Arc::clone(&logger)))
+        });
+        let (history, keeper) = History::new(clock, host.boot.clone(), file.is_some());
+        let keeper = Worker::start("history", move || {
+            keeper.run(file, &*logger, || {
+                // A full queue is looked through soon, and a chart asks again.
+                let read = ControlCompletion::HistoryRead;
+                completions.try_send(read).unwrap_or_default();
+            });
+        })?;
+        Ok((history, keeper))
     }
 
     /// Looks at the followed processes whenever it is asked to (D-76).
-    fn probe(&mut self, history: ProcessHistory) -> Result<Sender<()>, Failure> {
+    fn probe(&mut self, history: History) -> Result<Sender<()>, Failure> {
         let mut probe = ProcfsProcessProbe::new(Root::host(), Arc::clone(&self.clock));
         // Each look is at whoever is followed then: one that waits is enough.
         let (ask, asked) = bounded(1);
@@ -343,17 +321,6 @@ impl Beside {
         work: impl FnOnce() + Send + 'static,
     ) -> Result<(), Failure> {
         self.helpers.push(Worker::start(name, work)?);
-        Ok(())
-    }
-
-    fn keeper(
-        &mut self,
-        name: &'static str,
-        keep: impl FnOnce(&mpsc::Receiver<()>) + Send + 'static,
-    ) -> Result<(), Failure> {
-        let (keep_on, stop) = mpsc::channel();
-        let keeper = Worker::start(name, move || keep(&stop))?;
-        self.keepers.push((keep_on, keeper));
         Ok(())
     }
 }

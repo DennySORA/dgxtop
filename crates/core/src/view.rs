@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
 
+use crate::bars::{BarSize, SPARE_BARS, Stretch, Window};
 use crate::commands::ViewKind;
 use crate::config::{HeldByCommandLine, Settings};
 use crate::identity::{EntityId, ProcessKey, Series};
@@ -15,7 +16,6 @@ use crate::metric::{Scalar, Unit};
 use crate::process_history::{RunEnd, RunInfo, RunMetric};
 use crate::process_table::GpuUsageKind;
 use crate::reading::AdapterId;
-use crate::tiers::BarSize;
 
 /// Why a cell has a value or none; always told in words, never by a color
 /// alone.
@@ -674,14 +674,106 @@ pub struct ProcessesView {
     pub truncated: bool,
 }
 
-/// One point of a history chart, on the wall clock (D-51), so every boot
-/// shares the chart's time axis.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HistoryPointView {
-    pub start_utc_ns: u64,
-    pub end_utc_ns: u64,
-    pub mean: Option<f64>,
-    pub max: Option<f64>,
+/// The bars every chart of a page draws, on the wall clock (D-51), which
+/// every boot shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeAxis {
+    pub bar: BarSize,
+    /// Its first [`SPARE_BARS`] lie left of what the charts show.
+    pub window: Window,
+    /// The local clock's offset from UTC, seconds east: its bars are those
+    /// of the local clock (D-82).
+    pub utc_offset_s: i32,
+    /// The first and the last second there is to show, UTC.
+    pub recorded: (i64, i64),
+    /// When the last bar came to the others, on the boot clock; `None` where
+    /// none follows: at an earlier time, or of a run that ended.
+    pub came_ns: Option<u64>,
+}
+
+impl TimeAxis {
+    /// The bars its charts show.
+    #[must_use]
+    pub const fn shown(&self) -> usize {
+        self.window.count.saturating_sub(SPARE_BARS)
+    }
+
+    /// When the first of them begins, UTC seconds.
+    #[must_use]
+    pub fn start_s(&self) -> i64 {
+        self.window.bar_start_s(SPARE_BARS)
+    }
+
+    #[must_use]
+    pub fn end_s(&self) -> i64 {
+        self.window.end_s()
+    }
+
+    /// The seconds they cover together.
+    #[must_use]
+    pub fn span_s(&self) -> i64 {
+        self.end_s() - self.start_s()
+    }
+
+    /// Whether they end before what is known now.
+    #[must_use]
+    pub fn is_earlier(&self) -> bool {
+        self.end_s() <= self.recorded.1
+    }
+
+    /// Whether anything was recorded before them.
+    #[must_use]
+    pub fn has_earlier(&self) -> bool {
+        self.recorded.0 < self.start_s()
+    }
+
+    /// Half of what shows further on than `from`, or back.
+    #[must_use]
+    pub fn beside(&self, from: Stretch, later: bool) -> Stretch {
+        let bar = from.bar.step_s().map_or(self.bar, |_| from.bar);
+        let last_s = from.until_s.unwrap_or(self.recorded.1);
+        let half_s = self.half_s(bar);
+        let until_s = if later {
+            last_s.saturating_add(half_s)
+        } else {
+            last_s.saturating_sub(half_s)
+        };
+        self.until(bar, until_s)
+    }
+
+    /// Bars of another size around the middle of `from`; what goes up to the
+    /// present still does.
+    #[must_use]
+    pub fn in_bars_of(&self, from: Stretch, bar: BarSize) -> Stretch {
+        let (Some(_), Some(until_s)) = (bar.step_s(), from.until_s) else {
+            return Stretch { bar, until_s: None };
+        };
+        self.around(bar, until_s.saturating_sub(self.half_s(from.bar)))
+    }
+
+    /// Bars of `bar` with `middle_s` in the middle.
+    #[must_use]
+    pub fn around(&self, bar: BarSize, middle_s: i64) -> Stretch {
+        self.until(bar, middle_s.saturating_add(self.half_s(bar)))
+    }
+
+    /// Bars up to `until_s`, but none of them before the first record.
+    fn until(&self, bar: BarSize, until_s: i64) -> Stretch {
+        let (first_s, latest_s) = self.recorded;
+        let whole_s = 2 * self.half_s(bar) - 1;
+        let until_s = until_s.max(first_s.saturating_add(whole_s));
+        Stretch {
+            bar,
+            until_s: (until_s < latest_s).then_some(until_s),
+        }
+    }
+
+    /// Half of the seconds that bars of `bar` show together.
+    fn half_s(&self, bar: BarSize) -> i64 {
+        let step_s = bar.step_s().unwrap_or(self.window.step_s);
+        let shown = i64::try_from(self.shown()).unwrap_or(i64::MAX);
+        (step_s.saturating_mul(shown) / 2).clamp(1, i64::MAX / 4)
+    }
 }
 
 /// Columns of the history view its panels do not take (the panel border)
@@ -701,8 +793,6 @@ pub const HISTORY_LEGEND_COLUMNS: u16 = 17;
 /// Columns of a history chart's plot on a terminal `columns` wide (D-50):
 /// the panel's width, half the inside when panels stand side by side, less
 /// the gutter and the legend.
-///
-/// Shared so the Manager queries as many points as a plot has columns.
 #[must_use]
 pub const fn history_plot_columns(columns: u16) -> u16 {
     let inside = columns.saturating_sub(HISTORY_CHART_MARGIN_COLUMNS);
@@ -712,6 +802,15 @@ pub const fn history_plot_columns(columns: u16) -> u16 {
         inside
     };
     panel.saturating_sub(HISTORY_GUTTER_COLUMNS + HISTORY_LEGEND_COLUMNS)
+}
+
+/// The bars such a plot shows, two in each column.
+///
+/// Shared so the Manager reads as many as the screen has room for.
+#[must_use]
+pub const fn history_bars(columns: u16) -> usize {
+    let plot = history_plot_columns(columns) as usize;
+    if plot == 0 { 1 } else { plot * 2 }
 }
 
 /// What a history chart shows (D-46); the Viewer picks its words and colors.
@@ -760,7 +859,7 @@ impl HistoryChartKind {
     }
 }
 
-/// One chart of the history view: a series over the requested window.
+/// One chart of the history view: a series over the bars of its axis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryChartView {
     pub kind: HistoryChartKind,
@@ -772,25 +871,23 @@ pub struct HistoryChartView {
     /// Fixed top of the scale (100 %, the RAM total); `None` scales the
     /// chart to its peak.
     pub scale_max: Option<f64>,
-    pub points: Vec<HistoryPointView>,
-    /// Time-weighted mean over the covered part of the window.
+    /// Its mean in each bar of the window; `None` where nothing was
+    /// recorded.
+    pub means: Vec<Option<f64>>,
+    /// Over the time the bars that show hold.
     pub mean: Option<f64>,
-    /// Largest value in the window (from the bucket maxima when buckets
-    /// merge several samples).
+    /// The highest of a second there; of an older time, of a longer step.
     pub peak: Option<f64>,
-    /// Time the history holds in the window: the time its aligned buckets
-    /// recorded (D-50, D-82), of the view's span.
-    pub covered_ns: Option<u64>,
+    /// The seconds those bars hold.
+    pub held_s: f64,
     /// The tracked processes' parts of a memory chart, in slot order
     /// (D-64); empty for other charts.
     pub parts: Vec<HistoryPart>,
 }
 
-/// A tracked process's part of a history chart (D-64): its mean in each cell
-/// of an even grid over the view's window.
+/// A tracked process's part of a history chart (D-64): its mean in each bar.
 ///
-/// A time it was not listed counts as 0; `None` where no process list was
-/// recorded (before this run).
+/// A time it was not listed counts as 0; `None` where nothing was recorded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryPart {
     pub slot: u8,
@@ -859,16 +956,14 @@ pub struct RunDetailView {
     /// The login name of the run's owner, where the host's passwd file
     /// names its uid now (D-138); the run itself keeps the uid.
     pub user: Option<String>,
-    /// The bar size drawn: the session's, or the one `Auto` chose.
-    pub bar: BarSize,
-    /// The time the charts span, UTC: as many bars as a plot has columns,
-    /// ending with the bar of the run's latest sample.
-    pub window_start_utc_ns: u64,
-    pub window_end_utc_ns: u64,
+    /// Its bars end with the run's latest sample unless an earlier time is
+    /// looked at; their size is the one asked for, or the one `Auto` chose.
+    pub axis: TimeAxis,
+    /// One of each figure the run ever told.
     pub charts: Vec<RunChartView>,
 }
 
-/// One chart of a run: a point per bar, and the run's mean and peak.
+/// One chart of a run: its bars, and the run's mean and peak.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunChartView {
     pub metric: RunMetric,
@@ -876,13 +971,12 @@ pub struct RunChartView {
     /// Top of the scale: the host's CPUs or RAM, the GPUs' memory or
     /// utilization; `None` scales the chart to what it draws.
     pub scale_max: Option<f64>,
-    /// The bars with a sample, oldest first; a bar is the mean of its time.
-    pub points: Vec<HistoryPointView>,
+    /// Its mean in each bar of the window; `None` where nothing was
+    /// recorded.
+    pub means: Vec<Option<f64>>,
     /// Over the whole run.
     pub mean: Option<f64>,
     pub peak: Option<f64>,
-    /// The latest bar's mean.
-    pub latest: Option<f64>,
 }
 
 /// Where the history before this run comes from (D-51, D-82).
@@ -900,14 +994,7 @@ pub enum DiskHistory {
 /// below the other on one time axis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryView {
-    /// The time axis every chart shares, on the wall clock (D-51):
-    /// `[start_utc_ns, end_utc_ns)`, a bar for each plot column on the
-    /// local clock, ending with the bar being filled now (D-82).
-    pub start_utc_ns: u64,
-    pub end_utc_ns: u64,
-    /// Local time's offset from UTC, seconds east: the axis reads the
-    /// local clock the bars follow (D-82).
-    pub utc_offset_s: i32,
+    pub axis: TimeAxis,
     pub charts: Vec<HistoryChartView>,
     pub disk: DiskHistory,
 }
@@ -1057,10 +1144,10 @@ pub struct SessionState {
     pub selected_process: Option<ProcessKey>,
     /// Keeps the runs whose name or PID hold it.
     pub filter: String,
-    /// The bar sizes of the Overview History (never `Auto`) and of the
-    /// Process History (D-78, D-80).
-    pub overview_bar: BarSize,
-    pub process_bar: BarSize,
+    /// What the machine's and the GPUs' charts look at (never `Auto`), and
+    /// those of the run (D-78, D-80).
+    pub charts: Stretch,
+    pub run: Stretch,
 }
 
 impl Default for SessionState {
@@ -1070,8 +1157,11 @@ impl Default for SessionState {
             view: ViewKind::Overview,
             selected_process: None,
             filter: String::new(),
-            overview_bar: BarSize::overview_default(),
-            process_bar: BarSize::default(),
+            charts: Stretch {
+                bar: BarSize::OF_THE_MACHINE,
+                until_s: None,
+            },
+            run: Stretch::default(),
         }
     }
 }
@@ -1144,6 +1234,34 @@ mod tests {
         assert_eq!(cell.value_f64(), None);
         assert!(!cell.is_reported());
         assert!(MetricCell::missing(Unit::DegC, CellState::ReadFailed).is_reported());
+    }
+
+    /// Looking back goes half of what shows at a time and leaves neither the
+    /// record nor the present; other bars keep the middle.
+    #[test]
+    fn the_time_that_shows_moves_within_the_record() {
+        let bar = BarSize::OneMinute;
+        let axis = TimeAxis {
+            bar,
+            window: Window::ending_at(100_000, 60, 120 + SPARE_BARS, 0),
+            utc_offset_s: 0,
+            recorded: (0, 100_000),
+            came_ns: None,
+        };
+        let present = Stretch { bar, until_s: None };
+        let back = axis.beside(present, false);
+        assert_eq!(back.until_s, Some(100_000 - 3_600));
+        assert_eq!(axis.beside(back, true), present);
+        let closer = axis.in_bars_of(back, BarSize::OneSecond);
+        assert_eq!(closer.until_s, Some(100_000 - 7_200 + 60));
+        assert_eq!(axis.in_bars_of(closer, bar), back);
+        assert_eq!(axis.in_bars_of(present, BarSize::OneDay).until_s, None);
+        let first = (0..99).fold(present, |at, _| axis.beside(at, false));
+        assert_eq!(first.until_s, Some(7_199), "its first bar is at the left");
+        let whole = axis.around(BarSize::OneDay, 5);
+        assert_eq!(whole.until_s, None, "all of it shows");
+        // What `auto` chose stays when it moves.
+        assert_eq!(axis.beside(Stretch::default(), false), back);
     }
 
     /// The snapshot document of `--snapshot-json` keeps these words.

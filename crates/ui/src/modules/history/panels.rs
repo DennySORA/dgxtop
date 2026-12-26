@@ -23,7 +23,6 @@ use dgxtop_core::config::Settings;
 use dgxtop_core::entity::gpu_with_model;
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::Unit;
-use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::view::{HistoryChartKind as Kind, HistoryChartView, HistoryView};
 use ratatui::text::Span;
 
@@ -278,27 +277,21 @@ fn strip_of<'a>(chart: &'a HistoryChartView, label: &str, theme: &ThemePalette) 
             color.unwrap_or(theme.primary),
         ),
     };
-    let points = &chart.points;
-    let newest = points.iter().rev().find_map(|point| point.mean);
-    let covered_ns = chart.covered_ns.filter(|_| chart.kind.is_power());
+    let joules = chart.mean.map(|watts| watts * chart.held_s);
     Strip {
         label: Span::styled(
             label.to_owned(),
             theme.gpu_style(&chart.subject, theme.title_style()),
         ),
-        points,
+        means: &chart.means,
         parts: &chart.parts,
         unit: chart.unit,
         paint,
         scale,
-        latest: ("now", newest),
         mean: chart.mean,
         peak: chart.peak,
-        // The mean power times the time covered (D-99).
-        energy: chart
-            .mean
-            .zip(covered_ns)
-            .map(|(watts, nanos)| watts * nanos.to_f64_lossy() / 1e9),
+        // The mean power times the time it holds (D-99).
+        energy: joules.filter(|_| chart.kind.is_power()),
     }
 }
 
@@ -485,11 +478,11 @@ mod tests {
             let charts = history.charts.iter();
             let its: Vec<_> = charts
                 .filter(|chart| chart.series.entity == gpu.entity_id)
-                .map(|chart| chart.points.as_ptr())
+                .map(|chart| chart.means.as_ptr())
                 .collect();
             for panel in &panels {
                 assert_eq!(panel.strips.len(), 1, "{}", panel.title);
-                assert!(its.contains(&panel.strips[0].points.as_ptr()));
+                assert!(its.contains(&panel.strips[0].means.as_ptr()));
             }
         }
         let memory = |index| of_gpu(&history, index)[1].strips[0].scale;
@@ -564,7 +557,7 @@ mod tests {
         let template = history.charts[0].clone();
         let power = |kind, subject: &str, peak: f64| HistoryChartView {
             mean: Some(peak / 2.0),
-            covered_ns: Some(3_600 * 1_000_000_000),
+            held_s: 3_600.0,
             ..chart_of(&template, kind, subject, Unit::Watts, (None, peak))
         };
         history.charts.extend([
@@ -600,13 +593,12 @@ mod tests {
         let mut history = history_view();
         let power = charts_of(&mut history, Kind::GpuPower).remove(0);
         power.mean = Some(200.0);
-        power.covered_ns = Some(1_800 * 1_000_000_000);
+        power.held_s = 1_800.0;
         let energy = |history: &HistoryView| of_gpu(history, 0)[3].strips[0].energy;
         let held = energy(&history).unwrap();
         assert!((held - 360_000.0).abs() < 1e-6, "{held}");
-        charts_of(&mut history, Kind::GpuPower)[0].covered_ns = None;
+        charts_of(&mut history, Kind::GpuPower)[0].mean = None;
         assert_eq!(energy(&history), None);
-        assert!(history.charts[0].covered_ns.is_some());
         assert_eq!(machine(&history)[0].strips[0].energy, None, "the CPU's");
     }
 

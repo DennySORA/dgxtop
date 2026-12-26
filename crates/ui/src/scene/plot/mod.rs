@@ -74,10 +74,15 @@ impl Curve {
         (known * 2.0 > from - to).then(|| held / known)
     }
 
-    /// The largest value that the latest `columns` of its chart show.
+    /// The largest value that the latest `columns` of its chart show, with
+    /// the one that a flowing chart is still leaving behind.
     pub(crate) fn peak(&self, pace: Pace, columns: u16) -> Option<f64> {
         let (column, window) = pace.steps();
-        let steps = scaled_floor((f64::from(columns) + 1.0) * column, u16::MAX);
+        let leaving = match pace {
+            Pace::Bars { .. } => 0.0,
+            Pace::Flowing { .. } => 1.0,
+        };
+        let steps = scaled_floor((f64::from(columns) + leaving) * column, u16::MAX);
         let ends = (0..steps).map(f64::from);
         let shown = ends.filter_map(|to| self.mean(to + window, to));
         shown.reduce(f64::max)
@@ -112,8 +117,9 @@ impl From<&Trend> for Curve {
 /// How the steps of a series lie in the columns of its chart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pace {
-    /// Each half of a column is a step of its own.
-    Still,
+    /// Each half of a column is a step of its own. The last one came at
+    /// `came_ns`: the others make room for it within a second.
+    Bars { came_ns: Option<u64> },
     /// A column is the time from one beat to the next, and the chart moves
     /// on with the time after its last step, which ended at `end_ns`. Each
     /// half shows the mean over as much time as a whole column.
@@ -124,7 +130,7 @@ impl Pace {
     /// Steps of a column, and those a half of it shows the mean of.
     fn steps(self) -> (f64, f64) {
         match self {
-            Self::Still => (2.0, 1.0),
+            Self::Bars { .. } => (2.0, 1.0),
             Self::Flowing { .. } => {
                 let beat = f64::from(saturate_u16(Trend::STEPS));
                 (beat, beat)

@@ -1,9 +1,9 @@
 //! What one part of dgxtop needs of another that it does not know: the
-//! files behind the histories, the screen's end of the Manager, the
+//! file behind the history, the screen's end of the Manager, the
 //! terminal and the log.
 //!
 //! `dgxtop` alone puts the parts together. What only has one form is no
-//! trait here: the state, the histories and the readers are used as they
+//! trait here: the state, the history and the readers are used as they
 //! are.
 
 use std::sync::Arc;
@@ -15,62 +15,31 @@ use thiserror::Error;
 use crate::action::StopReport;
 use crate::commands::{Command, CommandResult};
 use crate::errors::InfraError;
-use crate::identity::ProcessKey;
-use crate::overview_history::StoredSeries;
-use crate::process_history::StoredRun;
+use crate::recorded::{BlockId, Changes, Recorded};
 use crate::view::ViewModel;
 
-/// The file the Overview History is kept in (D-82).
-pub trait OverviewStore: Send {
-    /// Opens the file and reads everything it holds, each size of a series
-    /// oldest first.
-    ///
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when the file cannot be opened or read.
-    fn load(&mut self) -> Result<Vec<StoredSeries>, InfraError>;
-    /// Writes the buckets in one transaction, over the ones it holds of the
-    /// same start.
-    ///
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when nothing was written.
-    fn save(&mut self, buckets: &[StoredSeries]) -> Result<(), InfraError>;
-    /// Deletes what the history no longer shows: the buckets of a size past
-    /// its latest [`TIER_BUCKETS`](crate::tiers::TIER_BUCKETS) and the
-    /// series past
-    /// [`MAX_OVERVIEW_SERIES`](crate::overview_history::MAX_OVERVIEW_SERIES).
-    ///
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when nothing was deleted.
-    fn prune(&mut self) -> Result<(), InfraError>;
-}
-
-/// The file the runs are kept in (D-76).
-pub trait ProcessHistoryStore: Send {
-    /// Opens the file and reads every run it keeps, its buckets of each size
-    /// oldest first.
+/// The file the history is kept in (D-171).
+pub trait HistoryStore: Send {
+    /// Opens the file and reads what it holds beside the closed blocks.
     ///
     /// # Errors
     ///
     /// Returns an `InfraError` when the file cannot be opened or read;
     /// nothing in it changed then.
-    fn load(&mut self) -> Result<Vec<StoredRun>, InfraError>;
-    /// Writes the runs and their buckets over what it holds of them, and
-    /// deletes the runs in `gone`, in one transaction.
+    fn load(&mut self) -> Result<Recorded, InfraError>;
+    /// Reads one block; `None` when it holds no such one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` when the file cannot be read.
+    fn read(&mut self, block: BlockId) -> Result<Option<Vec<u8>>, InfraError>;
+    /// Writes `changes` in one transaction, over what it holds of the same
+    /// blocks, series and runs.
     ///
     /// # Errors
     ///
     /// Returns an `InfraError` when nothing was written.
-    fn save(&mut self, runs: &[StoredRun], gone: &[ProcessKey]) -> Result<(), InfraError>;
-    /// Deletes what the history no longer shows: the buckets of a size past
-    /// its latest [`TIER_BUCKETS`](crate::tiers::TIER_BUCKETS).
-    ///
-    /// # Errors
-    ///
-    /// Returns an `InfraError` when nothing was deleted.
-    fn prune(&mut self) -> Result<(), InfraError>;
+    fn save(&mut self, changes: &Changes) -> Result<(), InfraError>;
 }
 
 /// What a worker of the Manager is done with.
@@ -80,6 +49,8 @@ pub enum ControlCompletion {
     SettingsSaved(Result<(), String>),
     /// A step of ending a process.
     Stop(StopReport),
+    /// The history has read what a chart was waiting for.
+    HistoryRead,
 }
 
 /// Ends a frontend's wait for input: something for it arrived.

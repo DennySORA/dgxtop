@@ -1,15 +1,19 @@
 //! # dgxtop-compression
 //!
-//! Compression of dgxtop (D-79): one series kept in buckets of every bar
-//! size (1 minute to 24 hours, D-77, D-78), each size with its latest
-//! buckets, and laid out as the bars of a chart. No I/O, no clock, no
-//! threads.
+//! Compression of dgxtop (D-79, D-171): the samples of many series over one
+//! stretch of time, a [`Strip`] each, packed into a few bytes. A value is
+//! told by how it differs from the one before it, and an adaptive arithmetic
+//! coder makes what comes as expected nearly free. What is lost is less than
+//! a chart shows ([`Grain`]). No I/O, no clock, no threads.
 
 #![forbid(unsafe_code)]
 
-mod bar_series;
-mod bars;
-mod bucket;
+mod coder;
+mod grain;
+mod numbers;
+mod packed;
+mod strip;
 
-pub use bar_series::BarSeries;
-pub use bucket::Bucket;
+pub use grain::Grain;
+pub use packed::{Packed, Strips, Track, pack};
+pub use strip::{Sample, Strip};

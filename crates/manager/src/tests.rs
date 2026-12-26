@@ -23,7 +23,7 @@ use dgxtop_core::schedule::{Beat, Delivery, Schedule, Wanted};
 use dgxtop_core::testing::{self, FakeClock, test_process_key};
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::{BannerLevel, ReaderState, ReaderStatus, SessionState, ViewModel};
-use dgxtop_history::{OverviewHistory, ProcessHistory};
+use dgxtop_history::History;
 
 use crate::{Inbox, Manager, ManagerPorts, ManagerSetup, SessionHandle, StartSettings};
 
@@ -65,6 +65,7 @@ fn bench_with(start: StartSettings, time: Arc<dyn TimeProvider>, clock: Arc<Fake
     let (probe, probes) = bounded(1);
     let (writer, saved) = unbounded();
     let (stops, stop_requests) = bounded(2);
+    let (history, _keeper) = History::new(Arc::clone(&time), boot, false);
     let manager = Manager::new(
         ManagerSetup {
             actor: Actor {
@@ -82,8 +83,7 @@ fn bench_with(start: StartSettings, time: Arc<dyn TimeProvider>, clock: Arc<Fake
             utc_offset_s: 0,
         },
         ManagerPorts {
-            overview: OverviewHistory::new(Arc::clone(&time), 0, false),
-            processes: ProcessHistory::new(Arc::clone(&time), boot, 0, false),
+            history,
             clock: time,
             logger: Arc::new(NullLogger),
             inbox,
@@ -414,7 +414,7 @@ fn the_runs_are_recorded_and_deleted() {
         assert_eq!(bench.probes.try_iter().count(), 1);
         bench.clock.advance_ms(1_000);
     }
-    let runs = |bench: &Bench| bench.manager.processes.latest().runs.len();
+    let runs = |bench: &Bench| bench.manager.history.runs().runs.len();
     assert_eq!(runs(&bench), 2);
     let told = |bench: &mut Bench, command: Command| {
         bench.command(command);
@@ -430,7 +430,7 @@ fn the_runs_are_recorded_and_deleted() {
     }
     let text = "deleted 1 run from the Process History";
     assert_eq!(told(&mut bench, delete_all("job-11")), text);
-    let run = bench.manager.processes.latest().runs[0].info.key.clone();
+    let run = bench.manager.history.runs().runs[0].info.key.clone();
     assert_eq!(run.pid.get(), 10);
     assert_eq!(told(&mut bench, Command::DeleteRuns(vec![run])), text);
     assert_eq!(runs(&bench), 0);

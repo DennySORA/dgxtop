@@ -3,7 +3,7 @@
 
 use dgxtop_core::clock::TimeProvider;
 
-/// A wall clock set back further than this starts a history over from
+/// A wall clock set back further than this starts the history over from
 /// there; within it the readings go on in the minute they were in.
 const SET_BACK_NS: i64 = 60_000_000_000;
 
@@ -19,6 +19,10 @@ impl Now {
             boot_ns: clock.now_boot_ns(),
             utc_ns: i64::try_from(clock.now_utc_ns()).unwrap_or(i64::MAX),
         }
+    }
+
+    pub(crate) const fn utc_s(self) -> i64 {
+        self.utc_ns.div_euclid(1_000_000_000)
     }
 
     /// The time of the boot clock `boot_ns` on the wall clock.

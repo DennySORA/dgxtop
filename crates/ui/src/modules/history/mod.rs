@@ -5,6 +5,8 @@
 //! GPU is looked at is on the first, so switching the GPU changes every
 //! chart of the second.
 //!
+//! - the title, with the time shown while that is an earlier one: `[` and
+//!   `]` go half of it back and on, `Esc` goes to the present;
 //! - the bar row: the sizes of a bar `←`/`→` (and `w`/`W`) step through
 //!   (D-78), on the GPU History of a host of several GPUs the GPU its
 //!   panels show, `↑`/`↓` (D-107), and how much of the charts' span is
@@ -17,7 +19,7 @@
 //!   temperatures and its power, the disk and the network; on the GPU
 //!   History the GPU's utilization and memory, its temperature and power.
 //!   Each panel is a title over its strips ([`strip`]): a gutter with the
-//!   scale, one block column a bar, a legend with the value now, the mean
+//!   scale, two bars in each column, a legend with the value now, the mean
 //!   and the peak;
 //! - the time axis under each column of panels ([`axis`]).
 //!
@@ -35,11 +37,14 @@ mod strip;
 
 pub(crate) use self::panels::history_gpus;
 
-use dgxtop_core::tiers::BarSize;
-use dgxtop_core::view::{DiskHistory, HISTORY_GUTTER_COLUMNS, HistoryView};
+use std::time::Duration;
+
+use dgxtop_core::bars::BarSize;
+use dgxtop_core::num::ToF64Lossy;
+use dgxtop_core::view::{DiskHistory, HISTORY_GUTTER_COLUMNS, HistoryView, TimeAxis};
 use ratatui::layout::Rect;
 
-use self::axis::{Window, clock_ticks, draw_axis};
+use self::axis::{clock_ticks, draw_axis, earlier_time, with_time_keys};
 use self::layout::{AXIS_ROWS, HistoryLayout, plan};
 use self::panels::{Panel, cut_to_fit, gpu_panels, machine_panels};
 use self::runs::draw_runs;
@@ -48,7 +53,7 @@ use super::Show;
 use super::figures::NOT_READ;
 use super::folds::{draw_folded, fold_keys};
 use crate::color::Rgb;
-use crate::format::{counted, display_width, format_span_ns};
+use crate::format::{counted, display_width, format_span};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
@@ -57,8 +62,8 @@ use crate::widgets::{
     Choice, RowCursor, Tail, draw_choices, draw_divider, draw_panel, draw_rule, say,
 };
 
-/// Percent of the window from which on it counts as all recorded.
-const ALL_RECORDED: u64 = 99;
+/// The share of the time shown from which on it counts as all recorded.
+const ALL_RECORDED: f64 = 0.99;
 /// Between the bar sizes, the GPUs and the note.
 const CHOICES_GAP: u16 = 4;
 
@@ -104,7 +109,11 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
     } else {
         BAR_SIZE_KEYS
     };
-    let inner = draw_panel(canvas, area, tab.title(), keys, theme);
+    let axis = history.map(|history| &history.axis);
+    let title = format!("{}{}", tab.title(), axis.map_or_default(earlier_time));
+    let keys = with_time_keys(keys, axis);
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let inner = draw_panel(canvas, area, &title, &keys, theme);
     let Some(history) = history else {
         say(canvas, inner, NOT_READ, theme);
         return;
@@ -118,8 +127,7 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
             hit: Hit::Gpu(gpu.entity_id.clone()),
         });
         // Every size but `auto` (D-78).
-        let sizes: Vec<BarSize> = BarSize::fixed().collect();
-        let sizes = (sizes.as_slice(), show.ui.history.charts_bar);
+        let sizes = (&BarSize::ALL[1..], show.ui.history.charts.bar);
         draw_bar_row(canvas, row, sizes, gpus, &recorded_notes(history), theme);
     }
     let panels = match picked {
@@ -154,12 +162,8 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
         let tails = scroll_tails(layout.above.panels, layout.below.panels, keys);
         draw_divider(canvas, row, &tails, theme);
     }
-    let window = Window {
-        start_ns: history.start_utc_ns,
-        end_ns: history.end_utc_ns,
-        utc_offset_s: history.utc_offset_s,
-    };
-    draw_bands(canvas, &mut rows, (&layout, &panels), &window, theme);
+    let bands = (&layout, panels.as_slice());
+    draw_bands(canvas, &mut rows, bands, &history.axis, theme);
     canvas.pages(layout.above.bands, layout.below.bands);
 }
 
@@ -175,7 +179,7 @@ fn draw_bands(
     canvas: &mut Canvas<'_>,
     rows: &mut RowCursor,
     (layout, panels): (&HistoryLayout, &[Panel<'_>]),
-    window: &Window,
+    axis: &TimeAxis,
     theme: &ThemePalette,
 ) {
     let mut columns = 1;
@@ -184,15 +188,15 @@ fn draw_bands(
             break;
         };
         for (column, panel) in (0..).zip(&panels[band.panels.clone()]) {
-            draw_history_panel(canvas, layout.column(area, column), panel, window, theme);
+            draw_history_panel(canvas, layout.column(area, column), panel, axis, theme);
             columns = columns.max(column + 1);
         }
     }
-    let Some(axis) = rows.next_row() else { return };
+    let Some(row) = rows.next_row() else { return };
     let width = plot_width(layout.panel_width);
-    let ticks = clock_ticks(window, width);
+    let ticks = clock_ticks(axis, width);
     for column in 0..columns {
-        let under = layout.column(axis, column);
+        let under = layout.column(row, column);
         let plot = Rect {
             x: under.x + HISTORY_GUTTER_COLUMNS,
             width,
@@ -209,7 +213,7 @@ fn draw_history_panel(
     canvas: &mut Canvas<'_>,
     area: Rect,
     panel: &Panel<'_>,
-    window: &Window,
+    axis: &TimeAxis,
     theme: &ThemePalette,
 ) {
     if let Some(fold) = panel.fold.filter(|_| panel.strips.is_empty()) {
@@ -232,7 +236,7 @@ fn draw_history_panel(
         );
     }
     if let Some(area) = rows.rest() {
-        draw_strips(canvas, area, &panel.strips, window, theme);
+        draw_strips(canvas, area, &panel.strips, axis, theme);
     }
 }
 
@@ -258,7 +262,7 @@ fn scroll_tails(above: usize, below: usize, [full, short]: [&'static str; 2]) ->
     ]
 }
 
-/// ` 1m  5m  10m … 24h `, the size a bar has lit, then the GPUs to pick
+/// ` 1s  5s  15s … 24h `, the size a bar has lit, then the GPUs to pick
 /// from, and at the right end the first of `notes` that fits.
 fn draw_bar_row(
     canvas: &mut Canvas<'_>,
@@ -293,24 +297,28 @@ fn draw_bar_row(
 }
 
 /// `recorded 1h 12m of 6h · history starts with dgxtop`, then without the
-/// why, while the window is only partly recorded (D-51): kept in memory
+/// why, while the time shown is only partly recorded (D-51): kept in memory
 /// only, the history starts with dgxtop; kept on disk, it lacks the times
 /// dgxtop did not run.
 fn recorded_notes(history: &HistoryView) -> Vec<String> {
-    let span = history.end_utc_ns.saturating_sub(history.start_utc_ns);
-    let recorded = history.charts.iter().filter_map(|chart| chart.covered_ns);
-    let recorded = recorded
-        .max()
-        .filter(|recorded| recorded.saturating_mul(100) < span.saturating_mul(ALL_RECORDED));
-    let Some(recorded) = recorded else {
+    let axis = &history.axis;
+    let recorded = history.charts.iter().map(|chart| chart.held_s);
+    let Some(recorded) = recorded.reduce(f64::max) else {
         return Vec::new();
     };
+    // The last bar is only filling yet.
+    let passed = axis.end_s().min(axis.recorded.1 + 1) - axis.start_s();
+    if recorded >= passed.to_f64_lossy() * ALL_RECORDED {
+        return Vec::new();
+    }
     let why = match history.disk {
         DiskHistory::Off => "history starts with dgxtop",
         DiskHistory::On => "only while dgxtop runs",
         DiskHistory::Failed(_) => "disk history unavailable",
     };
-    let (recorded, span) = (format_span_ns(recorded), format_span_ns(span));
+    let recorded = Duration::try_from_secs_f64(recorded).unwrap_or_default();
+    let recorded = format_span(recorded.as_secs());
+    let span = format_span(axis.span_s().unsigned_abs());
     let note = format!("recorded {recorded} of {span}");
     vec![format!("{note} · {why}"), note]
 }

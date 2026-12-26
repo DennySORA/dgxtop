@@ -15,9 +15,9 @@ mod settings;
 use std::collections::BTreeSet;
 
 use dgxtop_core::action::Signal;
+use dgxtop_core::bars::{BarSize, Stretch};
 use dgxtop_core::commands::{Command, ViewKind};
 use dgxtop_core::identity::{EntityId, ProcessKey};
-use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{RunRowView, SessionState};
 
 pub(crate) use filter::FilterText;
@@ -91,14 +91,20 @@ impl UiState {
         }
     }
 
-    /// What the Manager is to read for this screen.
+    /// What the Manager is to read for this screen. A run is read as a whole
+    /// before it is opened.
     pub(crate) fn session(&self) -> SessionState {
+        let run = self.history.run_charts;
+        let is_opened = self.history.opened_from.is_some();
         SessionState {
             view: self.asked.view(),
             selected_process: self.history.run.clone(),
             filter: self.history.filter.text().to_owned(),
-            overview_bar: self.history.charts_bar,
-            process_bar: self.history.run_bar,
+            charts: self.history.charts,
+            run: Stretch {
+                until_s: run.until_s.filter(|_| is_opened),
+                ..run
+            },
         }
     }
 }
@@ -106,10 +112,9 @@ impl UiState {
 /// What the history tabs show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HistoryState {
-    /// What one bar covers on the chart pages, and in an opened run (D-78,
-    /// D-80).
-    pub charts_bar: BarSize,
-    pub run_bar: BarSize,
+    /// The time that the chart pages show, and an opened run (D-78, D-80).
+    pub charts: Stretch,
+    pub run_charts: Stretch,
     /// The run under the cursor, and its row in the list, which the next
     /// one takes when it goes.
     pub run: Option<ProcessKey>,
@@ -128,8 +133,11 @@ pub(crate) struct HistoryState {
 impl Default for HistoryState {
     fn default() -> Self {
         Self {
-            charts_bar: BarSize::overview_default(),
-            run_bar: BarSize::default(),
+            charts: Stretch {
+                bar: BarSize::OF_THE_MACHINE,
+                until_s: None,
+            },
+            run_charts: Stretch::default(),
             run: None,
             row: 0,
             opened_from: None,

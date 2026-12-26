@@ -7,7 +7,7 @@ use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::view::{BannerLevel, RunRowView, ViewModel};
 
 use super::steps::Step;
-use super::{Controller, Seen, longer_bar};
+use super::{Controller, Seen};
 use crate::state::{FilterText, Mode, Question, RunSet};
 use crate::views::Tab;
 
@@ -27,7 +27,7 @@ impl Controller {
             KeyCode::Char('y') if opened => self.copy_command(seen),
             KeyCode::Char(' ') if !opened => self.mark_and_go_on(seen),
             KeyCode::Char('a') if !opened => self.mark_all(seen),
-            _ if opened && let Some(longer) = longer_bar(key) => self.change_bar(longer),
+            _ if opened => self.key_on_charts(key, seen),
             _ => self.go(key, seen),
         }
     }
@@ -77,9 +77,11 @@ impl Controller {
         self.open_run(seen);
     }
 
-    /// Opens the run under the cursor from its top; closing it leads back.
+    /// Opens the run under the cursor, the whole of it and from its top;
+    /// closing it leads back.
     fn open_run(&mut self, seen: &Seen<'_>) {
         self.ui.history.opened_from = Some(self.ui.asked);
+        self.ui.history.run_charts.until_s = None;
         self.ui.pages[Tab::ProcessHistory as usize] = 0;
         self.show(Tab::ProcessHistory, seen);
     }

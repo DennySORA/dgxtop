@@ -7,33 +7,42 @@
 
 use std::sync::Arc;
 
+use crate::bars::{Bar, BarSize, Stretch, Window};
 use crate::identity::{EntityId, ProcessKey};
-use crate::process_history::{RunBucket, RunInfo};
-use crate::tiers::{BarSize, Bars};
+use crate::process_history::{RunFigures, RunInfo, RunMetric};
 
-/// The run the screen shows, at a bar size, over as many bars as its plots
-/// have columns.
+/// The run the screen shows, and over which bars.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRequest {
     pub key: ProcessKey,
-    pub bar: BarSize,
-    pub columns: usize,
+    pub stretch: Stretch,
+    /// The bars that show.
+    pub count: usize,
+    /// The last second everything is known of, UTC: where a run that goes on
+    /// ends.
+    pub latest_s: i64,
 }
 
 /// One listed run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRow {
     pub info: RunInfo,
-    /// Everything it used, as one bucket: every sample counted once.
-    pub whole: RunBucket,
+    /// Everything it used over its life.
+    pub whole: RunFigures,
 }
 
 /// What the page of one run shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunDetail {
     pub run: Arc<RunRow>,
-    /// `None` without a sample.
-    pub bars: Option<Bars<RunBucket>>,
+    /// The size asked for, or the one `Auto` chose.
+    pub bar: BarSize,
+    pub window: Window,
+    /// The first and the last second it was seen, UTC.
+    pub lived: (i64, i64),
+    /// What it used in each bar of the window; a metric that it never told
+    /// is left out.
+    pub charts: Vec<(RunMetric, Vec<Bar>)>,
 }
 
 /// A GPU process that holds a color (D-64, D-65).

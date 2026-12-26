@@ -11,11 +11,11 @@
 //! its right with what the next page holds and the keys turning pages.
 //! Marked runs carry a mark, in the warning color, for the deletion (D-108).
 
+use dgxtop_core::bars::BarSize;
 use dgxtop_core::entity::gpu_with_model;
 use dgxtop_core::metric::Unit;
 use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::process_history::{GpuFigure, RUN_GPU_SLOTS, RunMetric};
-use dgxtop_core::tiers::BarSize;
 use dgxtop_core::view::{
     HISTORY_GUTTER_COLUMNS, ProcessHistoryView, RunChartView, RunDetailView, RunRowView,
 };
@@ -23,15 +23,15 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::axis::Window;
+use super::axis::{earlier_time, with_time_keys};
 use super::layout::{AXIS_ROWS, paginate, plan};
 use super::panels::{Panel, cut_to_fit};
 use super::run_header::header_lines;
 use super::strip::{Paint, Strip};
 use super::{draw_bands, draw_bar_row, strip_counts};
 use crate::format::{
-    NOT_AVAILABLE, clean, counted, display_width, format_local_short, format_optional,
-    format_span_ns, format_span_seconds, format_value, gpu_number,
+    NOT_AVAILABLE, clean, counted, display_width, format_local_short, format_optional, format_span,
+    format_span_seconds, format_value, gpu_number,
 };
 use crate::modules::Show;
 use crate::modules::figures::NOT_READ;
@@ -83,15 +83,21 @@ pub(super) fn draw_runs(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let theme = show.theme;
     let history = &show.ui.history;
     let filter = clean(history.filter.text().trim());
+    let view = show.model.modules.process_history.as_deref();
+    let opened = view.filter(|_| history.opened_from.is_some());
+    let axis = opened.and_then(|view| Some(&view.opened.as_ref()?.axis));
     let (title, keys) = if history.opened_from.is_some() {
-        ("Process History · run".to_owned(), RUN_KEYS)
+        let time = axis.map_or_default(earlier_time);
+        (format!("Process History · run{time}"), RUN_KEYS)
     } else if filter.is_empty() {
         ("Process History".to_owned(), LIST_KEYS)
     } else {
         (format!("Process History · /{filter}"), LIST_KEYS)
     };
-    let inner = draw_panel(canvas, area, &title, keys, theme);
-    let Some(view) = show.model.modules.process_history.as_deref() else {
+    let keys = with_time_keys(keys, axis);
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let inner = draw_panel(canvas, area, &title, &keys, theme);
+    let Some(view) = view else {
         say(canvas, inner, NOT_READ, theme);
         return;
     };
@@ -244,8 +250,9 @@ fn draw_run(
     let shown = panels_of(page);
     let layout = plan(area.width, band_rows, &strips[shown.clone()], 0);
 
-    let sizes = (BarSize::ALL.as_slice(), history.run_bar);
-    let notes = bar_notes(detail, history.run_bar, layout.below.panels);
+    let chosen = history.run_charts.bar;
+    let sizes = (BarSize::ALL.as_slice(), chosen);
+    let notes = bar_notes(detail, chosen, layout.below.panels);
     draw_bar_row(canvas, bar_row, sizes, std::iter::empty(), &notes, theme);
     let next = panels[panels_of(page + 1)].iter();
     let mut next: Vec<String> = next.map(|panel| panel.title.clone()).collect();
@@ -264,13 +271,8 @@ fn draw_run(
     {
         rows.write(canvas, facts);
     } else {
-        let window = Window {
-            start_ns: detail.window_start_utc_ns,
-            end_ns: detail.window_end_utc_ns,
-            utc_offset_s: view.utc_offset_s,
-        };
         let bands = (&layout, &panels[shown]);
-        draw_bands(canvas, &mut rows, bands, &window, theme);
+        draw_bands(canvas, &mut rows, bands, &detail.axis, theme);
     }
     canvas.pages(page, last - page);
 }
@@ -283,8 +285,8 @@ fn bar_notes(detail: &RunDetailView, chosen: BarSize, below: usize) -> Vec<Strin
     } else {
         ""
     };
-    let span = detail.window_end_utc_ns - detail.window_start_utc_ns;
-    let (bar, span) = (detail.bar.token(), format_span_ns(span));
+    let span = detail.axis.span_s().unsigned_abs();
+    let (bar, span) = (detail.axis.bar.token(), format_span(span));
     let bars = format!("{lead}{bar} a bar · {span} shown");
     if below == 0 {
         return vec![bars];
@@ -377,7 +379,7 @@ impl<'a> RunCharts<'a> {
 
     fn is_sampled(&self, metric: RunMetric) -> bool {
         let chart = self.chart(metric);
-        chart.is_some_and(|chart| !chart.points.is_empty())
+        chart.is_some_and(|chart| !chart.means.is_empty())
     }
 
     /// A strip for each of `metrics` that has a sample; the first says that
@@ -415,23 +417,17 @@ impl<'a> RunCharts<'a> {
                 color.unwrap_or(theme.primary),
             ),
         };
-        let latest = if self.run.end.is_none() {
-            "now"
-        } else {
-            "last"
-        };
         let title = theme.title_style();
         Some(Strip {
             label: Span::styled(
                 label.to_owned(),
                 color.map_or(title, |color| title.fg(color)),
             ),
-            points: &chart.points,
+            means: &chart.means,
             parts: &[],
             unit: chart.unit,
             paint,
             scale,
-            latest: (latest, chart.latest),
             mean: chart.mean,
             peak: chart.peak,
             energy: None,

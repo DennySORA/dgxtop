@@ -20,9 +20,9 @@ use dgxtop_core::schedule::{Delivery, Schedule};
 use dgxtop_core::snapshot::Host;
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::BannerLevel;
-use dgxtop_history::{OverviewHistory, ProcessHistory};
+use dgxtop_history::History;
 
-use crate::history::HistoryCharts;
+use crate::history::{HistoryCharts, Present};
 use crate::presentation::{Moment, charts, run_request, view_model};
 use crate::session::{Session, SessionHandle};
 use crate::settings::{RunSettings, StartSettings};
@@ -90,8 +90,7 @@ pub struct ManagerPorts {
     pub inbox: Inbox,
     /// What the readers read.
     pub schedule: Arc<Schedule>,
-    pub overview: OverviewHistory,
-    pub processes: ProcessHistory,
+    pub history: History,
     /// Has the followed processes looked at, after each new process table;
     /// `None` where they are not on this host (a replay).
     pub probe: Option<Sender<()>>,
@@ -125,12 +124,11 @@ pub struct Manager {
     runs: Arc<ProcessHistoryModel>,
     charts: HistoryCharts,
     slowdowns: GpuSlowdowns,
-    overview: OverviewHistory,
     users: UserNames,
     utc_offset_s: i32,
     pub(crate) session: Session,
     pub(crate) telemetry: Telemetry,
-    pub(crate) processes: ProcessHistory,
+    pub(crate) history: History,
     pub(crate) settings: RunSettings,
     pub(crate) actor: Actor,
     pub(crate) stops: Sender<StopRequest>,
@@ -160,12 +158,7 @@ impl Manager {
         let (shutdown, woken) = ShutdownTrigger::new();
         let (session, handle, commands) = Session::open(shutdown.clone());
         let settings = RunSettings::new(setup.settings, setup.actor.any_user, ports.settings);
-        let charts = HistoryCharts::new(
-            ports.overview.clone(),
-            ports.processes.clone(),
-            Arc::clone(&ports.clock),
-            setup.utc_offset_s,
-        );
+        let charts = HistoryCharts::new(ports.history.clone(), setup.utc_offset_s);
         let manager = Self {
             telemetry: Telemetry::new(setup.host, &setup.adapters, ports.schedule),
             clock: ports.clock,
@@ -183,11 +176,10 @@ impl Manager {
             runs: Arc::default(),
             charts,
             slowdowns: GpuSlowdowns::default(),
-            overview: ports.overview,
             users: setup.users,
             utc_offset_s: setup.utc_offset_s,
             session,
-            processes: ports.processes,
+            history: ports.history,
             settings,
             actor: setup.actor,
             stops: ports.stops,
@@ -286,8 +278,8 @@ impl Manager {
         self.telemetry.settle(now_ns);
         let snapshot = self.telemetry.state().snapshot();
         self.slowdowns.observe(snapshot, now_ns);
-        self.overview.record(snapshot);
-        if self.processes.record(snapshot)
+        self.charts.outdate();
+        if self.history.record(snapshot)
             && let Some(probe) = &self.probe
         {
             // One still at work is asked again after the next table.
@@ -323,11 +315,13 @@ impl Manager {
         let state = self.telemetry.state();
         let (snapshot, trends) = (state.snapshot(), state.trends());
         let session = self.session.state();
-        let history = self.charts.view(session, columns, now_ns, |shown| {
+        let interval_ms = self.settings.current().interval_ms;
+        let present = Present::of(&*self.clock, interval_ms);
+        let history = self.charts.view(session, columns, &present, |shown| {
             charts(snapshot, trends, now_ns, session.view, shown)
         });
-        let asked = run_request(session, columns);
-        let opened_run = asked.and_then(|request| self.processes.run(&request));
+        let asked = run_request(session, columns, &present);
+        let opened_run = self.charts.run(asked.as_ref(), &present);
         let model = view_model(&Moment {
             revision: self.frame.revision,
             now_ns,
@@ -339,9 +333,9 @@ impl Manager {
             columns,
             settings: &self.settings,
             history: history.as_ref(),
-            disk_history: &self.overview.disk(),
+            disk_history: &self.history.disk(),
             processes: &self.runs,
-            opened_run: opened_run.as_ref(),
+            opened_run,
             users: &self.users,
             utc_offset_s: self.utc_offset_s,
         });
@@ -351,7 +345,7 @@ impl Manager {
     /// Takes over what the Process History knows now. Its runs are followed
     /// also when they leave their GPU.
     fn follow_runs(&mut self) {
-        let runs = self.processes.latest();
+        let runs = self.history.runs();
         if Arc::ptr_eq(&runs, &self.runs) {
             return;
         }

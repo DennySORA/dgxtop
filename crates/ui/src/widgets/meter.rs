@@ -185,7 +185,7 @@ mod tests {
         let theme = ThemePalette::dark();
         let halves = [Some(10.0), None, Some(95.0)].map(|value| [value; 2]);
         let meter = |halves: &[Option<f64>]| {
-            let history = Chart::of_halves(halves, theme.ramp(LevelScale::PERCENT));
+            let history = Chart::of_bars(halves, None, theme.ramp(LevelScale::PERCENT));
             let history = history.max(Some(100.0));
             Meter::new(Span::raw("util"), "95.0%", Some(0.95))
                 .history(Some(history.fading(theme.surface)))

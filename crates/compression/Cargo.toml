@@ -1,6 +1,6 @@
 [package]
 name = "dgxtop-compression"
-description = "dgxtop compression: pure tiered aggregation of samples into bars of every size"
+description = "dgxtop compression: packs the samples of many series into a few bytes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,9 +10,6 @@ publish = false
 
 [dependencies]
 dgxtop-core.workspace = true
-
-[dev-dependencies]
-dgxtop-core = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

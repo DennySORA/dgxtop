@@ -3,8 +3,7 @@
 //! * Settings: `$XDG_CONFIG_HOME/dgxtop/v2/config.json`, falling back to
 //!   `$HOME/.config/dgxtop/v2/config.json`.
 //! * State: `$XDG_STATE_HOME/dgxtop/v2/` (fallback `$HOME/.local/state/dgxtop/v2/`)
-//!   holding the histories' databases, `dgxtop.log`, `instance.lock` and the
-//!   like.
+//!   holding the history, `dgxtop.log` and `instance.lock`.
 //! * Relative XDG values are ignored with a diagnostic note; explicit
 //!   overrides must be absolute.
 
@@ -86,10 +85,7 @@ fn display(path: &Path) -> String {
 pub struct StatePaths {
     pub config_file: PathBuf,
     pub state_dir: PathBuf,
-    /// The Overview History's bars of every size.
-    pub history_tiers_database: PathBuf,
-    /// The GPU process runs and their bars.
-    pub process_history_database: PathBuf,
+    pub history_file: PathBuf,
     pub log_file: PathBuf,
     pub instance_lock: PathBuf,
     /// Diagnostics about ignored environment values.
@@ -122,8 +118,7 @@ impl StatePaths {
             base_directory(env, XDG_STATE_HOME, ".local/state", "state", &mut notes)?.join(FILES)
         };
         Ok(Self {
-            history_tiers_database: state_dir.join("history_tiers.sqlite3"),
-            process_history_database: state_dir.join("process_history.sqlite3"),
+            history_file: state_dir.join("recorded.sqlite3"),
             log_file: state_dir.join("dgxtop.log"),
             instance_lock: state_dir.join(INSTANCE_LOCK_NAME),
             config_file,
@@ -272,8 +267,8 @@ mod tests {
         );
         assert_eq!(paths.state_dir, PathBuf::from("/xdg/state/dgxtop/v2"));
         assert_eq!(
-            paths.history_tiers_database,
-            PathBuf::from("/xdg/state/dgxtop/v2/history_tiers.sqlite3")
+            paths.history_file,
+            PathBuf::from("/xdg/state/dgxtop/v2/recorded.sqlite3")
         );
         assert_eq!(
             paths.log_file,

@@ -5,12 +5,13 @@
 use std::collections::BTreeSet;
 
 use dgxtop_core::entity::{CPU, Entity, HOST, MEMORY, PACKAGE_PREFIX, SOC};
+use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::Metric;
 use dgxtop_core::view::{HistoryChartKind, TEMPERATURE_SCALE_C};
 
 use super::cells::Cells;
 use super::disk::charted_disk;
-use super::gpus::{gpus, has_unified_memory, model_of, unified_gpus};
+use super::gpus::{gpus, has_unified_memory, model_of};
 use super::labels::label_text;
 use super::network::ranked_interfaces;
 use crate::history::ChartSpec;
@@ -111,13 +112,20 @@ impl<'c, 'a> Charts<'c, 'a> {
             kind,
             subject: subject.to_owned(),
             scale_max,
-            parts_of: match kind {
-                HistoryChartKind::GpuMemory => BTreeSet::from([series.entity.clone()]),
-                HistoryChartKind::MemoryUsed => unified_gpus(self.cells.snapshot),
-                _ => BTreeSet::new(),
-            },
+            parts_of: self.gpus_under(kind, &series.entity),
             series,
         });
+    }
+
+    /// The labels of the GPUs whose processes a chart of `entity` stacks.
+    fn gpus_under(&self, kind: HistoryChartKind, entity: &EntityId) -> BTreeSet<String> {
+        let all = gpus(self.cells.snapshot).into_iter();
+        let under = all.filter(|gpu| match kind {
+            HistoryChartKind::GpuMemory => gpu.id == *entity,
+            HistoryChartKind::MemoryUsed => has_unified_memory(gpu),
+            _ => false,
+        });
+        under.map(Entity::gpu_label).collect()
     }
 
     /// The CPU, the RAM and its stall pressure (D-135), the power of all
@@ -226,8 +234,7 @@ mod tests {
         EntityKind, SCOPE_DEVICE, SCOPE_GPU, SCOPE_HOST, SCOPE_INTERFACE, SCOPE_SOC, SCOPE_SYSTEM,
         attributes,
     };
-    use dgxtop_core::identity::EntityId;
-    use dgxtop_core::overview_history::is_overview_series;
+    use dgxtop_core::recorded::is_charted;
     use dgxtop_core::snapshot::Snapshot;
     use dgxtop_core::testing::{add, measured, put, snapshot};
     use dgxtop_state::Trends;
@@ -385,7 +392,7 @@ mod tests {
             ]
         );
         for chart in &charts {
-            assert!(is_overview_series(&chart.series), "{:?}", chart.series);
+            assert!(is_charted(&chart.series), "{:?}", chart.series);
         }
         let fan = charts.iter().find(|chart| chart.kind == Kind::GpuFanSpeed);
         assert_eq!(fan.unwrap().series.scope.as_str(), "fan:0");
@@ -402,10 +409,10 @@ mod tests {
     fn memory_charts_name_the_gpus_whose_processes_part_them() {
         let charts = charts(&everything());
         for chart in &charts {
-            let gpus: Vec<&str> = chart.parts_of.iter().map(EntityId::as_str).collect();
+            let gpus: Vec<&str> = chart.parts_of.iter().map(String::as_str).collect();
             match chart.kind {
-                Kind::MemoryUsed => assert_eq!(gpus, [GB10]),
-                Kind::GpuMemory => assert_eq!(gpus, [chart.series.entity.as_str()]),
+                Kind::MemoryUsed => assert_eq!(gpus, ["GPU 0"]),
+                Kind::GpuMemory => assert!(chart.subject.starts_with(gpus[0])),
                 kind => assert_eq!(gpus, [""; 0], "{kind:?}"),
             }
         }

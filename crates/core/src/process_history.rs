@@ -2,27 +2,25 @@
 //!
 //! Every GPU process dgxtop saw, as a *run* (one [`ProcessKey`]: a PID with
 //! its start time on one boot), with what it ran, where, on which GPUs, when
-//! it started and ended and why, and the averages and peaks of what it used
-//! over its life.
+//! it started and ended and why, and what it used over its life.
 //!
-//! What it used is kept as [`RunBucket`]s of the shared bar sizes
-//! ([`crate::tiers`], D-77): each size keeps its latest
-//! [`TIER_BUCKETS`](crate::tiers::TIER_BUCKETS) and older time lives in
-//! the coarser sizes, so a run costs the same however long it lasts, and
-//! its whole life stays at the coarse sizes.
+//! What it used from moment to moment is recorded with everything else
+//! ([`crate::recorded`]).
 
 use serde::{Deserialize, Serialize};
 
 use crate::action::Signal;
+use crate::bars::Bar;
 use crate::identity::ProcessKey;
-use crate::tiers::Tier;
+use crate::metric::Unit;
 
 /// Runs followed at once (live, probed every cycle).
 pub const MAX_LIVE_RUNS: usize = crate::process_probe::MAX_PROBED_PROCESSES;
 /// Runs the history lists; the oldest ended ones give way.
 pub const MAX_LISTED_RUNS: usize = 512;
 
-/// What a run used, in the order of [`RunBucket::values`].
+/// What a run used. The file knows them by their place: a new one goes to
+/// the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RunMetric {
     /// CPU time over wall time, percent of one core.
@@ -138,6 +136,34 @@ impl RunMetric {
         Some(Self::ALL[SHARED_METRICS + slot * GpuFigure::ALL.len() + figure as usize])
     }
 
+    #[must_use]
+    pub const fn unit(self) -> Unit {
+        match (self, self.gpu_slot()) {
+            (_, Some((_, GpuFigure::Memory)))
+            | (Self::Memory | Self::GpuMemory | Self::ChildrenMemory | Self::Swap, _) => {
+                Unit::Bytes
+            }
+            (_, Some(_)) | (Self::Cpu | Self::GpuUtilization | Self::ChildrenCpu, _) => {
+                Unit::Percent
+            }
+            (
+                Self::DiskRead
+                | Self::DiskWrite
+                | Self::HostNetworkReceive
+                | Self::HostNetworkTransmit,
+                _,
+            ) => Unit::BytesPerSecond,
+            _ => Unit::Count,
+        }
+    }
+
+    /// Whether a reading is what it was at that moment, not over the time
+    /// since the one before.
+    #[must_use]
+    pub const fn is_of_a_moment(self) -> bool {
+        matches!(self.unit(), Unit::Bytes | Unit::Count)
+    }
+
     /// The slot and figure of the run's GPU this metric is of; `None` for
     /// a metric of the whole run.
     #[must_use]
@@ -155,111 +181,20 @@ impl RunMetric {
 pub const RUN_GPU_SLOTS: usize = 4;
 /// The metrics before the GPUs' own.
 const SHARED_METRICS: usize = 14;
-/// Metrics a bucket holds. Stored buckets keep them in [`RunMetric::ALL`]
-/// order, so a bucket written before a metric was added reads with that
-/// metric empty.
 pub const RUN_METRICS: usize = SHARED_METRICS + GpuFigure::ALL.len() * RUN_GPU_SLOTS;
 
-/// The mean and peak of the samples a bucket merged.
-///
-/// The sum has double precision: a day's bucket takes its 86,400 samples
-/// one by one, and a single precision sum would drop part of each.
+/// What a run used, metric by metric.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Aggregate {
-    pub count: u32,
-    pub max: f32,
-    pub sum: f64,
-}
+pub struct RunFigures([Bar; RUN_METRICS]);
 
-impl Aggregate {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "seven digits of a peak are plenty for a chart"
-    )]
-    pub fn add(&mut self, value: f64) {
-        let peak = value as f32;
-        if !peak.is_finite() {
-            return;
-        }
-        self.merge(&Self {
-            count: 1,
-            max: peak,
-            sum: value,
-        });
-    }
-
-    pub fn merge(&mut self, other: &Self) {
-        if other.count == 0 {
-            return;
-        }
-        self.max = if self.count == 0 {
-            other.max
-        } else {
-            self.max.max(other.max)
-        };
-        self.count = self.count.saturating_add(other.count);
-        self.sum += other.sum;
-    }
-
-    /// `None` without a sample.
+impl RunFigures {
     #[must_use]
-    pub fn mean(&self) -> Option<f64> {
-        (self.count > 0).then(|| self.sum / f64::from(self.count))
+    pub const fn of(&self, metric: RunMetric) -> &Bar {
+        &self.0[metric.index()]
     }
 
-    #[must_use]
-    pub fn peak(&self) -> Option<f64> {
-        (self.count > 0).then_some(f64::from(self.max))
-    }
-
-    /// Rebuilt from a stored count, mean and peak.
-    #[must_use]
-    pub fn from_parts(count: u32, mean: f32, max: f32) -> Self {
-        Self {
-            count,
-            max,
-            sum: f64::from(mean) * f64::from(count),
-        }
-    }
-}
-
-/// What a run used over one bucket of time.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RunBucket {
-    /// UTC start of the bucket, aligned to its size's step.
-    pub start_utc_ns: i64,
-    pub values: [Aggregate; RUN_METRICS],
-}
-
-impl RunBucket {
-    #[must_use]
-    pub fn new(start_utc_ns: i64) -> Self {
-        Self {
-            start_utc_ns,
-            values: [Aggregate::default(); RUN_METRICS],
-        }
-    }
-
-    #[must_use]
-    pub const fn value(&self, metric: RunMetric) -> &Aggregate {
-        &self.values[metric.index()]
-    }
-
-    pub fn add(&mut self, metric: RunMetric, value: Option<f64>) {
-        if let Some(value) = value {
-            self.values[metric.index()].add(value);
-        }
-    }
-
-    pub fn merge(&mut self, other: &Self) {
-        for (mine, theirs) in self.values.iter_mut().zip(&other.values) {
-            mine.merge(theirs);
-        }
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.values.iter().all(|value| value.count == 0)
+    pub const fn of_mut(&mut self, metric: RunMetric) -> &mut Bar {
+        &mut self.0[metric.index()]
     }
 }
 
@@ -393,14 +328,6 @@ impl RunInfo {
     }
 }
 
-/// A run on its way to or from the history's file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StoredRun {
-    pub info: RunInfo,
-    /// Read, each size oldest first; written, only the ones the file lacks.
-    pub buckets: Vec<(Tier, RunBucket)>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,31 +365,6 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_merge_means_and_peaks() {
-        let mut one = Aggregate::default();
-        assert_eq!((one.mean(), one.peak()), (None, None));
-        one.add(2.0);
-        one.add(f64::NAN);
-        one.add(4.0);
-        let mut other = Aggregate::default();
-        other.add(9.0);
-        one.merge(&other);
-        one.merge(&Aggregate::default());
-        assert_eq!(one.count, 3);
-        assert_eq!(one.mean(), Some(5.0));
-        assert_eq!(one.peak(), Some(9.0));
-        let stored = Aggregate::from_parts(one.count, 5.0, 9.0);
-        assert_eq!(stored, one);
-    }
-
-    #[test]
-    fn negative_values_keep_their_peak() {
-        let mut aggregate = Aggregate::default();
-        aggregate.add(-3.0);
-        assert_eq!(aggregate.peak(), Some(-3.0));
-    }
-
-    #[test]
     fn end_causes_read_as_text() {
         assert_eq!(
             EndCause::SignaledByDgxtop(Signal::Sigkill).text(),
@@ -474,18 +376,5 @@ mod tests {
         assert_eq!(EndCause::Exit(0).text(), "exited (code 0)");
         assert!(EndCause::OutOfMemory.was_killed());
         assert!(!EndCause::NotVisible.was_killed());
-    }
-
-    #[test]
-    fn metrics_index_their_values() {
-        for (index, metric) in RunMetric::ALL.iter().enumerate() {
-            assert_eq!(metric.index(), index);
-        }
-        let mut bucket = RunBucket::new(0);
-        assert!(bucket.is_empty());
-        bucket.add(RunMetric::GpuMemory, Some(8.0));
-        bucket.add(RunMetric::Cpu, None);
-        assert_eq!(bucket.value(RunMetric::GpuMemory).mean(), Some(8.0));
-        assert_eq!(bucket.value(RunMetric::Cpu).count, 0);
     }
 }

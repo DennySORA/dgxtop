@@ -22,7 +22,7 @@ impl Manager {
             Command::Set(setting) => self.change_setting(&setting),
             Command::DeleteRuns(runs) => self.delete_runs(&runs),
             Command::DeleteAllRuns { filter } => {
-                let runs = ended_runs(&self.processes.latest(), &filter);
+                let runs = ended_runs(&self.history.runs(), &filter);
                 self.delete_runs(&runs);
             }
         }
@@ -38,6 +38,7 @@ impl Manager {
                 self.outdate_frame();
             }
             ControlCompletion::Stop(report) => self.on_stop(report),
+            ControlCompletion::HistoryRead => self.outdate_frame(),
         }
     }
 
@@ -62,7 +63,7 @@ impl Manager {
             1 => "deleted 1 run from the Process History".to_owned(),
             count => format!("deleted {count} runs from the Process History"),
         };
-        self.processes.delete(runs);
+        self.history.delete(runs);
         self.tell(About::Deletion, BannerLevel::Info, text);
     }
 
@@ -88,7 +89,7 @@ impl Manager {
             outcome,
         } = report;
         match outcome {
-            StopOutcome::Sent => self.processes.note_signal(&target, signal),
+            StopOutcome::Sent => self.history.note_signal(&target, signal),
             // The process table still shows it, or the one before it.
             StopOutcome::Exited
             | StopOutcome::Refused(Refusal::Exited | Refusal::IdentityChanged) => {

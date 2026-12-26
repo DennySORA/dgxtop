@@ -5,17 +5,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use dgxtop_core::bars::{Bar, SPARE_BARS};
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::identity::ProcessKey;
-use dgxtop_core::metric::Unit;
 use dgxtop_core::num::ToF64Lossy;
-use dgxtop_core::process_history::{GpuFigure, RunBucket, RunInfo, RunMetric};
-use dgxtop_core::process_model::{ProcessHistoryModel, RunDetail, RunRequest, RunRow};
+use dgxtop_core::process_history::{GpuFigure, RunInfo, RunMetric};
+use dgxtop_core::process_model::{ProcessHistoryModel, RunRequest, RunRow};
 use dgxtop_core::text::ProcessFilter;
-use dgxtop_core::tiers::Bars;
 use dgxtop_core::view::{
-    FinishedRun, HistoryPointView, MAX_RUN_ROWS, ProcessHistoryView, RunChartView, RunDetailView,
-    RunRowView, SessionState, history_plot_columns,
+    FinishedRun, MAX_RUN_ROWS, ProcessHistoryView, RunChartView, RunDetailView, RunRowView,
+    SessionState, history_bars,
 };
 
 use super::Moment;
@@ -24,6 +23,7 @@ use super::cpu::logical_cpus;
 use super::gpus::gpus;
 use super::history_charts::{gpu_memory_total, ram_total};
 use super::labels::label_text;
+use crate::history::{OpenedRun, Present};
 
 const PERCENT: f64 = 100.0;
 
@@ -47,16 +47,21 @@ pub(crate) fn runs_view(moment: &Moment<'_>, cells: &Cells<'_>) -> ProcessHistor
     }
 }
 
-/// The run the screen shows, over a bar for each of the `columns` its plots
-/// have (D-77).
-pub(crate) fn run_request(session: &SessionState, columns: u16) -> Option<RunRequest> {
+/// The run the screen shows, over as many bars as its plots have room for
+/// on a terminal `columns` wide (D-77).
+pub(crate) fn run_request(
+    session: &SessionState,
+    columns: u16,
+    now: &Present,
+) -> Option<RunRequest> {
     if session.view != ViewKind::History {
         return None;
     }
     Some(RunRequest {
         key: session.selected_process.clone()?,
-        bar: session.process_bar,
-        columns: usize::from(history_plot_columns(columns)).max(1),
+        stretch: session.run,
+        count: history_bars(columns),
+        latest_s: now.latest_s(),
     })
 }
 
@@ -77,7 +82,7 @@ pub(crate) fn finished_runs(runs: &ProcessHistoryModel) -> Vec<FinishedRun> {
             key: run.info.key.clone(),
             name: run.info.name.clone(),
             runtime_ns: run.info.runtime_ns(),
-            peak_gpu_memory: run.whole.value(RunMetric::GpuMemory).peak(),
+            peak_gpu_memory: run.whole.of(RunMetric::GpuMemory).peak(),
             end: run.info.end?,
             slot: runs.slot_of(&run.info.key),
         })
@@ -160,91 +165,57 @@ fn row_view(run: &RunRow, runs: &ProcessHistoryModel, hardware: &Hardware) -> Ru
             .iter()
             .map(|gpu| model_of(gpu).unwrap_or_default())
             .collect(),
-        peak_gpu_memory: whole.value(RunMetric::GpuMemory).peak(),
-        mean_gpu_utilization: whole.value(RunMetric::GpuUtilization).mean(),
-        mean_cpu: whole.value(RunMetric::Cpu).mean(),
-        peak_memory: whole.value(RunMetric::Memory).peak(),
-        peak_children: whole.value(RunMetric::Children).peak(),
+        peak_gpu_memory: whole.of(RunMetric::GpuMemory).peak(),
+        mean_gpu_utilization: whole.of(RunMetric::GpuUtilization).mean(),
+        mean_cpu: whole.of(RunMetric::Cpu).mean(),
+        peak_memory: whole.of(RunMetric::Memory).peak(),
+        peak_children: whole.of(RunMetric::Children).peak(),
         slot: runs.slot_of(&info.key),
     }
 }
 
-fn detail_view(opened: &RunDetail, moment: &Moment<'_>, hardware: &Hardware) -> RunDetailView {
-    let RunRow { info, whole } = &*opened.run;
-    let bars = opened.bars.as_ref();
-    let window = bars.map_or((0, 0), |bars| bars.window);
+fn detail_view(opened: &OpenedRun, moment: &Moment<'_>, hardware: &Hardware) -> RunDetailView {
+    let RunRow { info, whole } = &*opened.detail.run;
+    let shows_all = !opened.axis.has_earlier() && !opened.axis.is_earlier();
     let chart = |metric: RunMetric| {
-        let points = bars.map_or_else(Vec::new, |bars| points_of(bars, metric));
+        let mut told = opened.detail.charts.iter();
+        let bars = told.find(|(of, _)| *of == metric);
+        let bars = bars.map_or(&[][..], |(_, bars)| bars);
+        let mut shown = Bar::default();
+        for bar in bars.iter().skip(SPARE_BARS) {
+            shown.merge(bar);
+        }
+        let figures = if shows_all { *whole.of(metric) } else { shown };
         RunChartView {
             metric,
-            unit: unit_of(metric),
+            unit: metric.unit(),
             scale_max: hardware.top_of(metric, info),
-            latest: points.last().and_then(|point| point.mean),
-            points,
-            mean: whole.value(metric).mean(),
-            peak: whole.value(metric).peak(),
+            means: bars.iter().map(Bar::mean).collect(),
+            mean: figures.mean(),
+            peak: figures.peak(),
         }
     };
     let user = info.uid.and_then(|uid| moment.users.name_of(uid));
     RunDetailView {
         info: info.clone(),
         user: user.map(str::to_owned),
-        bar: bars.map_or(moment.session.process_bar, |bars| bars.bar),
-        window_start_utc_ns: utc(window.0),
-        window_end_utc_ns: utc(window.1),
+        axis: opened.axis,
         charts: RunMetric::ALL.map(chart).into(),
-    }
-}
-
-/// The bars that hold `metric`.
-fn points_of(bars: &Bars<RunBucket>, metric: RunMetric) -> Vec<HistoryPointView> {
-    let held = bars.bars.iter().filter(|bar| bar.value(metric).count > 0);
-    held.map(|bar| HistoryPointView {
-        start_utc_ns: utc(bar.start_utc_ns),
-        end_utc_ns: utc(bar.start_utc_ns.saturating_add(bars.step_ns)),
-        mean: bar.value(metric).mean(),
-        max: bar.value(metric).peak(),
-    })
-    .collect()
-}
-
-/// A time on the axis of the views, which starts in 1970.
-fn utc(utc_ns: i64) -> u64 {
-    u64::try_from(utc_ns).unwrap_or(0)
-}
-
-const fn unit_of(metric: RunMetric) -> Unit {
-    match (metric, metric.gpu_slot()) {
-        (_, Some((_, GpuFigure::Memory)))
-        | (
-            RunMetric::Memory | RunMetric::GpuMemory | RunMetric::ChildrenMemory | RunMetric::Swap,
-            _,
-        ) => Unit::Bytes,
-        (_, Some(_)) | (RunMetric::Cpu | RunMetric::GpuUtilization | RunMetric::ChildrenCpu, _) => {
-            Unit::Percent
-        }
-        (
-            RunMetric::DiskRead
-            | RunMetric::DiskWrite
-            | RunMetric::HostNetworkReceive
-            | RunMetric::HostNetworkTransmit,
-            _,
-        ) => Unit::BytesPerSecond,
-        _ => Unit::Count,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use dgxtop_core::bars::{BarSize, Stretch, Window};
     use dgxtop_core::entity::{
         Entity, EntityKind, MEMORY, SCOPE_GPU, SCOPE_SYSTEM, attributes, cpu_core,
     };
-    use dgxtop_core::metric::Metric;
-    use dgxtop_core::process_history::{EndCause, RunDetails, RunEnd};
-    use dgxtop_core::process_model::TrackedProcess;
-    use dgxtop_core::testing::{add, measured, put, test_process_key};
-    use dgxtop_core::tiers::BarSize;
+    use dgxtop_core::metric::{Metric, Unit};
+    use dgxtop_core::process_history::{EndCause, RunDetails, RunEnd, RunFigures};
+    use dgxtop_core::process_model::{RunDetail, TrackedProcess};
+    use dgxtop_core::testing::{FakeClock, add, measured, put, test_process_key};
     use dgxtop_core::users::UserNames;
+    use dgxtop_core::view::TimeAxis;
 
     use super::super::testkit::Stage;
     use super::*;
@@ -286,20 +257,24 @@ mod tests {
         runs_view(&moment, &moment.cells())
     }
 
-    /// Samples of a minute from `start` on.
-    fn bucket(start: i64, cpu: f64) -> RunBucket {
-        let mut bucket = RunBucket::new(start);
-        for _ in 0..30 {
-            bucket.add(RunMetric::Cpu, Some(cpu));
-            bucket.add(RunMetric::GpuMemory, Some(4e9));
-            bucket.add(RunMetric::Memory, Some(3e9));
+    /// What a process used that kept a CPU `cpu` percent busy for a minute.
+    fn minute(cpu: f64) -> RunFigures {
+        let mut minute = RunFigures::default();
+        for (metric, level) in [
+            (RunMetric::Cpu, cpu),
+            (RunMetric::GpuMemory, 4e9),
+            (RunMetric::Memory, 3e9),
+        ] {
+            minute.of_mut(metric).hold(60.0, level, level);
         }
-        bucket
+        minute
     }
 
     fn run(pid: i64, name: &str) -> RunRow {
-        let mut whole = bucket(0, 50.0);
-        whole.merge(&bucket(0, 100.0));
+        let mut whole = minute(50.0);
+        for metric in RunMetric::ALL {
+            whole.of_mut(metric).merge(minute(100.0).of(metric));
+        }
         RunRow {
             info: RunInfo {
                 key: test_process_key(pid),
@@ -399,41 +374,39 @@ mod tests {
         assert_eq!(finished_runs(&stage.processes), [expected]);
     }
 
-    fn open(stage: &mut Stage, bars: Option<Bars<RunBucket>>) {
-        stage.opened_run = Some(RunDetail {
-            run: Arc::new(run(1, "train")),
-            bars,
-        });
-    }
-
     #[test]
     fn an_opened_run_charts_everything_it_used_against_the_host() {
         let mut stage = stage(Vec::new());
         stage.users = UserNames::from_passwd("ada:x:1000:1000::/home/ada:/bin/sh\n");
-        open(
-            &mut stage,
-            Some(Bars {
+        let window = Window::ending_at(0, 60, 80, 0);
+        let mut cpu = vec![Bar::default(); 78];
+        cpu.extend([50.0, 100.0].map(|cpu| *minute(cpu).of(RunMetric::Cpu)));
+        let axis = TimeAxis {
+            bar: BarSize::OneMinute,
+            window,
+            utc_offset_s: 0,
+            recorded: (0, 119),
+            came_ns: Some(7),
+        };
+        stage.opened_run = Some(OpenedRun {
+            detail: RunDetail {
+                run: Arc::new(run(1, "train")),
                 bar: BarSize::OneMinute,
-                step_ns: MINUTE,
-                window: (START - 78 * MINUTE, START + 2 * MINUTE),
-                bars: vec![bucket(START, 50.0), bucket(START + MINUTE, 100.0)],
-            }),
-        );
+                window,
+                lived: (0, 119),
+                charts: vec![(RunMetric::Cpu, cpu)],
+            },
+            axis,
+        });
         let opened = view(&stage).opened.unwrap();
         assert_eq!(opened.user.as_deref(), Some("ada"));
-        assert_eq!(opened.bar, BarSize::OneMinute, "the size Auto chose");
-        let window = opened.window_end_utc_ns - opened.window_start_utc_ns;
-        assert_eq!(window, 80 * 60_000_000_000);
+        assert_eq!(opened.axis, axis, "the size Auto chose");
         assert_eq!(opened.charts.len(), RunMetric::ALL.len());
 
         let chart = |metric: RunMetric| &opened.charts[metric.index()];
         let cpu = chart(RunMetric::Cpu);
-        let means: Vec<Option<f64>> = cpu.points.iter().map(|point| point.mean).collect();
-        assert_eq!(means, [Some(50.0), Some(100.0)]);
-        assert_eq!(
-            (cpu.latest, cpu.mean, cpu.peak),
-            (Some(100.0), Some(75.0), Some(100.0))
-        );
+        assert_eq!(cpu.means[77..], [None, Some(50.0), Some(100.0)]);
+        assert_eq!((cpu.mean, cpu.peak), (Some(75.0), Some(100.0)));
         for (metric, unit, top) in [
             (RunMetric::Cpu, Unit::Percent, Some(200.0)),
             (RunMetric::Memory, Unit::Bytes, Some(RAM)),
@@ -449,7 +422,46 @@ mod tests {
             let chart = chart(metric);
             assert_eq!((chart.unit, chart.scale_max), (unit, top), "{metric:?}");
         }
-        assert_eq!(chart(RunMetric::Threads).points, []);
+        assert_eq!(chart(RunMetric::Threads).means, [], "never told");
+        stage.users = UserNames::default();
+        assert_eq!(view(&stage).opened.unwrap().user, None);
+    }
+
+    /// The mean and the peak are those of what shows: of the whole run once
+    /// all of it does, even where its bars know less.
+    #[test]
+    fn the_figures_are_of_the_time_that_shows() {
+        let mut stage = stage(Vec::new());
+        let bar = |cpu| *minute(cpu).of(RunMetric::Cpu);
+        let mut run = run(1, "train");
+        run.whole = minute(30.0);
+        let window = Window::ending_at(600, 60, 4, 0);
+        let recorded = |from_s| TimeAxis {
+            bar: BarSize::OneMinute,
+            window,
+            utc_offset_s: 0,
+            recorded: (from_s, window.end_s() - 1),
+            came_ns: None,
+        };
+        let detail = RunDetail {
+            run: Arc::new(run),
+            bar: BarSize::OneMinute,
+            window,
+            lived: (0, 600),
+            charts: vec![(RunMetric::Cpu, [90.0, 90.0, 10.0, 20.0].map(bar).into())],
+        };
+        let mut figures = |axis| {
+            let detail = detail.clone();
+            stage.opened_run = Some(OpenedRun { detail, axis });
+            let cpu = &view(&stage).opened.unwrap().charts[RunMetric::Cpu.index()];
+            (cpu.mean, cpu.peak)
+        };
+        let part = (Some(15.0), Some(20.0));
+        assert_eq!(figures(recorded(0)), part, "not the two beyond the edge");
+        assert_eq!(
+            figures(recorded(window.end_s() - 60)),
+            (Some(30.0), Some(30.0))
+        );
     }
 
     /// Scales of GPUs that are gone are unknown, not those of the others.
@@ -467,34 +479,29 @@ mod tests {
     }
 
     #[test]
-    fn a_run_without_a_sample_has_no_bars() {
-        let mut stage = stage(Vec::new());
-        open(&mut stage, None);
-        let opened = view(&stage).opened.unwrap();
-        assert_eq!((opened.bar, opened.window_end_utc_ns), (BarSize::Auto, 0));
-        assert_eq!(opened.user, None, "nobody names its uid");
-        assert!(opened.charts.iter().all(|chart| chart.points.is_empty()));
-    }
-
-    #[test]
     fn only_the_history_asks_for_the_run_that_is_opened() {
+        let now = Present::of(&*FakeClock::new(1), 1_000);
         let mut session = SessionState {
             view: ViewKind::History,
             selected_process: Some(test_process_key(1)),
-            process_bar: BarSize::OneHour,
+            run: Stretch {
+                bar: BarSize::OneHour,
+                until_s: Some(3),
+            },
             ..SessionState::default()
         };
         let expected = RunRequest {
             key: test_process_key(1),
-            bar: BarSize::OneHour,
-            columns: usize::from(history_plot_columns(160)),
+            stretch: session.run,
+            count: history_bars(160),
+            latest_s: now.latest_s(),
         };
-        assert_eq!(run_request(&session, 160), Some(expected));
-        assert_eq!(run_request(&session, 0).unwrap().columns, 1);
+        assert_eq!(run_request(&session, 160, &now), Some(expected));
+        assert_eq!(run_request(&session, 0, &now).unwrap().count, 1);
         session.selected_process = None;
-        assert_eq!(run_request(&session, 160), None);
+        assert_eq!(run_request(&session, 160, &now), None);
         session.selected_process = Some(test_process_key(1));
         session.view = ViewKind::Overview;
-        assert_eq!(run_request(&session, 160), None);
+        assert_eq!(run_request(&session, 160, &now), None);
     }
 }

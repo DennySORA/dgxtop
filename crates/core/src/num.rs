@@ -30,6 +30,16 @@ macro_rules! lossy {
 
 lossy!(u64, usize, u128, i64, isize, i128);
 
+/// The nearest `f32`: seven digits, more than a chart or its legend tells.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the one place an f64 becomes an approximate f32"
+)]
+#[must_use]
+pub const fn to_f32_lossy(value: f64) -> f32 {
+    value as f32
+}
+
 /// The sum of the finite values present; `None` when none is, since a
 /// missing one never counts as 0.
 #[must_use]

@@ -23,6 +23,9 @@ const LATE_NS: u64 = 60_000_000;
 /// With more time between two beats a chart would stand too far behind the
 /// present, so it moves on at each beat instead.
 const LONGEST_BEAT_NS: u64 = 2_000_000_000;
+/// The bars of a chart make room for the next one within this time, so those
+/// of a second flow evenly.
+const ROOM_NS: u64 = 1_000_000_000;
 /// Between two steps of a flowing chart; a cell shows no finer ones.
 const STEP: Duration = Duration::from_millis(50);
 
@@ -33,6 +36,8 @@ struct Flow {
     opened: Option<Duration>,
     /// The value of a full column, as a power of two.
     scale: Spring,
+    /// How many steps lay beyond its right edge when it was painted last.
+    before: f64,
 }
 
 /// Every chart of the scene.
@@ -65,6 +70,7 @@ impl Flows {
                 || Flow {
                     opened: (change.opens && change.moves).then_some(change.now),
                     scale: Spring::fine(scale, change.settle, change.now),
+                    before: 0.0,
                 },
                 |index| charts[index],
             );
@@ -99,17 +105,19 @@ impl Flows {
             let before = if moves {
                 before(plot.pace, boot_ns)
             } else {
-                None
+                0.0
             };
+            let shifted = before.total_cmp(&flow.before).is_ne();
             let glides = flow.opened.is_some() || flow.scale.moving();
             let opened = |opened| ease_out(progress(opened, RISE, now));
             let risen = flow.opened.map_or(1.0, opened);
             flow.opened = flow.opened.filter(|_| risen < 1.0);
             let scale = flow.scale.follow(flow.scale.target(), now);
             let arrived = !flow.scale.moving();
-            if redrawn || glides || steps && before.is_some() {
+            if redrawn || glides || steps && shifted {
+                flow.before = before;
                 let moment = Moment {
-                    before: before.unwrap_or(0.0),
+                    before,
                     scale: if arrived {
                         plot.scale
                     } else {
@@ -122,7 +130,7 @@ impl Flows {
             }
             need = need.max(if flow.opened.is_some() || !arrived {
                 Need::Glide
-            } else if before.is_some_and(|before| before > 0.0) {
+            } else if before > 0.0 || flow.before > 0.0 {
                 Need::Drift
             } else {
                 Need::Rest
@@ -133,18 +141,25 @@ impl Flows {
 }
 
 /// How many steps of its series lie beyond the right edge of a chart at
-/// `boot_ns`; nothing for a chart that does not flow.
-fn before(pace: Pace, boot_ns: u64) -> Option<f64> {
-    let Pace::Flowing { end_ns, step_ns } = pace else {
-        return None;
+/// `boot_ns`; none for a chart that stands still.
+fn before(pace: Pace, boot_ns: u64) -> f64 {
+    let (until_ns, step_ns) = match pace {
+        Pace::Bars { came_ns: None } => return 0.0,
+        Pace::Bars { came_ns: Some(ns) } => (ns + LATE_NS + ROOM_NS, ROOM_NS),
+        Pace::Flowing { end_ns, step_ns } => {
+            let beat_ns = step_ns * Trend::STEPS as u64;
+            if beat_ns == 0 || beat_ns > LONGEST_BEAT_NS {
+                return 0.0;
+            }
+            (end_ns + beat_ns + step_ns.max(LATE_NS), step_ns)
+        }
     };
-    let beat_ns = step_ns * Trend::STEPS as u64;
-    if beat_ns == 0 || beat_ns > LONGEST_BEAT_NS {
-        return None;
-    }
-    let until_ns = end_ns + beat_ns + step_ns.max(LATE_NS);
     let left_ns = until_ns.saturating_sub(boot_ns);
-    Some(left_ns.to_f64_lossy() / step_ns.to_f64_lossy())
+    let left = left_ns.to_f64_lossy() / step_ns.to_f64_lossy();
+    match pace {
+        Pace::Bars { .. } => left.min(1.0),
+        Pace::Flowing { .. } => left,
+    }
 }
 
 fn nanos(time: Duration) -> u64 {

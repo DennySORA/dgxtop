@@ -71,8 +71,10 @@ of the whole machine.
   command line, working folder and charts of its CPU, memory, GPU, threads, open files, disk and
   network. Delete the runs you no longer need, marked one by one or all at once. When a run of five
   minutes or longer ends, a card on whatever view you are on says how; `Enter` opens it.
-- **Overview History and GPU History.** Two tabs of bars of 1 minute to 24 hours on the local
-  clock, with now, average and maximum on every chart and the energy on the power charts. The
+- **Overview History and GPU History.** Two tabs of bars of 1 second to 24 hours on the local
+  clock, with now, average and maximum on every chart and the energy on the power charts. Every
+  second is recorded, so last night's training is there second by second: go back in time, or
+  click on a chart to look closer. The
   Overview History is the whole machine: CPU, memory and its stall pressure, every temperature it
   reports (CPU, SoC, each GPU, the drive), its power, the disk and the network. The GPU History is
   one GPU: its utilization and memory activity, memory, temperature and fan, and power; with
@@ -170,8 +172,14 @@ page and its keys, and `↑` / `↓` turn them.
 
 ### Overview History and GPU History
 
-The history's charts are two tabs, both as bars of 1 minute to 24 hours (`←` / `→`, or `w` / `W`),
-with now, average and maximum on every chart.
+The history's charts are two tabs, both as bars of 1 second to 24 hours (`←` / `→`, or `w` / `W`),
+two in each column, with now, average and maximum on every chart. A bar is the mean of its own
+time; nothing between two readings is made up.
+
+`[` goes back by half of what shows and `]` on again, as does a wheel that turns sideways, and the
+title names the time. A click on a chart looks closer at the time under it, another bar size keeps
+the time in the middle, and `Esc` returns to the present. The charts of an opened run in the
+Process History do the same.
 
 **Overview History** (`3`) is the whole machine, whatever GPU you look at: the CPU, the memory,
 every temperature the machine reports (each CPU package, the SoC, each GPU and the drive), its
@@ -232,10 +240,10 @@ one, after a confirmation; a run still running is kept.
   own, the same in every view. The numbers are the driver's, as `nvidia-smi` shows them; CUDA counts
   the fastest GPU first unless `CUDA_DEVICE_ORDER=PCI_BUS_ID` is set, so a job's `cuda:0` may be
   another card than `GPU 0`.
-- **History that lasts.** History is saved on disk and survives restarts and reboots, with no age
-  limit: each bar size keeps its latest 300 bars, so 1-minute bars cover the last 5 hours and
-  24-hour bars about 10 months. Process History lists the latest 512 runs. dgxtop records while it
-  runs.
+- **History that lasts, in a small file.** Every second is recorded and packed to a few bits a
+  value: about 2 MB a day on a workstation with two GPUs. Seconds stay for about a week, minutes
+  for months and quarters of an hour for years, in one file of at most about 40 MB that survives
+  restarts and reboots. Process History lists the latest 512 runs. dgxtop records while it runs.
 - **Light.** Written in Rust. It reads once a second by default (`+` / `-`, down to 0.1 s), asks a GPU
   for its slow values only while you look at them and draws only what changed: about 1 % of one CPU
   core on a workstation with two GPUs. Movements are drawn at up to 60 frames a second.
@@ -262,7 +270,7 @@ flowchart LR
     adapters --> collectors[Collectors]
     collectors --> state["State<br/>in memory"]
     state --> history[History]
-    history --> compression["Compression<br/>1 min to 24 h bars"]
+    history --> compression["Compression<br/>every second, packed"]
     history --> store[("Store<br/>SQLite and files")]
     state --> manager[Manager]
     history --> manager
@@ -277,8 +285,8 @@ flowchart LR
 | Collectors | Work out what follows from the readings: rates from counters, one figure from several sensors, one row per process. |
 | State | Holds the live snapshot and the short trends, in memory only, and picks the best source of each value. |
 | History | Keeps the Overview History and the Process History, and decides what is kept and what goes. |
-| Compression | Merges samples into bars from 1 minute to 24 hours, aligned to the local clock. |
-| Store | Reads and writes the SQLite databases and files, only as it is asked. |
+| Compression | Packs what was recorded, second by second, into a few bits a value, and unpacks what a chart shows. |
+| Store | Reads and writes the SQLite database and files, only as it is asked. |
 | Manager | One thread that says what is read, takes in what comes, applies settings, hands on what you ask for and builds the views. |
 | Viewer | Draws the screens with Ratatui from the Manager's views, and turns keys and mouse clicks into commands. |
 | Runtime | Runs the adapters' threads and replaces a child process that hangs or crashes; the terminal, the signals and the log. |
@@ -302,8 +310,8 @@ The code is a Rust workspace of eleven crates around one shared contract crate.
 | `dgxtop-collectors` | What follows from the readings: rates, sums and the process table |
 | `dgxtop-state` | The live snapshot, the best source of each value and the short trends |
 | `dgxtop-history` | Overview History, Process History and what each keeps |
-| `dgxtop-compression` | Bars from 1 minute to 24 hours |
-| `dgxtop-store` | SQLite databases and files |
+| `dgxtop-compression` | What was recorded, packed to a few bits a value |
+| `dgxtop-store` | The SQLite database and files |
 | `dgxtop-manager` | The one thread that puts it all together: schedule, settings, commands and what every view shows |
 | `dgxtop-ui` | Screens, widgets and the key map |
 
@@ -373,7 +381,8 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | `j`/`k`, arrows, `PgUp`/`PgDn` (`Ctrl-U`/`Ctrl-D`), `Home`/`End` (`<`/`>`) | Move the selection in the Overview and Settings |
 | `c` | Show or hide the CPU sensors and per-core bars (or click the CPU panel) |
 | `i` / `n`, `o` | Fold the Overview's disk I/O / network panel to one row, or unfold every panel (kept after a restart) |
-| `[` / `]` | Scroll the GPU processes of the memory panel |
+| `[` / `]` | Scroll the GPU processes of the memory panel; in the history views and an opened run: earlier / later (a wheel turned sideways too) |
+| Click on a history chart, `Esc` | Look closer at the time under the mouse; back to the present |
 | `z` | Show the GPU processes alone on the whole Overview, or everything again (`Esc` too) |
 | `s` / `r` | Next sort column / reverse order |
 | `g` | Cycle the GPU filter (all GPUs → each GPU) |
@@ -399,16 +408,17 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | Purpose | Location |
 |---|---|
 | Configuration, and the folded panels | `$XDG_CONFIG_HOME/dgxtop/v2/config.json` (`~/.config/dgxtop/v2/config.json`) |
-| Overview History: every bar size (at most 64 MiB) | `$XDG_STATE_HOME/dgxtop/v2/history_tiers.sqlite3` (`~/.local/state/...`) |
-| Process History (at most 64 MiB) | `$XDG_STATE_HOME/dgxtop/v2/process_history.sqlite3` |
+| Overview History, GPU History and Process History (at most about 40 MB) | `$XDG_STATE_HOME/dgxtop/v2/recorded.sqlite3` (`~/.local/state/...`) |
 | Log file and instance lock | `$XDG_STATE_HOME/dgxtop/v2/dgxtop.log`, `instance.lock` |
 
-Directories are created `0700` and files `0600`. When a history is full, the oldest data gives way
-first: in Process History, the ended runs seen longest ago. dgxtop deletes none of these files. A
-database it cannot use, damaged or of another format, is set aside as `<name>.unusable` (the latest
-one is kept) and a new one is started. `history.sqlite3` and `process_recent.json`, the recent
-minutes of versions up to 2.7, go into the bars once and then end in `.before-3`; an
-`audit.sqlite3`, the log of process actions up to 2.7.0, is no longer used and stays where it is.
+Directories are created `0700` and files `0600`. When the history is full, the oldest data gives way
+first: of a week ago the seconds go and the minutes stay; in Process History, the ended runs seen
+longest ago. dgxtop deletes none of these files. A database it cannot use, damaged or of another
+format, is set aside as `<name>.unusable` (the latest one is kept) and a new one is started. What
+versions up to 2.7 recorded, in `history_tiers.sqlite3`, `process_history.sqlite3`,
+`history.sqlite3` and `process_recent.json`, goes into the new file once, and those then end in
+`.before-3`; an `audit.sqlite3`, the log of process actions up to 2.7.0, is no longer used and stays
+where it is.
 
 `config.json` needs to name only what differs from the defaults; `dgxtop --check-config` lists every
 setting. A name dgxtop does not know is skipped, and a value that does not fit is told, with the

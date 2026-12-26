@@ -38,10 +38,15 @@ impl Chart {
         Self::of(pace, trend.into(), color.into())
     }
 
-    /// One value for each half of a column.
-    pub(crate) fn of_halves(halves: &[Option<f64>], color: impl Into<Ramp>) -> Self {
-        let whole = Curve::of(halves.iter().copied());
-        Self::of(Pace::Still, whole, color.into())
+    /// A bar for each half of a column; the last one came at `came_ns`,
+    /// where more of them come.
+    pub(crate) fn of_bars(
+        bars: &[Option<f64>],
+        came_ns: Option<u64>,
+        color: impl Into<Ramp>,
+    ) -> Self {
+        let whole = Curve::of(bars.iter().copied());
+        Self::of(Pace::Bars { came_ns }, whole, color.into())
     }
 
     const fn of(pace: Pace, whole: Curve, color: Ramp) -> Self {
@@ -169,7 +174,7 @@ mod tests {
         let halves = |value: f64| [Some(value); 2];
         let parts = parts.iter();
         let parts = parts.map(|(share, color)| (Curve::of(halves(*share)), *color));
-        let chart = Chart::of_halves(&halves(whole), RED).max(Some(100.0));
+        let chart = Chart::of_bars(&halves(whole), None, RED).max(Some(100.0));
         let mut chart = chart.parts(parts.collect());
         if raised {
             chart = chart.raise_low_columns();
@@ -190,11 +195,11 @@ mod tests {
     #[test]
     fn a_gap_is_blank_and_a_zero_is_the_lowest_block() {
         let halves = [Some(0.0), None, Some(100.0), Some(50.0)].map(|value| [value; 2]);
-        let chart = Chart::of_halves(&halves.concat(), RED).max(Some(100.0));
+        let chart = Chart::of_bars(&halves.concat(), None, RED).max(Some(100.0));
         assert_eq!(rows(&drawn(chart.clone(), 4, 1)), ["▁ ▆▃"]);
         assert_eq!(rows(&drawn(chart, 6, 1)), ["  ▁ ▆▃"], "newest right");
         let broken = [Some(1.0), Some(1.0), Some(f64::NAN), Some(f64::NAN)];
-        let chart = Chart::of_halves(&broken, RED).max(Some(1.0));
+        let chart = Chart::of_bars(&broken, None, RED).max(Some(1.0));
         assert_eq!(rows(&drawn(chart, 2, 2)), ["▆ ", "█ "]);
     }
 
@@ -287,7 +292,7 @@ mod tests {
     /// A lit chart is brightest at the top of each column.
     #[test]
     fn a_fading_column_grows_dimmer_toward_its_foot() {
-        let chart = Chart::of_halves(&[Some(100.0); 2], RED).fading(Rgb(0, 0, 0));
+        let chart = Chart::of_bars(&[Some(100.0); 2], None, RED).fading(Rgb(0, 0, 0));
         let buffer = drawn(chart, 1, 4);
         let reds: Vec<u8> = column(&buffer)
             .into_iter()

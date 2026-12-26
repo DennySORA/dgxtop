@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod bars;
 pub mod clock;
 pub mod commands;
 pub mod config;
@@ -25,7 +26,6 @@ pub mod identity;
 pub mod isolated;
 pub mod metric;
 pub mod num;
-pub mod overview_history;
 pub mod ports;
 pub mod pressure;
 pub mod process_history;
@@ -33,11 +33,11 @@ pub mod process_model;
 pub mod process_probe;
 pub mod process_table;
 pub mod reading;
+pub mod recorded;
 pub mod schedule;
 pub mod snapshot;
 pub mod snapshot_report;
 pub mod text;
-pub mod tiers;
 pub mod users;
 pub mod view;
 pub mod wire;

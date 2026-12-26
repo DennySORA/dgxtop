@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use dgxtop_core::bars::{BarSize, SPARE_BARS, Window};
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::{HeldByCommandLine, Settings};
 use dgxtop_core::identity::{ProcessKey, Series};
@@ -15,11 +16,11 @@ use dgxtop_core::testing::test_process_key;
 use dgxtop_core::view::{
     CellState, ConnectionsView, CoreView, CpuView, DiskDeviceView, DiskHistory, DiskView,
     DriveView, FanView, FilesystemView, FinishedRun, FrequencyGroup, GpuCard, GpuDetails, GpuView,
-    HeaderView, HistoryChartKind, HistoryChartView, HistoryPointView, HistoryView, InterfaceView,
-    KernelView, LabeledCell, LastGoodView, MemoryCounters, MemoryHolder, MemoryPart, MemoryView,
-    MetricCell, ModuleViews, NetworkView, PartTemperature, PressureView, ProcessGpuView,
-    ProcessRowView, ProcessesView, ReaderState, ReaderStatus, SessionState, SettingsView,
-    SystemView, Trend, UnifiedMemoryView, ViewModel,
+    HeaderView, HistoryChartKind, HistoryChartView, HistoryView, InterfaceView, KernelView,
+    LabeledCell, LastGoodView, MemoryCounters, MemoryHolder, MemoryPart, MemoryView, MetricCell,
+    ModuleViews, NetworkView, PartTemperature, PressureView, ProcessGpuView, ProcessRowView,
+    ProcessesView, ReaderState, ReaderStatus, SessionState, SettingsView, SystemView, TimeAxis,
+    Trend, UnifiedMemoryView, ViewModel,
 };
 
 use ratatui::layout::Rect;
@@ -601,7 +602,23 @@ pub(crate) fn processes_view(count: usize) -> ProcessesView {
     }
 }
 
-/// One hour of minute buckets ending at `HISTORY_END`: the CPU has a gap
+/// Bars of a minute that end at `end_s` and show `shown` of them.
+const fn minutes_until(end_s: i64, shown: usize, utc_offset_s: i32) -> TimeAxis {
+    let count = shown + SPARE_BARS;
+    TimeAxis {
+        bar: BarSize::OneMinute,
+        window: Window {
+            start_s: end_s - 60 * count.cast_signed() as i64,
+            step_s: 60,
+            count,
+        },
+        utc_offset_s,
+        recorded: (end_s - 10 * 86_400, end_s - 1),
+        came_ns: None,
+    }
+}
+
+/// One hour of bars of a minute ending at [`HISTORY_END_S`]: the CPU has a gap
 /// from minute 40 to 44 and a spike to 95 % inside minute 30, whose mean
 /// stays at 20 %.
 #[expect(
@@ -609,32 +626,21 @@ pub(crate) fn processes_view(count: usize) -> ProcessesView {
     reason = "a fixture: one literal of every chart"
 )]
 pub(crate) fn history_view() -> HistoryView {
-    const MINUTE: u64 = 60 * 1_000_000_000;
-    let start = HISTORY_END - 60 * MINUTE;
-    let minutes = |value: &dyn Fn(u64) -> Option<(f64, f64)>| -> Vec<HistoryPointView> {
-        (0..60)
-            .map(|minute| {
-                let sample = value(minute);
-                HistoryPointView {
-                    start_utc_ns: start + minute * MINUTE,
-                    end_utc_ns: start + (minute + 1) * MINUTE,
-                    mean: sample.map(|(mean, _)| mean),
-                    max: sample.map(|(_, max)| max),
-                }
-            })
-            .collect()
+    let minutes = |value: &dyn Fn(u64) -> Option<(f64, f64)>| -> Vec<Option<f64>> {
+        let shown = (0..60).map(|minute| value(minute).map(|(mean, _)| mean));
+        std::iter::repeat_n(None, SPARE_BARS).chain(shown).collect()
     };
     let chart =
-        |kind, subject: &str, series, unit, scale_max, points, (mean, peak)| HistoryChartView {
+        |kind, subject: &str, series, unit, scale_max, means, (mean, peak)| HistoryChartView {
             kind,
             subject: subject.into(),
             series,
             unit,
             scale_max,
-            points,
+            means,
             mean: Some(mean),
             peak: Some(peak),
-            covered_ns: Some(60 * MINUTE),
+            held_s: 3_600.0,
             parts: Vec::new(),
         };
     let mut cpu = chart(
@@ -650,7 +656,7 @@ pub(crate) fn history_view() -> HistoryView {
         }),
         (20.0, 95.0),
     );
-    cpu.covered_ns = Some(55 * MINUTE);
+    cpu.held_s = 3_300.0;
     let rate = |minute: u64| Some((f64::from(u32::try_from(minute).unwrap()) * 1024.0, 65_536.0));
     let half_rate =
         |minute: u64| Some((f64::from(u32::try_from(minute).unwrap()) * 512.0, 16_384.0));
@@ -676,9 +682,10 @@ pub(crate) fn history_view() -> HistoryView {
         )
     };
     HistoryView {
-        start_utc_ns: HISTORY_END - 60 * MINUTE,
-        end_utc_ns: HISTORY_END,
-        utc_offset_s: 0,
+        axis: TimeAxis {
+            came_ns: Some(NOW_NS),
+            ..minutes_until(HISTORY_END_S, 60, 0)
+        },
         charts: vec![
             cpu,
             chart(
@@ -803,8 +810,8 @@ pub(crate) fn history_view() -> HistoryView {
     }
 }
 
-/// End of the fixture's history window.
-pub(crate) const HISTORY_END: u64 = 10_000 * 1_000_000_000;
+/// When the last bar of the fixture's history ends, UTC seconds.
+const HISTORY_END_S: i64 = 10_020;
 
 /// The GPUs' reader, which broke and starts again 7 s after the readings
 /// were taken, and the kernel's, which answered 3 s before.
@@ -908,11 +915,9 @@ pub(crate) const RUNS_UTC: i64 = 1_791_072_000_000_000_000;
 pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
     use dgxtop_core::action::Signal;
     use dgxtop_core::process_history::{RunDetails, RunInfo, RunMetric};
-    use dgxtop_core::tiers::BarSize;
-    use dgxtop_core::view::{
-        HistoryPointView, ProcessHistoryView, RunChartView, RunDetailView, RunRowView,
-    };
-    const MINUTE: i64 = 60 * 1_000_000_000;
+    use dgxtop_core::view::{ProcessHistoryView, RunChartView, RunDetailView, RunRowView};
+    const SECOND: i64 = 1_000_000_000;
+    const MINUTE: i64 = 60 * SECOND;
     let ended = RunEnd {
         utc_ns: RUNS_UTC + 90 * MINUTE,
         cause: EndCause::SignaledByDgxtop(Signal::Sigkill),
@@ -947,12 +952,11 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
         peak_children: None,
         slot: Some(0),
     };
-    // A bar a minute over the 30 minutes it ran, in an 80-minute window.
-    let point = |minute: i64, value: f64| HistoryPointView {
-        start_utc_ns: u64::try_from(killed.started_utc_ns + minute * MINUTE).unwrap(),
-        end_utc_ns: u64::try_from(killed.started_utc_ns + (minute + 1) * MINUTE).unwrap(),
-        mean: Some(value),
-        max: Some(value),
+    // A bar a minute over the 30 minutes it ran, the last of 80.
+    let bars = |top: f64| -> Vec<Option<f64>> {
+        let ran = (0..30).map(|minute| Some(top * f64::from(minute) / 29.0));
+        let before = std::iter::repeat_n(None, SPARE_BARS + 50);
+        before.chain(ran).collect()
     };
     let charts = RunMetric::ALL
         .iter()
@@ -981,18 +985,9 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
                 metric: *metric,
                 unit,
                 scale_max,
-                points: (0..30)
-                    .filter(|_| used)
-                    .map(|minute| {
-                        point(
-                            minute,
-                            top * f64::from(u8::try_from(minute).unwrap()) / 29.0,
-                        )
-                    })
-                    .collect(),
+                means: if used { bars(top) } else { Vec::new() },
                 mean: Some(top / 2.0),
                 peak: Some(top),
-                latest: Some(top),
             }
         })
         .collect();
@@ -1018,9 +1013,10 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
         },
         // A host whose passwd file does not name uid 1000.
         user: None,
-        bar: BarSize::OneMinute,
-        window_start_utc_ns: u64::try_from(ended.utc_ns - 80 * MINUTE).unwrap(),
-        window_end_utc_ns: u64::try_from(ended.utc_ns).unwrap(),
+        axis: TimeAxis {
+            recorded: (RUNS_UTC / SECOND + 3_600, RUNS_UTC / SECOND + 5_399),
+            ..minutes_until(RUNS_UTC / SECOND + 5_400, 80, 8 * 3600)
+        },
         charts,
     };
     ProcessHistoryView {

@@ -188,32 +188,3 @@ fn a_full_file_refuses_more() {
     );
     assert_eq!(count(&mut database), 1);
 }
-
-/// Each owner keeps its latest bars of each size, however many others have.
-#[test]
-fn the_newest_bars_of_each_size_stay() {
-    let folder = Scratch::new();
-    let (mut database, _) = open(&folder.path("bars.sqlite3"), FORMAT);
-    let kept = i64::try_from(TIER_BUCKETS).unwrap();
-    let bars: Vec<(i64, i64, i64)> = (0..kept + 40)
-        .flat_map(|start| [(1, 1, start * 60), (2, 1, start * 7)])
-        .chain((0..5).map(|start| (1, 2, start)))
-        .collect();
-    put(&mut database, &bars);
-    let deleted = database
-        .transaction("pruning", |transaction| {
-            keep_newest_bars(transaction, "bars", "owner")
-        })
-        .unwrap();
-    assert_eq!(deleted, 80);
-    let oldest: Vec<(i64, i64, i64)> = database
-        .connection()
-        .unwrap()
-        .prepare("SELECT owner, tier, min(start_utc_ns) FROM bars GROUP BY owner, tier")
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(oldest, vec![(1, 1, 40 * 60), (1, 2, 0), (2, 1, 40 * 7)]);
-}
