@@ -1,8 +1,8 @@
 //! When the adapters are read, and how what they gave reaches the engine.
 //!
 //! Every reader waits for the same moments, the whole multiples of the
-//! interval on the boot clock. So one beat brings everything together and
-//! the screen changes once. The engine says what is wanted in a
+//! interval on one [`Grid`]. So one beat brings everything together and the
+//! screen changes once. The engine says what is wanted in a
 //! [`Schedule`]; a reader looks at it whenever it wakes, and answers with
 //! [`Delivery`]s.
 
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::clock::Grid;
 use crate::identity::Pid;
 use crate::reading::{AdapterId, Catalog, ReadGroup, Readings};
 use crate::view::ReaderStatus;
@@ -66,14 +67,16 @@ struct Plan {
 /// What is read and how often, shared by the engine and the readers.
 #[derive(Debug)]
 pub struct Schedule {
+    grid: Grid,
     plan: Mutex<Plan>,
     changed: Condvar,
 }
 
 impl Schedule {
     #[must_use]
-    pub const fn new(wanted: Wanted) -> Self {
+    pub const fn new(wanted: Wanted, grid: Grid) -> Self {
         Self {
+            grid,
             plan: Mutex::new(Plan {
                 wanted,
                 edition: 1,
@@ -82,6 +85,12 @@ impl Schedule {
             }),
             changed: Condvar::new(),
         }
+    }
+
+    /// The moments of every beat lie on it.
+    #[must_use]
+    pub const fn grid(&self) -> Grid {
+        self.grid
     }
 
     /// Changes what is wanted; the readers wake only when something did
@@ -179,13 +188,14 @@ mod tests {
     const LONG: Duration = Duration::from_secs(20);
 
     fn schedule() -> Arc<Schedule> {
-        Arc::new(Schedule::new(Wanted {
+        let wanted = Wanted {
             interval_ms: 1_000,
             gpus: true,
             gpu_details: false,
             system_details: false,
             processes: Vec::new(),
-        }))
+        };
+        Arc::new(Schedule::new(wanted, Grid::default()))
     }
 
     #[test]

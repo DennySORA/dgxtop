@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, unbounded};
-use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider, ms_to_ns};
+use dgxtop_core::clock::{Grid, NANOS_PER_SECOND, TimeProvider, ms_to_ns};
 use dgxtop_core::entity::{Entity, EntityKind};
 use dgxtop_core::identity::{Pid, Series};
 use dgxtop_core::metric::{Metric, Scalar};
@@ -155,14 +155,15 @@ struct Rig {
 
 impl Rig {
     fn start(readers: Vec<(AdapterId, Place)>) -> Self {
-        let schedule = Arc::new(Schedule::new(Wanted {
+        let wanted = Wanted {
             // The shortest one a device keeps up with.
             interval_ms: 1_000,
             gpus: true,
             gpu_details: false,
             system_details: true,
             processes: Vec::new(),
-        }));
+        };
+        let schedule = Arc::new(Schedule::new(wanted, Grid::of(&BootClock)));
         let (sender, deliveries) = unbounded();
         let readers = Readers::start(
             readers,
@@ -251,7 +252,9 @@ fn healthy() {
     // Levels are read again with the next full second.
     let second = rig.beat();
     assert_eq!(second.due_ns, first.next_ns);
-    assert_eq!(second.due_ns % NANOS_PER_SECOND, 0);
+    let grid = rig.schedule.grid();
+    let full_ns = grid.latest(second.due_ns, NANOS_PER_SECOND);
+    assert_eq!(second.due_ns, full_ns, "a second of the wall clock");
     assert_eq!(second.next_ns, second.due_ns + NANOS_PER_SECOND);
     rig.readers.stop(PATIENCE);
     assert!(!is_there(pid));

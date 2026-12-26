@@ -110,8 +110,9 @@ fn number(value: f64) -> Answer {
     Scalar::real(value).ok_or(Missing::Invalid)
 }
 
-/// The value of `series` worked out from `parts`: as old as the newest, as
-/// good as the worst and current as long as all of them are. `None` when
+/// The value of `series` worked out from `parts`: as old as the newest, of
+/// the time that all of them tell of, as good as the worst and current as
+/// long as every one is. `None` when
 /// there is no part at all.
 fn entry(
     series: Series,
@@ -141,6 +142,8 @@ fn entry(
             },
             remark: Some(remark),
             read_ns: known().map(|part| part.read_ns).max()?,
+            since_ns: known().map(|part| part.since_ns).max()?,
+            pieces: Vec::new(),
             stale_ns: known().map(|part| part.stale_ns).min()?,
             // A sensor of its own comes before what others tell of it.
             rank: u8::MAX,

@@ -4,13 +4,14 @@
 //! histories, each scaled to its own peak, which it names.
 
 use dgxtop_core::metric::Unit;
-use dgxtop_core::view::MetricCell;
+use dgxtop_core::view::{MetricCell, Trend};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::Show;
 use super::folds::{draw_folded, fold_keys};
+use crate::color::Rgb;
 use crate::format::{display_width, fitting_text, format_value, pad_left, value_text};
 use crate::num::saturate_u16;
 use crate::scene::Canvas;
@@ -38,7 +39,7 @@ pub(super) struct Rate<'a> {
     pub column: usize,
     pub color: Color,
     pub now: &'a MetricCell,
-    pub points: &'a [Option<f64>],
+    pub trend: &'a Trend,
 }
 
 /// A panel of devices, each a `D`.
@@ -150,7 +151,7 @@ fn draw_rate(canvas: &mut Canvas<'_>, row: Rect, rate: &Rate<'_>, theme: &ThemeP
         width: row.width - taken,
         ..row
     };
-    let history = Chart::new(rate.points, rate.color.into());
+    let history = Chart::new(rate.trend, Rgb::from(rate.color));
     if let Some(peak) = history.peak(place.width) {
         let text = format!("  peak {}", format_value(peak, Unit::BytesPerSecond));
         let width = saturate_u16(display_width(&text));
@@ -176,7 +177,7 @@ pub(super) fn reading(cell: &MetricCell, width: usize, theme: &ThemePalette) -> 
 mod tests {
     use super::*;
     use crate::stage::at_rest;
-    use crate::test_fixtures::{missing, ok};
+    use crate::test_fixtures::{missing, ok, trend};
     use dgxtop_core::view::CellState;
 
     #[test]
@@ -185,32 +186,35 @@ mod tests {
         let mib = 1024.0 * 1024.0;
         let read = ok(mib, Unit::BytesPerSecond);
         let write = missing(Unit::BytesPerSecond, CellState::Warmup);
-        let points = [Some(0.0), Some(0.5 * mib), Some(mib)];
-        let rate = |mark, color, now, points| Rate {
+        let (known, unknown) = (
+            trend([0.0, 0.5, 1.0].map(|part| Some(part * mib))),
+            trend([]),
+        );
+        let rate = |mark, color, now, trend| Rate {
             mark,
             column: 0,
             color,
             now,
-            points,
+            trend,
         };
         let screen = at_rest(Rect::new(0, 0, 60, 2), |canvas| {
             let [first, second] = [0, 1].map(|y| Rect::new(0, y, 60, 1));
             draw_rate(
                 canvas,
                 first,
-                &rate("R", theme.success, &read, &points),
+                &rate("R", theme.success, &read, &known),
                 theme,
             );
             draw_rate(
                 canvas,
                 second,
-                &rate("W", theme.warning, &write, &[]),
+                &rate("W", theme.warning, &write, &unknown),
                 theme,
             );
         });
         let read_row = screen.row(0);
         assert!(read_row.starts_with("R    1.0 MiB/s  "), "{read_row:?}");
-        assert!(read_row.ends_with("▁▃▆  peak 1.0 MiB/s"), "{read_row:?}");
+        assert!(read_row.ends_with("▁▂▅  peak 1.0 MiB/s"), "{read_row:?}");
         assert_eq!(screen[(43, 0)].fg, theme.success);
         let write_row = screen.row(1);
         assert!(write_row.contains("no trend data"), "{write_row:?}");

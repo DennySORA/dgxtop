@@ -20,6 +20,62 @@ pub trait TimeProvider: Send + Sync {
     fn now_utc_ns(&self) -> i128;
 }
 
+/// The moments everything is read at and drawn from: the whole multiples of
+/// a period on the wall clock, told on the boot clock.
+///
+/// A beat a second is then a second of the wall clock, and a bar of one
+/// second holds exactly what one beat told. The wall clock is looked at
+/// once: set later, it moves no beat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Grid {
+    /// The wall clock is this far ahead of the boot clock.
+    ahead_ns: u64,
+}
+
+impl Grid {
+    #[must_use]
+    pub fn of(clock: &dyn TimeProvider) -> Self {
+        let ahead_ns = clock.now_utc_ns() - i128::from(clock.now_boot_ns());
+        Self {
+            ahead_ns: u64::try_from(ahead_ns).unwrap_or(0),
+        }
+    }
+
+    /// How many whole periods lie before `at_ns`.
+    #[must_use]
+    pub const fn count(self, at_ns: u64, period_ns: u64) -> u64 {
+        match at_ns.saturating_add(self.ahead_ns).checked_div(period_ns) {
+            Some(periods) => periods,
+            None => 0,
+        }
+    }
+
+    /// The moment `periods` whole periods end at.
+    #[must_use]
+    pub const fn moment(self, periods: u64, period_ns: u64) -> u64 {
+        periods
+            .saturating_mul(period_ns)
+            .saturating_sub(self.ahead_ns)
+    }
+
+    /// The latest moment that is not after `at_ns`.
+    #[must_use]
+    pub const fn latest(self, at_ns: u64, period_ns: u64) -> u64 {
+        self.moment(self.count(at_ns, period_ns), period_ns)
+    }
+
+    /// The first moment that is not before `at_ns`.
+    #[must_use]
+    pub const fn next(self, at_ns: u64, period_ns: u64) -> u64 {
+        let latest_ns = self.latest(at_ns, period_ns);
+        if latest_ns < at_ns {
+            latest_ns.saturating_add(period_ns)
+        } else {
+            latest_ns
+        }
+    }
+}
+
 /// Converts milliseconds to nanoseconds, saturating at `u64::MAX`.
 #[must_use]
 pub const fn ms_to_ns(milliseconds: u64) -> u64 {
@@ -85,6 +141,24 @@ mod tests {
         assert_eq!(next_due_after(500, 1000, 100), 500);
         // A clock jump far ahead schedules exactly one future slot.
         assert_eq!(next_due_after(0, 1000, 1_000_000_500), 1_000_001_000);
+    }
+
+    #[test]
+    fn a_grid_lies_on_the_wall_clock() {
+        // The host started 0.7 s after a full second.
+        let clock = crate::testing::FakeClock::new(5 * NANOS_PER_SECOND);
+        clock.step_utc_ns(-300_000_000);
+        let grid = Grid::of(&*clock);
+        let ms = |ns: u64| ns / NANOS_PER_MILLI;
+        let second = NANOS_PER_SECOND;
+        assert_eq!(ms(grid.latest(5 * second, second)), 4_300);
+        assert_eq!(ms(grid.next(5 * second, second)), 5_300);
+        assert_eq!(ms(grid.next(5_300_000_000, second)), 5_300, "it is one");
+        assert_eq!(ms(grid.next(5 * second, second / 4)), 5_050);
+        let count = grid.count(5 * second, second);
+        assert_eq!(grid.moment(count, second), grid.latest(5 * second, second));
+        assert_eq!(Grid::default().next(7, 5), 10);
+        assert_eq!(Grid::default().count(7, 0), 0);
     }
 
     #[test]

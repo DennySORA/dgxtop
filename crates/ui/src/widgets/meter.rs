@@ -27,7 +27,7 @@ pub(crate) struct Meter<'a> {
     ratio: Option<f64>,
     level: Option<f64>,
     shares: Option<Vec<Segment>>,
-    history: Option<Chart<'a>>,
+    history: Option<Chart>,
 }
 
 impl<'a> Meter<'a> {
@@ -82,7 +82,7 @@ impl<'a> Meter<'a> {
     }
 
     /// What the rows under the bar show, if there are any.
-    pub(crate) fn history(mut self, history: Option<Chart<'a>>) -> Self {
+    pub(crate) fn history(mut self, history: Option<Chart>) -> Self {
         self.history = history;
         self
     }
@@ -138,6 +138,7 @@ mod tests {
     use super::*;
     use crate::stage::{Screen, at_rest};
     use crate::test_fixtures::is_shade;
+    use crate::theme::LevelScale;
 
     fn drawn(meter: Meter<'_>, (width, height): (u16, u16)) -> Screen {
         at_rest(Rect::new(0, 0, width, height), |canvas| {
@@ -165,18 +166,19 @@ mod tests {
         assert_eq!(missing[(12, 0)].fg, theme.muted_style().fg.unwrap());
     }
 
-    /// Each column of the history has the color of its level, a gap stays
-    /// blank, and a history without a value says so.
+    /// The top of each column of the history has the color of its level, a
+    /// gap stays blank, and a history without a value says so.
     #[test]
     fn the_history_stands_under_the_bar() {
         let theme = ThemePalette::dark();
-        let points = [Some(10.0), None, Some(95.0)];
-        let meter = |points| {
-            let history = Chart::of_levels(points, None, theme).max(Some(100.0));
+        let halves = [Some(10.0), None, Some(95.0)].map(|value| [value; 2]);
+        let meter = |halves: &[Option<f64>]| {
+            let history = Chart::of_halves(halves, theme.ramp(LevelScale::PERCENT));
+            let history = history.max(Some(100.0));
             Meter::new(Span::raw("util"), "95.0%", Some(0.95))
                 .history(Some(history.fading(theme.surface)))
         };
-        let screen = drawn(meter(&points), (15, 3));
+        let screen = drawn(meter(&halves.concat()), (15, 3));
         // Two rows less the headroom give 14 levels: the newest sample
         // (95 %) at the right edge fills the bottom row and most of the top
         // one; 10 % is a low step on the bottom row.
@@ -184,8 +186,8 @@ mod tests {
         let is = |x: u16, y: u16, level: f64| {
             is_shade(screen[(x, y)].fg, theme.level_color(level), theme.surface)
         };
-        assert_eq!((symbol(14, 2), symbol(14, 1)), ("█", "▅"));
-        assert!(is(14, 2, 0.95) && is(14, 1, 0.95) && !is(14, 1, 0.1));
+        assert_eq!((symbol(14, 2), symbol(14, 1)), ("▄", "▅"), "two shades");
+        assert!(is(14, 1, 0.95) && !is(14, 1, 0.1));
         assert_eq!((symbol(13, 1), symbol(13, 2)), (" ", " "));
         assert_eq!((symbol(12, 1), symbol(12, 2)), (" ", "▁"));
         assert!(is(12, 2, 0.1) && !is(12, 2, 0.95));

@@ -69,9 +69,9 @@ impl GpuReading<'_> {
         (kind, shared): (u16, u16),
         theme: &ThemePalette,
     ) {
-        let history = self.trend.map(|trend| {
-            Chart::of_levels(&trend.points, None, theme)
-                .max(self.max)
+        let history = self.trend.zip(self.max).map(|(trend, max)| {
+            Chart::new(trend, theme.ramp(LevelScale::share_of(max)))
+                .max(Some(max))
                 .fading(theme.surface)
         });
         // Every GPU bar, its memory too, is green and turns as it fills
@@ -167,11 +167,9 @@ fn power(card: &GpuCard) -> GpuReading<'_> {
         };
     }
     let peak = card.recorded_power_peak.map(|recorded| {
-        card.power_trend
-            .points
-            .iter()
-            .flatten()
-            .copied()
+        let drawn = card.power_trend.steps.iter().flatten();
+        drawn
+            .map(|watts| f64::from(*watts))
             .chain(card.power_draw.value_f64())
             .filter(|value| value.is_finite())
             .fold(recorded, f64::max)
@@ -353,7 +351,7 @@ mod tests {
         card.power_limit = missing(Unit::Watts, CellState::Unsupported);
         // Idle in P0 for minutes: the last four peak at 13.0 W.
         card.power_draw = crate::test_fixtures::ok(12.4, Unit::Watts);
-        card.power_trend.points = vec![Some(12.8), None, Some(13.0), Some(12.4)];
+        card.power_trend = crate::test_fixtures::trend([Some(12.8), None, Some(13.0), Some(12.4)]);
         card.recorded_power_peak = Some(80.0);
         let power = |card: &GpuCard| {
             let power = status_readings(card)

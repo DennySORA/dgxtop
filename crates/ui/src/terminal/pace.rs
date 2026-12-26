@@ -21,7 +21,7 @@ pub(super) struct Pace {
     answer: Duration,
     /// While new readings glide to their place.
     glide: Duration,
-    /// While only the slow light drifts.
+    /// While charts flow and the slow light drifts.
     drift: Duration,
 }
 
@@ -30,7 +30,7 @@ impl Pace {
     const QUICK: Self = Self {
         answer: Duration::from_micros(16_667),
         glide: Duration::from_micros(33_333),
-        drift: Duration::from_millis(100),
+        drift: Duration::from_micros(66_667),
     };
     /// Over a network, where every byte travels, and for calm motion.
     const EASY: Self = Self {

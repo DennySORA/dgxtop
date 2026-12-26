@@ -22,7 +22,7 @@ use super::{Show, pressure};
 use crate::format::{clean, fixed, pad_left, truncate_to_width, value_text};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
-use crate::theme::ThemePalette;
+use crate::theme::{LevelScale, ThemePalette};
 use crate::widgets::{Chart, EMPTY_PANEL_ROWS, Meter, RowCursor, draw_empty_panel, draw_panel};
 
 /// Narrowest cell of a core: its id, a bar, its share and a gutter.
@@ -176,7 +176,7 @@ fn text_lines(cpu: &CpuView, width: u16, theme: &ThemePalette) -> Vec<Line<'stat
 
 /// `util ▆▆▆▆▆▆▆▆▆ 45.3%` with the utilization history under it (D-43).
 fn draw_utilization(canvas: &mut Canvas<'_>, area: Rect, cpu: &CpuView, theme: &ThemePalette) {
-    let history = Chart::of_levels(&cpu.utilization_trend.points, None, theme)
+    let history = Chart::new(&cpu.utilization_trend, theme.ramp(LevelScale::PERCENT))
         .max(Some(100.0))
         .fading(theme.surface);
     let name = Span::styled("util", theme.label_style());

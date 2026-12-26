@@ -15,6 +15,7 @@ pub mod action;
 pub mod clock;
 pub mod commands;
 pub mod config;
+pub mod course;
 pub mod digest;
 pub mod entity;
 pub mod errors;

@@ -16,14 +16,13 @@ use dgxtop_core::view::{BannerLevel, MemoryHolder, MetricCell};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
-use crate::color::{Rgb, mix_oklab};
+use crate::color::{Ramp, Rgb, mix_oklab};
 use crate::format::{CellTone, cell_tone, gpu_number};
 pub(crate) use colors::MemoryRow;
 pub(crate) use levels::LevelScale;
-use levels::{Levels, PERCENT_SCALE};
 
 /// Everything a theme colors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ThemePalette {
     /// The screen behind everything.
     pub ground: Rgb,
@@ -46,7 +45,7 @@ pub(crate) struct ThemePalette {
     pub danger: Color,
     /// The brand's gradient, left to right across `DGXTOP` (D-129).
     pub brand: [Rgb; 3],
-    levels: Levels,
+    levels: Ramp,
 }
 
 impl ThemePalette {
@@ -72,6 +71,11 @@ impl ThemePalette {
     /// steps from the theme's green over its amber at the half to its red.
     pub(crate) fn level(&self, ratio: f64) -> Rgb {
         self.levels.at(ratio)
+    }
+
+    /// The level colors as the values of `scale` take them.
+    pub(crate) fn ramp(&self, scale: LevelScale) -> Ramp {
+        scale.colors(&self.levels)
     }
 
     pub(crate) fn level_color(&self, ratio: f64) -> Color {
@@ -101,7 +105,7 @@ impl ThemePalette {
     /// color of its share of 100 % when it is read as it should be, else
     /// the tone that says otherwise, like [`Self::temperature_style`].
     pub(crate) fn percent_style(&self, cell: &MetricCell) -> Style {
-        self.level_style(cell, LevelScale::share_of(PERCENT_SCALE))
+        self.level_style(cell, LevelScale::PERCENT)
     }
 
     /// The style a fan speed is written in (D-126): green up to 50 %, then

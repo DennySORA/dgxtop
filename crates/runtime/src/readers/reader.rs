@@ -1,13 +1,14 @@
 //! The thread of one reader: it asks its adapter whenever something is due,
 //! hands over what that gives and tells how the adapter does.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider, until};
 use dgxtop_core::ports::{LogLevel, Logger};
-use dgxtop_core::reading::{Adapter, AdapterId, Catalog, ReadGroup, Readings};
+use dgxtop_core::reading::{Adapter, AdapterId, Catalog, Moment, ReadGroup, Readings};
 use dgxtop_core::schedule::{Beat, Delivery, Look, Schedule, Wanted};
 use dgxtop_core::text::sanitize_message;
 use dgxtop_core::view::{ReaderState, ReaderStatus};
@@ -84,6 +85,8 @@ pub(super) struct Reader {
     process: Arc<Process>,
     around: Surroundings,
     rhythm: Rhythm,
+    /// What was seen since the last beat, for the next one.
+    between: BTreeMap<ReadGroup, Vec<Moment>>,
     life: Life,
     /// Before it starts again the next time it breaks.
     pause_ns: u64,
@@ -109,7 +112,8 @@ impl Reader {
                 Place::Child => Worker::Child(None),
             },
             process,
-            rhythm: Rhythm::new(adapter, around.started_ns),
+            rhythm: Rhythm::new(adapter, around.schedule.grid(), around.started_ns),
+            between: BTreeMap::new(),
             around,
             life: Life::Down { starts_ns: 0 },
             pause_ns: FIRST_PAUSE_NS,
@@ -183,6 +187,9 @@ impl Reader {
             self.discover()?;
             due = self.rhythm.due(self.now_ns(), &look.wanted, &look.nudged);
         }
+        if due.groups.is_empty() {
+            return self.look_between(&look.wanted);
+        }
         let (slow, quick): (Vec<_>, Vec<_>) =
             due.groups.into_iter().partition(|group| group.is_slow());
         if !quick.is_empty() {
@@ -192,6 +199,27 @@ impl Reader {
             self.read(vec![group], due.at_ns, &look.wanted)?;
         }
         Ok(())
+    }
+
+    /// Looks at what is due between two beats and keeps it for the next one:
+    /// nobody is woken for it.
+    fn look_between(&mut self, wanted: &Wanted) -> Result<(), Silence> {
+        let groups = self.rhythm.looks(self.now_ns(), wanted);
+        if groups.is_empty() {
+            return Ok(());
+        }
+        for group in &groups {
+            self.rhythm.looked(*group, self.now_ns());
+        }
+        let processes = Vec::new();
+        let (readings, result) = self.ask(&Question::Read { groups, processes });
+        for read in readings {
+            self.between.entry(read.group).or_default().push(Moment {
+                at_ns: read.at_ns,
+                values: read.values,
+            });
+        }
+        result
     }
 
     fn discover(&mut self) -> Result<(), Silence> {
@@ -219,7 +247,12 @@ impl Reader {
             Vec::new()
         };
         let asked = groups.clone();
-        let (readings, result) = self.ask(&Question::Read { groups, processes });
+        let (mut readings, result) = self.ask(&Question::Read { groups, processes });
+        for readings in &mut readings {
+            if let Some(between) = self.between.remove(&readings.group) {
+                readings.earlier = between;
+            }
+        }
         let done_ns = self.now_ns();
         for group in asked {
             let read = readings.iter().rfind(|readings| readings.group == group);
@@ -319,7 +352,8 @@ impl Reader {
     fn end_process(&mut self) -> Option<String> {
         if let Worker::Child(pipes) = &mut self.worker {
             *pipes = None;
-            self.rhythm = Rhythm::new(self.adapter, self.around.clock.now_boot_ns());
+            let grid = self.around.schedule.grid();
+            self.rhythm = Rhythm::new(self.adapter, grid, self.around.clock.now_boot_ns());
         }
         self.process.end()
     }
@@ -388,6 +422,8 @@ impl Reader {
 
     fn found(&mut self, catalog: Catalog) {
         self.rhythm.offer(&catalog);
+        // Its readings name their sources by their place in the last one.
+        self.between.clear();
         self.send(Delivery::Catalog(self.adapter, catalog));
     }
 
@@ -428,7 +464,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crossbeam_channel::{Receiver, unbounded};
-    use dgxtop_core::clock::ms_to_ns;
+    use dgxtop_core::clock::{Grid, ms_to_ns};
     use dgxtop_core::identity::{Pid, Series};
     use dgxtop_core::metric::{Metric, Scalar};
     use dgxtop_core::reading::{Sample, Source};
@@ -493,14 +529,15 @@ mod tests {
             let logger = Arc::new(MemoryLogger::default());
             let breaks = Arc::new(AtomicBool::new(false));
             let (sender, deliveries) = unbounded();
+            let wanted = Wanted {
+                interval_ms: 1_000,
+                gpus: true,
+                gpu_details: false,
+                system_details: false,
+                processes: Vec::new(),
+            };
             let around = Surroundings {
-                schedule: Arc::new(Schedule::new(Wanted {
-                    interval_ms: 1_000,
-                    gpus: true,
-                    gpu_details: false,
-                    system_details: false,
-                    processes: Vec::new(),
-                })),
+                schedule: Arc::new(Schedule::new(wanted, Grid::default())),
                 deliveries: sender,
                 clock: clock.clone(),
                 logger: logger.clone(),
@@ -525,7 +562,7 @@ mod tests {
 
         /// One turn at `ms` after the full second: when the next one is, and
         /// what the engine heard, a beat as when it was due, when the next
-        /// is and what was read.
+        /// is, what was read and how often it was looked at before.
         fn turn(&mut self, ms: u64) -> (u64, Vec<String>) {
             let after = |ns: u64| (ns != NEVER).then(|| ns / 1_000_000 - FULL_SECOND_MS);
             self.clock.set_boot_ns(ms_to_ns(FULL_SECOND_MS + ms));
@@ -535,11 +572,14 @@ mod tests {
             let heard = self.deliveries.try_iter().map(|delivery| match delivery {
                 Delivery::Catalog(_, catalog) => format!("{} sources", catalog.sources.len()),
                 Delivery::Beat(beat) => {
-                    let groups: Vec<ReadGroup> =
-                        beat.readings.iter().map(|read| read.group).collect();
+                    let groups = beat.readings.iter().map(|read| {
+                        let looks = "+".repeat(read.earlier.len());
+                        format!("{:?}{looks}", read.group)
+                    });
+                    let groups = groups.collect::<Vec<_>>().join(", ");
                     let next =
                         after(beat.next_ns).map_or_else(|| "never".into(), |ms| ms.to_string());
-                    format!("{} > {next} {groups:?}", after(beat.due_ns).unwrap())
+                    format!("{} > {next} [{groups}]", after(beat.due_ns).unwrap())
                 }
                 Delivery::Status(status) => format!("{:?}", status.state),
             });
@@ -565,25 +605,26 @@ mod tests {
             "300 > 550 [GpuHealth]",
         ];
         assert_eq!((next, heard), (550, expected.map(str::to_owned).to_vec()));
-        assert_eq!(rig.turn(550), (1_000, vec!["550 > 1000 [Cpu]".into()]));
+        assert_eq!(rig.turn(550), (750, vec!["550 > 1000 [Cpu]".into()]));
+        assert_eq!(rig.turn(750), (1_000, vec![]), "it only looked");
         // It woke a little late; the engine is told when it was due.
-        assert_eq!(
-            rig.turn(1_002),
-            (2_000, vec!["1000 > 2000 [Cpu, Memory]".into()])
-        );
+        let heard = vec!["1000 > 2000 [Cpu+, Memory]".into()];
+        assert_eq!(rig.turn(1_002), (1_250, heard));
         // What is asked for between two beats moves neither.
         rig.reader.around.schedule.nudge(Memory);
-        assert_eq!(
-            rig.turn(1_400),
-            (2_000, vec!["1400 > 2000 [Memory]".into()])
-        );
+        let heard = vec!["1260 > 2000 [Memory]".into()];
+        assert_eq!(rig.turn(1_260), (1_250, heard), "and the look right after");
+        assert_eq!(rig.turn(1_260), (1_500, vec![]));
         rig.change(|wanted| wanted.gpu_details = true);
-        let (next, heard) = rig.turn(1_500);
-        let expected = ["1500 > 2000 [GpuCounters]", "1500 > 2000 [Pcie]"];
-        assert_eq!((next, heard), (2_000, expected.map(str::to_owned).to_vec()));
-        // Nothing to read now, but the engine must not wait at 2000.
+        let (_, heard) = rig.turn(1_500);
+        assert_eq!(heard, ["1500 > 2000 [GpuCounters]", "1500 > 2000 [Pcie]"]);
+        rig.turn(1_501);
+        let (_, heard) = rig.turn(2_000);
+        assert_eq!(heard[0], "2000 > 3000 [Cpu++, Memory]");
+        // Nothing to read now, but the engine must not wait at 3000.
+        rig.turn(2_250);
         rig.change(|wanted| wanted.interval_ms = 5_000);
-        assert_eq!(rig.turn(1_600), (5_000, vec!["1600 > 5000 []".into()]));
+        assert_eq!(rig.turn(2_260), (2_500, vec!["2260 > 5000 []".into()]));
     }
 
     #[test]

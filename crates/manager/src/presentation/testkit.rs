@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use dgxtop_core::clock::NANOS_PER_SECOND;
 use dgxtop_core::process_model::{ProcessHistoryModel, RunDetail};
 use dgxtop_core::snapshot::Snapshot;
 use dgxtop_core::testing;
@@ -12,6 +13,13 @@ use dgxtop_state::Trends;
 use super::Moment;
 use crate::settings::{RunSettings, StartSettings};
 use crate::slowdown::GpuSlowdown;
+
+/// The trends of a host that stayed for a second as `snapshot` has it.
+pub(crate) fn a_second_of(snapshot: &Snapshot) -> Trends {
+    let mut trends = Trends::default();
+    trends.record(snapshot, NANOS_PER_SECOND);
+    trends
+}
 
 pub(crate) struct Stage {
     pub(crate) snapshot: Snapshot,

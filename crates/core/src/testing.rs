@@ -172,6 +172,8 @@ fn answered(answer: Answer, read_ns: u64) -> Value {
         kind: SampleKind::Measured,
         remark: None,
         read_ns,
+        since_ns: read_ns,
+        pieces: Vec::new(),
         stale_ns: u64::MAX,
         rank: 0,
         is_fallback: false,

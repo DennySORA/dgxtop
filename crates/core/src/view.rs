@@ -109,10 +109,29 @@ impl MetricCell {
     }
 }
 
-/// Trend points for sparklines; `None` is a gap and is drawn as a break.
+/// What a series held in the last minutes, in even steps.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Trend {
-    pub points: Vec<Option<f64>>,
+    /// The mean of each step, the oldest first; `None` is a gap.
+    pub steps: Vec<Option<f32>>,
+    /// When the last one ended, on the boot clock.
+    pub end_ns: u64,
+    pub step_ns: u64,
+}
+
+impl Trend {
+    /// Steps from one beat to the next, which a chart gives one column.
+    pub const STEPS: usize = 4;
+
+    /// The mean of everything it holds.
+    #[must_use]
+    pub fn mean(&self) -> Option<f64> {
+        let held = self.steps.iter().flatten();
+        let (count, sum) = held.fold((0_u32, 0.0), |(count, sum), level| {
+            (count + 1, sum + f64::from(*level))
+        });
+        (count > 0).then(|| sum / f64::from(count))
+    }
 }
 
 /// Colors of GPU processes (D-64, D-65).

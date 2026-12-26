@@ -344,13 +344,13 @@ fn pcie_bandwidth(generation: &MetricCell, width: &MetricCell) -> MetricCell {
 
 #[cfg(test)]
 mod tests {
+    use crate::presentation::testkit::a_second_of;
     use dgxtop_core::entity::{EntityKind, SCOPE_GPU, SCOPE_SYSTEM};
     use dgxtop_core::identity::Series;
     use dgxtop_core::reading::{AdapterId, Missing};
     use dgxtop_core::snapshot::{Snapshot, Value};
     use dgxtop_core::testing::{add, counted, measured, missing, put, snapshot};
     use dgxtop_core::view::{HistoryChartView, HistoryPointView};
-    use dgxtop_state::Trends;
 
     use super::*;
 
@@ -359,8 +359,7 @@ mod tests {
     const EVERYTHING: Depth = Depth::Everything { points: 60 };
 
     fn view(snapshot: &Snapshot, nvml: Option<&ReaderStatus>, depth: Depth) -> GpuView {
-        let mut trends = Trends::default();
-        trends.record(snapshot, 0);
+        let trends = a_second_of(snapshot);
         let cells = Cells {
             snapshot,
             trends: &trends,
@@ -427,7 +426,7 @@ mod tests {
             panic!("two cards")
         };
         assert_eq!(gb10.utilization.value_f64(), Some(0.0));
-        assert_eq!(gb10.utilization_trend.points, [Some(0.0)]);
+        assert_eq!(gb10.utilization_trend.steps, [Some(0.0); 4]);
         assert_eq!(gb10.framebuffer_used.state, CellState::Unsupported);
         assert_eq!(gb10.temperature.state, CellState::Unavailable);
         assert_eq!(rtx.uuid.as_deref(), Some("GPU-bbbb2222"));
@@ -541,7 +540,7 @@ mod tests {
         assert_eq!(clocks.len(), 5, "{clocks:?}");
         assert_eq!(clocks[4], row("sm max", Some(3_090.0)));
         assert_eq!(told(&rtx.throttle_time)[0], row("power", Some(219.0)));
-        assert_eq!(view.cards[1].power_trend.points, [Some(300.0)]);
+        assert_eq!(view.cards[1].power_trend.steps, [Some(300.0); 4]);
         let peers = (attributes::GPU_PEERS.to_owned(), "0:PHB:none".to_owned());
         assert!(rtx.attributes.contains(&peers));
         let links = (attributes::C2C_LINKS.to_owned(), "8".to_owned());

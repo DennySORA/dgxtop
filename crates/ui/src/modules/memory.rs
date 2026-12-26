@@ -25,10 +25,11 @@ use ratatui::text::{Line, Span};
 
 use super::figures::{NOT_READ, flow, gap, glance, named, separator, swatch};
 use super::{Show, pressure};
+use crate::color::Rgb;
 use crate::format::{clean, format_percent, format_value, value_text};
 use crate::num::saturate_u16;
-use crate::scene::{Canvas, Hit};
-use crate::theme::{MemoryRow, ThemePalette};
+use crate::scene::{Canvas, Curve, Hit};
+use crate::theme::{LevelScale, MemoryRow, ThemePalette};
 use crate::widgets::{
     Chart, EMPTY_PANEL_ROWS, Meter, RowCursor, Segment, draw_empty_panel, draw_panel,
 };
@@ -47,6 +48,7 @@ const SCROLL_KEYS: &[&str] = &["[/] scroll GPU"];
 const LABEL_WIDTH: u16 = 6;
 /// Columns of a share (`45.3%`, `100%`).
 const PERCENT_WIDTH: u16 = 5;
+const MIB: f64 = 1024.0 * 1024.0;
 
 /// The rows it takes in a panel `width` wide.
 pub(crate) fn rows(show: &Show<'_>, width: u16) -> u16 {
@@ -230,18 +232,18 @@ fn draw_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, theme: &T
     );
     let tracked = memory.gpu_process_trends.iter().map(|process| {
         let color = theme.process_color(process.slot);
-        (process.trend.points.as_slice(), color.into())
+        (Curve::from(&process.trend), color.into())
     });
     let mut parts: Vec<_> = tracked.collect();
-    let (points, others) = (&memory.used_trend.points, other_points(memory));
-    let history = if memory.gpu_resident.is_some() {
-        parts.push((&others, theme.other_processes_color().into()));
-        Chart::new(points, theme.os_memory_color().into())
+    let total = memory.total.value_f64();
+    let colors = if memory.gpu_resident.is_some() {
+        parts.push((others_held(memory), theme.other_processes_color().into()));
+        Rgb::from(theme.os_memory_color()).into()
     } else {
-        Chart::of_levels(points, None, theme)
+        theme.ramp(LevelScale::share_of(total.unwrap_or(f64::INFINITY)))
     };
-    let history = history
-        .max(memory.total.value_f64())
+    let history = Chart::new(&memory.used_trend, colors)
+        .max(total)
         .parts(parts)
         .raise_low_columns()
         .fading(theme.surface);
@@ -293,24 +295,24 @@ fn used_segments(memory: &MemoryView, theme: &ThemePalette) -> Option<Vec<Segmen
     Some(segments)
 }
 
-/// What the GPU processes without a color held at each point of the chart:
-/// what all of them did less the tracked ones, aligned at the newest end, in
-/// whole bytes like [`other_bytes`], so a rounding remainder never takes an
-/// eighth of its own (D-133).
-fn other_points(memory: &MemoryView) -> Vec<Option<f64>> {
-    let mut others = memory.gpu_resident_trend.points.clone();
+/// What the GPU processes without a color held at each step of the chart:
+/// what all of them did less the tracked ones. In whole MiB, so what
+/// rounding leaves never takes an eighth of its own (D-133).
+fn others_held(memory: &MemoryView) -> Curve {
+    let mut others = memory.gpu_resident_trend.steps.clone();
     for process in &memory.gpu_process_trends {
-        let held = process.trend.points.iter().rev();
+        // Every trend ends at the same beat.
+        let held = process.trend.steps.iter().rev();
         for (others, held) in others.iter_mut().rev().zip(held) {
             if let (Some(others), Some(held)) = (others, held) {
                 *others -= held;
             }
         }
     }
-    for others in others.iter_mut().flatten() {
-        *others = others.max(0.0).round();
-    }
-    others
+    Curve::of(others.into_iter().map(|others| {
+        let mib = f64::from(others?) / MIB;
+        Some(mib.max(0.0).round() * MIB)
+    }))
 }
 
 /// `part` of `whole`, 0 to 1, once both are read and the whole is more than
@@ -443,7 +445,7 @@ mod tests {
     use super::*;
     use crate::stage::{Screen, at_rest};
     use crate::state::UiState;
-    use crate::test_fixtures::{drawn, text_of, texts_of, view_model};
+    use crate::test_fixtures::{drawn, text_of, texts_of, trend, view_model};
     use dgxtop_core::commands::ViewKind;
     use dgxtop_core::view::{CellState, ProcessShare, ProcessTrend, Trend};
     use std::sync::Arc;
@@ -521,8 +523,8 @@ mod tests {
     fn the_used_chart_shows_the_gpu_share_of_untracked_processes_in_gray() {
         let theme = ThemePalette::dark();
         let mut view = memory(bytes(48.0 * GIB), Some(bytes(32.0 * GIB)));
-        view.used_trend.points = vec![Some(48.0 * GIB); 4];
-        view.gpu_resident_trend.points = vec![Some(32.0 * GIB); 4];
+        view.used_trend = trend([Some(48.0 * GIB); 4]);
+        view.gpu_resident_trend = trend([Some(32.0 * GIB); 4]);
         let buffer = shown_used(&view, (30, 4));
         let (right, bottom) = (
             buffer.cells.area.right() - 1,
@@ -531,7 +533,7 @@ mod tests {
         assert_eq!(buffer[(right, bottom)].fg, theme.other_processes_color());
         // Without a share the column is what the system holds, in its fixed
         // color (D-69).
-        view.gpu_resident_trend.points.clear();
+        view.gpu_resident_trend = Trend::default();
         let buffer = shown_used(&view, (30, 4));
         assert_eq!(buffer[(right, bottom)].fg, theme.os_memory_color());
     }
@@ -545,20 +547,16 @@ mod tests {
         let theme = ThemePalette::dark();
         let mut view = memory(bytes(48.0 * GIB), Some(bytes(32.0 * GIB)));
         view.gpu_processes = vec![share(0, 16.0), share(1, 8.0)];
-        view.used_trend.points = vec![Some(48.0 * GIB); 2];
-        view.gpu_resident_trend.points = vec![Some(32.0 * GIB); 2];
+        view.used_trend = trend([Some(48.0 * GIB); 2]);
+        view.gpu_resident_trend = trend([Some(32.0 * GIB); 2]);
         view.gpu_process_trends = vec![
             ProcessTrend {
                 slot: 0,
-                trend: Trend {
-                    points: vec![Some(16.0 * GIB); 2],
-                },
+                trend: trend([Some(16.0 * GIB); 2]),
             },
             ProcessTrend {
                 slot: 1,
-                trend: Trend {
-                    points: vec![Some(8.0 * GIB)],
-                },
+                trend: trend([Some(8.0 * GIB)]),
             },
         ];
         // 64 columns of bar: 16 job0, 8 job1, 8 others, 16 used, 16 track.
@@ -605,15 +603,13 @@ mod tests {
         let held = (job.bytes + small.bytes).to_f64_lossy();
         let mut view = memory(bytes(19.5 * GIB), Some(bytes(held)));
         view.total = bytes(122.0 * GIB);
-        view.used_trend.points = vec![Some(19.5 * GIB); 2];
-        view.gpu_resident_trend.points = vec![Some(held); 2];
+        view.used_trend = trend([Some(19.5 * GIB); 2]);
+        view.gpu_resident_trend = trend([Some(held); 2]);
         view.gpu_process_trends = [&job, &small]
             .iter()
             .map(|process| ProcessTrend {
                 slot: process.slot,
-                trend: Trend {
-                    points: vec![Some(process.bytes.to_f64_lossy()); 2],
-                },
+                trend: trend([Some(process.bytes.to_f64_lossy()); 2]),
             })
             .collect();
         view.gpu_processes = vec![job, small];
@@ -653,7 +649,7 @@ mod tests {
     fn a_chart_of_ram_no_gpu_shares_is_scaled_to_the_total() {
         let theme = ThemePalette::dark();
         let mut view = memory(bytes(16.0 * GIB), None);
-        view.used_trend.points = vec![Some(16.0 * GIB); 2];
+        view.used_trend = trend([Some(16.0 * GIB); 2]);
         // A quarter of 22 eighths: 5.5 → 6, in the bottom row only.
         let buffer = shown_used(&view, (30, 4));
         let x = buffer.cells.area.right() - 1;
@@ -815,14 +811,13 @@ mod tests {
     }
 
     /// What the chart draws in gray is what is left of all the GPU processes
-    /// held at that point; the oldest points may be before a process's first.
+    /// held at that moment; the oldest may be before a process's first.
     #[test]
-    fn the_other_processes_held_the_rest_of_each_point() {
-        let process = |slot, points: &[Option<f64>]| ProcessTrend {
+    fn the_other_processes_held_the_rest_at_each_step() {
+        let gib = |held: &[Option<f64>]| trend(held.iter().map(|held| held.map(|gib| gib * GIB)));
+        let process = |slot, held: &[Option<f64>]| ProcessTrend {
             slot,
-            trend: Trend {
-                points: points.to_vec(),
-            },
+            trend: gib(held),
         };
         let mut view = memory(bytes(GIB), Some(bytes(GIB)));
         view.gpu_process_trends = vec![
@@ -830,16 +825,18 @@ mod tests {
             process(1, &[None, Some(9.0)]),
         ];
         let mut others = |all: &[Option<f64>]| {
-            view.gpu_resident_trend.points = all.to_vec();
-            other_points(&view)
+            view.gpu_resident_trend = gib(all);
+            others_held(&view)
         };
+        let held = |held: &[Option<f64>]| Curve::from(&gib(held));
         assert_eq!(
             others(&[Some(3.0), Some(6.0), Some(12.0)]),
-            [Some(3.0), Some(2.0), Some(0.0)]
+            held(&[Some(3.0), Some(2.0), Some(0.0)])
         );
-        assert_eq!(others(&[Some(6.0), None]), [Some(2.0), None]);
-        // Less than half a byte is none, not a sliver of gray.
-        assert_eq!(others(&[Some(4.3), Some(14.4)]), [Some(0.0); 2]);
+        assert_eq!(others(&[Some(6.0), None]), held(&[Some(2.0), None]));
+        // Less than half a MiB is none, not a sliver of gray.
+        let nothing = held(&[Some(0.0); 2]);
+        assert_eq!(others(&[Some(4.000_4), Some(14.000_4)]), nothing);
     }
 
     fn footer(view: &MemoryView, width: u16) -> Vec<String> {

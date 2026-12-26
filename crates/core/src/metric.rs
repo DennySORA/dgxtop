@@ -368,6 +368,21 @@ impl Metric {
         self.facts().id
     }
 
+    /// Whether its source works out a mean of the time before a reading by
+    /// itself, as the GPUs' driver does, and does not tell what is at that
+    /// moment.
+    #[must_use]
+    pub const fn is_mean(self) -> bool {
+        matches!(
+            self,
+            Self::GpuPowerDraw
+                | Self::GpuUtilizationCompute
+                | Self::GpuUtilizationMemoryBusy
+                | Self::GpuEncoderUtilization
+                | Self::GpuDecoderUtilization
+        )
+    }
+
     #[must_use]
     pub const fn unit(self) -> Unit {
         self.facts().unit

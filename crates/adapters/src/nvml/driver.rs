@@ -13,7 +13,8 @@ use dgxtop_core::reading::Missing;
 use nvml_wrapper::bitmasks::device::ThrottleReasons;
 use nvml_wrapper::enum_wrappers::device::{
     Brand, Clock, ComputeMode, EccCounter, MemoryError, P2pCapabilitiesIndex, P2pStatus,
-    PcieUtilCounter, PerformanceState, TemperatureSensor, TemperatureThreshold, TopologyLevel,
+    PcieUtilCounter, PerformanceState, Sampling, TemperatureSensor, TemperatureThreshold,
+    TopologyLevel,
 };
 use nvml_wrapper::enums::device::{DeviceArchitecture, SampleValue, UsedGpuMemory};
 use nvml_wrapper::error::{Bits, NvmlError};
@@ -23,6 +24,7 @@ use nvml_wrapper::sys_exports::field_id as field;
 use nvml_wrapper::{Device, Nvml, cuda_driver_version_major, cuda_driver_version_minor};
 
 use super::activity::Means;
+use super::busy::{Part, Worked};
 use super::gpm::{self, Gpm};
 use super::processes::{Listed, Sampled};
 
@@ -153,6 +155,8 @@ pub(super) trait Driver: Send {
     /// What the chip's own counters say of the time since this was asked
     /// before; nothing the first time.
     fn activity(&self, gpu: &Gpu) -> Result<Option<Means>, Missing>;
+    /// What the driver sampled of `part` after `since_us`, on its own clock.
+    fn worked(&self, gpu: &Gpu, part: Part, since_us: u64) -> Result<Vec<Worked>, Missing>;
     fn compute_processes(&self, gpu: &Gpu) -> Result<Vec<Listed>, Missing>;
     fn graphics_processes(&self, gpu: &Gpu) -> Result<Vec<Listed>, Missing>;
     /// What the driver sampled of the processes after `since_us`, on its own
@@ -465,6 +469,26 @@ impl Driver for Library {
         let compared = gpm.and_then(|gpm| gpm.means(gpu));
         let means = self.told(compared.ok_or(Missing::Failed)?)?;
         Ok(means.map(|means| means.map(|mean| self.told(mean))))
+    }
+
+    fn worked(&self, gpu: &Gpu, part: Part, since_us: u64) -> Result<Vec<Worked>, Missing> {
+        let of_part = match part {
+            Part::Cores => Sampling::GpuUtilization,
+            Part::Memory => Sampling::MemoryUtilization,
+        };
+        let samples = match self.device(gpu)?.samples(of_part, since_us) {
+            // None since then.
+            Err(NvmlError::NotFound) => return Ok(Vec::new()),
+            answer => self.told(answer)?,
+        };
+        let samples = samples.into_iter().filter_map(|sample| match sample.value {
+            SampleValue::U32(percent @ 0..=100) => Some(Worked {
+                at_us: sample.timestamp,
+                percent,
+            }),
+            _ => None,
+        });
+        Ok(samples.collect())
     }
 
     fn compute_processes(&self, gpu: &Gpu) -> Result<Vec<Listed>, Missing> {

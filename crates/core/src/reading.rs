@@ -219,6 +219,14 @@ impl ReadGroup {
         )
     }
 
+    /// Whether it is looked at [between two beats](Moment) too: counters
+    /// whose files the kernel keeps in memory, so that a look costs
+    /// microseconds.
+    #[must_use]
+    pub const fn is_fine(self) -> bool {
+        matches!(self, Self::Cpu | Self::Disk | Self::Interfaces)
+    }
+
     /// Until when a value read at `read_ns` is current.
     #[must_use]
     pub const fn stale_ns(self, read_ns: u64, interval_ms: u32) -> u64 {
@@ -485,6 +493,16 @@ pub struct Reading {
     pub sample: Result<Sample, Missing>,
 }
 
+/// What sources gave at a moment between two readings. The charts and the
+/// histories are drawn as fine as that; the value shown is of the whole time
+/// between the two readings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Moment {
+    /// Boot clock.
+    pub at_ns: u64,
+    pub values: Vec<Reading>,
+}
+
 /// What a process's descendants, at any depth, use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DescendantFacts {
@@ -545,6 +563,10 @@ pub struct Readings {
     pub group: ReadGroup,
     /// When its counters were read, on the boot clock.
     pub at_ns: u64,
+    /// The moments since the reading before that were looked at too, the
+    /// oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Moment>,
     pub values: Vec<Reading>,
     /// With [`ReadGroup::Process`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -560,6 +582,7 @@ impl Readings {
         Self {
             group,
             at_ns,
+            earlier: Vec::new(),
             values: Vec::new(),
             processes: Vec::new(),
             gpu_lists: Vec::new(),
@@ -631,6 +654,13 @@ mod tests {
     #[test]
     fn readings_survive_the_pipe() {
         let mut readings = Readings::new(ReadGroup::GpuProcess, 5);
+        readings.earlier = vec![Moment {
+            at_ns: 3,
+            values: vec![Reading {
+                source: 0,
+                sample: Ok(Sample::Count(7)),
+            }],
+        }];
         readings.values = vec![
             Reading {
                 source: 0,

@@ -3,45 +3,26 @@
 
 use dgxtop_core::view::TEMPERATURE_SCALE_C;
 
-use crate::color::{Rgb, mix_oklab};
-use crate::num::scaled_round;
+use crate::color::{Ramp, Rgb, mix_oklab};
 
 /// Steps from an empty to a full gauge (D-104): each whole percent of a
 /// fill has a color of its own.
 const STEPS: u16 = 100;
-const COLORS: usize = 101;
 /// A percentage's full scale.
-pub(super) const PERCENT_SCALE: f64 = 100.0;
+const PERCENT_SCALE: f64 = 100.0;
 
 /// The hundred steps of a theme's gradient, mixed once: its green at 0 %,
 /// its amber at 50 % and its red at 100 %.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Levels([Rgb; COLORS]);
-
-impl Levels {
-    pub(super) fn between(low: Rgb, middle: Rgb, high: Rgb) -> Self {
-        let half = f64::from(STEPS / 2);
-        Self(std::array::from_fn(|step| {
-            let step = f64::from(crate::num::saturate_u16(step));
-            if step <= half {
-                mix_oklab(low, middle, step / half)
-            } else {
-                mix_oklab(middle, high, (step - half) / half)
-            }
-        }))
-    }
-
-    /// The color of a fill of `ratio`, 0 to 1: that of its whole percent;
-    /// below 0 (or not a number) green, above 1 red.
-    pub(super) fn at(&self, ratio: f64) -> Rgb {
-        let steps = f64::from(STEPS);
-        let step = if ratio >= 1.0 {
-            STEPS
+pub(super) fn levels(low: Rgb, middle: Rgb, high: Rgb) -> Ramp {
+    let half = f64::from(STEPS / 2);
+    let steps = (0..=STEPS).map(f64::from).map(|step| {
+        if step <= half {
+            mix_oklab(low, middle, step / half)
         } else {
-            scaled_round(ratio * steps, STEPS)
-        };
-        self.0.get(usize::from(step)).copied().unwrap_or_default()
-    }
+            mix_oklab(middle, high, (step - half) / half)
+        }
+    });
+    Ramp::new(steps.collect(), 0.0, 1.0)
 }
 
 /// How a reading takes the level colors (D-104, D-126): green up to
@@ -54,6 +35,8 @@ pub(crate) struct LevelScale {
 }
 
 impl LevelScale {
+    /// A share of 100 %: green only when nothing is used.
+    pub(crate) const PERCENT: Self = Self::share_of(PERCENT_SCALE);
     /// Temperatures (D-126): green up to 50 °C, where idle and lightly
     /// loaded parts sit, amber at 75 °C, red at 100 °C.
     pub(crate) const TEMPERATURE: Self = Self {
@@ -86,5 +69,10 @@ impl LevelScale {
     /// `top`; the theme colors it from there.
     pub(crate) fn level(self, value: f64) -> f64 {
         (value - self.green_until) / (self.top - self.green_until)
+    }
+
+    /// `levels` as the values of this scale take them.
+    pub(super) fn colors(self, levels: &Ramp) -> Ramp {
+        levels.between(self.green_until, self.top)
     }
 }

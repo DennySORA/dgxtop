@@ -33,7 +33,7 @@ pub(super) fn draw(
 mod tests {
     use super::*;
     use crate::color::Rgb;
-    use crate::scene::{Hit, Mark, Paint};
+    use crate::scene::{Hit, Mark};
     use crate::stage::at_rest;
 
     /// Nothing it drew stays, and what stood before does.
@@ -49,11 +49,8 @@ mod tests {
                 .set_string(0, 0, "stays", theme.text_style());
             draw(canvas, failed, "Disk", theme, |canvas| {
                 canvas.hit(failed, Hit::Cpu);
-                let paint = Paint::Bar {
-                    track: Rgb(9, 9, 9),
-                    lit: false,
-                };
-                canvas.part(Rect::new(0, 1, 60, 1), paint, [Mark::default()]);
+                let bar = Rect::new(0, 1, 60, 1);
+                canvas.bar(bar, (Rgb(9, 9, 9), false), [Mark::default()]);
                 canvas
                     .buffer_mut()
                     .set_string(0, 3, "goes", theme.text_style());

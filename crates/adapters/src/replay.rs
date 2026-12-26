@@ -166,6 +166,9 @@ impl Adapter for Replay {
         let recorded = of_cycle.find(|readings| readings.group == group);
         let mut readings = recorded.cloned().unwrap_or_else(|| Readings::new(group, 0));
         readings.at_ns = self.clock.now_boot_ns();
+        // The moments between two beats were told on the clock of another
+        // boot.
+        readings.earlier.clear();
         for_each_counter(&mut readings, |counter, count, modulus| {
             let growth = self.growth.get(&counter).copied().unwrap_or(0);
             let grown = count.saturating_add(growth.saturating_mul(played));

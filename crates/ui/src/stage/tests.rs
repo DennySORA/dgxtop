@@ -6,7 +6,9 @@ use ratatui::style::{Color, Style};
 
 use super::*;
 use crate::color::Rgb;
-use crate::scene::{Above, BAR, Brand, HALF, Light, Meteors, Paint, Sky};
+use crate::scene::{Above, BAR_CELL, Brand, HALF, Light, Mark, Meteors, Sky};
+use crate::test_fixtures::trend;
+use crate::widgets::Chart;
 
 const GROUND: Rgb = Rgb(0, 0, 0);
 const TRACK: Rgb = Rgb(40, 40, 40);
@@ -31,11 +33,7 @@ fn bar(canvas: &mut Canvas<'_>, cells: f32) {
         end: cells,
         color: FILL,
     };
-    let paint = Paint::Bar {
-        track: TRACK,
-        lit: false,
-    };
-    canvas.part(Rect::new(0, 0, 20, 1), paint, [mark]);
+    canvas.bar(Rect::new(0, 0, 20, 1), (TRACK, false), [mark]);
 }
 
 /// How much of the first row a bar fills in `frame`, in cells.
@@ -43,7 +41,7 @@ fn filled(frame: &Buffer) -> f32 {
     (0..AREA.width)
         .map(|x| {
             let cell = &frame[(x, 0)];
-            assert_eq!(cell.symbol(), BAR);
+            assert_eq!(cell.symbol(), BAR_CELL);
             let green = Rgb::of(cell.fg, GROUND).1;
             f32::from(green - TRACK.1) / f32::from(FILL.1 - TRACK.1)
         })
@@ -92,10 +90,69 @@ fn a_new_value_glides_to_its_place_and_then_nothing_moves() {
         None
     });
     let (frame, _) = stage.frame(ms(1150));
-    assert!((filled(frame.cells()) - on_the_way).abs() < 0.1);
-    let (frame, need) = stage.frame(ms(1150) + SETTLE);
+    assert!((filled(frame.cells()) - on_the_way).abs() < 0.3);
+    let (frame, need) = stage.frame(ms(4000));
     assert!((filled(frame.cells()) - 2.0).abs() < 0.05);
     assert_eq!(need, Need::Rest);
+}
+
+/// A chart of a beat a second moves on between two of them, without a jump,
+/// and stands once there is nothing more to show.
+#[test]
+fn a_chart_flows_from_beat_to_beat() {
+    const NOW_NS: u64 = 5_000_000_000;
+    let place = Rect::new(0, 2, 8, 2);
+    let chart = |motion, load: [f64; 9]| {
+        let mut stage = Stage::new(motion);
+        stage.set_watched(false);
+        let load = trend(load.map(Some));
+        stage.beat(ms(0), NOW_NS, ms(1000));
+        stage.draw(AREA, ms(0), |canvas| {
+            Chart::new(&load, FILL).max(Some(100.0)).draw(canvas, place);
+            None
+        });
+        stage
+    };
+    // The load of the last second only.
+    let last = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0];
+    let edge = |stage: &mut Stage, at| {
+        let (frame, need) = stage.frame(ms(at));
+        let edge = [2, 3].map(|y| frame.cells()[(7, y)].symbol().to_owned());
+        (edge.concat(), need)
+    };
+    let mut stage = chart(Motion::Full, last);
+    // It stands a beat and a quarter behind the present.
+    assert_eq!(edge(&mut stage, 0), (" ▁".into(), Need::Drift));
+    assert_eq!(edge(&mut stage, 250), (" ▁".into(), Need::Drift));
+    assert_eq!(edge(&mut stage, 750).1, Need::Drift);
+    assert_eq!(edge(&mut stage, 1250), ("▗█".into(), Need::Rest));
+    assert_eq!(edge(&mut stage, 9000), ("▗█".into(), Need::Rest));
+    // Without motion it shows what is known at once.
+    let mut stage = chart(Motion::Off, last);
+    assert_eq!(edge(&mut stage, 0), ("▗█".into(), Need::Rest));
+}
+
+/// A chart that scales itself to its peak glides to the scale of a new one.
+#[test]
+fn a_new_peak_changes_the_scale_little_by_little() {
+    let mut stage = stage();
+    let mut height = |peak: f64, at| {
+        let halves = [10.0, 10.0, 10.0, 10.0, peak, peak].map(Some);
+        stage.draw(AREA, ms(at), |canvas| {
+            Chart::of_halves(&halves, FILL).draw(canvas, Rect::new(0, 3, 3, 1));
+            None
+        });
+        [at, at + 200, at + 3000].map(|at| {
+            let (frame, need) = stage.frame(ms(at));
+            (frame.cells()[(1, 3)].symbol().to_owned(), need)
+        })
+    };
+    let full = || ("▆".to_owned(), Need::Rest);
+    assert_eq!(height(10.0, 0), [full(), full(), full()]);
+    let [first, later, last] = height(60.0, 4000);
+    assert_eq!(first, ("▆".to_owned(), Need::Glide));
+    assert!(["▅", "▄", "▃"].contains(&later.0.as_str()), "{later:?}");
+    assert_eq!(last, ("▁".to_owned(), Need::Rest));
 }
 
 #[test]

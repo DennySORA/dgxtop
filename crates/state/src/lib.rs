@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dgxtop_collectors::processes::{self, Clock, CpuTimes, GpuList};
 use dgxtop_collectors::together;
+use dgxtop_core::clock::Grid;
 use dgxtop_core::entity::{Entity, EntityKind, HOST, attributes};
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::Metric;
@@ -25,7 +26,7 @@ use dgxtop_core::reading::{AdapterId, Catalog, GpuProcessList, ProcessFacts, Rea
 use dgxtop_core::snapshot::{Entry, Host, Snapshot, Values};
 
 use crate::sources::KnownSource;
-pub use crate::trends::{TREND_POINTS, Trends};
+pub use crate::trends::{TREND_BEATS, Trends};
 
 /// What dgxtop knows now, and what it needs to understand the next reading.
 #[derive(Debug)]
@@ -33,6 +34,8 @@ pub struct State {
     snapshot: Snapshot,
     catalogs: BTreeMap<AdapterId, Known>,
     listed: Listed,
+    /// The beats lie on it.
+    grid: Grid,
     trends: Trends,
 }
 
@@ -57,16 +60,23 @@ struct Listed {
     is_new: bool,
 }
 
+impl Known {
+    fn source(&mut self, place: u32) -> Option<&mut KnownSource> {
+        self.sources.get_mut(usize::try_from(place).ok()?)
+    }
+}
+
 impl State {
     /// Nothing read yet of `host`, whose adapters are read every
-    /// `interval_ms`.
+    /// `interval_ms` at the moments of `grid`.
     #[must_use]
-    pub fn new(host: Host, interval_ms: u32) -> Self {
+    pub fn new(host: Host, interval_ms: u32, grid: Grid) -> Self {
         Self {
             snapshot: Snapshot::empty(host, interval_ms),
             catalogs: BTreeMap::new(),
             listed: Listed::default(),
-            trends: Trends::default(),
+            grid,
+            trends: Trends::new(grid, interval_ms),
         }
     }
 
@@ -94,11 +104,11 @@ impl State {
     }
 
     /// Everything is read every `interval_ms` from now on. The trends begin
-    /// again: their points stand evenly in time.
+    /// again: their steps are parts of it.
     pub fn set_interval(&mut self, interval_ms: u32) {
         if self.snapshot.interval_ms != interval_ms {
             self.snapshot.interval_ms = interval_ms;
-            self.trends = Trends::default();
+            self.trends = Trends::new(self.grid, interval_ms);
         }
     }
 
@@ -153,17 +163,22 @@ impl State {
         let at_ns = readings.at_ns;
         let interval_ms = self.snapshot.interval_ms;
         let stale_ns = readings.group.stale_ns(at_ns, interval_ms);
+        let window_ns = stale_ns - at_ns;
+        for moment in readings.earlier {
+            for reading in moment.values {
+                if let Some(source) = known.source(reading.source) {
+                    source.look(reading.sample, moment.at_ns, window_ns);
+                }
+            }
+        }
         for reading in readings.values {
-            let place = usize::try_from(reading.source).ok();
-            if let Some(source) = place.and_then(|place| known.sources.get_mut(place)) {
-                let answer = source.answer(reading.sample, at_ns, stale_ns - at_ns);
+            if let Some(source) = known.source(reading.source) {
+                let answer = source.answer(reading.sample, at_ns, window_ns);
                 source.tell(&mut self.snapshot.values, adapter, answer, at_ns, stale_ns);
             }
         }
         match readings.group {
-            ReadGroup::Process => {
-                self.take_processes(readings.processes, at_ns, stale_ns - at_ns);
-            }
+            ReadGroup::Process => self.take_processes(readings.processes, at_ns, window_ns),
             ReadGroup::GpuProcess => self.take_lists(readings.gpu_lists, at_ns),
             _ => {}
         }

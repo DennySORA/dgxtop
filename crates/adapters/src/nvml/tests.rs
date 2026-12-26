@@ -7,6 +7,7 @@ use dgxtop_core::reading::{Answer, Quality, Sample, SampleKind};
 use dgxtop_core::testing::FakeClock;
 
 use super::activity::{Mean, Means, VALUES};
+use super::busy::{Part, Worked};
 use super::processes::{Listed, Sampled};
 use super::*;
 use crate::files::tests::Tree;
@@ -27,6 +28,7 @@ struct Told {
     counting: Vec<&'static str>,
     means: Option<Means>,
     answers: HashMap<Call, Vec<Raw>>,
+    worked: HashMap<Part, Vec<Worked>>,
     compute: Result<Vec<Listed>, Missing>,
     graphics: Result<Vec<Listed>, Missing>,
     samples: Vec<Sampled>,
@@ -49,6 +51,7 @@ impl Fake {
             counting: Vec::new(),
             means: None,
             answers: HashMap::new(),
+            worked: HashMap::new(),
             compute: Ok(Vec::new()),
             graphics: Err(Missing::Unsupported),
             samples: Vec::new(),
@@ -121,6 +124,14 @@ impl Driver for Fake {
                 return Err(Missing::Removed);
             }
             Ok(told.means)
+        })
+    }
+
+    fn worked(&self, _gpu: &Gpu, part: Part, since_us: u64) -> Result<Vec<Worked>, Missing> {
+        self.change(|told| {
+            let samples = told.worked.get(&part).ok_or(Missing::Unsupported)?;
+            let new = samples.iter().filter(|sample| sample.at_us > since_us);
+            Ok(new.copied().collect())
         })
     }
 
@@ -592,4 +603,54 @@ fn each_reading_takes_the_samples_since_the_last_one() {
     assert_eq!(idle[0].utilization_percent, None, "nothing seen is no 0 %");
     let since = fake.change(|told| told.sampled_since.clone());
     assert_eq!(since, [0, 1_000, 1_000, 1_000]);
+}
+
+/// The driver's own figure is of a moment; its samples are of all the time.
+#[test]
+fn a_gpu_is_as_busy_as_it_was_since_the_last_reading() {
+    let fake = Fake::new(&[RTX]);
+    fake.answers(Call::Utilization, &[Ok(3), Ok(2)]);
+    fake.change(|told| told.compute = Ok(vec![listed(7, Some(1 << 30))]));
+    let mut clock_us = 0;
+    let mut worked = |cores: &[u32], memory: &[u32]| {
+        for (part, percent) in [(Part::Cores, cores), (Part::Memory, memory)] {
+            let samples = (1..).zip(percent).map(|(number, percent)| Worked {
+                at_us: clock_us + number * 200_000,
+                percent: *percent,
+            });
+            fake.change(|told| told.worked.insert(part, samples.collect()));
+        }
+        clock_us += 200_000 * cores.len() as u64;
+    };
+    let (mut nvml, clock) = nvml(&fake);
+    nvml.discover();
+    worked(&[0; 71], &[9; 71]);
+    let mut read = || {
+        clock.advance_ms(1_000);
+        let mut readings = nvml.read(ReadGroup::Gpu, &[]);
+        let list = nvml.read(ReadGroup::GpuProcess, &[]);
+        assert_eq!(list.gpu_lists.len(), 1);
+        readings.values.truncate(2);
+        let values = readings.values.iter().map(|reading| match reading.sample {
+            Ok(Sample::Level(level)) => level.to_f64_lossy(),
+            other => panic!("a level, not {other:?}"),
+        });
+        (values.collect::<Vec<f64>>(), readings.earlier.len())
+    };
+    let sampled = || fake.change(|told| std::mem::take(&mut told.sampled_since));
+    assert_eq!(read(), (vec![0.0, 2.0], 0), "a memory may also draw");
+    assert!(sampled().is_empty(), "no process worked");
+
+    worked(&[0, 0, 100, 100, 50], &[0, 0, 40, 40, 20]);
+    assert_eq!(read(), (vec![50.0, 20.0], 10));
+    assert_eq!(sampled(), [71 * 200_000], "only what they did since");
+    assert_eq!(read(), (vec![3.0, 2.0], 0), "nothing new was sampled");
+
+    // Its cores rest, but something codes video.
+    worked(&[0; 5], &[0; 5]);
+    fake.answers(Call::Encoder, &[Ok(30)]);
+    clock.advance_ms(60_000);
+    sampled();
+    read();
+    assert_eq!(sampled().len(), 1);
 }

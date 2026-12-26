@@ -27,7 +27,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use dgxtop_adapters::files::Root;
 use dgxtop_adapters::procfs::ProcfsProcessProbe;
 use dgxtop_core::action::{Actor, StopRequest, acting_uid};
-use dgxtop_core::clock::TimeProvider;
+use dgxtop_core::clock::{Grid, TimeProvider};
 use dgxtop_core::isolated::isolated;
 use dgxtop_core::ports::{ControlCompletion, LogLevel, Logger, NullLogger, SessionPort};
 use dgxtop_core::schedule::{Schedule, Wanted};
@@ -124,13 +124,14 @@ impl Monitor {
         let (host, users) = (sources.host.clone(), sources.users.clone());
         let adapters = sources.adapters();
         let in_force = settings.in_force();
-        let schedule = Arc::new(Schedule::new(Wanted {
+        let wanted = Wanted {
             interval_ms: in_force.interval_ms,
             gpus: in_force.gpu_enabled,
             gpu_details: false,
             system_details: false,
             processes: Vec::new(),
-        }));
+        };
+        let schedule = Arc::new(Schedule::new(wanted, Grid::of(clock.as_ref())));
         let inbox = Inbox::default();
         let readers = sources.read(&schedule, inbox.deliveries(), &clock, &logger)?;
 

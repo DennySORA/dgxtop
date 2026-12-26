@@ -3,7 +3,7 @@ use dgxtop_core::identity::{Pid, Series};
 use dgxtop_core::metric::Scalar;
 use dgxtop_core::process_table::GpuUsageKind;
 use dgxtop_core::reading::{
-    AdapterId, Answer, GpuProcess, Missing, Quality, Reading, Sample, SampleKind, Source,
+    AdapterId, Answer, GpuProcess, Missing, Moment, Quality, Reading, Sample, SampleKind, Source,
 };
 use dgxtop_core::snapshot::LastGood;
 use dgxtop_core::testing::host;
@@ -15,7 +15,7 @@ const PACKAGE: &str = "cpu.package.0";
 const GPU: &str = "gpu:GPU-a";
 
 fn state() -> State {
-    State::new(host(), 1_000)
+    State::new(host(), 1_000, Grid::default())
 }
 
 fn source(id: &str, series: Series, group: ReadGroup, rank: u8) -> Source {
@@ -415,10 +415,99 @@ fn a_new_interval_begins_the_trends_again() {
         state.settle(at * SECOND);
     }
     state.set_interval(1_000);
-    assert_eq!(state.trends().trend(&series, 9).points.len(), 3);
+    assert_eq!(state.trends().trend(&series, 9).steps.len(), 8);
     state.set_interval(500);
-    assert_eq!(state.trends().trend(&series, 9).points.len(), 0);
+    assert_eq!(state.trends().trend(&series, 9).steps.len(), 0);
     assert_eq!(state.snapshot().interval_ms, 500);
+}
+
+/// The value is of the whole beat; what was seen in between makes it finer
+/// for the charts, and what the next beat says does not count on it.
+#[test]
+fn a_counter_is_told_piece_by_piece() {
+    let mut state = state();
+    state.set_catalog(AdapterId::Network, catalog(vec![received("a")]));
+    let count = |count| Ok(Sample::Count(count));
+    let told = |state: &State| {
+        let value = state.snapshot().values.of(Metric::NetRxBps);
+        let value = value[0].value.clone();
+        let pieces = value.pieces.iter();
+        let pieces: Vec<_> = pieces.map(|it| (it.until_ns, it.level)).collect();
+        (value.answer, value.since_ns, pieces)
+    };
+    read(&mut state, AdapterId::Network, SECOND, &[count(0)]);
+    assert_eq!(told(&state), (Err(Missing::Warmup), SECOND, vec![]));
+
+    let mut beat = Readings::new(ReadGroup::Interfaces, 2 * SECOND);
+    beat.values.push(Reading {
+        source: 0,
+        sample: count(900),
+    });
+    let look = |at_ns, samples| Moment {
+        at_ns,
+        values: vec![Reading {
+            source: 0,
+            sample: samples,
+        }],
+    };
+    let half = SECOND + SECOND / 2;
+    beat.earlier = vec![
+        look(half, count(100)),
+        look(half + 1, Err(Missing::Failed)),
+        look(9 * SECOND, Err(Missing::Failed)),
+    ];
+    state.apply(AdapterId::Network, beat);
+    let pieces = vec![(half, 200.0), (2 * SECOND, 1_600.0)];
+    assert_eq!(told(&state), (Ok(Scalar::Real(900.0)), SECOND, pieces));
+
+    read(&mut state, AdapterId::Network, 3 * SECOND, &[count(1_000)]);
+    let expected = (Ok(Scalar::Real(100.0)), 2 * SECOND, vec![]);
+    assert_eq!(told(&state), expected, "nobody looked in between");
+    read(
+        &mut state,
+        AdapterId::Network,
+        4 * SECOND,
+        &[Err(Missing::Removed)],
+    );
+    read(&mut state, AdapterId::Network, 5 * SECOND, &[count(5)]);
+    assert_eq!(told(&state), (Err(Missing::Warmup), 5 * SECOND, vec![]));
+}
+
+/// What a driver averaged by itself is of the time since the last reading,
+/// not of the moment it was asked.
+#[test]
+fn a_mean_of_the_driver_is_of_the_time_before() {
+    let mut state = state();
+    let power = Series::new(Metric::GpuPowerDraw, GPU, SCOPE_GPU);
+    let heat = Series::new(Metric::GpuTemperature, GPU, SCOPE_GPU);
+    let sources = [("power", &power), ("heat", &heat)];
+    let sources = sources.map(|(id, series)| source(id, series.clone(), ReadGroup::Gpu, 0));
+    state.set_catalog(AdapterId::Nvml, catalog(sources.to_vec()));
+    let mut since = |at_ns, power_draw: Result<Sample, Missing>| {
+        let mut readings = Readings::new(ReadGroup::Gpu, at_ns);
+        for (place, sample) in (0..).zip([power_draw, Ok(level(50.0))]) {
+            readings.values.push(Reading {
+                source: place,
+                sample,
+            });
+        }
+        state.apply(AdapterId::Nvml, readings);
+        let values = &state.snapshot().values;
+        [&power, &heat].map(|series| values.of(series.metric)[0].since_ns / SECOND)
+    };
+    assert_eq!(
+        since(SECOND, Ok(level(300.0))),
+        [1, 1],
+        "of what, nobody knows"
+    );
+    assert_eq!(since(2 * SECOND, Ok(level(310.0))), [1, 2]);
+    assert_eq!(since(3 * SECOND, Err(Missing::Failed)), [2, 3]);
+    assert_eq!(
+        since(4 * SECOND, Ok(level(310.0))),
+        [4, 4],
+        "one was missed"
+    );
+    assert_eq!(since(60 * SECOND, Ok(level(310.0))), [60, 60], "it slept");
 }
 
 /// The GPUs of the catalog count, not the ones that answered (D-106).

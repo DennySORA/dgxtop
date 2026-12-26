@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
-use dgxtop_core::clock::TimeProvider;
+use dgxtop_core::clock::{Grid, TimeProvider};
 use dgxtop_core::ports::NullLogger;
 use dgxtop_core::reading::{AdapterId, Catalog};
 use dgxtop_core::schedule::{Delivery, Schedule, Wanted};
@@ -89,13 +89,14 @@ fn find(
     gpus: bool,
     clock: &Arc<dyn TimeProvider>,
 ) -> Result<Vec<Found>, Failure> {
-    let schedule = Arc::new(Schedule::new(Wanted {
+    let wanted = Wanted {
         interval_ms: 1_000,
         gpus,
         gpu_details: false,
         system_details: false,
         processes: Vec::new(),
-    }));
+    };
+    let schedule = Arc::new(Schedule::new(wanted, Grid::of(clock.as_ref())));
     let adapters = sources.adapters();
     let (deliveries, delivered) = bounded(INBOX);
     let logger = Arc::new(NullLogger) as _;

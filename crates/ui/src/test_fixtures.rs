@@ -35,6 +35,8 @@ use crate::theme::{LevelScale, ThemePalette};
 use crate::views::{Look, Tab};
 
 pub(crate) const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+/// When the fixtures' readings were put together, on the boot clock.
+const NOW_NS: u64 = 5_000_000_000;
 
 /// The color the dark theme writes a temperature in.
 pub(crate) fn temperature_color(celsius: f64) -> Color {
@@ -119,8 +121,17 @@ pub(crate) fn stale(unit: Unit, last: f64, age_ms: u64) -> MetricCell {
     cell
 }
 
-fn trend(points: Vec<Option<f64>>) -> Trend {
-    Trend { points }
+/// One of `points` for each beat; the last ended at the view's moment.
+pub(crate) fn trend(points: impl IntoIterator<Item = Option<f64>>) -> Trend {
+    let steps = points.into_iter().flat_map(|point| {
+        let step = point.map(crate::num::mark);
+        [step; Trend::STEPS]
+    });
+    Trend {
+        steps: steps.collect(),
+        end_ns: NOW_NS,
+        step_ns: 250_000_000,
+    }
 }
 
 pub(crate) fn cpu_view() -> CpuView {
@@ -462,11 +473,7 @@ pub(crate) fn system_view() -> SystemView {
     let part = |label: &str, celsius| PartTemperature {
         label: label.into(),
         cell: ok(celsius, Unit::DegC),
-        trend: Trend {
-            points: (0..240)
-                .map(|at| Some(celsius - f64::from(at % 7)))
-                .collect(),
-        },
+        trend: trend((0..240).map(|at| Some(celsius - f64::from(at % 7)))),
     };
     let fan = |label: &str, rpm| FanView {
         label: label.into(),
@@ -486,9 +493,7 @@ pub(crate) fn system_view() -> SystemView {
         .map(|(holder, bytes)| MemoryPart {
             holder,
             bytes,
-            trend: Trend {
-                points: vec![Some(ToF64Lossy::to_f64_lossy(bytes)); 240],
-            },
+            trend: trend([Some(ToF64Lossy::to_f64_lossy(bytes)); 240]),
         })
         .into(),
         unified_memory: true,
@@ -863,7 +868,7 @@ pub(crate) fn on(tab: Tab) -> (ViewModel, UiState) {
 pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
     ViewModel {
         frame_revision,
-        generated_boot_ns: 5_000_000_000,
+        generated_boot_ns: NOW_NS,
         header: header(),
         session: SessionState {
             view,

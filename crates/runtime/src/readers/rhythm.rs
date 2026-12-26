@@ -1,18 +1,22 @@
 //! When a reader reads what.
 //!
-//! Every reader counts on one grid, the whole multiples of a group's period
-//! on the boot clock: what is due together is read together, by whichever
-//! reader, and a reading out of turn moves nothing. A moment that passed
-//! while a reader was busy is left out, never caught up.
+//! Every reader counts on one grid, the whole multiples of a group's period:
+//! what is due together is read together, by whichever reader, and a reading
+//! out of turn moves nothing. A moment that passed while a reader was busy is
+//! left out, never caught up.
 
-use dgxtop_core::clock::{NANOS_PER_SECOND, ms_to_ns};
-use dgxtop_core::reading::{AdapterId, Catalog, ReadGroup, Readings, Sample};
+use dgxtop_core::clock::{Grid, NANOS_PER_SECOND, ms_to_ns};
+use dgxtop_core::reading::{AdapterId, Catalog, ReadGroup, Readings, Sample, SampleKind};
 use dgxtop_core::schedule::Wanted;
+use dgxtop_core::view::Trend;
 
 /// A counter says nothing before its second reading: that one follows soon.
 const SECOND_READING_NS: u64 = ms_to_ns(250);
 /// Rates over less than this are noise, unless the interval is as short.
 const LEAST_APART_NS: u64 = ms_to_ns(150);
+/// The least time between two looks at a counter, as long as its first rate
+/// takes.
+const LOOKS_APART_NS: u64 = SECOND_READING_NS;
 /// How often an adapter looks for what came and went.
 const DISCOVERY_NS: u64 = 10 * NANOS_PER_SECOND;
 /// The same while there is nothing to read at all.
@@ -24,6 +28,8 @@ pub(super) const NEVER: u64 = u64::MAX;
 #[derive(Debug, Clone, Copy)]
 struct Last {
     read_ns: u64,
+    /// It was looked at then, for a beat or between two.
+    looked_ns: u64,
     /// The reader could go on.
     done_ns: u64,
     /// It gave counters.
@@ -45,18 +51,23 @@ pub(super) struct Due {
 #[derive(Debug)]
 pub(super) struct Rhythm {
     adapter: AdapterId,
+    grid: Grid,
     started_ns: u64,
     /// What there is, in the order it is read in.
     groups: Vec<(ReadGroup, Option<Last>)>,
+    /// It is a recording, which has one reading for each beat.
+    is_recorded: bool,
     discovered_ns: Option<u64>,
 }
 
 impl Rhythm {
-    pub(super) const fn new(adapter: AdapterId, started_ns: u64) -> Self {
+    pub(super) const fn new(adapter: AdapterId, grid: Grid, started_ns: u64) -> Self {
         Self {
             adapter,
+            grid,
             started_ns,
             groups: Vec::new(),
+            is_recorded: false,
             discovered_ns: None,
         }
     }
@@ -69,6 +80,8 @@ impl Rhythm {
             (is_list && !catalog.entities.is_empty())
                 || catalog.sources.iter().any(|source| source.group == group)
         };
+        let mut kinds = catalog.sources.iter().map(|source| source.kind);
+        self.is_recorded = kinds.any(|kind| kind == SampleKind::Replay);
         let before = std::mem::take(&mut self.groups);
         let last_of = |group| before.iter().find(|(known, _)| *known == group);
         self.groups = self
@@ -111,7 +124,7 @@ impl Rhythm {
             if next_ns <= now_ns {
                 // More moments may have passed since.
                 let step_ns = step_ns(group, wanted.interval_ms);
-                let latest_ns = last.map_or(0, |_| now_ns - now_ns % step_ns);
+                let latest_ns = last.map_or(0, |_| self.grid.latest(now_ns, step_ns));
                 due.at_ns = due.at_ns.max(next_ns).max(latest_ns);
                 due.groups.push(group);
             } else if nudged.contains(&group) {
@@ -125,6 +138,39 @@ impl Rhythm {
         due
     }
 
+    /// The groups to look at now although their beat is still to come: the
+    /// charts are finer than the beats.
+    pub(super) fn looks(&self, now_ns: u64, wanted: &Wanted) -> Vec<ReadGroup> {
+        self.next_looks(wanted.clone())
+            .filter(|(_, at_ns)| *at_ns <= now_ns)
+            .map(|(group, _)| group)
+            .collect()
+    }
+
+    /// Takes down that `group` was looked at.
+    pub(super) fn looked(&mut self, group: ReadGroup, at_ns: u64) {
+        let mut groups = self.groups.iter_mut();
+        if let Some((_, Some(last))) = groups.find(|(known, _)| *known == group) {
+            last.looked_ns = at_ns;
+        }
+    }
+
+    fn next_looks(&self, wanted: Wanted) -> impl Iterator<Item = (ReadGroup, u64)> {
+        let interval_ms = wanted.interval_ms;
+        let step_ns = ms_to_ns(interval_ms.into()) / Trend::STEPS as u64;
+        let is_live = !self.is_recorded;
+        let fine = self.groups.iter().filter(move |(group, _)| {
+            is_live && group.is_fine() && step_ns >= LOOKS_APART_NS && wanted.wants(*group)
+        });
+        fine.filter_map(move |(group, last)| {
+            // Its first rate comes before anything finer.
+            let last = last.filter(|last| last.counts && last.second_ns.is_none())?;
+            let at_ns = self.grid.next(last.looked_ns + LEAST_APART_NS, step_ns);
+            let is_between = at_ns < self.next_of(*group, Some(last), interval_ms);
+            is_between.then_some((*group, at_ns))
+        })
+    }
+
     /// When something is read again after `now_ns`.
     pub(super) fn next_ns(&self, now_ns: u64, wanted: &Wanted) -> u64 {
         self.wanted(wanted)
@@ -133,7 +179,7 @@ impl Rhythm {
                 if next_ns > now_ns {
                     next_ns
                 } else {
-                    slot_from(now_ns + 1, group, wanted.interval_ms)
+                    self.slot_from(now_ns + 1, group, wanted.interval_ms)
                 }
             })
             .min()
@@ -147,10 +193,10 @@ impl Rhythm {
         let discovery_ns = self.discovery_ns();
         let next_ns = self.next_ns(now_ns, wanted);
         if next_ns == NEVER || discovery_ns <= now_ns {
-            discovery_ns
-        } else {
-            next_ns
+            return discovery_ns;
         }
+        let looks = self.next_looks(wanted.clone()).map(|(_, at_ns)| at_ns);
+        looks.fold(next_ns, u64::min)
     }
 
     /// Takes down that `group`, due at `due_ns`, was read, and the reader
@@ -181,6 +227,7 @@ impl Rhythm {
         });
         *last = Some(Last {
             read_ns,
+            looked_ns: read_ns,
             done_ns,
             counts,
             second_ns,
@@ -200,24 +247,22 @@ impl Rhythm {
         };
         let apart_ns = LEAST_APART_NS.min(ms_to_ns(u64::from(interval_ms)) / 2);
         let earliest_ns = last.done_ns.max(last.read_ns + apart_ns);
-        let slot_ns = slot_from(earliest_ns, group, interval_ms);
+        let slot_ns = self.slot_from(earliest_ns, group, interval_ms);
         last.second_ns.map_or(slot_ns, |second| slot_ns.min(second))
     }
-}
 
-/// The first moment of the grid of `group` from `from_ns` on.
-fn slot_from(from_ns: u64, group: ReadGroup, interval_ms: u32) -> u64 {
-    from_ns
-        .checked_next_multiple_of(step_ns(group, interval_ms))
-        .unwrap_or(NEVER)
+    /// The first moment of the grid of `group` from `from_ns` on.
+    const fn slot_from(&self, from_ns: u64, group: ReadGroup, interval_ms: u32) -> u64 {
+        self.grid.next(from_ns, step_ns(group, interval_ms))
+    }
 }
 
 /// From one moment of its grid to the next: whole intervals, so it is read
 /// with others.
-fn step_ns(group: ReadGroup, interval_ms: u32) -> u64 {
-    let interval_ms = interval_ms.max(1);
+const fn step_ns(group: ReadGroup, interval_ms: u32) -> u64 {
+    let interval_ms = if interval_ms == 0 { 1 } else { interval_ms };
     let intervals = group.period_ms(interval_ms).div_ceil(interval_ms);
-    ms_to_ns(u64::from(interval_ms) * u64::from(intervals))
+    ms_to_ns(interval_ms as u64 * intervals as u64)
 }
 
 /// Whether the next reading says more than this one.
@@ -258,7 +303,7 @@ mod tests {
             let series = Series::new(Metric::MemoryTotal, "memory", "system");
             catalog.add(Source::new("a:b", series, *group));
         }
-        let mut rhythm = Rhythm::new(adapter, START);
+        let mut rhythm = Rhythm::new(adapter, Grid::default(), START);
         rhythm.offer(&catalog);
         rhythm
     }
@@ -356,6 +401,45 @@ mod tests {
         assert_eq!(at, [300, 3_000, 6_000, 9_000]);
     }
 
+    /// When the reader wakes after `now_ns` and what it looks at then.
+    fn looks(rhythm: &mut Rhythm, now_ns: u64, interval_ms: u32) -> (u64, Vec<ReadGroup>) {
+        let wanted = wanted(interval_ms);
+        let wakes_ns = rhythm.wakes_ns(now_ns, &wanted);
+        let groups = rhythm.looks(wakes_ns, &wanted);
+        for group in &groups {
+            rhythm.looked(*group, wakes_ns);
+        }
+        ((wakes_ns - 1_000_000 * MS) / MS, groups)
+    }
+
+    #[test]
+    fn counters_are_looked_at_between_two_beats() {
+        use ReadGroup::{Cpu, Disk, Memory};
+        let mut rhythm = rhythm(AdapterId::Procfs, &[Memory, Cpu, Disk]);
+        rhythm.discovered(START);
+        let read = |rhythm: &mut Rhythm, group, at_ns| {
+            rhythm.done(group, at_ns, Some(&readings(group, at_ns)), at_ns, 1_000);
+        };
+        read(&mut rhythm, Cpu, START);
+        read(&mut rhythm, Memory, START);
+        assert_eq!(looks(&mut rhythm, START, 1_000), (550, vec![]), "its rate");
+        read(&mut rhythm, Cpu, START + 250 * MS);
+        let beat = 1_001_000 * MS;
+        let next = |rhythm: &mut Rhythm, at_ns| looks(rhythm, at_ns, 1_000);
+        assert_eq!(next(&mut rhythm, START + 250 * MS), (750, vec![Cpu]));
+        assert_eq!(next(&mut rhythm, START + 450 * MS), (1_000, vec![]));
+        read(&mut rhythm, Cpu, beat);
+        assert_eq!(next(&mut rhythm, beat), (1_250, vec![Cpu]));
+        // It was busy for a while: that moment is over.
+        assert_eq!(next(&mut rhythm, beat + 600 * MS), (1_500, vec![Cpu]));
+        // The engine hears of the beats alone.
+        assert_eq!(rhythm.next_ns(beat, &wanted(1_000)), beat + 1_000 * MS);
+        assert_eq!(looks(&mut rhythm, beat, 900).1, [], "too soon to tell");
+        assert_eq!(looks(&mut rhythm, beat, 60_000), (5_000, vec![Cpu]));
+        rhythm.is_recorded = true;
+        assert_eq!(looks(&mut rhythm, beat, 1_000).1, [], "a recording");
+    }
+
     #[test]
     fn a_reading_right_before_the_grid_stands_for_it() {
         use ReadGroup::Cpu;
@@ -426,7 +510,7 @@ mod tests {
         assert_eq!(found.wakes_ns(1_010_160 * MS, &wanted), START + 9_850 * MS);
         assert!(found.discovers(1_010_160 * MS));
 
-        let mut nothing = Rhythm::new(AdapterId::Nvml, START);
+        let mut nothing = Rhythm::new(AdapterId::Nvml, Grid::default(), START);
         nothing.discovered(START);
         assert_eq!(nothing.next_ns(START, &wanted), NEVER, "nobody waits");
         assert_eq!(nothing.wakes_ns(START, &wanted), START + 60_000 * MS);

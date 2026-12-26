@@ -70,14 +70,14 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
                     column: RECEIVED,
                     color: theme.success,
                     now: &busiest.rx_bps,
-                    points: &network.rx_trend.points,
+                    trend: &network.rx_trend,
                 },
                 Rate {
                     mark: "↑",
                     column: SENT,
                     color: theme.accent,
                     now: &busiest.tx_bps,
-                    points: &network.tx_trend.points,
+                    trend: &network.tx_trend,
                 },
             ]
         }),

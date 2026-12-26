@@ -19,7 +19,8 @@ use crate::modules::gpu::{busiest_gpu, draw_memory, live_facts};
 use crate::num::{mark, saturate_u16};
 use crate::scene::{Canvas, Figure, Meteors, Sky};
 use crate::stage::{Place, rows_for_percent};
-use crate::theme::ThemePalette;
+use crate::theme::{LevelScale, ThemePalette};
+use crate::views::Tab;
 use crate::widgets::{Caps, Chart};
 
 /// GPUs side by side before a second row begins.
@@ -138,7 +139,7 @@ fn draw_gpu(
         rows.centered(canvas, &line);
     }
     let foot = Rect::new(area.x, area.bottom() - skyline, area.width, skyline);
-    Chart::of_levels(&card.utilization_trend.points, None, theme)
+    Chart::new(&card.utilization_trend, theme.ramp(LevelScale::PERCENT))
         .max(Some(100.0))
         .fading(theme.ground)
         .draw(canvas, foot);
@@ -246,7 +247,7 @@ fn draw_keys(canvas: &mut Canvas<'_>, screen: Rect, show: &Show<'_>) {
     if show.ui.asked.live {
         caps.cap("0", "back");
     }
-    caps.cap("1–6", "views");
+    caps.cap(&format!("1–{}", Tab::ALL.len()), "views");
     caps.cap("q", "quit");
 }
 
@@ -344,7 +345,7 @@ mod tests {
                     "VRAM",
                     "CPU ",
                     "0  back",
-                    "1–6  views",
+                    "1–7  views",
                 ] {
                     assert!(
                         screen.contains(word),

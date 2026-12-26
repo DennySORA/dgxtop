@@ -186,17 +186,16 @@ fn filesystem_view(cells: &Cells<'_>, filesystem: &Entity) -> FilesystemView {
 
 #[cfg(test)]
 mod tests {
+    use crate::presentation::testkit::a_second_of;
     use dgxtop_core::entity::{SCOPE_DEVICE, SCOPE_FILESYSTEM, SOC};
     use dgxtop_core::reading::Missing;
     use dgxtop_core::testing::{add, measured, missing, put, snapshot};
     use dgxtop_core::view::CellState;
-    use dgxtop_state::Trends;
 
     use super::*;
 
     fn view(snapshot: &Snapshot) -> DiskView {
-        let mut trends = Trends::default();
-        trends.record(snapshot, 0);
+        let trends = a_second_of(snapshot);
         let cells = Cells {
             snapshot,
             trends: &trends,
@@ -303,7 +302,7 @@ mod tests {
         let charted = view.charted.unwrap();
         assert_eq!(charted.name, "nvme0n1");
         assert_eq!(charted.write_bps.value_f64(), Some(80.0));
-        assert_eq!(view.read_trend.points, [Some(300.0)]);
+        assert_eq!(view.read_trend.steps, [Some(300.0); 4]);
     }
 
     /// The device number of a btrfs root names none of its disks, whose I/O

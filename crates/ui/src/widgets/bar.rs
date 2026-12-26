@@ -6,7 +6,7 @@ use ratatui::style::Color;
 
 use crate::color::Rgb;
 use crate::num::{mark, scaled_round};
-use crate::scene::{Canvas, Mark, Paint};
+use crate::scene::{Canvas, Mark};
 use crate::theme::ThemePalette;
 
 /// What a bar shows.
@@ -37,10 +37,6 @@ pub(crate) fn draw_bar(canvas: &mut Canvas<'_>, row: Rect, fill: &Fill, theme: &
         height: row.height.min(1),
         ..row
     };
-    let paint = |lit| Paint::Bar {
-        track: theme.track,
-        lit,
-    };
     match fill {
         Fill::Unknown => {
             let dots = "·".repeat(usize::from(row.width));
@@ -51,7 +47,7 @@ pub(crate) fn draw_bar(canvas: &mut Canvas<'_>, row: Rect, fill: &Fill, theme: &
                 end: mark(share * f64::from(row.width)),
                 color: theme.level(*level),
             };
-            canvas.part(row, paint(true), [filled]);
+            canvas.bar(row, (theme.track, true), [filled]);
         }
         Fill::Shares(segments) => {
             let mut end = 0;
@@ -63,7 +59,7 @@ pub(crate) fn draw_bar(canvas: &mut Canvas<'_>, row: Rect, fill: &Fill, theme: &
                     color: Rgb::of(segment.color, theme.track),
                 }
             });
-            canvas.part(row, paint(false), marks);
+            canvas.bar(row, (theme.track, false), marks);
         }
     }
 }
@@ -130,7 +126,7 @@ fn widest_to_spare(widths: &[u16]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::BAR;
+    use crate::scene::BAR_CELL;
     use crate::stage::at_rest;
     use ratatui::buffer::Buffer;
 
@@ -163,7 +159,7 @@ mod tests {
         let ends = colors(&bar(&Fill::up_to(Some(0.55), None), 10));
         assert!(ends[5] != track && ends[5] != ends[4] && ends[6] == track);
         let full = bar(&Fill::up_to(Some(2.0), None), 4);
-        assert_eq!(text(&full), BAR.repeat(4));
+        assert_eq!(text(&full), BAR_CELL.repeat(4));
         assert!(!colors(&full).contains(&track));
     }
 
@@ -182,7 +178,7 @@ mod tests {
         let segments = segments.iter();
         let segments = segments.map(|&(fraction, color)| Segment { fraction, color });
         let buffer = bar(&Fill::Shares(segments.collect()), width);
-        assert_eq!(text(&buffer), BAR.repeat(usize::from(width)));
+        assert_eq!(text(&buffer), BAR_CELL.repeat(usize::from(width)));
         colors(&buffer)
             .chunk_by(|left, right| left == right)
             .map(|cells| (cells[0], cells.len()))

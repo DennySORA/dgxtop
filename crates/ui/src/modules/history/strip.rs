@@ -2,8 +2,8 @@
 //!
 //! - the gutter: alone in its panel a strip has the top of its scale and
 //!   zero there, among others its label over the top of its scale;
-//! - the plot: each column the mean over its time in block glyphs, colored
-//!   by its level (or for a rate by its direction, as on the overview), a
+//! - the plot: each half of a column the mean over its time in block
+//!   glyphs, colored by its level (or for a rate by its direction, as on the overview), a
 //!   memory chart's tracked processes stacked at its foot in their colors
 //!   (D-64); a dotted base where nothing was recorded, so a gap never reads
 //!   as zero. Peaks are not drawn (D-57): the legend gives the window's
@@ -21,9 +21,10 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::axis::Window;
+use crate::color::Rgb;
 use crate::format::{NOT_AVAILABLE, format_energy, format_scale_top, format_value, pad_left};
 use crate::num::saturate_u16;
-use crate::scene::Canvas;
+use crate::scene::{Canvas, Curve};
 use crate::theme::{LevelScale, ThemePalette};
 use crate::widgets::{Chart, RowCursor, split_columns};
 
@@ -96,10 +97,11 @@ pub(super) fn draw_strips(
     theme: &ThemePalette,
 ) {
     let window = (window.start_ns, window.end_ns);
+    let halves = plot_width(area.width).saturating_mul(2);
     let means = strips.iter().map(|strip| {
         let bars = strip.points.iter();
         let bars = bars.map(|bar| (bar.start_utc_ns, bar.end_utc_ns, bar.mean));
-        columns_of(bars, window, plot_width(area.width))
+        means_over(bars, window, halves)
     });
     let means: Vec<Vec<Option<f64>>> = means.collect();
     let unscaled = strips.iter().zip(&means);
@@ -168,7 +170,8 @@ fn draw_gutter(
     }
 }
 
-/// The columns, then the dotted base where nothing was recorded.
+/// The columns, two means in each, and a dotted base where nothing was
+/// recorded.
 fn draw_plot(
     canvas: &mut Canvas<'_>,
     area: Rect,
@@ -179,32 +182,25 @@ fn draw_plot(
     if area.is_empty() {
         return;
     }
-    let chart = match strip.paint {
-        Paint::Levels(levels) => Chart::of_levels(means, Some(levels), theme),
-        Paint::One(color) => Chart::new(means, color.into()),
+    let colors = match strip.paint {
+        Paint::Levels(levels) => theme.ramp(levels),
+        Paint::One(color) => Rgb::from(color).into(),
     };
     let parts = strip.parts.iter().map(|part| {
         // As many even cells as it has means, over the same window.
         let cells = (0..).zip(&part.means);
         let cells = cells.map(|(cell, mean)| (cell, cell + 1, *mean));
         let count = u64::try_from(part.means.len()).unwrap_or(u64::MAX);
-        columns_of(cells, (0, count), area.width)
-    });
-    let parts: Vec<Vec<Option<f64>>> = parts.collect();
-    let stacked = strip.parts.iter().zip(&parts);
-    let stacked = stacked.map(|(part, means)| {
+        let means = means_over(cells, (0, count), area.width.saturating_mul(2));
         let color = theme.process_color(part.slot);
-        (means.as_slice(), color.into())
+        (Curve::of(means), color.into())
     });
-    let chart = chart.max(top).parts(stacked.collect());
-    chart.fading(theme.surface).draw(canvas, area);
-    let base = area.bottom() - 1;
-    for (x, mean) in (area.x..).zip(means) {
-        if mean.is_none() {
-            let cells = canvas.buffer_mut();
-            cells.set_string(x, base, NO_DATA, theme.muted_style());
-        }
-    }
+    Chart::of_halves(means, colors)
+        .max(top)
+        .parts(parts.collect())
+        .fading(theme.surface)
+        .mark_gaps(NO_DATA, theme.text_muted)
+        .draw(canvas, area);
 }
 
 /// The value now, the mean and the peak, from the first of them that fits,
@@ -234,22 +230,22 @@ fn draw_legend(canvas: &mut Canvas<'_>, area: Rect, strip: &Strip<'_>, theme: &T
     RowCursor::new(area).write(canvas, &lines);
 }
 
-/// `width` columns over the time from `start` to `end`: in each the mean of
+/// `count` even parts of the time from `start` to `end`: in each the mean of
 /// the `cells` it overlaps, a `(from, to, mean)` weighted by the overlap;
 /// `None` where no cell with a value does, so a gap stays blank.
-fn columns_of(
+fn means_over(
     cells: impl Iterator<Item = (u64, u64, Option<f64>)>,
     (start, end): (u64, u64),
-    width: u16,
+    count: u16,
 ) -> Vec<Option<f64>> {
     let span = u128::from(end.saturating_sub(start)).max(1);
-    // Times count `width`-fold, so that the edges of the columns, at the
+    // Times count `count`-fold, so that the edges of the parts, at the
     // multiples of the span, are whole.
     let place = |time: u64| {
         let since = u128::from(time.saturating_sub(start)).min(span);
-        since * u128::from(width)
+        since * u128::from(count)
     };
-    let mut sums = vec![(0.0, 0.0); usize::from(width)];
+    let mut sums = vec![(0.0, 0.0); usize::from(count)];
     for (from, to, mean) in cells {
         let Some(mean) = mean.filter(|mean| mean.is_finite()) else {
             continue;
@@ -347,7 +343,7 @@ mod tests {
             (20, 30, Some(30.0)),
             (30, 40, Some(40.0)),
         ];
-        let columns = |window, width| columns_of(cells.into_iter(), window, width);
+        let columns = |window, width| means_over(cells.into_iter(), window, width);
         assert_eq!(
             columns((0, 40), 4),
             [Some(10.0), None, Some(30.0), Some(40.0)]
@@ -366,7 +362,7 @@ mod tests {
         assert_eq!(late[3..], [None; 5]);
         assert_eq!(columns((0, 40), 0), []);
         // A run whose bars are not read yet has neither cells nor a span.
-        assert_eq!(columns_of(std::iter::empty(), (0, 0), 2), [None; 2]);
+        assert_eq!(means_over(std::iter::empty(), (0, 0), 2), [None; 2]);
     }
 
     /// A panel of fewer strips than its band's other panel shares the band's
@@ -385,7 +381,7 @@ mod tests {
             (2, 3, vec![1, 1]),
         ] {
             let screen = shown(&vec![cpu.clone(); strips], rows);
-            let plots = screen.scene.parts.iter().map(|part| part.area.height);
+            let plots = screen.scene.plots.iter().map(|plot| plot.area.height);
             assert_eq!(plots.collect::<Vec<_>>(), heights, "{rows} rows");
         }
     }

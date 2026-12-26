@@ -5,7 +5,7 @@ use dgxtop_core::config::Theme;
 use ratatui::style::Color;
 
 use super::ThemePalette;
-use super::levels::Levels;
+use super::levels::levels;
 use crate::color::Rgb;
 
 /// The colors of a theme before anything is mixed from them.
@@ -112,7 +112,7 @@ pub(super) fn build(theme: Theme) -> ThemePalette {
         raised: base.raised,
         track: base.track,
         brand: base.brand,
-        levels: Levels::between(base.low, base.middle, base.high),
+        levels: levels(base.low, base.middle, base.high),
         primary: base.primary.into(),
         secondary: base.secondary.into(),
         accent: base.accent.into(),

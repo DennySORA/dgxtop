@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use dgxtop_core::action::{Actor, Refusal, Signal, StopOutcome, StopReport, StopRequest, Stopping};
-use dgxtop_core::clock::TimeProvider;
+use dgxtop_core::clock::{Grid, TimeProvider};
 use dgxtop_core::commands::{About, Command, CommandResult, Setting, ViewKind};
 use dgxtop_core::config::{Settings, Theme};
 use dgxtop_core::entity::{CPU, Entity, EntityKind, HOST, SCOPE_HOST, attributes};
@@ -50,13 +50,14 @@ fn bench(start: StartSettings) -> Bench {
 
 fn bench_with(start: StartSettings, time: Arc<dyn TimeProvider>, clock: Arc<FakeClock>) -> Bench {
     let settings = start.in_force();
-    let schedule = Arc::new(Schedule::new(Wanted {
+    let wanted = Wanted {
         interval_ms: settings.interval_ms,
         gpus: settings.gpu_enabled,
         gpu_details: false,
         system_details: false,
         processes: Vec::new(),
-    }));
+    };
+    let schedule = Arc::new(Schedule::new(wanted, Grid::default()));
     let host = testing::host();
     let boot = host.boot.clone();
     let inbox = Inbox::default();

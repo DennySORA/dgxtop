@@ -88,14 +88,14 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
                     column: READ,
                     color: theme.success,
                     now: &charted.read_bps,
-                    points: &disk.read_trend.points,
+                    trend: &disk.read_trend,
                 },
                 Rate {
                     mark: "W",
                     column: WRITE,
                     color: theme.warning,
                     now: &charted.write_bps,
-                    points: &disk.write_trend.points,
+                    trend: &disk.write_trend,
                 },
             ]
         }),

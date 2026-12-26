@@ -247,7 +247,9 @@ impl TuiLoop {
         }
         if let Some(model) = self.session.take_model() {
             self.received_at = now;
-            self.stage.beat(now);
+            let interval = u64::from(model.settings.interval_ms);
+            let interval = Duration::from_millis(interval);
+            self.stage.beat(now, model.generated_boot_ns, interval);
             self.controller.on_model(&model, now);
             self.model = Some(model);
             self.ask();
@@ -309,7 +311,7 @@ impl TuiLoop {
     }
 
     fn pace(&self) -> Pace {
-        Pace::of(self.motion(), self.remote)
+        Pace::of(self.motion(), self.remote || !self.stage.is_watched())
     }
 
     /// When the frame after this one is due.

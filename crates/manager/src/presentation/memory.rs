@@ -28,7 +28,7 @@ pub(crate) fn memory_view(
     let tracked = &processes.tracked;
     let trend_of = |process: &TrackedProcess| {
         let trend = cells.trends.process_memory(&process.key, &unified, width);
-        let holds_some = trend.points.iter().any(Option::is_some);
+        let holds_some = trend.steps.iter().any(Option::is_some);
         holds_some.then_some(ProcessTrend {
             slot: process.slot,
             trend,
@@ -93,6 +93,8 @@ mod tests {
     };
     use dgxtop_core::view::CellState;
     use dgxtop_state::Trends;
+
+    use crate::presentation::testkit::a_second_of;
 
     use super::*;
 
@@ -173,8 +175,7 @@ mod tests {
             gpu_process(2, "render", &[(DISCRETE, Some(1))]),
         ];
         snapshot.processes = process_table(1, rows);
-        let mut trends = Trends::default();
-        trends.record(&snapshot, 0);
+        let trends = a_second_of(&snapshot);
 
         let tracked = |slot, pid: i32, name: &str, gpu: &str, bytes| TrackedProcess {
             slot,
@@ -199,13 +200,13 @@ mod tests {
         };
         assert_eq!(memory.gpu_processes, [train]);
         assert_eq!(memory.gpu_other_bytes, Some(1));
-        assert_eq!(memory.used_trend.points, [Some(8.0)]);
-        assert_eq!(memory.gpu_resident_trend.points, [Some(6.0)]);
+        assert_eq!(memory.used_trend.steps, [Some(8.0); 4]);
+        assert_eq!(memory.gpu_resident_trend.steps, [Some(6.0); 4]);
         let parts = memory.gpu_process_trends;
         assert_eq!(parts.len(), 1);
         assert_eq!(
-            (parts[0].slot, &parts[0].trend.points[..]),
-            (2, &[Some(5.0)][..])
+            (parts[0].slot, &parts[0].trend.steps[..]),
+            (2, &[Some(5.0); 4][..])
         );
 
         processes.other_gpu_bytes = vec![(DISCRETE.into(), 9)];

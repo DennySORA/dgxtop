@@ -2,16 +2,17 @@
 //!
 //! A [`Canvas`] takes a view apart while it is drawn. Text and lines go
 //! straight into the cells. Everything that moves is noted in the [`Scene`]
-//! instead: a bar's fill, a chart's columns, the light behind the selected
-//! row, a key that lights up when it is pressed, a message sliding in. The
-//! stage paints those over the cells, frame by frame. No view knows about
-//! motion.
+//! instead: a bar's fill, a chart with its series, the light behind the
+//! selected row, a key that lights up when it is pressed, a message sliding
+//! in. The stage paints those over the cells, frame by frame. No view knows
+//! about motion.
 //!
 //! The scene also keeps what a click does where it lands; every key named on
 //! the screen is a button. A key is answered from the scene the owner saw
 //! when they pressed it.
 
-mod paint;
+mod bar;
+mod plot;
 
 use crossterm::event::KeyCode;
 use dgxtop_core::commands::Setting;
@@ -19,7 +20,7 @@ use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::tiers::BarSize;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Widget};
 
@@ -27,65 +28,39 @@ use crate::color::Rgb;
 use crate::views::Tab;
 
 #[cfg(test)]
-pub(crate) use paint::BAR;
-pub(crate) use paint::{Surface, paint_part};
+pub(crate) use bar::BAR_CELL;
+pub(crate) use bar::{Surface, paint_bar};
+pub(crate) use plot::{Curve, Moment, Pace, Plot};
 
-/// One number of a part and its color: where a segment of a bar ends, in
-/// cells, or a layer of a column, in eighths of a row.
+/// Where a segment of a bar ends, in cells, and its color.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Mark {
     pub end: f32,
     pub color: Rgb,
 }
 
-impl Mark {
-    /// `at` (0 to 1) of the way from this mark to `to`. Something that is
-    /// not there yet, or no longer, has no color of its own to come from.
-    pub(crate) fn toward(self, to: Self, at: f32) -> Self {
-        let color = if self.end <= 0.0 {
-            to.color
-        } else if to.end <= 0.0 {
-            self.color
-        } else {
-            self.color.mix(to.color, at)
-        };
-        Self {
-            end: self.end + (to.end - self.end) * at,
-            color,
-        }
-    }
-}
-
-/// How the marks of a part become cells.
+/// Segments side by side over a track, which move when their numbers change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Paint {
-    /// Segments side by side over a track. A lit bar grows brighter toward
-    /// its tip.
-    Bar { track: Rgb, lit: bool },
-    /// Columns of `layers` marks each, stacked from the foot. With a
-    /// `ground` they fade toward it below their top.
-    Chart { layers: usize, ground: Option<Rgb> },
-}
-
-/// A part of a view that moves when its numbers change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Part {
+pub(crate) struct Bar {
     pub area: Rect,
-    pub paint: Paint,
+    pub track: Rgb,
+    /// Whether it grows brighter toward its tip.
+    pub lit: bool,
     /// Its marks in the scene.
     pub first: usize,
     pub count: usize,
 }
 
-impl Part {
+impl Bar {
     pub(crate) const fn marks(&self) -> std::ops::Range<usize> {
         self.first..self.first + self.count
     }
 
-    /// Whether `other` is this part a moment later: the same kind of thing
-    /// in the same place.
+    /// Whether `other` is this bar a moment later: the same kind in the same
+    /// place.
     pub(crate) fn succeeds(&self, other: &Self) -> bool {
-        self.area == other.area && self.paint == other.paint && self.count == other.count
+        let look = |bar: &Self| (bar.area, bar.track, bar.lit, bar.count);
+        look(self) == look(other)
     }
 }
 
@@ -244,8 +219,9 @@ pub(crate) const STAR: &str = "·";
 pub(crate) struct Scene {
     /// The tab it shows; none for the live view and for a notice alone.
     pub tab: Option<Tab>,
-    pub parts: Vec<Part>,
+    pub bars: Vec<Bar>,
     pub marks: Vec<Mark>,
+    pub plots: Vec<Plot>,
     pub lights: Vec<Light>,
     pub figures: Vec<Figure>,
     pub wheels: Vec<Wheel>,
@@ -266,8 +242,9 @@ impl Scene {
     /// Empties it and keeps its room.
     pub(crate) fn clear(&mut self) {
         self.tab = None;
-        self.parts.clear();
+        self.bars.clear();
         self.marks.clear();
+        self.plots.clear();
         self.lights.clear();
         self.figures.clear();
         self.wheels.clear();
@@ -316,8 +293,9 @@ impl Scene {
 /// How much a scene held at some moment.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SceneMark {
-    parts: usize,
+    bars: usize,
     marks: usize,
+    plots: usize,
     lights: usize,
     figures: usize,
     wheels: usize,
@@ -366,19 +344,39 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Adds a moving part; what lies outside the screen is left out.
-    pub(crate) fn part(&mut self, area: Rect, paint: Paint, marks: impl IntoIterator<Item = Mark>) {
+    /// Adds a bar; one that is not on the screen as a whole is left out.
+    pub(crate) fn bar(
+        &mut self,
+        area: Rect,
+        (track, lit): (Rgb, bool),
+        marks: impl IntoIterator<Item = Mark>,
+    ) {
         if area.is_empty() || area != self.on_screen(area) {
             return;
         }
         let first = self.scene.marks.len();
         self.scene.marks.extend(marks);
-        self.scene.parts.push(Part {
+        self.scene.bars.push(Bar {
             area,
-            paint,
+            track,
+            lit,
             first,
             count: self.scene.marks.len() - first,
         });
+    }
+
+    /// Adds a chart; one that is not on the screen as a whole is left out.
+    pub(crate) fn plot(&mut self, plot: Plot) {
+        let area = plot.area;
+        if !area.is_empty() && area == self.on_screen(area) {
+            self.scene.plots.push(plot);
+        }
+    }
+
+    /// The colors of the text and the ground at the corner of `area`.
+    pub(crate) fn blank(&self, area: Rect) -> (Color, Color) {
+        let corner = self.cells.cell(area.as_position());
+        corner.map_or((Color::Reset, Color::Reset), |cell| (cell.fg, cell.bg))
     }
 
     /// Adds a light behind what `light.area` shows.
@@ -475,8 +473,9 @@ impl<'a> Canvas<'a> {
     /// drawn from here on.
     pub(crate) const fn mark(&self) -> SceneMark {
         SceneMark {
-            parts: self.scene.parts.len(),
+            bars: self.scene.bars.len(),
             marks: self.scene.marks.len(),
+            plots: self.scene.plots.len(),
             lights: self.scene.lights.len(),
             figures: self.scene.figures.len(),
             wheels: self.scene.wheels.len(),
@@ -488,8 +487,9 @@ impl<'a> Canvas<'a> {
 
     /// Clears `area` and forgets everything that was added since `mark`.
     pub(crate) fn take_back(&mut self, mark: &SceneMark, area: Rect) {
-        self.scene.parts.truncate(mark.parts);
+        self.scene.bars.truncate(mark.bars);
         self.scene.marks.truncate(mark.marks);
+        self.scene.plots.truncate(mark.plots);
         self.scene.lights.truncate(mark.lights);
         self.scene.figures.truncate(mark.figures);
         self.scene.wheels.truncate(mark.wheels);

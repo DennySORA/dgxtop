@@ -36,6 +36,14 @@ pub struct LastGood {
     pub read_ns: u64,
 }
 
+/// How high something was until a moment, from where the piece before it
+/// ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Piece {
+    pub until_ns: u64,
+    pub level: f64,
+}
+
 /// The latest answer for one series and what there is to know about it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Value {
@@ -48,6 +56,11 @@ pub struct Value {
     pub remark: Option<Remark>,
     /// Boot clock.
     pub read_ns: u64,
+    /// What it tells is of the time since then: a rate or a mean since the
+    /// reading before it, a level of its own moment alone.
+    pub since_ns: u64,
+    /// The same piece by piece, where it was looked at in between.
+    pub pieces: Vec<Piece>,
     /// From then on nobody may take it for the present.
     pub stale_ns: u64,
     /// Of its source among those of the series: the lowest comes first.

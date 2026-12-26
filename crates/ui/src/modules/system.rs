@@ -16,9 +16,10 @@ use ratatui::text::Span;
 use super::Show;
 use super::entries::{dotted, fan, part_of, reading, share, words};
 use super::figures::{NOT_READ, named, swatch};
+use crate::color::Rgb;
 use crate::format::{clean, format_bytes, format_duration_ms, format_link_speed, value_text};
 use crate::num::saturate_u16;
-use crate::scene::Canvas;
+use crate::scene::{Canvas, Curve};
 use crate::theme::{LevelScale, ThemePalette};
 use crate::widgets::{
     Block, BlockRow, Chart, Meter, RowCursor, Segment, blocks_height, draw_blocks,
@@ -130,12 +131,12 @@ impl Machine<'_> {
         });
         // What programs share is as thin as a line there, and would come and
         // go: the chart counts it to the cache above it, as the kernel does.
-        let points = stacked(held.clone().map(|part| &part.trend));
+        let together = together(held.clone().map(|part| &part.trend));
         let below =
             held.filter(|part| !matches!(part.holder, MemoryHolder::Shared | MemoryHolder::Cache));
-        let layers = below.map(|part| (part.trend.points.as_slice(), color(part).into()));
+        let layers = below.map(|part| (Curve::from(&part.trend), color(part).into()));
         let cache = theme.memory_holder_color(MemoryHolder::Cache);
-        let history = Chart::new(&points, cache.into())
+        let history = Chart::new(&together, Rgb::from(cache))
             .max(Some(total))
             .parts(layers.collect());
         if let Some(area) = rows.take(1 + chart_rows) {
@@ -209,7 +210,7 @@ impl Machine<'_> {
             let celsius = part.cell.value_f64();
             let level = celsius.map(|celsius| LevelScale::TEMPERATURE.level(celsius));
             let share = celsius.map(|celsius| celsius / TEMPERATURE_SCALE_C);
-            let chart = Chart::of_levels(&part.trend.points, Some(LevelScale::TEMPERATURE), theme)
+            let chart = Chart::new(&part.trend, theme.ramp(LevelScale::TEMPERATURE))
                 .max(Some(TEMPERATURE_SCALE_C))
                 .fading(theme.surface);
             Meter::new(name, &value_text(&part.cell), share)
@@ -370,19 +371,21 @@ impl Machine<'_> {
     }
 }
 
-/// What `trends` make up together at each point, aligned at the newest end.
-fn stacked<'a>(trends: impl Iterator<Item = &'a Trend>) -> Vec<Option<f64>> {
-    let mut sums: Vec<Option<f64>> = Vec::new();
+/// What `trends`, which all end at one moment, make up together.
+fn together<'a>(trends: impl Iterator<Item = &'a Trend>) -> Trend {
+    let mut together = Trend::default();
     for trend in trends {
-        sums.resize(sums.len().max(trend.points.len()), None);
-        for (sum, point) in sums.iter_mut().zip(trend.points.iter().rev()) {
-            if let Some(point) = point {
-                *sum = Some(sum.unwrap_or(0.0) + point);
+        let mut steps = std::mem::take(&mut together.steps);
+        steps.resize(steps.len().max(trend.steps.len()), None);
+        for (sum, step) in steps.iter_mut().zip(trend.steps.iter().rev()) {
+            if let Some(step) = step {
+                *sum = Some(sum.unwrap_or(0.0) + step);
             }
         }
+        together = Trend { steps, ..*trend };
     }
-    sums.reverse();
-    sums
+    together.steps.reverse();
+    together
 }
 
 /// The columns and rows for `count` parts in `width` columns: few rows, and
@@ -472,11 +475,11 @@ mod tests {
         let theme = ThemePalette::dark();
         assert_eq!(shown[gpu].fg, theme.gpu_color(0));
         let chart = place("SoC").1 - 1;
-        assert!(shown.row(chart).contains("██"), "{}", shown.text());
+        assert!(shown.row(chart).contains("▄▄"), "{}", shown.text());
 
         // A low screen keeps the bars and gives the blocks the rest.
         let low = screen(system_view(), (136, 24));
-        assert!(!low.contains("█") && low.contains("SoC") && low.contains("Machine ─"));
+        assert!(!low.contains("▄") && low.contains("SoC") && low.contains("Machine ─"));
     }
 
     /// The blocks stand beside each other, however many rows there are.

@@ -59,7 +59,7 @@ impl Telemetry {
     #[must_use]
     pub fn new(host: Host, adapters: &[AdapterId], schedule: Arc<Schedule>) -> Self {
         Self {
-            state: State::new(host, schedule.look(0).wanted.interval_ms),
+            state: State::new(host, schedule.look(0).wanted.interval_ms, schedule.grid()),
             schedule,
             readers: adapters
                 .iter()
@@ -250,6 +250,7 @@ impl Followed {
 
 #[cfg(test)]
 mod tests {
+    use dgxtop_core::clock::Grid;
     use dgxtop_core::entity::{CPU, Entity, EntityKind, SCOPE_HOST, attributes};
     use dgxtop_core::identity::Series;
     use dgxtop_core::metric::{Metric, Scalar};
@@ -265,13 +266,14 @@ mod tests {
     const GPU: &str = "gpu:GPU-a";
 
     fn telemetry(adapters: &[AdapterId]) -> Telemetry {
-        let schedule = Arc::new(Schedule::new(Wanted {
+        let wanted = Wanted {
             interval_ms: 1_000,
             gpus: true,
             gpu_details: false,
             system_details: false,
             processes: Vec::new(),
-        }));
+        };
+        let schedule = Arc::new(Schedule::new(wanted, Grid::default()));
         let mut telemetry = Telemetry::new(testing::host(), adapters, schedule);
         for adapter in adapters {
             telemetry.take(status(*adapter, ReaderState::Healthy), 0);

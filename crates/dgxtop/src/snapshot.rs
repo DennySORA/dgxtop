@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, bounded};
-use dgxtop_core::clock::{NANOS_PER_MILLI, TimeProvider, until};
+use dgxtop_core::clock::{Grid, NANOS_PER_MILLI, TimeProvider, until};
 use dgxtop_core::ports::NullLogger;
 use dgxtop_core::schedule::{Delivery, Schedule, Wanted};
 use dgxtop_core::snapshot_report::{ReportContext, SnapshotReport};
@@ -48,13 +48,14 @@ fn take(cli: &Cli) -> Result<SnapshotReport, Failure> {
     let clock: Arc<dyn TimeProvider> = Arc::new(BootClock);
     let sources = Sources::of(cli, &clock)?;
     let users = sources.users.clone();
-    let schedule = Arc::new(Schedule::new(Wanted {
+    let wanted = Wanted {
         interval_ms: settings.interval_ms,
         gpus: settings.gpu_enabled,
         gpu_details: true,
         system_details: true,
         processes: Vec::new(),
-    }));
+    };
+    let schedule = Arc::new(Schedule::new(wanted, Grid::of(clock.as_ref())));
     let host = sources.host.clone();
     let mut telemetry = Telemetry::new(host, &sources.adapters(), Arc::clone(&schedule));
     let (deliveries, delivered) = bounded(INBOX);

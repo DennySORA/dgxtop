@@ -2,12 +2,14 @@
 //!
 //! The view is drawn once for each change of what it shows. The stage keeps
 //! that drawing and composes every frame from it: the cells that stand
-//! still, the moving parts on their way from the last reading to this one,
-//! the lights gliding to the row or tab that is selected now, the sweep that
-//! uncovers a new view, and the messages above it. It says how soon the next
-//! frame is wanted; nothing moving means none.
+//! still, the bars on their way from the last reading to this one, the
+//! charts that flow with time, the lights gliding to the row or tab that is
+//! selected now, the sweep that uncovers a new view, and the messages above
+//! it. It says how soon the next frame is wanted; nothing moving means none.
 
+mod bars;
 mod figures;
+mod flows;
 mod frame;
 mod glide;
 mod layers;
@@ -27,10 +29,11 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::color::Rgb;
-use crate::motion::{ease_out, progress};
-use crate::scene::{Canvas, Mark, Meteors, Scene, paint_part};
+use crate::scene::{Canvas, Meteors, Scene};
+use bars::Bars;
 use figures::Figures;
 pub(crate) use figures::rows_for_percent;
+use flows::Flows;
 pub(crate) use frame::Frame;
 use glide::Glides;
 use layers::Layers;
@@ -42,15 +45,19 @@ pub(crate) use testing::{Screen, at_rest};
 use touches::Touches;
 use wheels::Wheels;
 
-/// How long a part takes to its new reading.
-const SETTLE: Duration = Duration::from_millis(520);
+/// How long bars and charts take to rise in a view that opens.
+const RISE: Duration = Duration::from_millis(520);
+/// How much of the time to the next reading a bar takes to the last one, and
+/// how long at most.
+const UNDER_WAY: f32 = 0.9;
+const LONGEST_WAY: Duration = Duration::from_millis(900);
 
 /// How soon the next frame is wanted, the most pressing last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Need {
     /// Nothing moves.
     Rest,
-    /// Only the slow light drifts.
+    /// Only the slow light drifts, and charts move on with time.
     Drift,
     /// New readings glide to their place.
     Glide,
@@ -69,6 +76,25 @@ pub(crate) struct Place {
     pub ground: Rgb,
 }
 
+/// How a new drawing takes the place of the last one.
+#[derive(Debug, Clone, Copy)]
+struct Change {
+    now: Duration,
+    /// Its view was not on the screen before.
+    opens: bool,
+    /// What changed glides; else it is there at once.
+    moves: bool,
+    /// How long a bar takes to its new reading.
+    settle: Duration,
+}
+
+/// Which of `before` a part is a moment later: mostly the one at the same
+/// `index`.
+fn predecessor<T>(before: &[T], index: usize, is_it: impl Fn(&T) -> bool) -> Option<usize> {
+    let same = before.get(index).filter(|old| is_it(old)).map(|_| index);
+    same.or_else(|| before.iter().position(is_it))
+}
+
 /// The drawing on the screen and everything that moves on it.
 #[derive(Debug)]
 pub(crate) struct Stage {
@@ -77,11 +103,10 @@ pub(crate) struct Stage {
     /// Whether it was drawn anew since the last frame.
     redrawn: bool,
     scene: Scene,
-    /// Where each mark of the scene set out from.
-    from: Vec<Mark>,
-    /// When each part of the scene set out; one that stands is among the
-    /// still cells.
-    began: Vec<Option<Duration>>,
+    bars: Bars,
+    /// How long a bar takes to its new reading.
+    settle: Duration,
+    flows: Flows,
     glides: Glides,
     figures: Figures,
     layers: Layers,
@@ -93,9 +118,8 @@ pub(crate) struct Stage {
     place: Option<Place>,
     /// The frame composed last.
     frame: Frame,
-    /// Kept for their room.
+    /// Kept for its room.
     spare: Scene,
-    marks: Vec<Mark>,
     motion: Motion,
     /// Whether somebody watches.
     watched: bool,
@@ -108,8 +132,9 @@ impl Stage {
             still: Buffer::empty(Rect::ZERO),
             redrawn: true,
             scene: Scene::default(),
-            from: Vec::new(),
-            began: Vec::new(),
+            bars: Bars::default(),
+            settle: LONGEST_WAY,
+            flows: Flows::default(),
             glides: Glides::default(),
             figures: Figures::default(),
             layers: Layers::default(),
@@ -121,7 +146,6 @@ impl Stage {
             place: None,
             frame: Frame::new(),
             spare: Scene::default(),
-            marks: Vec::new(),
             motion,
             watched: true,
         }
@@ -159,6 +183,10 @@ impl Stage {
         self.watched = watched;
     }
 
+    pub(crate) const fn is_watched(&self) -> bool {
+        self.watched
+    }
+
     /// A key was pressed: where the screen names it, it lights up.
     pub(crate) fn press(&mut self, key: KeyCode, now: Duration) {
         if self.moves() {
@@ -166,8 +194,11 @@ impl Stage {
         }
     }
 
-    /// New readings arrived.
-    pub(crate) fn beat(&mut self, now: Duration) {
+    /// New readings arrived, put together at `boot_ns` on the boot clock;
+    /// the next ones come `interval` later.
+    pub(crate) fn beat(&mut self, now: Duration, boot_ns: u64, interval: Duration) {
+        self.flows.hear(boot_ns, now);
+        self.settle = interval.mul_f32(UNDER_WAY).min(LONGEST_WAY);
         if self.motion == Motion::Full {
             self.touches.beat(now);
         }
@@ -182,8 +213,6 @@ impl Stage {
         now: Duration,
         paint: impl FnOnce(&mut Canvas<'_>) -> Option<Place>,
     ) {
-        self.marks_at(now);
-        let shown = std::mem::take(&mut self.marks);
         let before = std::mem::replace(&mut self.scene, std::mem::take(&mut self.spare));
         self.scene.clear();
         self.still.resize(area);
@@ -200,100 +229,34 @@ impl Stage {
                 self.sweep = Some(Sweep::new(old, from.map(|from| from.tab), place, now));
             }
         }
-        self.set_out(&before, &shown, entered, now);
         let moves = self.moves();
+        let change = Change {
+            now,
+            opens: entered,
+            moves,
+            settle: self.settle,
+        };
+        self.bars
+            .aim(&before, &self.scene, &change, &mut self.still);
+        self.flows.aim(&before, &self.scene, &change);
         self.glides.aim(&self.scene.lights, now, moves);
         self.figures.aim(&self.scene.figures, now, moves);
         self.layers.aim(&mut self.scene.layers, now, moves);
         self.place = place;
         self.redrawn = true;
         self.spare = before;
-        self.marks = shown;
-    }
-
-    /// Sends every part of the scene on its way from where `before` stood
-    /// (`shown`) to its new marks. A part that was not there rises from
-    /// nothing when its view was `entered`, else it stands where it is.
-    fn set_out(&mut self, before: &Scene, shown: &[Mark], entered: bool, now: Duration) {
-        let old_from = std::mem::take(&mut self.from);
-        let old_began = std::mem::take(&mut self.began);
-        self.from.reserve(self.scene.marks.len());
-        for (index, part) in self.scene.parts.iter().enumerate() {
-            let known = before
-                .parts
-                .get(index)
-                .filter(|old| part.succeeds(old))
-                .map(|_| index)
-                .or_else(|| before.parts.iter().position(|old| part.succeeds(old)))
-                .filter(|_| !entered);
-            let aims = &self.scene.marks[part.marks()];
-            let began = if !self.moves() {
-                self.from.extend_from_slice(aims);
-                None
-            } else if let Some(old) = known {
-                let marks = before.parts[old].marks();
-                if before.marks[marks.clone()] == *aims {
-                    // Nothing new to go to: it stays on its way.
-                    self.from.extend_from_slice(&old_from[marks]);
-                    old_began[old]
-                } else {
-                    self.from.extend_from_slice(&shown[marks]);
-                    Some(now)
-                }
-            } else {
-                self.from.extend(aims.iter().map(|aim| Mark {
-                    end: if entered { 0.0 } else { aim.end },
-                    color: aim.color,
-                }));
-                entered.then_some(now)
-            };
-            if began.is_none() {
-                paint_part(&mut self.still, part, aims);
-            }
-            self.began.push(began);
-        }
-    }
-
-    /// Where every mark of the scene stands at `now`, into `self.marks`.
-    fn marks_at(&mut self, now: Duration) {
-        self.marks.clear();
-        for (part, began) in self.scene.parts.iter().zip(&self.began) {
-            let at = began.map_or(1.0, |began| ease_out(progress(began, SETTLE, now)));
-            let from = &self.from[part.marks()];
-            let aims = &self.scene.marks[part.marks()];
-            self.marks.extend(
-                from.iter()
-                    .zip(aims)
-                    .map(|(from, aim)| from.toward(*aim, at)),
-            );
-        }
-    }
-
-    /// Leaves every part that has arrived among the still cells.
-    fn settle(&mut self, now: Duration) {
-        for (part, began) in self.scene.parts.iter().zip(&mut self.began) {
-            if began.is_some_and(|began| progress(began, SETTLE, now) >= 1.0) {
-                *began = None;
-                paint_part(&mut self.still, part, &self.scene.marks[part.marks()]);
-                self.frame.outdate(part.area);
-            }
-        }
     }
 
     /// The frame at `now` and how soon the next one is wanted.
     pub(crate) fn frame(&mut self, now: Duration) -> (&Frame, Need) {
-        let mut need = Need::Rest;
-        self.settle(now);
+        let (still, frame) = (&mut self.still, &mut self.frame);
+        self.bars.settle(&self.scene, now, still, frame);
+        let how = (self.motion != Motion::Off, self.redrawn);
+        let mut need = self.flows.paint(&self.scene, now, how, still, frame);
         self.frame.begin(&self.still, self.redrawn);
         self.redrawn = false;
-        if self.began.iter().any(Option::is_some) {
+        if self.bars.paint(&self.scene, now, &mut self.frame) {
             need = Need::Glide;
-            self.marks_at(now);
-            for (part, began) in self.scene.parts.iter().zip(&self.began) {
-                if began.is_some() {
-                    paint_part(&mut self.frame, part, &self.marks[part.marks()]);
-                }
-            }
         }
         need = need.max(self.paint_light(now));
         if self.glides.paint(&mut self.frame, now) {

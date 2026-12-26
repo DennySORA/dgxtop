@@ -6,6 +6,7 @@
 //! told from memory in between.
 
 mod activity;
+mod busy;
 mod driver;
 mod gpm;
 mod processes;
@@ -25,6 +26,7 @@ use dgxtop_core::reading::{
 use dgxtop_core::text::sanitize_display;
 
 use self::activity::Activity;
+use self::busy::Busy;
 use self::driver::{Call, Description, Driver, Gpu, NO_GPU, Raw};
 use self::questions::{QUESTIONS, Question};
 use crate::files::Root;
@@ -66,6 +68,7 @@ struct KnownGpu {
     gpu: Gpu,
     entity: EntityId,
     asked: Vec<Asked>,
+    busy: Busy,
     /// Where its chip lets its own counters be read.
     activity: Option<Activity>,
     /// The place of what its processes hold together.
@@ -170,6 +173,7 @@ impl KnownGpu {
             gpu,
             entity,
             asked,
+            busy: Busy::default(),
             activity,
             sampled_us: 0,
         }
@@ -191,6 +195,27 @@ impl KnownGpu {
         for asked in asked {
             asked.tell(gone, readings);
         }
+        if gone.is_none() && readings.group == ReadGroup::Gpu {
+            self.read_busy(driver, readings);
+        }
+    }
+
+    fn read_busy(&mut self, driver: &dyn Driver, readings: &mut Readings) {
+        let mut asked = self.asked.iter();
+        if let Some(utilization) = asked.find(|it| it.question.call == Call::Utilization) {
+            let places = [utilization.place, utilization.place + 1];
+            self.busy.tell(driver, &self.gpu, places, readings);
+        }
+    }
+
+    /// Whether neither its cores nor what codes video worked since the
+    /// reading before. The driver has no sample of a process then, and takes
+    /// a millisecond or more to say so.
+    fn is_idle(&self) -> bool {
+        let is_video = |it: &Asked| matches!(it.question.call, Call::Encoder | Call::Decoder);
+        let rests = |raw: &Raw| raw.unwrap_or(0) == 0;
+        let mut asked = self.asked.iter();
+        self.busy.is_idle() && asked.all(|it| !is_video(it) || it.answers.iter().all(rests))
     }
 
     fn read_activity(&mut self, driver: &dyn Driver, readings: &mut Readings) {
@@ -224,7 +249,9 @@ impl KnownGpu {
         };
         let mut processes = processes::merged(&compute, &graphics);
         let held = processes::memory_held(compute.len() + graphics.len(), &processes);
-        if !processes.is_empty() {
+        if self.is_idle() {
+            self.sampled_us = self.sampled_us.max(self.busy.at_us());
+        } else if !processes.is_empty() {
             // The list is right without them.
             let samples = driver.samples(&self.gpu, self.sampled_us);
             let samples = samples.unwrap_or_default();

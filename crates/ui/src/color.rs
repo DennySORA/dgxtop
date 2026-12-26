@@ -4,7 +4,11 @@
 //! cell of a moving frame; [`mix_oklab`] keeps the steps of a gradient even
 //! to the eye and is used once for each step, never while drawing.
 
+use std::sync::Arc;
+
 use ratatui::style::Color;
+
+use crate::num::{saturate_u16, scaled_round};
 
 /// A 24-bit color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,6 +78,46 @@ impl From<Color> for Rgb {
 )]
 const fn byte(value: f32) -> u8 {
     value.round() as u8
+}
+
+/// The colors values take, in even steps from one value to another: the
+/// first up to the one, the last from the other on.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Ramp {
+    colors: Arc<[Rgb]>,
+    from: f64,
+    to: f64,
+}
+
+impl Ramp {
+    pub(crate) const fn new(colors: Arc<[Rgb]>, from: f64, to: f64) -> Self {
+        Self { colors, from, to }
+    }
+
+    /// The same colors for the values between `from` and `to`.
+    pub(crate) fn between(&self, from: f64, to: f64) -> Self {
+        Self::new(Arc::clone(&self.colors), from, to)
+    }
+
+    /// The color of `value`; what is no number counts as the lowest.
+    pub(crate) fn at(&self, value: f64) -> Rgb {
+        let last = saturate_u16(self.colors.len().saturating_sub(1));
+        let share = (value - self.from) / (self.to - self.from);
+        let step = if share >= 1.0 {
+            last
+        } else {
+            scaled_round(share * f64::from(last), last)
+        };
+        let color = self.colors.get(usize::from(step));
+        color.copied().unwrap_or_default()
+    }
+}
+
+/// One color for every value.
+impl From<Rgb> for Ramp {
+    fn from(color: Rgb) -> Self {
+        Self::new(Arc::from([color]), 0.0, 1.0)
+    }
 }
 
 /// The color `position` (0 to 1) of the way from `from` to `to`, mixed in

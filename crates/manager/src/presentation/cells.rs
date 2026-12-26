@@ -14,8 +14,8 @@ use dgxtop_state::Trends;
 
 use super::labels::label_text;
 
-/// Points [`Cells::recent_rate`] looks back.
-const RECENT_POINTS: usize = 60;
+/// Beats [`Cells::recent_rate`] looks back.
+const RECENT_BEATS: usize = 60;
 
 /// What is known at one moment, as the panels show it.
 #[derive(Clone, Copy)]
@@ -89,20 +89,21 @@ impl<'a> Cells<'a> {
             .any(|metric| self.entry(*metric, entity).is_some())
     }
 
-    /// The latest `width` points of `metric` of `entity`.
-    pub(crate) fn trend(&self, metric: Metric, entity: &str, width: usize) -> Trend {
+    /// The latest `beats` of `metric` of `entity`.
+    pub(crate) fn trend(&self, metric: Metric, entity: &str, beats: usize) -> Trend {
         self.entry(metric, entity)
             .map_or_else(Trend::default, |entry| {
-                self.trends.trend(&entry.series, width)
+                self.trends.trend(&entry.series, beats)
             })
     }
 
     /// How busy a device was lately: the mean of what `rates` add up to over
-    /// the latest points, or now where none is kept. A place in a list that
+    /// the latest beats, or now where none is kept. A place in a list that
     /// follows it changes with the work, not with every reading.
     pub(crate) fn recent_rate(&self, rates: [Metric; 2], entity: &str) -> Option<f64> {
         sum_present(rates.map(|metric| {
-            mean(&self.trend(metric, entity, RECENT_POINTS).points)
+            self.trend(metric, entity, RECENT_BEATS)
+                .mean()
                 .or_else(|| self.entry(metric, entity)?.level(self.now_ns))
         }))
     }
@@ -154,15 +155,6 @@ fn natural(name: &str) -> (&str, u64) {
     let number = name.rsplit_once(' ');
     let number = number.and_then(|(kind, number)| Some((kind, number.parse().ok()?)));
     number.unwrap_or((name, 0))
-}
-
-/// Mean of the points that hold a value.
-fn mean(points: &[Option<f64>]) -> Option<f64> {
-    let (count, sum) = points
-        .iter()
-        .flatten()
-        .fold((0_u32, 0.0), |(count, sum), value| (count + 1, sum + value));
-    (count > 0).then(|| sum / f64::from(count))
 }
 
 #[cfg(test)]
@@ -282,11 +274,5 @@ mod tests {
             (nothing.value, nothing.state),
             (None, CellState::Unavailable)
         );
-    }
-
-    #[test]
-    fn a_mean_leaves_gaps_out() {
-        assert_eq!(mean(&[Some(1.0), None, Some(3.0)]), Some(2.0));
-        assert_eq!(mean(&[None]), None);
     }
 }

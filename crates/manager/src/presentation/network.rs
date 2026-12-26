@@ -80,9 +80,10 @@ pub(super) fn interface_view(cells: &Cells<'_>, interface: &Entity) -> Interface
 
 #[cfg(test)]
 mod tests {
+    use dgxtop_core::clock::NANOS_PER_SECOND;
     use dgxtop_core::entity::SCOPE_INTERFACE;
     use dgxtop_core::reading::Missing;
-    use dgxtop_core::snapshot::Snapshot;
+    use dgxtop_core::snapshot::{Snapshot, Value};
     use dgxtop_core::testing::{add, measured, missing, put, snapshot};
     use dgxtop_core::view::CellState;
     use dgxtop_state::Trends;
@@ -109,15 +110,19 @@ mod tests {
         }
         let readings = interfaces.iter().map(|(_, rates)| rates.len()).max();
         for reading in 0..readings.unwrap_or(0) {
+            let since_ns = reading as u64 * NANOS_PER_SECOND;
+            let read_ns = since_ns + NANOS_PER_SECOND;
             for (name, rates) in interfaces {
                 let id = format!("netif:n:{name}");
-                let read_ns = 2 + u64::try_from(reading).unwrap();
                 if let Some(rate) = rates.get(reading) {
-                    let rate = measured(*rate, read_ns);
+                    let rate = Value {
+                        since_ns,
+                        ..measured(*rate, read_ns)
+                    };
                     put(&mut snapshot, Metric::NetRxBps, &*id, SCOPE_INTERFACE, rate);
                 }
             }
-            trends.record(&snapshot, 0);
+            trends.record(&snapshot, read_ns);
         }
         (snapshot, trends)
     }
@@ -126,7 +131,7 @@ mod tests {
         let cells = Cells {
             snapshot,
             trends,
-            now_ns: 9,
+            now_ns: 9 * NANOS_PER_SECOND,
         };
         network_view(&cells, rows, 60)
     }
@@ -150,7 +155,8 @@ mod tests {
         let few = view(&host, 3);
         assert_eq!(names(&few), ["ib0", "eth0", "docker0"]);
         assert_eq!(few.interfaces[0].state.as_deref(), Some("up"));
-        assert_eq!(few.rx_trend.points, [Some(4e9), Some(5e9)]);
+        let drawn = [[Some(4e9); 4], [Some(5e9); 4]].concat();
+        assert_eq!(few.rx_trend.steps, drawn);
 
         let all = view(&host, 20);
         assert_eq!(names(&all).last(), Some(&"eth1"), "it cannot be told idle");

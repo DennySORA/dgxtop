@@ -212,6 +212,7 @@ fn attributes(cells: &Cells<'_>) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use crate::presentation::testkit::a_second_of;
     use dgxtop_core::entity::{
         CPU, SCOPE_DEVICE, SCOPE_GPU, SCOPE_INTERFACE, SCOPE_SOC, SCOPE_SYSTEM, SOC, block_device,
         network_interface,
@@ -221,7 +222,6 @@ mod tests {
     use dgxtop_core::snapshot::{Snapshot, Value};
     use dgxtop_core::testing::{add, counted, measured, missing, put, snapshot};
     use dgxtop_core::view::MetricCell;
-    use dgxtop_state::Trends;
 
     use super::*;
 
@@ -229,8 +229,7 @@ mod tests {
     const GPU: &str = "gpu:GPU-aaaa1111";
 
     fn view(snapshot: &Snapshot) -> SystemView {
-        let mut trends = Trends::default();
-        trends.record(snapshot, 1);
+        let trends = a_second_of(snapshot);
         let cells = Cells {
             snapshot,
             trends: &trends,
@@ -276,8 +275,8 @@ mod tests {
             (MemoryHolder::Free, 4),
         ];
         assert_eq!(parts, expected);
-        let trends = told.memory_parts.iter().map(|part| part.trend.points.len());
-        assert!(trends.eq([1; 6]), "each has its chart");
+        let trends = told.memory_parts.iter().map(|part| part.trend.steps.len());
+        assert!(trends.eq([4; 6]), "each has its chart");
 
         let gone = missing(Missing::Failed, 1);
         let shared = Metric::MemoryShared;
@@ -340,7 +339,7 @@ mod tests {
         ];
         assert_eq!(labels, expected, "and nothing without a value");
         assert_eq!(told[1].cell.value_f64(), Some(48.0));
-        assert_eq!(told[3].trend.points, [Some(41.0)]);
+        assert_eq!(told[3].trend.steps, [Some(41.0); 4]);
 
         // A package with a sensor of its own is the CPU.
         put(

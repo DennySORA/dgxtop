@@ -1,77 +1,63 @@
-//! A chart of block columns: one column a sample, the newest at the right
-//! edge. A missing sample leaves its column blank, a real zero shows the
-//! lowest block, so the two never look alike. Columns take one color or
-//! that of their level, so a busy stretch reads red at a glance (D-41), and
-//! can be divided among parts stacked from the foot (D-64).
+//! A chart of columns: the time of one beat or of two bars each, the latest
+//! at the right edge. Columns take one color or that of their level, so a
+//! busy stretch reads red at a glance (D-41), and can be divided among parts
+//! stacked from the foot (D-64).
 
+use dgxtop_core::view::Trend;
 use ratatui::layout::Rect;
+use ratatui::style::Color;
 
-use crate::color::Rgb;
-use crate::num::mark;
-use crate::scene::{Canvas, Mark, Paint};
-use crate::theme::{LevelScale, ThemePalette};
+use crate::color::{Ramp, Rgb};
+use crate::scene::{Canvas, Curve, Pace, Plot};
+use crate::theme::ThemePalette;
 
-/// Eighths of one row, and how many of them stay empty above a column of
-/// full scale.
-const ROW: u16 = 8;
-const HEADROOM: u16 = 2;
-
-/// What stands in place of a chart without a point.
+/// What stands in place of a chart that nothing is known of.
 const NO_HISTORY: &str = "no trend data";
 
-/// A part of every point, aligned with the points at the newest end, and
-/// its color.
-type Part<'a> = (&'a [Option<f64>], Rgb);
-
-/// How a column gets its color.
-#[derive(Debug, Clone, Copy)]
-enum Fill<'a> {
-    /// The same for all.
-    One(Rgb),
-    /// By where its value sits on the scale, or on the chart's own.
-    Level(&'a ThemePalette, Option<LevelScale>),
-}
-
 #[derive(Debug, Clone)]
-pub(crate) struct Chart<'a> {
-    points: &'a [Option<f64>],
+pub(crate) struct Chart {
+    pace: Pace,
+    whole: Curve,
+    color: Ramp,
     max: Option<f64>,
-    fill: Fill<'a>,
     /// What the columns fade toward below their top.
     ground: Option<Rgb>,
-    parts: Vec<Part<'a>>,
-    raise_low_columns: bool,
+    parts: Vec<(Curve, Rgb)>,
+    is_raised: bool,
+    gap: Option<(&'static str, Color)>,
 }
 
-impl<'a> Chart<'a> {
-    /// Columns of one `color`.
-    pub(crate) const fn new(points: &'a [Option<f64>], color: Rgb) -> Self {
-        Self::filled(points, Fill::One(color))
+impl Chart {
+    /// What `trend` holds, a column for each beat: it moves on with time.
+    /// The columns take `color`, one for all or that of their level.
+    pub(crate) fn new(trend: &Trend, color: impl Into<Ramp>) -> Self {
+        let pace = Pace::Flowing {
+            end_ns: trend.end_ns,
+            step_ns: trend.step_ns,
+        };
+        Self::of(pace, trend.into(), color.into())
     }
 
-    /// Columns in the color of their level: their share of the chart's
-    /// scale, or where they sit on `levels`, as a temperature stays green up
-    /// to 50 °C (D-126).
-    pub(crate) const fn of_levels(
-        points: &'a [Option<f64>],
-        levels: Option<LevelScale>,
-        theme: &'a ThemePalette,
-    ) -> Self {
-        Self::filled(points, Fill::Level(theme, levels))
+    /// One value for each half of a column.
+    pub(crate) fn of_halves(halves: &[Option<f64>], color: impl Into<Ramp>) -> Self {
+        let whole = Curve::of(halves.iter().copied());
+        Self::of(Pace::Still, whole, color.into())
     }
 
-    const fn filled(points: &'a [Option<f64>], fill: Fill<'a>) -> Self {
+    const fn of(pace: Pace, whole: Curve, color: Ramp) -> Self {
         Self {
-            points,
+            pace,
+            whole,
+            color,
             max: None,
-            fill,
             ground: None,
             parts: Vec::new(),
-            raise_low_columns: false,
+            is_raised: false,
+            gap: None,
         }
     }
 
-    /// The value of a full column; without one the largest visible point.
+    /// The value of a full column; without one the largest that shows.
     pub(crate) fn max(mut self, max: Option<f64>) -> Self {
         self.max = max.filter(|value| value.is_finite() && *value > 0.0);
         self
@@ -84,11 +70,11 @@ impl<'a> Chart<'a> {
         self
     }
 
-    /// Parts of each point, stacked from the foot of the column in order in
+    /// Parts of each value, stacked from the foot of the column in order in
     /// their colors, a part above zero at least an eighth while the column
     /// has room; together never more than the column, whose own color shows
     /// above them.
-    pub(crate) fn parts(mut self, parts: Vec<Part<'a>>) -> Self {
+    pub(crate) fn parts(mut self, parts: Vec<(Curve, Rgb)>) -> Self {
         self.parts = parts;
         self
     }
@@ -98,52 +84,42 @@ impl<'a> Chart<'a> {
     /// the rest of it, so however low the column, both colors show; a column
     /// of one color or reaching that row's top keeps its height (D-134).
     pub(crate) const fn raise_low_columns(mut self) -> Self {
-        self.raise_low_columns = true;
+        self.is_raised = true;
         self
     }
 
-    /// The largest visible point in `width` columns: the scale when none is
+    /// Marks the columns nothing is known of with `glyph` at their foot.
+    pub(crate) const fn mark_gaps(mut self, glyph: &'static str, color: Color) -> Self {
+        self.gap = Some((glyph, color));
+        self
+    }
+
+    /// The largest value that `width` columns show: the scale when none is
     /// fixed.
     pub(crate) fn peak(&self, width: u16) -> Option<f64> {
-        visible(self.points, width)
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|value| value.is_finite())
-            .reduce(f64::max)
+        self.whole.peak(self.pace, width)
     }
 
-    pub(crate) fn draw(&self, canvas: &mut Canvas<'_>, area: Rect) {
-        if area.is_empty() {
-            return;
-        }
-        let scale = self
-            .max
-            .or_else(|| self.peak(area.width).filter(|peak| *peak > 0.0))
-            .unwrap_or(1.0);
-        let columns = Columns {
-            rows: area.height,
-            full: f64::from((area.height * ROW).saturating_sub(HEADROOM).max(1)),
+    pub(crate) fn draw(self, canvas: &mut Canvas<'_>, area: Rect) {
+        let peak = || self.peak(area.width).filter(|peak| *peak > 0.0);
+        let scale = self.max.or_else(peak).unwrap_or(1.0);
+        let blank = canvas.blank(area);
+        canvas.plot(Plot {
+            area,
+            pace: self.pace,
+            whole: self.whole,
+            color: self.color,
+            ground: self.ground.filter(|_| self.parts.is_empty()),
+            parts: self.parts,
+            is_raised: self.is_raised,
             scale,
-        };
-        let layers = self.parts.len() + 1;
-        let points = visible(self.points, area.width);
-        let mut marks = Vec::with_capacity(usize::from(area.width) * layers);
-        let missing = usize::from(area.width) - points.len();
-        marks.resize(missing * layers, Mark::default());
-        for (index, point) in points.iter().enumerate() {
-            let from_end = points.len() - index;
-            match point.filter(|value| value.is_finite()) {
-                Some(value) => self.push_column(value, from_end, &columns, &mut marks),
-                None => marks.resize(marks.len() + layers, Mark::default()),
-            }
-        }
-        let ground = self.ground.filter(|_| self.parts.is_empty());
-        canvas.part(area, Paint::Chart { layers, ground }, marks);
+            gap: self.gap,
+            blank,
+        });
     }
 
-    /// Draws it, or says that there is no point to draw yet.
-    pub(crate) fn draw_or_say(&self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) {
+    /// Draws it, or says that there is nothing to draw yet.
+    pub(crate) fn draw_or_say(self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) {
         if self.peak(area.width).is_some() {
             self.draw(canvas, area);
         } else if !area.is_empty() {
@@ -151,134 +127,20 @@ impl<'a> Chart<'a> {
             canvas.write(bottom, NO_HISTORY, theme.muted_style());
         }
     }
-
-    /// Adds the marks of the column of `value`, `from_end` points before the
-    /// newest end: one for each part, then its top.
-    fn push_column(&self, value: f64, from_end: usize, columns: &Columns, marks: &mut Vec<Mark>) {
-        let first = marks.len();
-        let rest = self.color_of(value, columns.scale);
-        let shares: Vec<f64> = self
-            .parts
-            .iter()
-            .map(|(part, _)| aligned(part, from_end))
-            .collect();
-        // A real zero still shows an eighth.
-        let whole = columns.eighths(value).max(1.0);
-        let mut stacked = 0.0;
-        let mut end = 0.0_f32;
-        for (share, (_, color)) in shares.iter().zip(&self.parts) {
-            if *share > 0.0 {
-                stacked = (stacked + share).min(value);
-                end = columns.eighths(stacked).max(end + 1.0).min(whole);
-            }
-            marks.push(Mark { end, color: *color });
-        }
-        marks.push(Mark {
-            end: whole,
-            color: rest,
-        });
-        let row = f32::from(ROW);
-        if self.raise_low_columns && columns.rows > 1 && whole < row && value > 0.0 {
-            let column = marks.get_mut(first..).unwrap_or_default();
-            raise(column, &shares, value);
-        }
-    }
-
-    fn color_of(&self, value: f64, scale: f64) -> Rgb {
-        match self.fill {
-            Fill::One(color) => color,
-            Fill::Level(theme, levels) => {
-                theme.level(levels.map_or(value / scale, |levels| levels.level(value)))
-            }
-        }
-    }
-}
-
-/// The room of a chart's columns and the value that fills it.
-#[derive(Debug)]
-struct Columns {
-    rows: u16,
-    /// Eighths of a full column.
-    full: f64,
-    scale: f64,
-}
-
-impl Columns {
-    /// Whole eighths of a column of `value`.
-    fn eighths(&self, value: f64) -> f32 {
-        mark(((value / self.scale).clamp(0.0, 1.0) * self.full).round())
-    }
-}
-
-/// Draws a low `column` one row high (D-134): the parts together below, in
-/// the color of the one holding most, and the rest of the column behind
-/// them; where the parts fill it, the first below and the others behind it.
-/// Both in proportion, each at least an eighth. A column of one color stays
-/// as it is.
-fn raise(column: &mut [Mark], shares: &[f64], value: f64) {
-    let holding = |from: usize| {
-        (from..shares.len())
-            .filter(|index| shares[*index] > 0.0)
-            .rev()
-            .max_by(|left, right| shares[*left].total_cmp(&shares[*right]))
-    };
-    let together = shares.iter().sum::<f64>().min(value);
-    let Some(first) = shares.iter().position(|share| *share > 0.0) else {
-        return;
-    };
-    let (below, behind) = if together < value {
-        (holding(0), Some((together, shares.len())))
-    } else {
-        (
-            Some(first),
-            holding(first + 1).map(|index| (shares[first], index)),
-        )
-    };
-    let (Some(below), Some((share, behind))) = (below, behind) else {
-        return;
-    };
-    let row = f32::from(ROW);
-    let split = mark((f64::from(ROW) * share / value).round()).clamp(1.0, row - 1.0);
-    for (index, layer) in column.iter_mut().enumerate() {
-        layer.end = if index < below {
-            0.0
-        } else if index < behind {
-            split
-        } else {
-            row
-        };
-    }
-}
-
-/// The newest `width` items of `items`.
-fn visible<T>(items: &[T], width: u16) -> &[T] {
-    let skip = items.len().saturating_sub(usize::from(width));
-    items.get(skip..).unwrap_or_default()
-}
-
-/// The point of `part` `from_end` points before its newest end; 0 where it
-/// has none.
-fn aligned(part: &[Option<f64>], from_end: usize) -> f64 {
-    part.len()
-        .checked_sub(from_end)
-        .and_then(|position| part.get(position).copied().flatten())
-        .filter(|share| share.is_finite())
-        .map_or(0.0, |share| share.max(0.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::num::saturate_u16 as cells;
     use crate::stage::at_rest;
+    use crate::test_fixtures::trend;
     use ratatui::buffer::Buffer;
-    use ratatui::style::Color;
 
     const RED: Rgb = Rgb(200, 0, 0);
     const BLUE: Rgb = Rgb(0, 0, 200);
     const GREEN: Rgb = Rgb(0, 200, 0);
 
-    fn drawn(chart: &Chart<'_>, width: u16, height: u16) -> Buffer {
+    fn drawn(chart: Chart, width: u16, height: u16) -> Buffer {
         at_rest(Rect::new(0, 0, width, height), |canvas| {
             chart.draw(canvas, canvas.area());
         })
@@ -304,18 +166,15 @@ mod tests {
 
     /// One column of `whole` on a scale of 100 with `parts` at its foot.
     fn stacked(height: u16, whole: f64, parts: &[(f64, Rgb)], raised: bool) -> Buffer {
-        let points: Vec<[Option<f64>; 1]> = parts.iter().map(|(share, _)| [Some(*share)]).collect();
-        let parts = points
-            .iter()
-            .zip(parts)
-            .map(|(point, (_, color))| (point.as_slice(), *color))
-            .collect();
-        let whole = [Some(whole)];
-        let mut chart = Chart::new(&whole, RED).max(Some(100.0)).parts(parts);
+        let halves = |value: f64| [Some(value); 2];
+        let parts = parts.iter();
+        let parts = parts.map(|(share, color)| (Curve::of(halves(*share)), *color));
+        let chart = Chart::of_halves(&halves(whole), RED).max(Some(100.0));
+        let mut chart = chart.parts(parts.collect());
         if raised {
             chart = chart.raise_low_columns();
         }
-        drawn(&chart, 1, height)
+        drawn(chart, 1, height)
     }
 
     fn on(glyph: &'static str, color: Rgb, behind: Option<Rgb>) -> (&'static str, Color, Color) {
@@ -330,22 +189,22 @@ mod tests {
 
     #[test]
     fn a_gap_is_blank_and_a_zero_is_the_lowest_block() {
-        let points = [Some(0.0), None, Some(100.0), Some(50.0)];
-        let chart = Chart::new(&points, RED).max(Some(100.0));
-        assert_eq!(rows(&drawn(&chart, 4, 1)), ["▁ ▆▃"]);
-        assert_eq!(rows(&drawn(&chart, 6, 1)), ["  ▁ ▆▃"], "newest right");
-        let broken = [Some(1.0), Some(f64::NAN)];
-        let chart = Chart::new(&broken, RED).max(Some(1.0));
-        assert_eq!(rows(&drawn(&chart, cells(2), 2)), ["▆ ", "█ "]);
+        let halves = [Some(0.0), None, Some(100.0), Some(50.0)].map(|value| [value; 2]);
+        let chart = Chart::of_halves(&halves.concat(), RED).max(Some(100.0));
+        assert_eq!(rows(&drawn(chart.clone(), 4, 1)), ["▁ ▆▃"]);
+        assert_eq!(rows(&drawn(chart, 6, 1)), ["  ▁ ▆▃"], "newest right");
+        let broken = [Some(1.0), Some(1.0), Some(f64::NAN), Some(f64::NAN)];
+        let chart = Chart::of_halves(&broken, RED).max(Some(1.0));
+        assert_eq!(rows(&drawn(chart, 2, 2)), ["▆ ", "█ "]);
     }
 
     #[test]
     fn the_peak_is_the_largest_visible_point() {
-        let points = [Some(9.0), Some(2.0), None, Some(5.0)];
-        let chart = Chart::new(&points, RED);
+        let beats = trend([Some(9.0), Some(2.0), None, Some(5.0)]);
+        let chart = Chart::new(&beats, RED);
         assert_eq!(chart.peak(4), Some(9.0));
-        assert_eq!(chart.peak(2), Some(5.0), "older points scrolled out");
-        assert_eq!(Chart::new(&[None], RED).peak(4), None);
+        assert_eq!(chart.peak(1), Some(5.0), "older beats have passed");
+        assert_eq!(Chart::new(&trend([None]), RED).peak(4), None);
     }
 
     /// Parts stack in order from the foot, a cell holding two of them where
@@ -428,9 +287,8 @@ mod tests {
     /// A lit chart is brightest at the top of each column.
     #[test]
     fn a_fading_column_grows_dimmer_toward_its_foot() {
-        let points = [Some(100.0)];
-        let chart = Chart::new(&points, RED).fading(Rgb(0, 0, 0));
-        let buffer = drawn(&chart, 1, 4);
+        let chart = Chart::of_halves(&[Some(100.0); 2], RED).fading(Rgb(0, 0, 0));
+        let buffer = drawn(chart, 1, 4);
         let reds: Vec<u8> = column(&buffer)
             .into_iter()
             .map(|(_, color, _)| Rgb::of(color, BLUE).0)
