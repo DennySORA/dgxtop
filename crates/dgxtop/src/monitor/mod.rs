@@ -244,6 +244,7 @@ impl Monitor {
             output: Box::new(output),
             input: Box::new(input),
             is_serial: is_serial(stdout()),
+            build: crate::version::BuildInfo::current().number,
         };
         // It gives the terminal back itself and waits for it only so long. One
         // more write here would wait for ever where nobody reads.

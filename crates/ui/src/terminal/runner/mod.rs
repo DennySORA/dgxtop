@@ -162,6 +162,10 @@ impl TuiLoop {
         self.controller.timeline = timeline;
     }
 
+    pub(super) const fn set_build(&mut self, build: &'static str) {
+        self.controller.ui.build = build;
+    }
+
     /// Takes the keys that were pressed while the terminal was asked.
     pub(super) fn take_early(&mut self, keys: &[Event]) {
         for key in keys {

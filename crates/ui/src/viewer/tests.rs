@@ -177,6 +177,20 @@ fn the_overview_tells_the_whole_machine() {
     }
 }
 
+/// The build stands in the corner, and gives way where the keys need the row.
+#[test]
+fn the_build_is_named_in_the_corner() {
+    let ui = UiState {
+        build: "v.2026.12.26.3",
+        ..UiState::default()
+    };
+    for (size, is_named) in [((160, 50), true), ((80, 24), true), ((70, 24), false)] {
+        let text = screen(&overview(), &ui, size).text();
+        let last = text.trim_end().lines().last().unwrap_or_default();
+        assert_eq!(last.trim_end().ends_with(ui.build), is_named, "{text}");
+    }
+}
+
 /// The keys of the process table are named where there is room, the first of
 /// them everywhere.
 #[test]

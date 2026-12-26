@@ -11,6 +11,8 @@ pub struct BuildInfo {
     pub rustc: &'static str,
     pub target: &'static str,
     pub profile: &'static str,
+    /// Which build it is: `v.2026.12.26.3`, or `dev`.
+    pub number: &'static str,
 }
 
 impl BuildInfo {
@@ -22,6 +24,7 @@ impl BuildInfo {
             rustc: env!("DGXTOP_BUILD_RUSTC"),
             target: env!("DGXTOP_BUILD_TARGET"),
             profile: env!("DGXTOP_BUILD_PROFILE"),
+            number: env!("DGXTOP_BUILD_NUMBER"),
         }
     }
 }
@@ -38,6 +41,7 @@ pub fn short(build: &BuildInfo) -> String {
 pub fn verbose(build: &BuildInfo, sqlite_version: &str) -> String {
     let mut text = short(build);
     text.push('\n');
+    writeln!(text, "build: {}", build.number).unwrap_or_default();
     writeln!(text, "commit: {}", build.commit).unwrap_or_default();
     writeln!(text, "toolchain: {}", build.rustc).unwrap_or_default();
     writeln!(text, "target: {}", build.target).unwrap_or_default();

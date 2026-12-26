@@ -83,6 +83,8 @@ pub struct Terminal {
     pub input: Box<dyn InputGate>,
     /// It is at the other end of a serial line.
     pub is_serial: bool,
+    /// The number of the build that draws on it.
+    pub build: &'static str,
 }
 
 impl std::fmt::Debug for Terminal {
@@ -138,6 +140,7 @@ pub fn run_tui(
         output,
         mut input,
         is_serial,
+        build,
     } = terminal;
     let raw_mode = RawModeGuard::enable()?;
     let clock = SystemClock::new();
@@ -151,6 +154,7 @@ pub fn run_tui(
         facts,
     );
     tui.set_timeline(timeline);
+    tui.set_build(build);
     tui.take_early(&heard.keys);
     let result = tui.run();
     drop(tui);

@@ -12,6 +12,18 @@ pub fn is_dirty(porcelain: &str) -> bool {
     porcelain.lines().any(|line| !line.trim().is_empty())
 }
 
+/// The number after `last`, as `v.2026.12.26.3`: the day and which build of
+/// that day it is.
+pub fn next_build(last: &str, today: &str) -> String {
+    let count = last
+        .trim()
+        .strip_prefix("v.")
+        .and_then(|last| last.strip_prefix(today)?.strip_prefix('.'))
+        .and_then(|count| count.parse::<u32>().ok())
+        .unwrap_or(0);
+    format!("v.{today}.{}", count.saturating_add(1))
+}
+
 /// Build inputs relative to the build script. An unstaged edit or a new file
 /// touches none of git's own files, so these are watched directly.
 pub const BUILD_INPUTS: [&str; 3] = ["../../crates", "../../Cargo.toml", "../../Cargo.lock"];
@@ -48,6 +60,19 @@ mod tests {
             !STATUS_ARGS.contains(&"--untracked-files=no"),
             "untracked files must count"
         );
+    }
+
+    #[test]
+    fn builds_are_counted_anew_each_day() {
+        for (last, expected) in [
+            ("", "v.2026.12.26.1"),
+            ("v.2026.12.26.1", "v.2026.12.26.2"),
+            ("v.2026.12.26.9\n", "v.2026.12.26.10"),
+            ("v.2026.12.25.7", "v.2026.12.26.1"),
+            ("broken", "v.2026.12.26.1"),
+        ] {
+            assert_eq!(next_build(last, "2026.12.26"), expected, "{last:?}");
+        }
     }
 
     #[test]

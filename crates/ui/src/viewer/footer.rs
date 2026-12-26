@@ -7,6 +7,7 @@ use ratatui::style::{Modifier, Style};
 use super::message;
 use crate::format::{display_width, format_interval_ms, truncate_to_width};
 use crate::modules::Show;
+use crate::num::saturate_u16;
 use crate::scene::Canvas;
 use crate::state::{FilterText, Mode, UiState};
 use crate::theme::ThemePalette;
@@ -16,14 +17,32 @@ use crate::widgets::Caps;
 /// Columns kept beside the filter's text for the keys.
 const KEYS_ROOM: usize = 60;
 
+/// The columns the keys and a message have before the build is named.
+const KEYS_FIRST: u16 = 60;
+
 /// Draws the last row of a view, or of the `live` view.
 pub(super) fn draw(canvas: &mut Canvas<'_>, row: Rect, live: bool, show: &Show<'_>) {
+    let row = draw_build(canvas, row, show);
     let left = message::draw(canvas, row, show);
     if live {
         draw_live_keys(&mut Caps::new(canvas, left, show.theme), show.ui);
     } else {
         draw_keys(canvas, left, show.ui, show.theme);
     }
+}
+
+/// Names the build in the corner, so it is seen whether a new one runs; what
+/// is left of the row.
+fn draw_build(canvas: &mut Canvas<'_>, row: Rect, show: &Show<'_>) -> Rect {
+    let build = show.ui.build;
+    let width = saturate_u16(display_width(build));
+    let left = row.width.saturating_sub(width + 2);
+    if build.is_empty() || left < KEYS_FIRST || show.ui.mode != Mode::Normal {
+        return row;
+    }
+    let corner = Rect::new(row.right() - width - 1, row.y, width, 1);
+    canvas.write(corner, build, show.theme.label_style());
+    Rect { width: left, ..row }
 }
 
 /// Where the screen has no room for the panels, there is none to go back to.

@@ -59,6 +59,8 @@ pub(crate) struct UiState {
     pub setting: usize,
     pub export: Export,
     pub limits: Limits,
+    /// The number of this build, for the corner of the screen.
+    pub build: &'static str,
 }
 
 /// What the terminal cannot show of the settings, in words (D-185).
