@@ -1,0 +1,3 @@
+debian-versions.patch
+nvml-wrapper-0.11.patch
+system-sqlite.patch
