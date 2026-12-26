@@ -7,9 +7,11 @@
 //! the long values have room. A path too long is cut in its middle, so
 //! its file stays; the command is cut at its end, or when `e` asks for the
 //! whole of it wrapped onto at most [`MAX_COMMAND_LINES`] rows. A panel too narrow for
-//! two columns stacks them. What was not read is a dim `n/a`.
+//! two columns stacks them. What was not read is a dim `n/a`. A run that an
+//! error of its GPU ended (D-175) has a row that says what it was.
 
-use dgxtop_core::process_history::RunInfo;
+use dgxtop_core::gpu_error::{GpuError, gpu_error};
+use dgxtop_core::process_history::{EndCause, RunInfo};
 use dgxtop_core::view::{RunDetailView, RunRowView};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -49,7 +51,8 @@ pub(super) fn header_lines(
     let info = detail.map(|detail| &detail.info);
     let mut lines = vec![identity_line(run, detail, theme)];
     let left = time_fields(run, info, offset_s, theme);
-    let right = place_fields(info, whole, theme);
+    let mut right: Vec<Field> = error_field(run, theme).into_iter().collect();
+    right.extend(place_fields(info, whole, theme));
     lines.extend(Grid { left, right }.lines(usize::from(width), theme));
     lines
 }
@@ -122,6 +125,15 @@ fn time_fields(
     fields.push(Field::text("runtime", &runtime(run), Fit::End, theme));
     fields.push(Field::text("parent", &parent_text(info), Fit::End, theme));
     fields
+}
+
+/// What the error of its GPU was that ended it.
+fn error_field(run: &RunRowView, theme: &ThemePalette) -> Option<Field> {
+    let EndCause::GpuError(code) = run.end?.cause else {
+        return None;
+    };
+    let (GpuError::OfProgram(what) | GpuError::OfGpu(what, _)) = gpu_error(code)?;
+    Some(Field::text("GPU error", what, Fit::End, theme))
 }
 
 /// Where it ran and what: its folder, program, control group and command.

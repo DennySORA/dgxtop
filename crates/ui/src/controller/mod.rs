@@ -19,7 +19,7 @@ use dgxtop_core::bars::{BarSize, Stretch};
 use dgxtop_core::commands::{About, Command, CommandResult, Setting};
 use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::view::{
-    BannerLevel, ProcessHistoryView, ProcessesView, SessionState, TimeAxis, ViewModel,
+    Alert, ProcessHistoryView, ProcessesView, SessionState, Severity, TimeAxis, ViewModel,
 };
 use ratatui::layout::Rect;
 
@@ -49,6 +49,10 @@ impl<'a> Seen<'a> {
 
     fn runs(&self) -> Option<&'a ProcessHistoryView> {
         self.model?.modules.process_history.as_deref()
+    }
+
+    fn alerts(&self) -> &'a [Alert] {
+        self.model.map_or(&[], |model| &model.alerts)
     }
 }
 
@@ -81,12 +85,12 @@ impl Controller {
 
     /// Something on the screen goes by itself: a message, which
     /// [`tick`](Self::tick) takes away in time.
-    pub(crate) fn is_timed(&self) -> bool {
-        !self.ui.notices.is_empty() || self.ui.finished.told().is_some()
+    pub(crate) const fn is_timed(&self) -> bool {
+        self.ui.messages.is_timed()
     }
 
     pub(crate) fn tick(&mut self, now: Duration) {
-        if self.ui.notices.expire(now) | self.ui.finished.expire(now) {
+        if self.ui.messages.expire(now) {
             self.version += 1;
         }
     }
@@ -108,7 +112,7 @@ impl Controller {
     /// New readings came.
     pub(crate) fn on_model(&mut self, model: &ViewModel, now: Duration) {
         self.ui.settings.follow(&model.settings, now);
-        self.ui.finished.follow(&model.finished, now);
+        self.ui.messages.follow(&model.finished, now);
         self.ui.arrive(model.session.view);
         self.settle_run(model);
     }
@@ -116,11 +120,12 @@ impl Controller {
     /// What became of a command, in the Manager's words.
     pub(crate) fn on_result(&mut self, result: &CommandResult, now: Duration) {
         match result.about {
-            About::Deletion => self.runs_left(result.level == BannerLevel::Info),
+            About::Deletion => self.runs_left(result.severity == Severity::Info),
             About::Setting => self.ui.settings.answered(),
             About::Stop(_) => {}
         }
-        self.ui.notices.tell(result, now);
+        let text = result.text.as_str();
+        self.ui.messages.answer(result.severity, text, now);
         self.version += 1;
     }
 
@@ -171,9 +176,7 @@ impl Controller {
             KeyCode::Tab => self.show(tab.beside(true), seen),
             KeyCode::BackTab => self.show(tab.beside(false), seen),
             KeyCode::F(2) => self.show(Tab::Settings, seen),
-            KeyCode::Enter if let Some(run) = seen.scene.finished() => {
-                self.open_finished(run, seen);
-            }
+            KeyCode::Char('f') => self.open_told_run(seen),
             KeyCode::Esc => self.dismiss(seen),
             _ if let Some(tab) = Tab::of_key(key) => self.show(tab, seen),
             // The live view covers what the others would act on, and so
@@ -382,14 +385,12 @@ impl Controller {
             Hit::Bar(size) => self.take_bar(*size, seen),
             Hit::Chart(plot) => self.look_closer(*plot, column, seen),
             Hit::Run(key) => self.click_run(key, seen),
-            Hit::Finished(run) => self.open_finished(run, seen),
             Hit::Cpu => self.ui.cpu_open = !self.ui.cpu_open,
             Hit::MemoryProcesses => {}
             Hit::Unfold(panel) => self.toggle_fold(panel, seen),
             Hit::Setting(row) if self.ui.setting == *row => self.press(KeyCode::Enter, seen),
             Hit::Setting(row) => self.ui.setting = *row,
             Hit::Set(setting) => self.set(setting, seen),
-            Hit::Notice(id) => self.ui.notices.dismiss(*id),
         }
         None
     }
@@ -408,14 +409,10 @@ impl Controller {
         }
     }
 
-    /// `Esc`: the messages, the banners that may be hidden and the marks
-    /// go; without any, what was opened last closes.
+    /// `Esc`: a message that would stay goes, or the marks do; without any,
+    /// what was opened last closes.
     fn dismiss(&mut self, seen: &Seen<'_>) {
-        let finished = seen.scene.finished();
-        if let Some(run) = finished {
-            self.ui.finished.close(run, seen.now);
-        }
-        let mut gone = self.ui.notices.clear() || finished.is_some();
+        let mut gone = self.ui.messages.hide(seen.alerts());
         let Look { tab, live } = self.ui.asked;
         if live {
             // What lies under the live view stays as it is.
@@ -424,9 +421,7 @@ impl Controller {
             }
             return;
         }
-        let banners = seen.model.map_or(&[][..], |model| &model.banners);
-        gone |= self.ui.hidden_banners.hide_all(banners);
-        gone |= self.forget_marks();
+        gone = gone || self.forget_marks();
         match tab {
             _ if gone => {}
             _ if self.look_at_the_present(seen) => {}
@@ -587,7 +582,7 @@ impl Controller {
         } else {
             let end = if faster { "often" } else { "seldom" };
             let text = format!("everything is already read as {end} as it can be");
-            self.say(BannerLevel::Info, text, seen);
+            self.say(Severity::Info, text, seen);
         }
     }
 
@@ -626,7 +621,7 @@ impl Controller {
     /// process.
     fn ask_signal(&mut self, signal: Signal, seen: &Seen<'_>) {
         if let Some(refusal) = self.ui.settings.stopping.refusal(signal) {
-            self.say(BannerLevel::Error, format!("not ended: {refusal}"), seen);
+            self.say(Severity::Error, format!("not ended: {refusal}"), seen);
             return;
         }
         let selected = self.selected_process(seen);
@@ -636,7 +631,7 @@ impl Controller {
         });
         let Some(row) = row else {
             let text = "no visible selected process: select one in the process table first";
-            self.say(BannerLevel::Info, text, seen);
+            self.say(Severity::Info, text, seen);
             return;
         };
         self.ui.mode = Mode::Asking(Question::Signal {
@@ -646,8 +641,8 @@ impl Controller {
         });
     }
 
-    fn say(&mut self, level: BannerLevel, text: impl Into<String>, seen: &Seen<'_>) {
-        self.ui.notices.push(level, text, seen.now);
+    fn say(&mut self, severity: Severity, text: impl Into<String>, seen: &Seen<'_>) {
+        self.ui.messages.answer(severity, text, seen.now);
     }
 
     /// Hands `command` over, or says that `what` was not sent.
@@ -655,7 +650,7 @@ impl Controller {
         let sent = (seen.send)(command);
         if !sent {
             let text = format!("command queue busy: {what} was not sent; try again");
-            self.say(BannerLevel::Warning, text, seen);
+            self.say(Severity::Warning, text, seen);
         }
         sent
     }

@@ -1,4 +1,4 @@
-//! What stands above the view: messages that slide in at the right edge and
+//! What stands above the view: a message that fades in where it stands and
 //! out again, and a question that opens over the dimmed view.
 
 use std::time::Duration;
@@ -13,24 +13,15 @@ use crate::scene::{Above, Layer};
 
 const ARRIVING: Duration = Duration::from_millis(240);
 const LEAVING: Duration = Duration::from_millis(180);
-/// A message moving up or down because another came or went.
-const SHIFTING: Duration = Duration::from_millis(180);
 /// How much of the view a question hides.
 const DIM: f32 = 0.6;
 
 #[derive(Debug)]
 struct Shown {
     layer: Layer,
-    /// How much of it is there: 0 away, 1 in place.
+    /// How much of it is there: 0 away, 1 in full.
     open: Spring,
-    top: Spring,
     leaving: bool,
-}
-
-impl Shown {
-    const fn moving(&self) -> bool {
-        self.open.moving() || self.top.moving()
-    }
 }
 
 /// Everything above the view, the ones on their way out included.
@@ -48,20 +39,17 @@ impl Layers {
             }
         }
         for layer in layers.drain(..) {
-            let top = f32::from(layer.area().y);
             if let Some(shown) = self.0.iter_mut().find(|shown| shown.layer.of == layer.of) {
                 shown.layer = layer;
                 shown.leaving = false;
                 shown.open.set_settle(ARRIVING);
                 shown.open.follow(1.0, now);
-                shown.top.follow(top, now);
             } else {
                 let mut open = Spring::fine(0.0, ARRIVING, now);
                 open.follow(1.0, now);
                 self.0.push(Shown {
                     layer,
                     open,
-                    top: Spring::new(top, SHIFTING, now),
                     leaving: false,
                 });
             }
@@ -70,7 +58,6 @@ impl Layers {
             self.0.retain(|shown| !shown.leaving);
             for shown in &mut self.0 {
                 shown.open.settle_on(1.0);
-                shown.top.settle_on(f32::from(shown.layer.area().y));
             }
         }
     }
@@ -79,14 +66,13 @@ impl Layers {
     /// whether any still moves.
     pub(super) fn paint(&mut self, frame: &mut Frame, now: Duration) -> bool {
         for shown in &mut self.0 {
-            let (open, top) = (shown.open.target(), shown.top.target());
+            let open = shown.open.target();
             shown.open.follow(open, now);
-            shown.top.follow(top, now);
         }
-        self.0.retain(|shown| !shown.leaving || shown.moving());
+        self.0.retain(|shown| !shown.leaving || shown.open.moving());
         for shown in &self.0 {
-            if shown.layer.above == Above::Toast {
-                slide(frame, &shown.layer, shown.open.value(), shown.top.value());
+            if shown.layer.above == Above::Message {
+                fade(frame, &shown.layer, shown.open.value());
             }
         }
         for shown in &self.0 {
@@ -95,21 +81,22 @@ impl Layers {
                 unfold(frame, &shown.layer, shown.open.value());
             }
         }
-        self.0.iter().any(Shown::moving)
+        self.0.iter().any(|shown| shown.open.moving())
     }
 }
 
-/// Paints a message `open` of the way in from the right edge.
-fn slide(frame: &mut Frame, layer: &Layer, open: f32, top: f32) {
-    let x = layer.area().x;
-    let away = f32::from(frame.area().right() - x);
-    let left = x.saturating_add(cells((1.0 - open) * away));
-    let top = cells(top);
-    for (y, row) in (top..frame.area().bottom()).zip(rows(&layer.cells)) {
-        for (x, cell) in (left..frame.area().right()).zip(row) {
-            if let Some(under) = frame.cell_mut((x, y)) {
-                lay(under, cell);
-            }
+/// Paints a message with `open` of its colors, the rest of them those of
+/// what it stands on.
+fn fade(frame: &mut Frame, layer: &Layer, open: f32) {
+    for (position, cell) in layer.area().positions().zip(&layer.cells.content) {
+        let Some(under) = frame.cell_mut(position) else {
+            continue;
+        };
+        let ground = Rgb::from(under.bg);
+        lay(under, cell);
+        if open < 1.0 {
+            under.fg = ground.mix(Rgb::from(under.fg), open).into();
+            under.bg = ground.mix(Rgb::from(under.bg), open).into();
         }
     }
 }

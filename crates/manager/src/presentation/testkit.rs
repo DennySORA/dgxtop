@@ -5,15 +5,15 @@ use std::sync::Arc;
 use dgxtop_core::clock::NANOS_PER_SECOND;
 use dgxtop_core::process_model::ProcessHistoryModel;
 use dgxtop_core::snapshot::Snapshot;
-use dgxtop_core::testing;
+use dgxtop_core::testing::{self, FakeClock};
 use dgxtop_core::users::UserNames;
 use dgxtop_core::view::{DiskHistory, HistoryView, ReaderStatus, SessionState};
 use dgxtop_state::Trends;
 
 use super::Moment;
-use crate::history::OpenedRun;
+use crate::history::{OpenedRun, Present};
 use crate::settings::{RunSettings, StartSettings};
-use crate::slowdown::GpuSlowdown;
+use crate::watch::Watched;
 
 /// The trends of a host that stayed for a second as `snapshot` has it.
 pub(crate) fn a_second_of(snapshot: &Snapshot) -> Trends {
@@ -26,7 +26,7 @@ pub(crate) struct Stage {
     pub(crate) snapshot: Snapshot,
     pub(crate) trends: Trends,
     pub(crate) readers: Vec<ReaderStatus>,
-    pub(crate) slowdowns: Vec<GpuSlowdown>,
+    pub(crate) watched: Watched,
     pub(crate) session: SessionState,
     pub(crate) settings: RunSettings,
     pub(crate) history: Option<Arc<HistoryView>>,
@@ -43,7 +43,7 @@ impl Stage {
             snapshot: testing::snapshot(),
             trends: Trends::default(),
             readers: Vec::new(),
-            slowdowns: Vec::new(),
+            watched: Watched::default(),
             session: SessionState::default(),
             settings: RunSettings::new(StartSettings::default(), false, None),
             history: None,
@@ -58,10 +58,11 @@ impl Stage {
         Moment {
             revision: 3,
             now_ns: 90_000_000_000,
+            present: Present::of(&*FakeClock::new(90 * NANOS_PER_SECOND), 1_000),
             snapshot: &self.snapshot,
             trends: &self.trends,
             readers: &self.readers,
-            slowdowns: &self.slowdowns,
+            watched: &self.watched,
             session: &self.session,
             columns: 160,
             settings: &self.settings,

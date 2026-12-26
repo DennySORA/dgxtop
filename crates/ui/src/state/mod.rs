@@ -6,9 +6,7 @@
 //! that changes what the Manager reads.
 
 mod filter;
-mod finished;
-mod hidden_banners;
-mod notices;
+mod messages;
 mod processes;
 mod settings;
 
@@ -21,9 +19,7 @@ use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::view::{RunRowView, SessionState};
 
 pub(crate) use filter::FilterText;
-pub(crate) use finished::FinishedRuns;
-pub(crate) use hidden_banners::HiddenBanners;
-pub(crate) use notices::Notices;
+pub(crate) use messages::{Answer, Message, Messages};
 pub(crate) use processes::ProcessList;
 pub(crate) use settings::ShownSettings;
 
@@ -42,8 +38,7 @@ pub(crate) struct UiState {
     /// is picked (D-107).
     pub gpu: Option<EntityId>,
     pub mode: Mode,
-    pub notices: Notices,
-    pub finished: FinishedRuns,
+    pub messages: Messages,
     /// The CPU panel shows its sensors and cores.
     pub cpu_open: bool,
     /// The processes have the Overview to themselves (D-121).
@@ -55,8 +50,6 @@ pub(crate) struct UiState {
     pub settings: ShownSettings,
     /// The row under the cursor of their form.
     pub setting: usize,
-    /// The banners hidden with `Esc` once known (D-147).
-    pub hidden_banners: HiddenBanners,
 }
 
 impl UiState {
@@ -202,7 +195,7 @@ pub(crate) enum Question {
 }
 
 impl Question {
-    /// The command that does it, and what a notice calls it.
+    /// The command that does it, and what an answer calls it.
     pub(crate) fn command(&self) -> (Command, &'static str) {
         match self {
             Self::Signal { target, signal, .. } => {

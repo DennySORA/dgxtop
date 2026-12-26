@@ -245,31 +245,37 @@ fn a_light_glides_to_the_row_that_is_chosen() {
     assert_eq!(need, Need::Rest);
 }
 
+/// Nothing moves for it: its words stand where they stay, light up from the
+/// ground and go out again.
 #[test]
-fn a_message_slides_in_and_out_again() {
+fn a_message_fades_in_and_out_again() {
     let mut stage = stage();
-    let toast = |canvas: &mut Canvas<'_>| {
-        canvas.layer("one", Above::Toast, Rect::new(10, 1, 9, 1), |card| {
-            card.write(card.area(), "a message", Style::new());
+    let message = |canvas: &mut Canvas<'_>| {
+        canvas.layer("one", Above::Message, Rect::new(10, 1, 9, 1), |line| {
+            let style = Style::new().fg(FILL.into()).bg(TRACK.into());
+            line.write(line.area(), "a message", style);
         });
-    };
-    let row =
-        |frame: &Buffer| -> String { (0..AREA.width).map(|x| frame[(x, 1)].symbol()).collect() };
-    stage.draw(AREA, ms(0), |canvas| {
-        toast(canvas);
         None
-    });
-    assert_eq!(
-        row(stage.frame(ms(0)).0.cells()).trim(),
-        "",
-        "still outside"
-    );
-    assert_eq!(row(stage.frame(ms(600)).0.cells()), "          a message ");
-    assert_eq!(stage.frame(ms(700)).1, Need::Rest);
+    };
+    stage.draw(AREA, ms(0), |_| None);
+    stage.frame(ms(0));
+    stage.draw(AREA, ms(0), message);
+    let mut light = |at| {
+        let (frame, need) = stage.frame(ms(at));
+        let cell = &frame.cells()[(10, 1)];
+        assert_eq!(cell.symbol(), "a");
+        (Rgb::from(cell.fg).1, need)
+    };
+    let (first, need) = light(0);
+    assert_eq!(need, Need::Answer);
+    assert!(first < 40, "{first}");
+    let (later, _) = light(80);
+    assert!(later > first && later < FILL.1, "{later} after {first}");
+    assert_eq!(light(600), (FILL.1, Need::Rest));
     stage.draw(AREA, ms(1000), |_| None);
     assert_eq!(stage.frame(ms(1050)).1, Need::Answer);
     let (frame, need) = stage.frame(ms(1600));
-    assert_eq!(row(frame.cells()).trim(), "");
+    assert_eq!(frame.cells()[(10, 1)].symbol(), " ");
     assert_eq!(need, Need::Rest);
 }
 
@@ -424,7 +430,7 @@ fn a_frame_from_some_rows_shows_what_a_whole_one_shows() {
             ink: None,
         });
         if step % 4 == 2 {
-            canvas.layer("one", Above::Toast, Rect::new(12, 2, 7, 1), |card| {
+            canvas.layer("one", Above::Message, Rect::new(12, 2, 7, 1), |card| {
                 card.write(card.area(), "message", Style::new());
             });
         }

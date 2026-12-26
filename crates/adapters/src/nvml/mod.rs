@@ -8,6 +8,7 @@
 mod activity;
 mod busy;
 mod driver;
+mod errors;
 mod gpm;
 mod processes;
 mod questions;
@@ -71,6 +72,8 @@ struct KnownGpu {
     busy: Busy,
     /// Where its chip lets its own counters be read.
     activity: Option<Activity>,
+    /// The place of the first of [`errors::VALUES`].
+    errors: u32,
     /// The place of what its processes hold together.
     process_memory: u32,
     /// Of the newest sample of its processes, on the driver's clock.
@@ -162,6 +165,10 @@ impl KnownGpu {
             }
             Activity::at(place)
         });
+        let errors = next_place(found);
+        for (channel, metric) in errors::VALUES {
+            found.add(source(channel, metric, SCOPE_GPU.into(), ReadGroup::Gpu));
+        }
         let process_memory = source(
             "process.memory_allocated",
             Metric::GpuMemoryProcessAllocated,
@@ -169,6 +176,7 @@ impl KnownGpu {
             ReadGroup::GpuProcess,
         );
         Self {
+            errors,
             process_memory: found.add(process_memory.derived()),
             gpu,
             entity,
@@ -195,8 +203,15 @@ impl KnownGpu {
         for asked in asked {
             asked.tell(gone, readings);
         }
-        if gone.is_none() && readings.group == ReadGroup::Gpu {
-            self.read_busy(driver, readings);
+        if readings.group == ReadGroup::Gpu {
+            // Why it is gone may be the last the driver told of it.
+            let trouble = driver.trouble(&self.gpu).ok_or(Missing::Unsupported);
+            for (place, value) in (self.errors..).zip(errors::values(trouble)) {
+                readings.level(place, value);
+            }
+            if gone.is_none() {
+                self.read_busy(driver, readings);
+            }
         }
     }
 
@@ -266,7 +281,9 @@ impl KnownGpu {
 impl Nvml {
     #[must_use]
     pub fn new(root: Root, clock: Arc<dyn TimeProvider>) -> Self {
-        Self::opened_by(Box::new(driver::open), root, clock)
+        let of_the_events = Arc::clone(&clock);
+        let open = move || driver::open(&of_the_events);
+        Self::opened_by(Box::new(open), root, clock)
     }
 
     fn opened_by(open: Open, root: Root, clock: Arc<dyn TimeProvider>) -> Self {

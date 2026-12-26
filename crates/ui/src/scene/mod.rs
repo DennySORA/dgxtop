@@ -88,8 +88,8 @@ pub(crate) struct KeyCap {
 /// How something stands above the view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Above {
-    /// A message at the right edge.
-    Toast,
+    /// A message in the last row.
+    Message,
     /// A question that dims the view behind it toward this color.
     Question(Rgb),
 }
@@ -188,8 +188,6 @@ pub(crate) enum Hit {
     Chart(Rect),
     /// Selects this run, or opens the selected one.
     Run(ProcessKey),
-    /// Opens this run, which just finished.
-    Finished(ProcessKey),
     /// Opens the CPU panel, or closes it.
     Cpu,
     /// Nothing, but the wheel scrolls the memory panel's GPU processes.
@@ -200,8 +198,6 @@ pub(crate) enum Hit {
     Setting(usize),
     /// Sets this.
     Set(Setting),
-    /// Lets this message go.
-    Notice(u64),
 }
 
 /// How many pages lie above and below what a view shows.
@@ -281,14 +277,6 @@ impl Scene {
     pub(crate) fn runs(&self) -> impl Iterator<Item = &ProcessKey> {
         self.hits.iter().filter_map(|(_, hit)| match hit {
             Hit::Run(key) => Some(key),
-            _ => None,
-        })
-    }
-
-    /// The run it says has finished.
-    pub(crate) fn finished(&self) -> Option<&ProcessKey> {
-        self.hits.iter().find_map(|(_, hit)| match hit {
-            Hit::Finished(key) => Some(key),
             _ => None,
         })
     }

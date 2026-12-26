@@ -100,6 +100,16 @@ impl Pen<'_, '_> {
     }
 }
 
+/// The columns [`Caps`] take for these keys and what they do, a blank on
+/// each side.
+pub(crate) fn caps_width(caps: &[(&str, &str)]) -> u16 {
+    let widths = caps
+        .iter()
+        .map(|(keys, action)| saturate_u16(display_width(keys) + display_width(action)) + 3);
+    let widths = widths.map(|width| width + GAP).sum::<u16>();
+    if widths == 0 { 0 } else { widths - GAP + 2 }
+}
+
 /// Key caps along a row: each key on a cap of its own, what it does after
 /// it.
 pub(crate) struct Caps<'a, 'b> {

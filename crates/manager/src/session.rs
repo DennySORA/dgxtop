@@ -174,7 +174,7 @@ mod tests {
 
     use dgxtop_core::bars::BarSize;
     use dgxtop_core::commands::{About, ViewKind};
-    use dgxtop_core::view::BannerLevel;
+    use dgxtop_core::view::Severity;
 
     use super::*;
     use crate::presentation::testkit::Stage;
@@ -183,7 +183,7 @@ mod tests {
     fn told(text: &str) -> CommandResult {
         CommandResult {
             about: About::Setting,
-            level: BannerLevel::Info,
+            severity: Severity::Info,
             text: text.to_owned(),
         }
     }

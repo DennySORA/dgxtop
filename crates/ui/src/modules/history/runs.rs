@@ -17,7 +17,8 @@ use dgxtop_core::metric::Unit;
 use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::process_history::{GpuFigure, RUN_GPU_SLOTS, RunMetric};
 use dgxtop_core::view::{
-    HISTORY_GUTTER_COLUMNS, ProcessHistoryView, RunChartView, RunDetailView, RunRowView,
+    HISTORY_GUTTER_COLUMNS, HistoryChartKind as Kind, ProcessHistoryView, RunChartView,
+    RunDetailView, RunRowView,
 };
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -25,7 +26,7 @@ use ratatui::text::{Line, Span};
 
 use super::axis::{earlier_time, with_time_keys};
 use super::layout::{AXIS_ROWS, paginate, plan};
-use super::panels::{Panel, cut_to_fit};
+use super::panels::{Panel, cut_to_fit, strips_of};
 use super::run_header::header_lines;
 use super::strip::{Paint, Strip};
 use super::{draw_bands, draw_bar_row, size_choices, strip_counts};
@@ -296,11 +297,12 @@ fn bar_notes(detail: &RunDetailView, chosen: BarSize, below: usize) -> Vec<Strin
 }
 
 /// The panels of a run, in order: CPU, memory, its GPUs' utilization and
-/// memory, tasks, disk and the host's network. Six, so two a band they pair
-/// up to the last (D-117), the disk beside the network as in the Overview
-/// History. The open files stay a strip of the tasks: they are read of one's
-/// own processes only (D-77), and a panel of their own would stand empty for
-/// another user's run.
+/// memory, tasks, what these GPUs drew and how hot they got (D-175), disk
+/// and the host's network. Eight, so two a band they pair up to the last
+/// (D-117), the disk beside the network as in the Overview History. The open
+/// files stay a strip of the tasks: they are read of one's own processes
+/// only (D-77), and a panel of their own would stand empty for another
+/// user's run. No strip stands empty for a run without children or swap.
 fn run_panels<'a>(
     run: &'a RunRowView,
     detail: &'a RunDetailView,
@@ -339,6 +341,8 @@ fn run_panels<'a>(
                 (RunMetric::OpenFiles, "files"),
             ],
         ),
+        charts.whole_gpu_panel("Power", (Kind::GpuPower, "draw")),
+        charts.whole_gpu_panel("Temperature", (Kind::GpuTemperature, "temp")),
         charts.panel(
             "Disk",
             &[
@@ -382,12 +386,26 @@ impl<'a> RunCharts<'a> {
         chart.is_some_and(|chart| !chart.means.is_empty())
     }
 
+    /// Whether `metric` has anything to show: a run without children or
+    /// swap has only zeros of them.
+    fn is_told(&self, metric: RunMetric) -> bool {
+        let is_companion = matches!(
+            metric,
+            RunMetric::ChildrenCpu
+                | RunMetric::ChildrenMemory
+                | RunMetric::Children
+                | RunMetric::Swap
+        );
+        let peak = self.chart(metric).and_then(|chart| chart.peak);
+        self.is_sampled(metric) && (!is_companion || peak.is_some_and(|peak| peak > 0.0))
+    }
+
     /// A strip for each of `metrics` that has a sample; the first says that
     /// it has none where all of them do.
     fn panel(&self, title: &str, metrics: &[(RunMetric, impl AsRef<str>)]) -> Panel<'a> {
-        let sampled = |(metric, _): &&(RunMetric, _)| self.is_sampled(*metric);
+        let told = |(metric, _): &&(RunMetric, _)| self.is_told(*metric);
         let mut strips: Vec<Strip<'a>> = Vec::new();
-        for (metric, label) in metrics.iter().filter(sampled) {
+        for (metric, label) in metrics.iter().filter(told) {
             strips.extend(self.strip(*metric, label.as_ref()));
         }
         if strips.is_empty()
@@ -432,6 +450,15 @@ impl<'a> RunCharts<'a> {
             peak: chart.peak,
             energy: None,
         })
+    }
+
+    /// What was recorded of the GPUs themselves, which other processes may
+    /// have used as well.
+    fn whole_gpu_panel(&self, title: &str, chart: (Kind, &str)) -> Panel<'a> {
+        let known = self.detail.gpu_charts.iter();
+        let known: Vec<_> = known.filter(|chart| chart.held_s > 0.0).collect();
+        let strips = strips_of(&known, &[chart], self.theme);
+        Panel::new(title, strips).of(Some("whole GPU".to_owned()))
     }
 
     /// The GPU panel (D-117, D-120): for each GPU the run used, in the

@@ -347,7 +347,7 @@ impl ReadingWidths {
 
 /// `GPU 0 │ NVIDIA GB10 │ 71°C │ ⚡120 W / 250 W │ 1980 MHz │ fan 45%`
 /// (D-66): who it is, then the first `count` of its facts; `96°C ▼ thermal
-/// slowdown` while the driver holds the GPU's clocks down (D-146).
+/// slowdown` while heat or a hardware signal holds its clocks down (D-146).
 fn headline(
     who: Vec<Span<'static>>,
     card: &GpuCard,
@@ -541,10 +541,10 @@ mod tests {
         assert!(screen.row(4).contains("+5 more GPUs"), "{}", screen.text());
     }
 
-    /// While the driver holds the GPU's clocks down, the line read at a
-    /// glance says so right after the temperature (D-146): heat in the
-    /// danger color, a power cap in the warning color, both bold. Idle and
-    /// set clocks, no reason, or a GPU that reports none add nothing.
+    /// While heat or a hardware signal holds the GPU's clocks down, the line
+    /// read at a glance says so right after the temperature (D-146), in bold
+    /// and in the danger color. A usual limit (D-176), idle and set clocks,
+    /// no reason, or a GPU that reports none add nothing.
     #[test]
     fn a_headline_says_when_the_gpu_is_slowed_down() {
         let theme = ThemePalette::dark();
@@ -564,18 +564,12 @@ mod tests {
         assert!(style.add_modifier.contains(Modifier::BOLD));
         let headline = text_of(&headline(&card, theme));
         assert!(headline.contains("°C ▼ thermal slowdown │ "), "{headline}");
-        card.throttle_reasons = bits(0x4);
-        let (words, style) = notice(&card).unwrap();
-        assert_eq!(words, " ▼ power cap");
-        assert_eq!(style.fg, Some(theme.warning));
         card.throttle_reasons = bits(0x4 | 0x40);
-        assert_eq!(
-            notice(&card).unwrap().0,
-            " ▼ power cap, hardware thermal slowdown"
-        );
+        assert_eq!(notice(&card).unwrap().0, " ▼ hardware thermal slowdown");
         for quiet in [
             bits(0),
             bits(0x1 | 0x2),
+            bits(0x4 | 0x400),
             missing(Unit::Count, CellState::Unsupported),
         ] {
             card.throttle_reasons = quiet;

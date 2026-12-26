@@ -7,7 +7,7 @@ use dgxtop_core::action::{Signal, Stopping};
 use dgxtop_core::commands::{Setting, ViewKind};
 use dgxtop_core::metric::Unit;
 use dgxtop_core::reading::AdapterId;
-use dgxtop_core::view::{Banner, BannerLevel, CellState, ModuleViews, ReaderState, ViewModel};
+use dgxtop_core::view::{CellState, ModuleViews, ReaderState, ViewModel};
 use ratatui::layout::Rect;
 
 use super::*;
@@ -221,8 +221,7 @@ fn the_chart_pages_fit_the_owners_terminals() {
 /// what `y` does and that `n` does nothing, at every size.
 #[test]
 fn a_question_is_whole_at_every_size() {
-    let mut model = overview();
-    model.banners = vec![Banner::new(BannerLevel::Info, "informational banner")];
+    let model = overview();
     let ui = UiState {
         mode: Mode::Asking(Question::Signal {
             target: process_key(4242, 90_100),

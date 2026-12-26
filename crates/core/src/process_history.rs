@@ -211,6 +211,9 @@ pub enum EndCause {
     /// The kernel's OOM-kill count rose as it ended: most likely the OOM
     /// killer.
     OutOfMemory,
+    /// The driver reported this error of one of its GPUs just before
+    /// ([`crate::gpu_error`]).
+    GpuError(u16),
     /// It ended without a cause dgxtop could see (its parent reaped it
     /// before a probe).
     NotVisible,
@@ -233,19 +236,37 @@ impl EndCause {
             Self::Exit(0) => "exited (code 0)".to_owned(),
             Self::Exit(code) => format!("exited with code {code}"),
             Self::OutOfMemory => "OOM killer (likely)".to_owned(),
+            Self::GpuError(code) => format!("GPU error (Xid {code})"),
             Self::NotVisible => "ended".to_owned(),
             Self::WhileAway => "ended while dgxtop was off".to_owned(),
             Self::HostRestarted => "host restarted".to_owned(),
         }
     }
 
-    /// Whether it says a signal ended the run (dgxtop's, another's or the
-    /// kernel's).
+    /// Whether it ended of itself before it was done: it gave an error, it
+    /// crashed, or the memory or its GPU failed it.
+    #[must_use]
+    pub const fn is_failure(self) -> bool {
+        match self {
+            // More than 128 is what a shell says of a program that a signal
+            // ended.
+            Self::Exit(code) => !matches!(code, 0 | 129 | 130 | 137 | 143),
+            Self::Signal(signal) => matches!(signal, 4 | 6 | 7 | 8 | 11),
+            Self::OutOfMemory | Self::GpuError(_) => true,
+            Self::SignaledByDgxtop(_)
+            | Self::NotVisible
+            | Self::WhileAway
+            | Self::HostRestarted => false,
+        }
+    }
+
+    /// Whether something ended the run before it was done: a signal
+    /// (dgxtop's, another's or the kernel's) or an error of its GPU.
     #[must_use]
     pub const fn was_killed(self) -> bool {
         matches!(
             self,
-            Self::SignaledByDgxtop(_) | Self::Signal(_) | Self::OutOfMemory
+            Self::SignaledByDgxtop(_) | Self::Signal(_) | Self::OutOfMemory | Self::GpuError(_)
         )
     }
 }
@@ -257,8 +278,10 @@ pub const fn signal_name(signal: u8) -> Option<&'static str> {
         1 => "SIGHUP",
         2 => "SIGINT",
         3 => "SIGQUIT",
+        4 => "SIGILL",
         6 => "SIGABRT",
         7 => "SIGBUS",
+        8 => "SIGFPE",
         9 => "SIGKILL",
         11 => "SIGSEGV",
         13 => "SIGPIPE",
@@ -332,6 +355,33 @@ impl RunInfo {
 mod tests {
     use super::*;
 
+    /// Whoever stopped it knows; what failed of itself is worth a word.
+    #[test]
+    fn a_run_that_was_stopped_did_not_fail() {
+        for failed in [
+            EndCause::Exit(1),
+            EndCause::Exit(139),
+            EndCause::Signal(11),
+            EndCause::Signal(6),
+            EndCause::OutOfMemory,
+            EndCause::GpuError(79),
+        ] {
+            assert!(failed.is_failure(), "{failed:?}");
+        }
+        for stopped in [
+            EndCause::Exit(0),
+            EndCause::Exit(130),
+            EndCause::Exit(143),
+            EndCause::Signal(15),
+            EndCause::Signal(9),
+            EndCause::SignaledByDgxtop(Signal::Sigkill),
+            EndCause::NotVisible,
+            EndCause::HostRestarted,
+        ] {
+            assert!(!stopped.is_failure(), "{stopped:?}");
+        }
+    }
+
     /// Each GPU a run keeps apart has its utilization, memory and the
     /// GPU's own utilization, after the shared metrics, in slot order
     /// (D-120).
@@ -374,6 +424,7 @@ mod tests {
         assert_eq!(EndCause::Signal(40).text(), "killed by signal 40");
         assert_eq!(EndCause::Exit(1).text(), "exited with code 1");
         assert_eq!(EndCause::Exit(0).text(), "exited (code 0)");
+        assert_eq!(EndCause::GpuError(31).text(), "GPU error (Xid 31)");
         assert!(EndCause::OutOfMemory.was_killed());
         assert!(!EndCause::NotVisible.was_killed());
     }

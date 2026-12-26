@@ -9,7 +9,7 @@ use crossbeam_channel::Sender;
 use dgxtop_core::action::Stopping;
 use dgxtop_core::commands::Setting;
 use dgxtop_core::config::{HeldByCommandLine, Settings};
-use dgxtop_core::view::BannerLevel;
+use dgxtop_core::view::Severity;
 
 /// What a run starts with.
 #[derive(Debug, Clone, Default)]
@@ -35,7 +35,7 @@ impl StartSettings {
 }
 
 /// Something to tell the user, and how loud.
-pub(crate) type Told = (BannerLevel, String);
+pub(crate) type Told = (Severity, String);
 
 pub(crate) struct RunSettings {
     /// What the next start finds.
@@ -100,7 +100,7 @@ impl RunSettings {
         {
             return (*stopping != Stopping::Never).then(|| {
                 let text = "still read-only: this run was started that way";
-                (BannerLevel::Warning, text.to_owned())
+                (Severity::Warning, text.to_owned())
             });
         }
         self.current.set(setting);
@@ -134,14 +134,14 @@ impl RunSettings {
         } else {
             format!("history on disk: {} from the next start", on_or_off(wanted))
         };
-        Some((BannerLevel::Info, text))
+        Some((Severity::Info, text))
     }
 
     /// The file was written, or not: why. What to tell the user.
     pub(crate) fn on_saved(&mut self, saved: Result<(), String>) -> Option<Told> {
         self.trouble = saved.err().map(|why| format!("settings not saved: {why}"));
         let trouble = self.trouble.clone()?;
-        Some((BannerLevel::Error, trouble))
+        Some((Severity::Error, trouble))
     }
 }
 
@@ -220,7 +220,7 @@ mod tests {
         let (mut run, _written) = run_with(&[]);
         let failed = run.on_saved(Err("no space left on device".to_owned()));
         let trouble = "settings not saved: no space left on device";
-        assert_eq!(failed, Some((BannerLevel::Error, trouble.to_owned())));
+        assert_eq!(failed, Some((Severity::Error, trouble.to_owned())));
         assert_eq!(run.trouble(), Some(trouble));
         assert_eq!(run.on_saved(Ok(())), None);
         assert_eq!(run.trouble(), None);
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(replay.current().network_max_visible, 5);
         assert_eq!(
             replay.change(&Setting::ArchiveEnabled(false)),
-            Some((BannerLevel::Info, "history on disk stays on".to_owned()))
+            Some((Severity::Info, "history on disk stays on".to_owned()))
         );
     }
 }

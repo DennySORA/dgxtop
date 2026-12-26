@@ -17,10 +17,10 @@ mod presentation;
 mod session;
 mod settings;
 mod shutdown;
-mod slowdown;
 mod telemetry;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 pub use manager::{Inbox, Manager, ManagerPorts, ManagerSetup};
 pub use session::SessionHandle;

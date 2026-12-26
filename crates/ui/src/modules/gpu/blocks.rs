@@ -9,7 +9,7 @@ use dgxtop_core::view::{GpuCard, GpuDetails, MetricCell};
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-use super::facts::{attribute, exact_count, throttle_color, throttle_text};
+use super::facts::{attribute, exact_count, throttle_style, throttle_text};
 use crate::format::{
     clean, fixed, format_duration_ms, format_energy, format_percent, format_si_rate, value_text,
 };
@@ -92,7 +92,7 @@ impl Gpu<'_> {
         let throttle = exact_count(reasons).map_or_else(
             || self.reading("throttle", reasons),
             |bits| {
-                let style = throttle_color(self.card, self.theme);
+                let style = throttle_style(self.card, self.theme);
                 let reasons = Span::styled(throttle_text(bits), style);
                 Some(BlockRow::new("throttle", vec![reasons]))
             },
@@ -506,10 +506,30 @@ impl Gpu<'_> {
         ]
     }
 
-    /// What a GPU that keeps count of its faults has counted.
+    /// The errors its driver reported while dgxtop watched: `none seen`,
+    /// `2 seen · Xid 31`.
+    fn errors(&self) -> Option<BlockRow> {
+        let details = self.details?;
+        let Some(count) = exact_count(&details.errors) else {
+            return self.reading("driver errors", &details.errors);
+        };
+        let theme = self.theme;
+        if count == 0 {
+            return Some(self.words("driver errors", "none seen"));
+        }
+        let warning = Style::new().fg(theme.warning);
+        let seen = Span::styled(format!("{count} seen"), warning);
+        let code = exact_count(&details.error_code);
+        let code = code.map(|code| theme.value(format!("Xid {code}")));
+        let parts = std::iter::once(seen).chain(code);
+        Some(BlockRow::new("driver errors", dotted(parts, theme)))
+    }
+
+    /// What went wrong on the GPU, as far as it keeps count of it.
     fn health(&self) -> Rows {
         let card = self.card;
         vec![
+            self.errors(),
             self.reading("ECC corrected", &card.ecc_corrected),
             self.reading("ECC uncorrected", &card.ecc_uncorrected),
             self.reading("retired SBE", &card.retired_single),
@@ -789,6 +809,7 @@ mod tests {
             *cell = missing(Unit::Count, CellState::Unsupported);
         }
         let details = card.details.as_deref_mut().unwrap();
+        details.errors = missing(Unit::Count, CellState::Unsupported);
         details.encoder_sessions = exact(1, Unit::Count);
         details.encoder_fps = ok(59.6, Unit::CountPerSecond);
         details.encoder_latency = ok(2.5, Unit::Milliseconds);
@@ -823,6 +844,21 @@ mod tests {
             block(&bare, "Device").contains("UUID GPU-0-uuid"),
             "{bare:#?}"
         );
+    }
+
+    /// The errors of the driver come first of what went wrong (D-175).
+    #[test]
+    fn the_errors_seen_are_counted_and_the_last_is_named() {
+        let mut card = gpu_view().cards.remove(0);
+        let shown = texts(&card);
+        let health = block(&shown, "Health");
+        assert!(health.starts_with("Health: driver errors none seen, ECC"));
+        let details = card.details.as_deref_mut().unwrap();
+        details.errors = exact(2, Unit::Count);
+        details.error_code = exact(31, Unit::Count);
+        let shown = texts(&card);
+        let health = block(&shown, "Health");
+        assert!(health.contains("driver errors 2 seen · Xid 31, ECC"));
     }
 
     /// The driver block names the host's kernel next to the kernel module

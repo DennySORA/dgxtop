@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::{Signal, Stopping};
 use crate::config::{Motion, OverviewPanel, Theme};
 use crate::identity::ProcessKey;
-use crate::view::{BannerLevel, SessionState};
+use crate::view::{SessionState, Severity};
 
 /// Longest filter in bytes.
 pub const MAX_FILTER_BYTES: usize = 256;
@@ -75,16 +75,15 @@ pub enum Setting {
 }
 
 /// What became of a command, in words for the user. At `Info` it happened;
-/// anything louder says why it did not.
+/// anything more serious says why it did not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandResult {
     pub about: About,
-    pub level: BannerLevel,
+    pub severity: Severity,
     pub text: String,
 }
 
-/// What a [`CommandResult`] is about: a later one about the same replaces it
-/// on the screen.
+/// What a [`CommandResult`] is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum About {
     /// The end of this process.

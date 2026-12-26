@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dgxtop_core::bars::BarSize;
 use dgxtop_core::commands::ViewKind;
-use dgxtop_core::process_history::{GpuFigure, RunMetric};
+use dgxtop_core::process_history::{EndCause, GpuFigure, RunMetric};
 use dgxtop_core::view::{
     DiskHistory, HISTORY_PANEL_GAP, HistoryView, ProcessHistoryView, ViewModel,
 };
@@ -201,14 +201,15 @@ fn a_runs_charts_go_on_pages_under_its_fixed_top() {
     assert!(divider.starts_with('├') && divider.ends_with('┤'), "{text}");
     assert!(
         divider.ends_with(
-            "─ page 1 of 2 · next: GPU 0 · GB10, Tasks, Disk, Network · host  j/k/↑/↓ page ┤"
+            "─ page 1 of 2 · next: Power · whole GPU, Temperature · whole GPU, Disk, Network · host  j/k/↑/↓ page ┤"
         ),
         "{text}"
     );
     assert!(text.contains("folder   /home/u/code/ComfyUI"), "{text}");
     assert!(text.contains("Memory · 128 GiB ─"), "{text}");
-    assert!(!text.contains("Tasks ─"), "{text}");
-    assert_eq!(text.matches("last ").count(), 5, "every strip: {text}");
+    assert!(text.contains("Tasks ─"), "{text}");
+    assert!(!text.contains("Disk ─"), "{text}");
+    assert_eq!(text.matches("last ").count(), 10, "every strip: {text}");
     assert_eq!((first.scene.pages.above, first.scene.pages.below), (0, 1));
     let second = run_page_of(&view, 1, (213, 34));
     let (turned, text) = (second.rows(), second.text());
@@ -217,7 +218,11 @@ fn a_runs_charts_go_on_pages_under_its_fixed_top() {
         turned[DIVIDER].ends_with("─ page 2 of 2  j/k/↑/↓ page ┤"),
         "{text}"
     );
-    for title in ["│GPU 0 · GB10 ─", "Tasks ─", "Network · host ─"] {
+    for title in [
+        "│Power · whole GPU ─",
+        "Temperature · whole GPU ─",
+        "Network · host ─",
+    ] {
         assert!(text.contains(title), "{title}: {text}");
     }
     assert_eq!((second.scene.pages.above, second.scene.pages.below), (1, 0));
@@ -276,8 +281,9 @@ fn assert_bands_pair(page: &Screen, place: &str) {
 }
 
 /// Two panels a band, a run's panels pair up to the last on every page
-/// (D-117): no band leaves the right half of the panel empty. At the
-/// owner's 213×41 (a panel 213×39) they all fit one page.
+/// (D-117): no band leaves the right half of the panel empty. Those of a run
+/// without swap all fit one page of 213×41 (a panel 213×39), and so has it
+/// no strip of nothing but zeros.
 #[test]
 fn a_runs_panels_pair_up_on_every_page() {
     let view = process_history_view();
@@ -286,8 +292,18 @@ fn a_runs_panels_pair_up_on_every_page() {
             assert_bands_pair(page, &format!("{size:?} page {}", index + 1));
         }
     }
-    let fitting = run_pages_of(&view, (213, 39));
-    assert_eq!(fitting.len(), 1, "{}", fitting[0].text());
+    let mut unswapped = view;
+    let mut charts = unswapped.opened.as_mut().unwrap().charts.iter_mut();
+    let swap = charts
+        .find(|chart| chart.metric == RunMetric::Swap)
+        .unwrap();
+    swap.means = vec![Some(0.0); swap.means.len()];
+    (swap.mean, swap.peak) = (Some(0.0), Some(0.0));
+    let fitting = run_pages_of(&unswapped, (213, 39));
+    let text = fitting[0].text();
+    assert_eq!(fitting.len(), 1, "{text}");
+    assert!(text.contains("child┤") && !text.contains("swap┤"), "{text}");
+    assert!(text.contains("max 140 W"), "of the whole GPU: {text}");
 }
 
 /// A run whose open files dgxtop cannot read, another user's (D-77), lets
@@ -595,6 +611,8 @@ fn an_opened_run_shows_everything_known_of_it() {
         "Memory · 128 GiB",
         "GPU 0 · GB10 ─",
         "Tasks",
+        "Power · whole GPU",
+        "Temperature · whole GPU",
         "Disk",
         "Network · host",
     ] {
@@ -604,6 +622,24 @@ fn an_opened_run_shows_everything_known_of_it() {
     whole.history.whole_command = true;
     let expanded = shown_runs(&view, &whole, size);
     assert!(expanded.contains("--preview-method auto"));
+}
+
+/// A run that an error of its GPU ended says what that was (D-175).
+#[test]
+fn a_run_ended_by_its_gpu_says_what_happened() {
+    for (code, expected) in [
+        (31, "GPU error  its GPU code used a wrong memory address"),
+        (79, "GPU error  it is gone from the PCIe bus"),
+        // One that is looked up in the vendor's list.
+        (999, "GPU error (Xid 999)"),
+    ] {
+        let mut view = process_history_view();
+        let mut ended = view.runs.iter_mut().filter_map(|run| run.end.as_mut());
+        ended.next().unwrap().cause = EndCause::GpuError(code);
+        let text = run_page_of(&view, 0, (136, 38)).text();
+        assert!(text.contains(expected), "missing {expected}: {text}");
+        assert!(text.contains(&format!("(Xid {code})")), "{text}");
+    }
 }
 
 /// The page is the run's that was opened, wherever the list has moved it:

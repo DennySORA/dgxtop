@@ -61,6 +61,23 @@ pub(crate) fn unlimited_power(cells: &Cells<'_>) -> Vec<ChartSpec> {
     charts.specs
 }
 
+/// The power and the temperature of the GPUs that `labels` name (D-175): a
+/// run's, in the order it used them.
+pub(crate) fn power_and_heat(cells: &Cells<'_>, labels: &[String]) -> Vec<ChartSpec> {
+    use HistoryChartKind as Kind;
+    let mut charts = Charts::of(cells);
+    let known = gpus(cells.snapshot);
+    for label in labels {
+        if let Some(gpu) = known.iter().find(|gpu| gpu.gpu_label() == *label) {
+            charts.add_gpu(gpu);
+        }
+    }
+    charts
+        .specs
+        .retain(|spec| matches!(spec.kind, Kind::GpuPower | Kind::GpuTemperature));
+    charts.specs
+}
+
 /// `GPU 0 · NVIDIA GB10`: what a GPU's charts are of.
 fn subject_of(gpu: &Entity) -> String {
     format!("{} · {}", gpu.gpu_label(), model_of(gpu))

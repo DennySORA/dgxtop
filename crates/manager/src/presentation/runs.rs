@@ -76,14 +76,16 @@ pub(crate) fn ended_runs(runs: &ProcessHistoryModel, filter: &str) -> Vec<Proces
 }
 
 /// The long runs that ended since dgxtop started, for a word on any view.
-pub(crate) fn finished_runs(runs: &ProcessHistoryModel) -> Vec<FinishedRun> {
+pub(super) fn finished_runs(moment: &Moment<'_>) -> Vec<FinishedRun> {
+    let runs = moment.processes;
     let finished = |run: &Arc<RunRow>| {
+        let end = run.info.end?;
         Some(FinishedRun {
             key: run.info.key.clone(),
             name: run.info.name.clone(),
             runtime_ns: run.info.runtime_ns(),
-            peak_gpu_memory: run.whole.of(RunMetric::GpuMemory).peak(),
-            end: run.info.end?,
+            cause: end.cause,
+            ended_at: moment.time_of_day(end.utc_ns),
             slot: runs.slot_of(&run.info.key),
         })
     };
@@ -201,6 +203,7 @@ fn detail_view(opened: &OpenedRun, moment: &Moment<'_>, hardware: &Hardware) -> 
         user: user.map(str::to_owned),
         axis: opened.axis,
         charts: RunMetric::ALL.map(chart).into(),
+        gpu_charts: opened.gpu_charts.clone(),
     }
 }
 
@@ -356,8 +359,8 @@ mod tests {
         assert_eq!(ended_runs(&stage.processes, "comfyui").len(), 99);
     }
 
-    /// A run that finished says what it was, how long it ran, the most
-    /// memory it held and how it ended.
+    /// A run that finished says what it was, how long it ran, and how and
+    /// when it ended.
     #[test]
     fn a_finished_run_tells_what_it_was_and_how_it_ended() {
         let mut stage = stage(Vec::new());
@@ -367,11 +370,11 @@ mod tests {
             key: test_process_key(1),
             name: "train".to_owned(),
             runtime_ns: 360_000_000_000,
-            peak_gpu_memory: Some(4e9),
-            end: run.info.end.unwrap(),
+            cause: run.info.end.unwrap().cause,
+            ended_at: "15:16".to_owned(),
             slot: None,
         };
-        assert_eq!(finished_runs(&stage.processes), [expected]);
+        assert_eq!(finished_runs(&stage.moment()), [expected]);
     }
 
     #[test]
@@ -397,6 +400,7 @@ mod tests {
                 charts: vec![(RunMetric::Cpu, cpu)],
             },
             axis,
+            gpu_charts: Vec::new(),
         });
         let opened = view(&stage).opened.unwrap();
         assert_eq!(opened.user.as_deref(), Some("ada"));
@@ -452,7 +456,11 @@ mod tests {
         };
         let mut figures = |axis| {
             let detail = detail.clone();
-            stage.opened_run = Some(OpenedRun { detail, axis });
+            stage.opened_run = Some(OpenedRun {
+                detail,
+                axis,
+                gpu_charts: Vec::new(),
+            });
             let cpu = &view(&stage).opened.unwrap().charts[RunMetric::Cpu.index()];
             (cpu.mean, cpu.peak)
         };

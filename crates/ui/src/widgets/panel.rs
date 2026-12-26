@@ -18,7 +18,7 @@ use crate::theme::ThemePalette;
 /// How much of the subject's color the border has at the title.
 const TINT: f32 = 0.7;
 /// The colored edge at the left of what the program says.
-pub(crate) const EDGE: &str = "▌";
+const EDGE: &str = "▌";
 /// Columns of border kept between the title and the keys.
 const LEAST_RULE: u16 = 2;
 

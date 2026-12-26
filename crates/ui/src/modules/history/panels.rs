@@ -241,7 +241,7 @@ fn shown<'a, const PANELS: usize>(
 /// A strip for each of `charts` of the `kinds`, in their order: under the
 /// label given, or its device's (`GPU 0`, `CPU 1`) where that is empty or
 /// several are of the kind.
-fn strips_of<'a>(
+pub(super) fn strips_of<'a>(
     charts: &[&'a HistoryChartView],
     kinds: &[(Kind, &str)],
     theme: &ThemePalette,

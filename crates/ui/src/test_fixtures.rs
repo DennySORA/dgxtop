@@ -319,6 +319,8 @@ fn gpu_details(unified: bool) -> GpuDetails {
                 cell: exact_count(0),
             })
             .into(),
+        errors: exact_count(0),
+        error_code: missing(Unit::Count, CellState::Unavailable),
         cores: exact_count(if unified { 6144 } else { 10_752 }),
         memory_bus_width: if unified {
             unsupported(Unit::Count)
@@ -882,7 +884,7 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
             ..SessionState::default()
         },
         modules: full_modules(),
-        banners: Vec::new(),
+        alerts: Vec::new(),
         settings: Settings::default(),
         held: HeldByCommandLine::default(),
         settings_trouble: None,
@@ -890,17 +892,14 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
     }
 }
 
-/// A run of 2 h 15 min that held 61.8 GiB in color 2 and exited.
+/// A run of 2 h 15 min in color 2 that exited at 14:02.
 pub(crate) fn finished_run(pid: i64) -> FinishedRun {
     FinishedRun {
         key: process_key(pid, 9),
         name: format!("job-{pid}"),
         runtime_ns: 135 * 60 * 1_000_000_000,
-        peak_gpu_memory: Some(61.8 * GIB),
-        end: RunEnd {
-            utc_ns: RUNS_UTC,
-            cause: EndCause::Exit(0),
-        },
+        cause: EndCause::Exit(0),
+        ended_at: "14:02".into(),
         slot: Some(2),
     }
 }
@@ -991,6 +990,18 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
             }
         })
         .collect();
+    let gpu_chart = |kind, metric: Metric, top: f64| HistoryChartView {
+        kind,
+        subject: "GPU 0 · NVIDIA GB10".to_owned(),
+        series: Series::new(metric, "gpu:GPU-a", "gpu"),
+        unit: metric.unit(),
+        scale_max: Some(top),
+        means: bars(top),
+        mean: Some(top / 2.0),
+        peak: Some(top),
+        held_s: 1_800.0,
+        parts: Vec::new(),
+    };
     let opened = RunDetailView {
         info: RunInfo {
             key: killed.key.clone(),
@@ -1018,6 +1029,10 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
             ..minutes_until(RUNS_UTC / SECOND + 5_400, 80, 8 * 3600)
         },
         charts,
+        gpu_charts: vec![
+            gpu_chart(HistoryChartKind::GpuPower, Metric::GpuPowerDraw, 140.0),
+            gpu_chart(HistoryChartKind::GpuTemperature, Metric::GpuTemperature, 100.0),
+        ],
     };
     ProcessHistoryView {
         runs: vec![killed, training],

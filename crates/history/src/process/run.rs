@@ -19,7 +19,7 @@ use dgxtop_core::process_probe::{
 use dgxtop_core::process_table::ProcessRow;
 use dgxtop_core::recorded::StoredRun;
 
-use super::ending::{EndEvidence, SIGNAL_WINDOW_NS, end_cause};
+use super::ending::{CAUSE_WINDOW_NS, EndEvidence, GpuFaults, end_cause};
 use super::table::TableContext;
 use crate::blocks::Blocks;
 use crate::clock::Now;
@@ -198,14 +198,14 @@ impl Run {
 
     /// The tables no longer list it: it ends when that lasts. Whether it
     /// did.
-    pub(super) fn miss(&mut self, now: Now) -> bool {
+    pub(super) fn miss(&mut self, faults: &mut GpuFaults, now: Now) -> bool {
         let Some(live) = &mut self.live else {
             return false;
         };
         let since = *live.missing_since.get_or_insert(now.boot_ns);
         let is_over = now.boot_ns.saturating_sub(since) >= MISSING_GRACE_NS;
         if is_over {
-            self.end(EndEvidence::default(), now);
+            self.end(EndEvidence::default(), faults, now);
         }
         is_over
     }
@@ -226,7 +226,7 @@ impl Run {
         &mut self,
         reading: &ProbeReading,
         read_ns: u64,
-        oom_rose: bool,
+        (oom_rose, faults): (bool, &mut GpuFaults),
         now: Now,
     ) -> bool {
         let Some(live) = &mut self.live else {
@@ -249,7 +249,7 @@ impl Run {
             oom_rose,
             ..EndEvidence::default()
         };
-        self.end(evidence, now);
+        self.end(evidence, faults, now);
         true
     }
 
@@ -260,26 +260,31 @@ impl Run {
         }
     }
 
-    /// It ended, as `evidence` and what is known of it say.
-    fn end(&mut self, evidence: EndEvidence, now: Now) {
+    /// It ended, as `evidence` and what is known of it and its GPUs say.
+    fn end(&mut self, evidence: EndEvidence, faults: &mut GpuFaults, now: Now) {
         let Some(live) = self.live.take() else {
             return;
         };
         let signal = live
             .signal
-            .filter(|(_, sent)| now.boot_ns.saturating_sub(*sent) <= SIGNAL_WINDOW_NS);
+            .filter(|(_, sent)| now.boot_ns.saturating_sub(*sent) <= CAUSE_WINDOW_NS);
         let info = &mut Arc::make_mut(&mut self.row).info;
+        let cause = end_cause(EndEvidence {
+            signal: signal.map(|(signal, _)| signal),
+            while_away: live.restored,
+            gpu_error: faults.recent(&info.gpus, now.boot_ns),
+            ..evidence
+        });
+        if let EndCause::GpuError(code) = cause {
+            faults.explained(code, &info.gpus);
+        }
         info.end = Some(RunEnd {
             utc_ns: if live.restored {
                 info.last_seen_utc_ns
             } else {
                 now.utc_ns
             },
-            cause: end_cause(EndEvidence {
-                signal: signal.map(|(signal, _)| signal),
-                while_away: live.restored,
-                ..evidence
-            }),
+            cause,
         });
     }
 }

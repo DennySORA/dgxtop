@@ -13,7 +13,7 @@ use crate::commands::ViewKind;
 use crate::config::{HeldByCommandLine, Settings};
 use crate::identity::{EntityId, ProcessKey, Series};
 use crate::metric::{Scalar, Unit};
-use crate::process_history::{RunEnd, RunInfo, RunMetric};
+use crate::process_history::{EndCause, RunEnd, RunInfo, RunMetric};
 use crate::process_table::GpuUsageKind;
 use crate::reading::AdapterId;
 
@@ -323,6 +323,10 @@ pub struct GpuDetails {
     pub pcie_recoveries: MetricCell,
     /// The errors on the link by how bad they were, the mildest first.
     pub pcie_errors: Vec<LabeledCell>,
+    /// The errors its driver reported while dgxtop watched, and the number
+    /// ("Xid") the last trouble began with (D-175).
+    pub errors: MetricCell,
+    pub error_code: MetricCell,
     /// CUDA cores and the width of the memory bus in bits.
     pub cores: MetricCell,
     pub memory_bus_width: MetricCell,
@@ -937,13 +941,14 @@ pub struct RunRowView {
 }
 
 /// A run of five minutes or longer that ended since dgxtop started.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinishedRun {
     pub key: ProcessKey,
     pub name: String,
     pub runtime_ns: u64,
-    pub peak_gpu_memory: Option<f64>,
-    pub end: RunEnd,
+    pub cause: EndCause,
+    /// The time of day it ended at: `14:02`.
+    pub ended_at: String,
     /// Its color while it holds one (D-64).
     pub slot: Option<u8>,
 }
@@ -961,6 +966,9 @@ pub struct RunDetailView {
     pub axis: TimeAxis,
     /// One of each figure the run ever told.
     pub charts: Vec<RunChartView>,
+    /// The power and the temperature of the GPUs it used, whoever used them
+    /// (D-175).
+    pub gpu_charts: Vec<HistoryChartView>,
 }
 
 /// One chart of a run: its bars, and the run's mean and peak.
@@ -1081,42 +1089,25 @@ pub struct SettingsView {
     pub readers: Vec<ReaderStatus>,
 }
 
+/// How much something said to the owner matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BannerLevel {
+pub enum Severity {
     Info,
     Warning,
     Error,
 }
 
+/// Something that needs the owner (D-176): every view says it in its line
+/// for messages until it is over or hidden.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Banner {
-    pub level: BannerLevel,
+pub struct Alert {
+    pub severity: Severity,
+    /// The most important first: a narrow screen cuts the end.
     pub text: String,
-    /// What the banner tells about, for a banner the user may hide once it
-    /// is known (`Esc`); `None` for one that stays until its cause ends.
-    pub topic: Option<BannerTopic>,
-}
-
-impl Banner {
-    /// A banner that stays until its cause ends.
-    pub fn new(level: BannerLevel, text: impl Into<String>) -> Self {
-        Self {
-            level,
-            text: text.into(),
-            topic: None,
-        }
-    }
-}
-
-/// The subject of a banner the user may hide and the causes it told
-/// (D-147): hidden causes stay hidden, and a cause not hidden yet shows
-/// the banner again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BannerTopic {
-    /// Stable within a run, e.g. `gpu-slowdown:gpu:GPU-…`.
+    /// What it is about. What was hidden once is not told again.
     pub subject: String,
-    /// The causes told, one bit each (for a GPU slowdown, its reasons).
-    pub causes: u64,
+    /// The run it is about, whose history tells more.
+    pub run: Option<ProcessKey>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1191,7 +1182,8 @@ pub struct ViewModel {
     pub header: HeaderView,
     pub session: SessionState,
     pub modules: ModuleViews,
-    pub banners: Vec<Banner>,
+    /// The most serious first.
+    pub alerts: Vec<Alert>,
     /// What somebody can set, as it stands now. A change the user asked for
     /// is here at once; what needs a restart is what the next start takes.
     pub settings: Settings,

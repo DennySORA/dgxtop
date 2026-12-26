@@ -24,6 +24,7 @@ use dgxtop_core::recorded::StoredRun;
 use dgxtop_core::snapshot::Snapshot;
 use dgxtop_core::view::HistoryPart;
 
+use self::ending::GpuFaults;
 use self::memory::MemoryRecord;
 use self::run::Run;
 use self::table::TableContext;
@@ -52,6 +53,7 @@ pub(crate) struct Runs {
     read_ns: u64,
     /// The kernel's count of OOM kills at the last probe.
     oom_kills: Option<u64>,
+    gpu_faults: GpuFaults,
     /// Those the file is to forget.
     gone: Vec<ProcessKey>,
     /// Moves with every change of what is listed or kept.
@@ -69,6 +71,7 @@ impl Runs {
             memory: MemoryRecord::default(),
             read_ns: 0,
             oom_kills: None,
+            gpu_faults: GpuFaults::default(),
             gone: Vec::new(),
             revision: 0,
             model: None,
@@ -113,6 +116,7 @@ impl Runs {
             return false;
         }
         self.read_ns = table.read_ns;
+        self.gpu_faults.follow(snapshot, now.boot_ns);
         self.change();
         self.memory.record(table);
         if is_new && let Some(blocks) = blocks {
@@ -154,7 +158,7 @@ impl Runs {
         if !table.truncated {
             for run in self.by_key.values_mut() {
                 let is_listed = run.info().last_seen_utc_ns == at;
-                if !is_listed && run.miss(now) {
+                if !is_listed && run.miss(&mut self.gpu_faults, now) {
                     run.revision = self.revision;
                 }
             }
@@ -206,11 +210,12 @@ impl Runs {
             (Some(before), Some(after)) if after > before
         );
         self.oom_kills = report.oom_kills.or(self.oom_kills);
+        let faults = &mut self.gpu_faults;
         let revision = self.revision + 1;
         let mut changed = false;
         for reading in &report.readings {
             if let Some(run) = self.by_key.get_mut(&reading.key)
-                && run.take_reading(reading, report.read_boot_ns, oom_rose, now)
+                && run.take_reading(reading, report.read_boot_ns, (oom_rose, faults), now)
             {
                 run.revision = revision;
                 changed = true;

@@ -5,24 +5,20 @@
 //! GPU reaches the others (D-54: the `PCIe` path and direct peer access),
 //! so every layer reads one meaning.
 
-/// How much a throttle reason matters to someone reading the GPU view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ThrottleSeverity {
-    /// Expected (no work, a configured clock).
-    Benign,
-    /// Clocks capped by the power budget or a setting worth knowing.
-    Notice,
-    /// Slowed down by heat or a hardware signal.
-    Alert,
-}
-
 /// One throttle reason: its NVML bit and its words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThrottleReason {
     pub bit: u64,
     pub label: &'static str,
-    pub severity: ThrottleSeverity,
 }
+
+/// The driver slows the GPU down for its heat, or its hardware does.
+pub const THERMAL_SLOWDOWN: u64 = 0x20;
+pub const HARDWARE_THERMAL_SLOWDOWN: u64 = 0x40;
+/// The power supply or the system asks it to draw less.
+pub const POWER_BRAKE: u64 = 0x80;
+/// Its hardware protects itself: from heat, or from too much power.
+pub const HARDWARE_SLOWDOWN: u64 = 0x8;
 
 /// Every reason NVML reports, in bit order.
 ///
@@ -30,25 +26,21 @@ pub struct ThrottleReason {
 /// drivers (D-147); a GPU under full load commonly runs at its voltage
 /// limit, which is the top of its boost, not a fault.
 pub const THROTTLE_REASONS: [ThrottleReason; 11] = [
-    reason(0x1, "idle", ThrottleSeverity::Benign),
-    reason(0x2, "application clocks", ThrottleSeverity::Benign),
-    reason(0x4, "power cap", ThrottleSeverity::Notice),
-    reason(0x8, "hardware slowdown", ThrottleSeverity::Alert),
-    reason(0x10, "sync boost", ThrottleSeverity::Benign),
-    reason(0x20, "thermal slowdown", ThrottleSeverity::Alert),
-    reason(0x40, "hardware thermal slowdown", ThrottleSeverity::Alert),
-    reason(0x80, "power brake", ThrottleSeverity::Alert),
-    reason(0x100, "display clocks", ThrottleSeverity::Benign),
-    reason(0x200, "board limit", ThrottleSeverity::Notice),
-    reason(0x400, "voltage limit", ThrottleSeverity::Notice),
+    reason(0x1, "idle"),
+    reason(0x2, "application clocks"),
+    reason(0x4, "power cap"),
+    reason(HARDWARE_SLOWDOWN, "hardware slowdown"),
+    reason(0x10, "sync boost"),
+    reason(THERMAL_SLOWDOWN, "thermal slowdown"),
+    reason(HARDWARE_THERMAL_SLOWDOWN, "hardware thermal slowdown"),
+    reason(POWER_BRAKE, "power brake"),
+    reason(0x100, "display clocks"),
+    reason(0x200, "board limit"),
+    reason(0x400, "voltage limit"),
 ];
 
-const fn reason(bit: u64, label: &'static str, severity: ThrottleSeverity) -> ThrottleReason {
-    ThrottleReason {
-        bit,
-        label,
-        severity,
-    }
+const fn reason(bit: u64, label: &'static str) -> ThrottleReason {
+    ThrottleReason { bit, label }
 }
 
 /// The known reasons set in `bits`, in bit order; unknown bits are ignored.
@@ -58,33 +50,15 @@ pub fn throttle_reasons(bits: u64) -> impl Iterator<Item = &'static ThrottleReas
         .filter(move |reason| bits & reason.bit != 0)
 }
 
-/// A GPU less busy than this, in percent, is at rest: a desktop drawing its
-/// windows is no work a lower clock could slow down.
-const AT_WORK_PERCENT: f64 = 10.0;
-
-/// The bits of `bits` whose reasons slow work down (D-146) on a GPU that is
-/// `utilization` percent busy.
+/// The reasons in `bits` that need somebody (D-176): heat or a signal of the
+/// hardware slows the GPU down.
 ///
-/// Heat and a hardware signal always do, a limit of the power, the board or
-/// the voltage only while the GPU works. At rest the driver names the limit
-/// its lowest clock sits at, and nobody waits for it (D-160), as nobody
-/// waits for idle or set clocks.
+/// Every GPU at work runs at one of its other limits, of its power, its
+/// board or its voltage, and one at rest names the limit that its lowest
+/// clock sits at: that is no brake.
 #[must_use]
-pub fn slowing_reasons(bits: u64, utilization: Option<f64>) -> u64 {
-    let least = if utilization.is_some_and(|busy| busy < AT_WORK_PERCENT) {
-        ThrottleSeverity::Alert
-    } else {
-        ThrottleSeverity::Notice
-    };
-    throttle_reasons(bits)
-        .filter(|reason| reason.severity >= least)
-        .fold(0, |slowing, reason| slowing | reason.bit)
-}
-
-/// The most serious severity among `bits`; `None` when no reason is set.
-#[must_use]
-pub fn throttle_severity(bits: u64) -> Option<ThrottleSeverity> {
-    throttle_reasons(bits).map(|reason| reason.severity).max()
+pub const fn brakes(bits: u64) -> u64 {
+    bits & (HARDWARE_SLOWDOWN | THERMAL_SLOWDOWN | HARDWARE_THERMAL_SLOWDOWN | POWER_BRAKE)
 }
 
 /// How the `PCIe` fabric joins two GPUs, nearest first: NVML's topology
@@ -316,29 +290,12 @@ mod tests {
         assert_eq!(labels, vec!["board limit", "voltage limit"]);
     }
 
-    /// An idle RTX 5080 (0 %, 180 MHz, P8) reports the voltage limit all
-    /// day: nothing waits for it. Heat counts on a GPU at rest too.
+    /// A busy RTX 5080 runs at its power cap or its voltage limit, and an
+    /// idle one names the voltage limit all day (D-147, D-160).
     #[test]
-    fn a_limit_slows_nothing_down_on_a_gpu_at_rest() {
-        assert_eq!(slowing_reasons(0x400, Some(0.0)), 0);
-        assert_eq!(slowing_reasons(0x4 | 0x200, Some(9.0)), 0);
-        assert_eq!(slowing_reasons(0x400 | 0x20, Some(0.0)), 0x20);
-        assert_eq!(slowing_reasons(0x400, Some(10.0)), 0x400);
-    }
-
-    #[test]
-    fn the_worst_reason_sets_the_severity() {
-        let busy = Some(97.0);
-        assert_eq!(slowing_reasons(0x1 | 0x2 | 0x10 | 0x100, busy), 0);
-        assert_eq!(slowing_reasons(0x1 | 0x4 | 0x20 | 0x1000, busy), 0x4 | 0x20);
-        // The voltage limit holds the clocks below their maximum, as the
-        // driver reported on an RTX 5080 under load (D-147).
-        assert_eq!(slowing_reasons(0x1 | 0x400, busy), 0x400);
-        assert_eq!(slowing_reasons(0x400, None), 0x400, "may be at work");
-        assert_eq!(throttle_severity(0x400), Some(ThrottleSeverity::Notice));
-        assert_eq!(throttle_severity(0), None);
-        assert_eq!(throttle_severity(0x1), Some(ThrottleSeverity::Benign));
-        assert_eq!(throttle_severity(0x1 | 0x4), Some(ThrottleSeverity::Notice));
-        assert_eq!(throttle_severity(0x4 | 0x20), Some(ThrottleSeverity::Alert));
+    fn heat_and_hardware_signals_are_brakes_and_usual_limits_are_not() {
+        assert_eq!(brakes(0x1 | 0x2 | 0x4 | 0x10 | 0x100 | 0x200 | 0x400), 0);
+        assert_eq!(brakes(0x1 | 0x4 | 0x20 | 0x1000), THERMAL_SLOWDOWN);
+        assert_eq!(brakes(0x8 | 0x40 | 0x80), 0x8 | 0x40 | 0x80);
     }
 }

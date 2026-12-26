@@ -21,6 +21,7 @@ pub mod digest;
 pub mod entity;
 pub mod errors;
 pub mod gpu_bandwidth;
+pub mod gpu_error;
 pub mod gpu_state;
 pub mod identity;
 pub mod isolated;

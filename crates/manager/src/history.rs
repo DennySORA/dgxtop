@@ -69,6 +69,13 @@ impl Present {
             .saturating_sub(self.behind_s)
     }
 
+    /// When the boot clock stood at `boot_ns`, UTC.
+    pub(crate) fn utc_ns_of(&self, boot_ns: u64) -> i64 {
+        let ago_ns = self.boot_ns.saturating_sub(boot_ns);
+        self.utc_ns
+            .saturating_sub(i64::try_from(ago_ns).unwrap_or(i64::MAX))
+    }
+
     /// When the second `utc_s` became the last one, on the boot clock.
     fn came_ns(&self, utc_s: i64) -> u64 {
         let second = utc_s.saturating_add(self.behind_s);
@@ -84,6 +91,8 @@ impl Present {
 pub(crate) struct OpenedRun {
     pub(crate) detail: RunDetail,
     pub(crate) axis: TimeAxis,
+    /// What its GPUs did meanwhile.
+    pub(crate) gpu_charts: Vec<HistoryChartView>,
 }
 
 /// The charts of a view.
@@ -210,20 +219,23 @@ impl HistoryCharts {
         (view, is_waiting)
     }
 
-    /// The run `request` names with its charts; `None` when it is not
-    /// listed.
+    /// The run `request` names with its charts, also those that `pick`
+    /// chooses of the GPUs with its labels; `None` when it is not listed.
     pub(crate) fn run(
         &mut self,
         request: Option<&RunRequest>,
         now: &Present,
+        pick: impl FnOnce(&[String]) -> Vec<ChartSpec>,
     ) -> Option<&OpenedRun> {
         let last = self.run.take();
         let request = request?;
         let mut pages = self.history.open();
-        let detail = pages.run(request, self.utc_offset_s);
+        let detail = pages.run(request, self.utc_offset_s)?;
+        let specs = pick(&detail.run.info.gpus).into_iter();
+        let gpu_charts = specs.map(|spec| chart(&mut pages, &spec, &detail.window));
+        let gpu_charts = gpu_charts.collect();
         let is_waiting = pages.is_waiting();
         drop(pages);
-        let detail = detail?;
         let stays = self.run_wait.holds(is_waiting, now.boot_ns);
         let last = last.filter(|last| stays && last.detail.run.info.key == request.key);
         let run = last.unwrap_or_else(|| {
@@ -231,6 +243,7 @@ impl HistoryCharts {
             OpenedRun {
                 axis: self.axis((detail.bar, detail.window), detail.lived, goes_on),
                 detail,
+                gpu_charts,
             }
         });
         Some(self.run.insert(run))
@@ -588,12 +601,25 @@ mod tests {
             latest_s: desk.now().latest_s(),
         };
         let (now, asked) = (desk.now(), request(&desk, 10, None));
-        let run = desk.charts.run(Some(&asked), &now).unwrap().clone();
+        let other = request(&desk, 11, None);
+        let mut run_of = |asked: Option<&RunRequest>| {
+            let run = desk.charts.run(asked, &now, |gpus| {
+                assert_eq!(gpus, ["GPU 0"]);
+                vec![cpu()]
+            });
+            run.cloned()
+        };
+        let run = run_of(Some(&asked)).unwrap();
         assert_eq!(run.axis.bar, BarSize::OneSecond);
         assert_eq!(run.axis.end_s(), now.latest_s() + 1);
         assert!(run.axis.came_ns.is_some());
-        assert_eq!(desk.charts.run(Some(&request(&desk, 11, None)), &now), None);
-        assert_eq!(desk.charts.run(None, &now), None);
+        let [chart] = run.gpu_charts.as_slice() else {
+            panic!("one chart was picked");
+        };
+        assert_eq!(chart.means.len(), run.detail.window.count, "the same bars");
+        assert_eq!((chart.mean, chart.peak), (Some(20.0), Some(20.0)));
+        assert_eq!(run_of(Some(&other)), None);
+        assert_eq!(run_of(None), None);
         // All of it shows, so there is nothing to go back to.
         assert_eq!(run.axis.beside(Stretch::default(), false).until_s, None);
     }

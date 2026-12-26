@@ -8,6 +8,7 @@ use dgxtop_core::testing::FakeClock;
 
 use super::activity::{Mean, Means, VALUES};
 use super::busy::{Part, Worked};
+use super::errors::Trouble;
 use super::processes::{Listed, Sampled};
 use super::*;
 use crate::files::tests::Tree;
@@ -33,6 +34,8 @@ struct Told {
     graphics: Result<Vec<Listed>, Missing>,
     samples: Vec<Sampled>,
     fallen_off: Option<&'static str>,
+    /// What it reported of every GPU; `None` while it does not.
+    trouble: Option<Trouble>,
     /// It gives no list of its GPUs.
     is_silent: bool,
     is_lost: bool,
@@ -56,6 +59,7 @@ impl Fake {
             graphics: Err(Missing::Unsupported),
             samples: Vec::new(),
             fallen_off: None,
+            trouble: Some(Trouble::default()),
             is_silent: false,
             is_lost: false,
             absent: None,
@@ -148,6 +152,10 @@ impl Driver for Fake {
             told.sampled_since.push(since_us);
             Ok(told.samples.clone())
         })
+    }
+
+    fn trouble(&self, _gpu: &Gpu) -> Option<Trouble> {
+        self.change(|told| told.trouble)
     }
 
     fn is_lost(&self) -> bool {
@@ -476,9 +484,21 @@ fn a_gpu_that_fell_off_takes_only_its_own_values() {
     nvml.discover();
     told(&mut nvml, ReadGroup::GpuHealth);
     fake.change(|told| told.fallen_off = Some(RTX));
+    let gone = Trouble {
+        errors: 2,
+        began_with: 79,
+        began_ns: 5_000_000,
+        ..Trouble::default()
+    };
+    fake.change(|told| told.trouble = Some(gone));
     let now = told(&mut nvml, ReadGroup::Gpu);
     assert_eq!(now["rtx:temperature"], Err(Missing::Removed));
+    assert_eq!(now["rtx:errors.code"], Ok(Scalar::Whole(79)), "why");
+    assert_eq!(now["rtx:errors.time"], Ok(Scalar::Whole(5)));
     assert_eq!(now["other:temperature"], Ok(Scalar::Whole(50)));
+    fake.change(|told| told.trouble = None);
+    let now = told(&mut nvml, ReadGroup::Gpu);
+    assert_eq!(now["other:errors"], Err(Missing::Unsupported));
     let health = told(&mut nvml, ReadGroup::GpuHealth);
     assert_eq!(health["rtx:cores"], Err(Missing::Removed));
     fake.change(|told| told.uuids = vec![OTHER]);

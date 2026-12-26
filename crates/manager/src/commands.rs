@@ -5,7 +5,7 @@ use dgxtop_core::action::{Refusal, Signal, StopOutcome, StopReport, StopRequest}
 use dgxtop_core::commands::{About, Command, CommandResult, Setting};
 use dgxtop_core::identity::ProcessKey;
 use dgxtop_core::ports::ControlCompletion;
-use dgxtop_core::view::BannerLevel;
+use dgxtop_core::view::Severity;
 
 use crate::manager::Manager;
 use crate::presentation::ended_runs;
@@ -32,8 +32,8 @@ impl Manager {
     pub(crate) fn on_completion(&mut self, completion: ControlCompletion) {
         match completion {
             ControlCompletion::SettingsSaved(saved) => {
-                if let Some((level, text)) = self.settings.on_saved(saved) {
-                    self.tell(About::Setting, level, text);
+                if let Some((severity, text)) = self.settings.on_saved(saved) {
+                    self.tell(About::Setting, severity, text);
                 }
                 self.outdate_frame();
             }
@@ -42,8 +42,12 @@ impl Manager {
         }
     }
 
-    pub(crate) fn tell(&self, about: About, level: BannerLevel, text: String) {
-        self.session.tell(CommandResult { about, level, text });
+    pub(crate) fn tell(&self, about: About, severity: Severity, text: String) {
+        self.session.tell(CommandResult {
+            about,
+            severity,
+            text,
+        });
     }
 
     fn change_setting(&mut self, setting: &Setting) {
@@ -51,8 +55,8 @@ impl Manager {
         let interval_ms = self.settings.current().interval_ms;
         self.telemetry
             .read_every(interval_ms, self.settings.current().gpu_enabled);
-        if let Some((level, text)) = told {
-            self.tell(About::Setting, level, text);
+        if let Some((severity, text)) = told {
+            self.tell(About::Setting, severity, text);
         }
     }
 
@@ -64,7 +68,7 @@ impl Manager {
             count => format!("deleted {count} runs from the Process History"),
         };
         self.history.delete(runs);
-        self.tell(About::Deletion, BannerLevel::Info, text);
+        self.tell(About::Deletion, Severity::Info, text);
     }
 
     /// Hands the request to its worker, with the rule in force now.
@@ -78,7 +82,7 @@ impl Manager {
         if self.stops.try_send(request).is_err() {
             let pid = target.pid;
             let text = format!("signal not sent to pid {pid}: too many processes are being ended");
-            self.tell(About::Stop(target), BannerLevel::Error, text);
+            self.tell(About::Stop(target), Severity::Error, text);
         }
     }
 
@@ -98,20 +102,18 @@ impl Manager {
             StopOutcome::StillRunning | StopOutcome::Refused(_) => {}
         }
         let pid = target.pid;
-        let (level, text) = match outcome {
+        let (severity, text) = match outcome {
             StopOutcome::Sent => (
-                BannerLevel::Info,
+                Severity::Info,
                 format!("pid {pid}: signal sent (exit not observed)"),
             ),
-            StopOutcome::Exited => (BannerLevel::Info, format!("pid {pid}: exit observed")),
-            StopOutcome::StillRunning => {
-                (BannerLevel::Warning, format!("pid {pid}: still running"))
-            }
+            StopOutcome::Exited => (Severity::Info, format!("pid {pid}: exit observed")),
+            StopOutcome::StillRunning => (Severity::Warning, format!("pid {pid}: still running")),
             StopOutcome::Refused(refusal) => (
-                BannerLevel::Error,
+                Severity::Error,
                 format!("signal not sent to pid {pid}: {refusal}"),
             ),
         };
-        self.tell(About::Stop(target), level, text);
+        self.tell(About::Stop(target), severity, text);
     }
 }

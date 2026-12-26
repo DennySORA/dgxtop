@@ -67,10 +67,10 @@ of the whole machine.
   leaves the list as soon as it exits.
 - **Process History.** Every GPU process is recorded as a run, from start to end: its runtime, peak
   GPU memory and RAM, GPU and CPU use, and how it ended: exited with a code, killed by a signal,
-  stopped from dgxtop, most likely the OOM killer, or still running. Open a run for its full
-  command line, working folder and charts of its CPU, memory, GPU, threads, open files, disk and
-  network. Delete the runs you no longer need, marked one by one or all at once. When a run of five
-  minutes or longer ends, a card on whatever view you are on says how; `Enter` opens it.
+  stopped from dgxtop, most likely the OOM killer, by an error of its GPU, or still running. Open a
+  run for its full command line, working folder and charts of its CPU, memory, GPU, threads, open
+  files, disk and network, and of what its GPUs drew and how hot they got. Delete the runs you no
+  longer need, marked one by one or all at once.
 - **Overview History and GPU History.** Two tabs of bars of 1 second to 24 hours on the local
   clock, with now, average and maximum on every chart and the energy on the power charts. Every
   second is recorded, so last night's training is there second by second: go back in time, or
@@ -82,7 +82,8 @@ of the whole machine.
   CPU's power can be read, the machine's power is the total of the CPU and the GPUs and the CPU's
   own, each with its energy.
 - **Full GPU details.** One GPU at a time:
-  - performance state, throttle reasons and how long each of them held it back, clocks;
+  - performance state, throttle reasons and how long each of them held it back, clocks, and the
+    errors the driver reported since dgxtop started;
   - its engines, and on a GPU whose driver counts it (an RTX 5080 does; an RTX 3060 and a GB10 do
     not) what the shaders do: graphics, SM, occupancy, tensor, FP64, FP32, FP16, integer and memory
     bandwidth, each as its share of what the chip can do;
@@ -115,14 +116,20 @@ of the whole machine.
   `avail` on the Memory panel does. A host at 70 % of its RAM can read 0 % pressure. The
   Overview lists a pressure only while one of its averages is above zero, and writes `avail`
   with its share of the RAM, in the color of how little is left.
-- **A slowed GPU says so.** When the driver holds a GPU's clocks down for heat, a hardware
-  signal, a power cap or the voltage limit, a banner on every view says it in plain words, with
-  the clock against the boost maximum, whether it is normal and what to check (`GPU 0 slowed
-  down: power limit 360 W · 2715 of 3090 MHz · normal under load, a limit up to 390 W lifts it`),
-  and the GPU's line shows `▼` with the reason beside its temperature. The banner stays ten
-  seconds past the last such reading, so it does not flicker; `Esc` hides it once known, until a
-  new reason appears. A GPU at rest is never called slowed down for a limit its driver names all
-  day.
+- **Quiet until something needs you.** One line at the right end of the last row says it, one
+  thing at a time and the most serious first. Nothing makes way for it and it covers nothing:
+  - a GPU that heat, its power supply or its own protection slows down, with its clock against the
+    boost maximum and what to check (`GPU 0 is slowed by heat: 91 °C, 1500 of 3090 MHz · check its
+    cooling`);
+  - an error of the GPU itself that the driver reports (`Xid`), in words, with what helps;
+  - a job that worked for half an hour or longer, then rests far longer than it ever did and still
+    holds its GPU memory: it may hang;
+  - RAM, GPU memory or a file system that is full within hours at this pace;
+  - a run of five minutes or longer that failed or crashed, with how and when.
+
+  It stays until it is over or `Esc` hides it, and `f` opens the run it is about. A long run that
+  ended well is told for eight seconds. A power cap or the voltage limit is how a GPU works under
+  load: the GPU view names it, no message does.
 - **Made for DGX Spark.** On the GB10's unified memory, the RAM bar splits into the system's share
   and each GPU job's share, and the GPU view shows what is still available and the memory
   pressure where other tools print a VRAM size the GPU does not have. dgxtop also reads the
@@ -224,7 +231,8 @@ utilization there (`util 0`, or the GPU's own, `dev 0`,
 where the driver gives none per process, as on the GB10) and its memory there (`mem 0`); past four
 GPUs, the rest are in the sums (`util Σ`, `mem Σ`). `dev` is every process on that GPU together, so
 while two jobs share it, both runs show their sum; the list's start and run times tell which ran at
-once. When the
+once. What its GPUs drew, with the energy, and their temperature are the whole GPU's too, and say
+so. When the
 charts do not fit at a legible height they go on pages under a line that names the page, and
 `↑` / `↓` turn them. `/` filters the runs by name or PID. `g` / `G` go to the top / the end of
 the list. `Space` marks a run, `a` marks every ended run, and `d` deletes the marked runs, or the selected
@@ -391,6 +399,7 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 | `g` | Cycle the GPU filter (all GPUs → each GPU) |
 | `/` | Filter processes, or Process History's runs, by name or PID (`Enter` applies, `Esc` clears; `Ctrl-B`/`Ctrl-F`/`Ctrl-A`/`Ctrl-E` move the cursor) |
 | `K` / `F9` | Stop the selected process with SIGTERM / SIGKILL (asks for confirmation) |
+| `f`, `Esc` | Open the run that the message in the last row is about; hide the message |
 | `y`/`Enter`, `n`/`Esc` | Answer the question: do it / leave it |
 | `h`/`l`, `←`/`→` | Previous / next GPU in the GPU view; previous / next bar size in the history views (also `W` / `w`) |
 | `k`/`j`, `↑`/`↓` | Previous / next page in the GPU view and of an opened run's charts; previous / next run in the Process History list; `GPU Overview` and each GPU in the GPU History; scroll the Overview History's charts when they do not all fit |

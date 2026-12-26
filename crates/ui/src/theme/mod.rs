@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use dgxtop_core::config::Theme;
 use dgxtop_core::metric::Unit;
 use dgxtop_core::num::ToF64Lossy;
-use dgxtop_core::view::{BannerLevel, MemoryHolder, MetricCell};
+use dgxtop_core::view::{MemoryHolder, MetricCell, Severity};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
@@ -256,12 +256,12 @@ impl ThemePalette {
         }
     }
 
-    /// The color a message of `level` is marked with.
-    pub(crate) const fn banner_color(&self, level: BannerLevel) -> Color {
-        match level {
-            BannerLevel::Info => self.primary,
-            BannerLevel::Warning => self.warning,
-            BannerLevel::Error => self.danger,
+    /// The color a message of `severity` is marked with.
+    pub(crate) const fn severity_color(&self, severity: Severity) -> Color {
+        match severity {
+            Severity::Info => self.primary,
+            Severity::Warning => self.warning,
+            Severity::Error => self.danger,
         }
     }
 

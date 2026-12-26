@@ -8,12 +8,14 @@ use std::sync::Arc;
 use dgxtop_core::action::Stopping;
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::config::{Motion, OverviewPanel, Theme};
-use dgxtop_core::view::{Banner, BannerTopic};
+use dgxtop_core::process_history::EndCause;
+use dgxtop_core::view::{Alert, FinishedRun};
 use ratatui::layout::Rect;
 
 use super::*;
 use crate::scene::Hit;
 use crate::stage::{Screen, at_rest};
+use crate::state::Message;
 use crate::test_fixtures::{self, finished_run, process_key, processes_view};
 use crate::viewer;
 
@@ -176,9 +178,12 @@ impl Desk {
         sent
     }
 
-    fn notices(&self) -> Vec<&str> {
-        let notices = self.ui().notices.iter();
-        notices.map(|notice| notice.text.as_str()).collect()
+    /// What the line for messages says of what was just done.
+    fn answer(&self) -> Option<&str> {
+        match self.ui().messages.now(&self.model.alerts)? {
+            (Message::Answer(answer), _) => Some(&answer.text),
+            _ => None,
+        }
     }
 
     fn selected(&self) -> Option<i32> {
@@ -186,9 +191,10 @@ impl Desk {
         selected.map(|key| key.pid.get())
     }
 
-    /// The pid of the finished run the screen tells of.
+    /// The pid of the run the line for messages is about.
     fn told(&self) -> Option<i32> {
-        self.screen().scene.finished().map(|run| run.pid.get())
+        let (message, _) = self.ui().messages.now(&self.model.alerts)?;
+        message.run().map(|run| run.pid.get())
     }
 
     /// The tab shown.
@@ -428,22 +434,17 @@ fn a_selected_process_opens_its_whole_history() {
     assert_eq!((desk.tab(), desk.opened()), (Tab::ProcessHistory, None));
 }
 
-/// A run that finishes is told once and for a while, those from before the
-/// first readings are not; of several one comes after another.
+/// A run that ends well is told once and for a while, several together;
+/// those from before the first readings are not.
 #[test]
-fn a_finished_run_is_told_once_and_for_a_while() {
+fn a_run_that_ends_well_is_told_for_a_while() {
     let mut desk = Desk::new();
     desk.finish([1]);
-    assert_eq!(desk.told(), None, "it finished before the screen was there");
+    assert_eq!(desk.told(), None, "it ended before the screen was there");
     assert!(!desk.controller.is_timed());
     desk.finish([2]);
-    let screen = desk.screen();
-    assert!(
-        screen.contains("■ job-2  exited (code 0)"),
-        "{}",
-        screen.text()
-    );
-    assert!(screen.contains("ran 2h 15m · peak GPU memory 61.8 GiB"));
+    let words = "job-2 finished after 2h 15m, at 14:02   f  open";
+    assert!(desk.screen().contains(words), "{}", desk.screen().text());
     desk.wait(7);
     desk.read();
     assert_eq!(desk.told(), Some(2));
@@ -451,79 +452,92 @@ fn a_finished_run_is_told_once_and_for_a_while() {
     desk.read();
     assert_eq!(desk.told(), None);
     assert!(!desk.controller.is_timed(), "nothing is left to wait for");
-
     desk.finish([3, 4, 5]);
-    assert!(desk.screen().contains("+2 more"));
+    assert_eq!(desk.told(), Some(5));
+    assert!(desk.screen().contains("at 14:02  +2"));
     desk.wait(8);
-    assert_eq!(desk.told(), Some(4));
-    desk.keys("Esc");
-    assert_eq!(desk.told(), Some(5), "the next one comes at once");
-    assert!(!desk.screen().contains("more"));
-    desk.wait(7);
-    assert_eq!(desk.told(), Some(5), "and stays as long");
-    desk.keys("Esc");
-    assert_eq!(desk.told(), None);
+    assert_eq!(desk.told(), None, "all of them were told");
 }
 
-/// `Enter` or a click opens what is recorded of a finished run, from any
-/// view, and leads back there.
+/// `f` or a click on its name opens what is recorded of the run that the
+/// message is about, from any view, and leads back there.
 #[test]
-fn a_finished_run_opens_its_history() {
-    for prepare in ["1", "4", "5", "0", "4 0"] {
+fn a_run_that_ended_opens_its_history() {
+    for prepare in ["1", "4", "5", "7", "0", "4 0"] {
         for click in [false, true] {
             let mut desk = Desk::new();
             desk.keys(prepare);
             let before = desk.ui().shown;
-            desk.finish([2, 3]);
+            desk.finish([2]);
             if click {
-                desk.click("job-2");
+                desk.click("f  open");
             } else {
-                desk.keys("Enter");
+                desk.keys("f");
             }
             assert_eq!(desk.tab(), Tab::ProcessHistory, "{prepare}, {click}");
             assert_eq!(desk.opened(), Some(2), "{prepare}, {click}");
-            assert_eq!(desk.told(), Some(3), "it was told");
-            desk.keys("Esc Esc");
+            assert_eq!(desk.told(), None, "it was seen");
+            desk.keys("Esc");
             assert_eq!((desk.ui().shown, desk.opened()), (before, None));
         }
     }
 }
 
-/// What is typed or asked has its keys to itself: the word about a run
-/// names none then, and stands behind a question.
+/// What failed stays until somebody saw it. `Esc` hides one after another,
+/// the most serious first, and then does what it does here.
 #[test]
-fn a_finished_run_takes_no_key_from_what_is_typed_or_asked() {
+fn what_needs_the_owner_stays_until_it_is_hidden() {
+    let alert = |severity, text: &str| Alert {
+        severity,
+        text: text.to_owned(),
+        subject: text.to_owned(),
+        run: None,
+    };
+    let (heat, full) = (
+        alert(Severity::Error, "GPU 0 is slowed by heat"),
+        alert(Severity::Warning, "RAM is full in about 2 h"),
+    );
+    let mut desk = Desk::new();
+    desk.read();
+    desk.model.alerts = vec![heat.clone(), full];
+    desk.model.finished = vec![FinishedRun {
+        cause: EndCause::OutOfMemory,
+        ..finished_run(2)
+    }];
+    desk.keys("z");
+    desk.wait(3_600);
+    assert!(!desk.controller.is_timed());
+    for (told, more) in [
+        ("is slowed by heat", "  +2"),
+        ("job-2 ran out of memory", "  +1"),
+        ("RAM is full in about 2 h", ""),
+    ] {
+        let screen = desk.screen();
+        let row = screen.row(desk.size.1 - 1);
+        assert!(row.contains(told) && row.contains(more), "{row}");
+        assert!(desk.ui().zoomed, "the message goes first");
+        desk.click("Esc");
+    }
+    assert_eq!(desk.told(), None);
+    desk.keys("Esc");
+    assert!(!desk.ui().zoomed);
+    desk.model.alerts = vec![heat, alert(Severity::Error, "GPU 1 is slowed by heat")];
+    let screen = desk.screen();
+    assert!(screen.contains("GPU 1 is slowed") && !screen.contains("GPU 0 is slowed"));
+}
+
+/// A message is not in the way of what is typed or asked.
+#[test]
+fn a_message_waits_while_something_is_typed_or_asked() {
     let mut desk = Desk::new();
     desk.keys("j");
     desk.finish([2]);
-    desk.keys("/ p");
-    let screen = desk.screen();
-    assert!(screen.contains("job-2") && !screen.contains("Enter history · Esc close"));
-    desk.keys("Enter");
-    assert_eq!(desk.ui().processes.filter.text(), "p");
-    assert_eq!(desk.tab(), Tab::Overview);
-    desk.keys("K");
-    assert_eq!(desk.told(), None);
-    desk.click("job-2");
-    desk.keys("Enter");
-    assert_eq!(desk.commands().len(), 1, "the signal");
-    assert_eq!(desk.told(), Some(2));
-}
-
-/// `s` sorts, `r` turns the order round, `g` lists one GPU's processes.
-#[test]
-fn the_process_table_sorts_and_picks_a_gpu_at_once() {
-    let mut desk = Desk::new();
-    desk.busy = true;
-    desk.keys("s s");
-    assert!(desk.screen().contains("sort CPU % ▼"));
-    desk.keys("r");
-    assert!(desk.screen().contains("sort CPU % ▲"));
-    desk.keys("g g");
-    let screen = desk.screen();
-    assert!(screen.contains("· GPU 1") && !screen.contains("worker"));
-    desk.keys("g");
-    assert!(desk.screen().contains("worker"));
+    for keys in ["/", "Esc K"] {
+        desk.keys(keys);
+        assert!(!desk.screen().contains("job-2 finished"), "{keys}");
+    }
+    desk.keys("n");
+    assert!(desk.screen().contains("job-2 finished"));
 }
 
 /// The list narrows while the filter is typed; `Enter` keeps it, `Esc`
@@ -566,7 +580,7 @@ fn a_signal_is_asked_for_and_sent_once() {
     ] {
         let mut desk = Desk::new();
         desk.keys(ask);
-        assert_eq!(desk.notices(), [NOTHING_SELECTED]);
+        assert_eq!(desk.answer(), Some(NOTHING_SELECTED));
         desk.keys("Esc j j");
         desk.keys(ask);
         let screen = desk.screen();
@@ -598,7 +612,7 @@ fn a_question_waits_for_its_answer() {
     for answer in ["n", "Esc"] {
         desk.keys(answer);
         assert_eq!(desk.ui().mode, Mode::Normal);
-        assert!(desk.notices().is_empty() && desk.commands().is_empty());
+        assert!(desk.answer().is_none() && desk.commands().is_empty());
         desk.keys("K");
     }
     // The buttons answer too.
@@ -617,7 +631,7 @@ fn a_question_stays_open_while_the_manager_takes_no_command() {
     desk.keys("y");
     assert!(matches!(desk.ui().mode, Mode::Asking(_)));
     let told = "command queue busy: the signal was not sent; try again";
-    assert_eq!(desk.notices(), [told]);
+    assert_eq!(desk.answer(), Some(told));
     desk.busy = false;
     desk.keys("y");
     assert_eq!(desk.commands().len(), 1);
@@ -656,31 +670,31 @@ fn a_read_only_run_refuses_instead_of_asking() {
     desk.keys("j K");
     assert_eq!(desk.ui().mode, Mode::Normal);
     let told = "not ended: read-only: no process may be ended";
-    assert_eq!(desk.notices(), [told]);
+    assert_eq!(desk.answer(), Some(told));
 }
 
-/// What became of a signal takes the place of what was said of it before;
-/// a click lets a message go, and so does time.
+/// The last word on a command counts, and goes by itself. It takes no `Esc`
+/// from what is on the screen.
 #[test]
 fn what_became_of_a_command_is_told() {
     let mut desk = Desk::new();
     let about = About::Stop(process_key(4242, 90_100));
-    let told = |level, text: &str| CommandResult {
+    let told = |severity, text: &str| CommandResult {
         about: about.clone(),
-        level,
+        severity,
         text: text.to_owned(),
     };
-    let sent = told(BannerLevel::Info, "signal sent");
+    let sent = told(Severity::Info, "signal sent");
     desk.controller.on_result(&sent, desk.now);
-    let gone = told(BannerLevel::Info, "exit observed");
+    let gone = told(Severity::Info, "exit observed");
     desk.controller.on_result(&gone, desk.now);
-    assert_eq!(desk.notices(), ["exit observed"]);
+    assert_eq!(desk.answer(), Some("exit observed"));
     assert!(desk.controller.is_timed());
-    desk.click("exit observed");
-    assert!(desk.notices().is_empty() && !desk.controller.is_timed());
+    desk.keys("z Esc");
+    assert!(desk.answer().is_none() && !desk.ui().zoomed);
     desk.controller.on_result(&sent, desk.now);
     desk.controller.tick(Duration::from_secs(60));
-    assert_eq!(desk.notices(), [""; 0]);
+    assert!(desk.answer().is_none() && !desk.controller.is_timed());
 }
 
 /// `z` leaves the Overview to the processes until `z`, `Esc` or another
@@ -762,7 +776,7 @@ fn quick_presses_of_the_interval_keys_add_up() {
         "and not beyond the end"
     );
     let told = "everything is already read as often as it can be";
-    assert_eq!(desk.notices(), [told]);
+    assert_eq!(desk.answer(), Some(told));
 }
 
 /// A shared RAM's processes scroll by their own keys and under the wheel.
@@ -1000,14 +1014,14 @@ fn an_opened_run_has_keys_of_its_own() {
     desk.keys("y");
     let copied = desk.controller.take_clipboard().unwrap();
     assert!(copied.ends_with("--preview-method auto"), "{copied}");
-    assert_eq!(desk.notices(), ["command line copied to the clipboard"]);
+    assert_eq!(desk.answer(), Some("command line copied to the clipboard"));
     assert_eq!(desk.controller.take_clipboard(), None);
-    desk.keys("Esc 1 3 6");
+    desk.keys("1 3 6");
     assert_eq!(desk.opened(), Some(42), "it stays open");
     desk.runs().opened = None;
     desk.keys("y");
-    assert_eq!(desk.notices(), ["no command line to copy"]);
-    desk.keys("Esc Esc");
+    assert_eq!(desk.answer(), Some("no command line to copy"));
+    desk.keys("Esc");
     assert_eq!(desk.opened(), None);
 }
 
@@ -1025,21 +1039,19 @@ fn marked_runs_are_deleted_together() {
     desk.keys("y");
     assert_eq!(desk.commands(), [Command::DeleteRuns(vec![ended.clone()])]);
     assert_eq!(desk.ui().history.marked, [ended].into(), "until it is gone");
-    let told = |level| CommandResult {
+    let told = |severity| CommandResult {
         about: About::Deletion,
-        level,
+        severity,
         text: "told".to_owned(),
     };
-    desk.controller
-        .on_result(&told(BannerLevel::Error), desk.now);
+    desk.controller.on_result(&told(Severity::Error), desk.now);
     assert_eq!(desk.ui().history.marked.len(), 1, "refused, it stays");
     desk.keys("Esc d y");
     assert!(desk.commands().is_empty(), "the cursor is on a running one");
     let refused = "nothing to delete: a running run stays until it ends";
-    assert_eq!(desk.notices(), [refused]);
+    assert_eq!(desk.answer(), Some(refused));
     desk.keys("Esc k d y");
-    desk.controller
-        .on_result(&told(BannerLevel::Info), desk.now);
+    desk.controller.on_result(&told(Severity::Info), desk.now);
     assert_eq!(desk.commands().len(), 1);
     assert!(desk.ui().history.marked.is_empty());
 }
@@ -1091,33 +1103,6 @@ fn the_runs_are_filtered_by_the_manager() {
     assert_eq!(desk.model.session.filter, "");
 }
 
-/// `Esc` hides the warning of a slowdown that is known until a new cause
-/// comes (D-147); the zoom behind it closes with the next one.
-#[test]
-fn esc_hides_a_known_warning_until_a_new_cause() {
-    let slowdown = |causes| Banner {
-        level: BannerLevel::Warning,
-        text: "GPU 0 slowed down".into(),
-        topic: Some(BannerTopic {
-            subject: "gpu-slowdown:gpu:GPU-a".into(),
-            causes,
-        }),
-    };
-    let lasting = Banner::new(BannerLevel::Error, "history is not saved");
-    let mut desk = Desk::new();
-    desk.model.banners = vec![slowdown(0x400), lasting];
-    desk.keys("z");
-    assert!(desk.screen().contains("slowed down"));
-    desk.click("Esc");
-    let screen = desk.screen();
-    assert!(!screen.contains("slowed down") && screen.contains("is not saved"));
-    assert!(desk.ui().zoomed, "the warning went first");
-    desk.keys("Esc");
-    assert!(!desk.ui().zoomed);
-    desk.model.banners = vec![slowdown(0x400 | 0x20)];
-    assert!(desk.screen().contains("slowed down"), "heat is new");
-}
-
 /// The arrows change the setting under the cursor up to the end of its
 /// values, `Space` goes round them, and a click sets the value it hits. All
 /// of it shows with the next frame.
@@ -1149,7 +1134,7 @@ fn a_setting_changes_by_keys_and_by_clicks() {
     desk.keys("Space");
     assert!(!desk.ui().settings.gpu_enabled, "it was not sent");
     let told = "command queue busy: the setting was not sent; try again";
-    assert_eq!(desk.notices(), [told]);
+    assert_eq!(desk.answer(), Some(told));
 }
 
 /// What the Manager refuses to change goes back as soon as it says so.
@@ -1164,13 +1149,13 @@ fn a_refused_change_goes_back() {
     assert_eq!(desk.ui().settings.stopping, Stopping::Ask);
     let refused = CommandResult {
         about: About::Setting,
-        level: BannerLevel::Warning,
+        severity: Severity::Warning,
         text: "still read-only: this run was started that way".into(),
     };
     desk.controller.on_result(&refused, desk.now);
     desk.read();
     assert_eq!(desk.ui().settings.stopping, Stopping::Never);
-    assert_eq!(desk.notices(), [refused.text]);
+    assert_eq!(desk.answer(), Some(refused.text.as_str()));
 }
 
 /// On a screen too small for the panels no key acts on what is not seen.
@@ -1181,7 +1166,7 @@ fn a_screen_too_small_shields_the_panels() {
     desk.size = (60, 12);
     desk.keys("K F9 j i s");
     assert_eq!(desk.selected(), Some(4242));
-    assert!(desk.commands().is_empty() && desk.notices().is_empty());
+    assert!(desk.commands().is_empty() && desk.answer().is_none());
     assert_eq!(desk.ui().mode, Mode::Normal);
 }
 

@@ -1,4 +1,5 @@
-//! The driver's library. Only this and [`super::gpm`] know its types.
+//! The driver's library. Only this, [`super::gpm`] and [`super::errors`]
+//! know its types.
 //!
 //! A handle of a GPU borrows the library, so each reading looks its GPU up:
 //! by its place in the driver's list and then whether it is still the one
@@ -7,6 +8,7 @@
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
+use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::entity::attributes;
 use dgxtop_core::gpu_state::{GpuLink, GpuPeer, PeerAccess, format_peers};
 use dgxtop_core::reading::Missing;
@@ -25,6 +27,7 @@ use nvml_wrapper::{Device, Nvml, cuda_driver_version_major, cuda_driver_version_
 
 use super::activity::Means;
 use super::busy::{Part, Worked};
+use super::errors::{Errors, Trouble};
 use super::gpm::{self, Gpm};
 use super::processes::{Listed, Sampled};
 
@@ -162,15 +165,20 @@ pub(super) trait Driver: Send {
     /// What the driver sampled of the processes after `since_us`, on its own
     /// clock.
     fn samples(&self, gpu: &Gpu, since_us: u64) -> Result<Vec<Sampled>, Missing>;
+    /// What went wrong with `gpu`, also when it is gone since; `None` where
+    /// the driver does not tell.
+    fn trouble(&self, gpu: &Gpu) -> Option<Trouble>;
     /// Whether the driver went away or was replaced: nothing answers until
     /// it is opened again.
     fn is_lost(&self) -> bool;
 }
 
 /// Loads the library the system has, which finds the driver.
-pub(super) fn open() -> Result<Box<dyn Driver>, String> {
+pub(super) fn open(clock: &Arc<dyn TimeProvider>) -> Result<Box<dyn Driver>, String> {
     let nvml = Nvml::init().map_err(|error| why_not_open(&error))?;
     Ok(Box::new(Library {
+        clock: Arc::clone(clock),
+        errors: OnceCell::new(),
         gpm: OnceCell::new(),
         nvml: Arc::new(nvml),
         is_lost: Cell::new(false),
@@ -223,7 +231,9 @@ pub(super) fn device<'nvml>(nvml: &'nvml Nvml, gpu: &Gpu) -> Result<Device<'nvml
 }
 
 struct Library {
-    /// Since the first question to it; `None` where it does not start.
+    clock: Arc<dyn TimeProvider>,
+    /// Each since the first question to it; `None` where it does not start.
+    errors: OnceCell<Option<Errors>>,
     gpm: OnceCell<Option<Gpm>>,
     nvml: Arc<Nvml>,
     is_lost: Cell<bool>,
@@ -461,6 +471,14 @@ impl Driver for Library {
         let device = self.device(gpu)?;
         let calls = calls.iter();
         Ok(calls.map(|call| self.answer(&device, *call)).collect())
+    }
+
+    fn trouble(&self, gpu: &Gpu) -> Option<Trouble> {
+        let errors = self.errors.get_or_init(|| {
+            let (nvml, clock) = (Arc::clone(&self.nvml), Arc::clone(&self.clock));
+            Errors::start(nvml, self.gpus().unwrap_or_default(), clock)
+        });
+        errors.as_ref()?.of(gpu)
     }
 
     fn activity(&self, gpu: &Gpu) -> Result<Option<Means>, Missing> {

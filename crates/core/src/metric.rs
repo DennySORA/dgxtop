@@ -290,6 +290,13 @@ metrics! {
     GpuActivityInteger = "gpu.activity.integer", Percent, "Integer active";
     GpuActivityMemory = "gpu.activity.memory", Percent, "Memory bandwidth used";
     GpuNvlinkActive = "gpu.nvlink.active", Count, "NVLink active links";
+    /// Errors the driver reported (Xid) since dgxtop opened it.
+    GpuErrors = "gpu.errors", Count, "GPU errors";
+    /// The number of the error that began the last trouble; 0 before any
+    /// ([`crate::gpu_error`]).
+    GpuErrorCode = "gpu.errors.code", Count, "Last GPU error";
+    /// When that trouble began, on the boot clock.
+    GpuErrorTime = "gpu.errors.time", Milliseconds, "Last GPU error, since boot";
     /// Performance state, 0 (maximum performance) to 15 (minimum).
     GpuPerformanceState = "gpu.performance_state", Count, "GPU performance state";
     /// Why the clocks are held below their target, as the bits of

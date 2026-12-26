@@ -20,17 +20,17 @@ use dgxtop_core::reading::AdapterId;
 use dgxtop_core::schedule::{Delivery, Schedule};
 use dgxtop_core::snapshot::Host;
 use dgxtop_core::users::UserNames;
-use dgxtop_core::view::BannerLevel;
+use dgxtop_core::view::Severity;
 use dgxtop_history::History;
 use dgxtop_state::{Drawn, Trends};
 
 use crate::history::{HistoryCharts, Present};
-use crate::presentation::{Moment, charts, run_request, view_model};
+use crate::presentation::{Cells, Moment, charts, power_and_heat, run_request, view_model};
 use crate::session::{Session, SessionHandle};
 use crate::settings::{RunSettings, StartSettings};
 use crate::shutdown::ShutdownTrigger;
-use crate::slowdown::GpuSlowdowns;
 use crate::telemetry::Telemetry;
+use crate::watch::Watches;
 
 /// What waits for the Manager at most, of the readers and of the workers.
 const INBOX: usize = 64;
@@ -125,7 +125,7 @@ pub struct Manager {
     /// The runs as the screen shows them.
     runs: Arc<ProcessHistoryModel>,
     charts: HistoryCharts,
-    slowdowns: GpuSlowdowns,
+    watches: Watches,
     users: UserNames,
     utc_offset_s: i32,
     pub(crate) session: Session,
@@ -180,7 +180,7 @@ impl Manager {
             probe: ports.probe,
             runs: Arc::default(),
             charts,
-            slowdowns: GpuSlowdowns::default(),
+            watches: Watches::default(),
             users: setup.users,
             utc_offset_s: setup.utc_offset_s,
             session,
@@ -191,7 +191,7 @@ impl Manager {
         };
         if let Some(trouble) = manager.settings.trouble() {
             let trouble = trouble.to_owned();
-            manager.tell(About::Setting, BannerLevel::Warning, trouble);
+            manager.tell(About::Setting, Severity::Warning, trouble);
         }
         manager
     }
@@ -283,7 +283,7 @@ impl Manager {
         self.telemetry.settle(now_ns);
         let snapshot = self.telemetry.state().snapshot();
         self.trends.record(snapshot, now_ns);
-        self.slowdowns.observe(snapshot, now_ns);
+        self.watches.observe(snapshot, now_ns);
         self.charts.outdate();
         if self.history.record(snapshot)
             && let Some(probe) = &self.probe
@@ -337,21 +337,29 @@ impl Manager {
         };
         let columns = self.frame.columns;
         let (snapshot, trends) = (self.telemetry.state().snapshot(), &self.trends);
+        let cells = Cells {
+            snapshot,
+            trends,
+            now_ns,
+        };
         let session = self.session.state();
         let interval_ms = self.settings.current().interval_ms;
         let present = Present::of(&*self.clock, interval_ms);
         let history = self.charts.view(session, columns, &present, |shown| {
-            charts(snapshot, trends, now_ns, session.view, shown)
+            charts(&cells, session.view, shown)
         });
         let asked = run_request(session, columns, &present);
-        let opened_run = self.charts.run(asked.as_ref(), &present);
+        let opened_run = self.charts.run(asked.as_ref(), &present, |gpus| {
+            power_and_heat(&cells, gpus)
+        });
         let model = view_model(&Moment {
             revision: self.frame.revision,
             now_ns,
+            present,
             snapshot,
             trends,
             readers: self.telemetry.readers(),
-            slowdowns: &self.slowdowns.told(),
+            watched: &self.watches.told(),
             session,
             columns,
             settings: &self.settings,

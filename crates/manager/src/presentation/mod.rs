@@ -4,7 +4,7 @@
 //! Only what the shown view draws is worked out. A device's own words are
 //! cleaned on this way, once ([`labels`]).
 
-mod banners;
+mod alerts;
 mod cells;
 mod cpu;
 mod disk;
@@ -19,7 +19,6 @@ mod pressure;
 mod processes;
 mod ranking;
 mod runs;
-mod slowdown_banner;
 mod system;
 #[cfg(test)]
 pub(crate) mod testkit;
@@ -41,13 +40,14 @@ use dgxtop_core::view::{
 };
 use dgxtop_state::Trends;
 
-use self::cells::Cells;
+pub(crate) use self::cells::Cells;
 use self::gpu::Depth;
+pub(crate) use self::history_charts::power_and_heat;
 use self::labels::{label_text, note_text};
 pub(crate) use self::runs::{ended_runs, run_request};
-use crate::history::{ChartSpec, OpenedRun};
+use crate::history::{ChartSpec, OpenedRun, Present};
 use crate::settings::RunSettings;
-use crate::slowdown::GpuSlowdown;
+use crate::watch::Watched;
 
 /// Everything a model is made of.
 #[derive(Clone, Copy)]
@@ -55,11 +55,11 @@ pub(crate) struct Moment<'a> {
     /// Counts the models.
     pub(crate) revision: u64,
     pub(crate) now_ns: u64,
+    pub(crate) present: Present,
     pub(crate) snapshot: &'a Snapshot,
     pub(crate) trends: &'a Trends,
     pub(crate) readers: &'a [ReaderStatus],
-    /// The GPUs their driver slows down, or did a moment ago (D-146).
-    pub(crate) slowdowns: &'a [GpuSlowdown],
+    pub(crate) watched: &'a Watched,
     pub(crate) session: &'a SessionState,
     /// Of the terminal: a chart gets a point for each at most.
     pub(crate) columns: u16,
@@ -84,6 +84,14 @@ impl<'a> Moment<'a> {
         }
     }
 
+    /// `14:02`, the local time of day at `utc_ns`.
+    fn time_of_day(&self, utc_ns: i64) -> String {
+        let seconds = utc_ns.div_euclid(NANOS_PER_SECOND.cast_signed());
+        let minutes = (seconds + i64::from(self.utc_offset_s)).div_euclid(60);
+        let of_the_day = minutes.rem_euclid(24 * 60);
+        format!("{:02}:{:02}", of_the_day / 60, of_the_day % 60)
+    }
+
     /// The readers in trouble.
     fn unwell(&self) -> impl Iterator<Item = &'a ReaderStatus> {
         let readers = self.readers.iter();
@@ -99,31 +107,20 @@ pub(crate) fn view_model(moment: &Moment<'_>) -> ViewModel {
         header: header(moment, &cells),
         session: moment.session.clone(),
         modules: modules(moment, &cells),
-        banners: banners::banners(moment),
+        alerts: alerts::alerts(moment),
         settings: moment.settings.current().clone(),
         held: moment.settings.held(),
         settings_trouble: moment.settings.trouble().map(note_text),
-        finished: runs::finished_runs(moment.processes),
+        finished: runs::finished_runs(moment),
     }
 }
 
 /// The series of the history the shown view draws; `shown` are the ones it
 /// draws now.
-pub(crate) fn charts(
-    snapshot: &Snapshot,
-    trends: &Trends,
-    now_ns: u64,
-    view: ViewKind,
-    shown: &[ChartSpec],
-) -> Vec<ChartSpec> {
-    let cells = Cells {
-        snapshot,
-        trends,
-        now_ns,
-    };
+pub(crate) fn charts(cells: &Cells<'_>, view: ViewKind, shown: &[ChartSpec]) -> Vec<ChartSpec> {
     match view {
-        ViewKind::GpuDetail => history_charts::unlimited_power(&cells),
-        _ => history_charts::history_charts(&cells, shown),
+        ViewKind::GpuDetail => history_charts::unlimited_power(cells),
+        _ => history_charts::history_charts(cells, shown),
     }
 }
 
@@ -235,7 +232,7 @@ mod tests {
     use dgxtop_core::commands::Setting;
     use dgxtop_core::entity::{Entity, EntityKind, SCOPE_HOST, attributes};
     use dgxtop_core::testing::{add, measured, put};
-    use dgxtop_core::view::{BannerLevel, ReaderState};
+    use dgxtop_core::view::ReaderState;
 
     use super::testkit::Stage;
     use super::*;
@@ -318,29 +315,6 @@ mod tests {
         }
         stage.snapshot.host.is_replay = true;
         assert_eq!(view_model(&stage.moment()).header.uptime_s, None);
-    }
-
-    /// The worst comes first.
-    #[test]
-    fn the_banners_tell_what_is_wrong() {
-        let mut stage = Stage::new();
-        stage.disk_history = DiskHistory::Failed("disk full".to_owned());
-        stage.readers = vec![
-            reader(AdapterId::Hwmon, ReaderState::Restarting),
-            reader(AdapterId::Nvml, ReaderState::Stuck),
-        ];
-        let told = |stage: &Stage| -> Vec<(BannerLevel, String)> {
-            let banners = view_model(&stage.moment()).banners.into_iter();
-            banners.map(|banner| (banner.level, banner.text)).collect()
-        };
-        let row = |level, text: &str| (level, text.to_owned());
-        let history = row(
-            BannerLevel::Error,
-            "history is not saved: disk full; it is kept in memory only",
-        );
-        let nvml = row(BannerLevel::Error, "nvml: hangs in the kernel");
-        let hwmon = row(BannerLevel::Warning, "hwmon: broke, starts again soon");
-        assert_eq!(told(&stage), [history, nvml, hwmon]);
     }
 
     /// The GPUs may stand in the snapshot for a moment after they were

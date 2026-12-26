@@ -1,9 +1,7 @@
 //! What the GPU view asks of a card's values (D-47 to D-50): an exact count,
 //! the throttle reasons in words and colors, and the driver's attributes.
 
-use dgxtop_core::gpu_state::{
-    ThrottleSeverity, slowing_reasons, throttle_reasons, throttle_severity,
-};
+use dgxtop_core::gpu_state::{brakes, throttle_reasons};
 use dgxtop_core::view::{GpuCard, GpuDetails, MetricCell};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
@@ -26,44 +24,35 @@ pub(super) fn throttle_text(bits: u64) -> String {
     }
 }
 
-/// The reasons that slow the work on `card` down right now (D-146); 0 when
-/// nothing does, or the GPU reports none.
-fn slowing(card: &GpuCard) -> u64 {
-    let busy = card.utilization.value_f64();
-    exact_count(&card.throttle_reasons).map_or(0, |bits| slowing_reasons(bits, busy))
+/// What of heat and hardware signals slows `card` down now (D-146, D-176);
+/// 0 when nothing does, or the GPU tells no reasons.
+fn brakes_on(card: &GpuCard) -> u64 {
+    exact_count(&card.throttle_reasons).map_or(0, brakes)
 }
 
-/// `▼ thermal slowdown`: what holds the GPU below its clocks right now,
-/// bold in the color of the worst reason (D-146), for the lines read at a
-/// glance.
+/// `▼ thermal slowdown`: what slows the GPU down right now, for the lines
+/// read at a glance. Its usual limits are not told there.
 pub(super) fn slowdown_spans(card: &GpuCard, theme: &ThemePalette) -> Vec<Span<'static>> {
-    let slowing = slowing(card);
-    if slowing == 0 {
+    let reasons = brakes_on(card);
+    if reasons == 0 {
         return Vec::new();
     }
+    let style = theme.danger_style().add_modifier(Modifier::BOLD);
     vec![Span::styled(
-        format!(" {SLOWED} {}", throttle_text(slowing)),
-        throttle_style(slowing, theme).add_modifier(Modifier::BOLD),
+        format!(" {SLOWED} {}", throttle_text(reasons)),
+        style,
     )]
 }
 
 /// Leads a slowdown on a line read at a glance.
 const SLOWED: &str = "▼";
 
-/// The color of the card's throttle reasons: that of the worst one that
-/// slows work down, else the text's.
-pub(super) fn throttle_color(card: &GpuCard, theme: &ThemePalette) -> Style {
-    throttle_style(slowing(card), theme)
-}
-
-/// The color of the worst reason set in `bits`: a slowdown from heat or a
-/// hardware signal is critical, a limit a warning, idle and set clocks
-/// normal.
-fn throttle_style(bits: u64, theme: &ThemePalette) -> Style {
-    match throttle_severity(bits) {
-        Some(ThrottleSeverity::Alert) => Style::new().fg(theme.danger),
-        Some(ThrottleSeverity::Notice) => Style::new().fg(theme.warning),
-        Some(ThrottleSeverity::Benign) | None => theme.text_style(),
+/// The style of the card's throttle reasons: a usual limit is no trouble.
+pub(super) fn throttle_style(card: &GpuCard, theme: &ThemePalette) -> Style {
+    if brakes_on(card) == 0 {
+        theme.text_style()
+    } else {
+        theme.danger_style()
     }
 }
 

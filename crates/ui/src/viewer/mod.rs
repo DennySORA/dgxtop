@@ -1,17 +1,17 @@
-//! What stands on the screen: the header, the lasting warnings, a view or
-//! the live view, the footer, and above them what is said and asked.
+//! What stands on the screen: the header, a view or the live view, the last
+//! row with the keys and the line for messages, and a question above them.
 //!
 //! It is drawn from the readings and the state of the interface alone, once
 //! for each change of them.
 
-mod finished;
 mod footer;
 mod header;
 mod isolation;
 mod live;
-mod messages;
+mod message;
 mod notes;
 mod overview;
+mod question;
 
 use dgxtop_core::view::{CellState, MetricCell, ViewModel};
 use ratatui::layout::Rect;
@@ -53,7 +53,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, input: &Input<'_>) -> Option<Place> 
     }
     let Some(model) = input.model else {
         notes::draw_waiting(canvas, area, theme);
-        footer::draw(canvas, last_row(area), ui, theme);
+        footer::draw_keys(canvas, last_row(area), ui, theme);
         return None;
     };
     let show = Show { model, ui, theme };
@@ -64,21 +64,11 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, input: &Input<'_>) -> Option<Place> 
     } else {
         draw_view(canvas, input.age_ms, &show)
     };
-    let body = finished::draw(canvas, place.body, ui, theme);
-    let question = match &ui.mode {
-        Mode::Asking(question) => Some(question),
-        Mode::Normal | Mode::Filter => None,
-    };
-    if question.is_some() {
+    if let Mode::Asking(question) = &ui.mode {
         canvas.cover();
+        question::draw(canvas, place.body, question, theme);
     }
-    messages::draw_notices(canvas, body, &ui.notices, theme);
-    if let Some(question) = question {
-        messages::draw_question(canvas, place.body, question, theme);
-    }
-    if !live {
-        footer::draw(canvas, last_row(area), ui, theme);
-    }
+    footer::draw(canvas, last_row(area), live, &show);
     Some(place)
 }
 
@@ -102,12 +92,11 @@ fn draw_view(canvas: &mut Canvas<'_>, age_ms: u64, show: &Show<'_>) -> Place {
         age_ms,
     };
     header.draw(canvas, Rect { height: 1, ..area });
-    let under = Rect {
+    let body = Rect {
         y: area.y + 1,
         height: area.height - 2,
         ..area
     };
-    let body = messages::draw_warnings(canvas, under, show);
     let draw = match tab {
         Tab::Overview => overview::draw,
         Tab::Gpu => gpu::draw_view,
@@ -120,7 +109,7 @@ fn draw_view(canvas: &mut Canvas<'_>, age_ms: u64, show: &Show<'_>) -> Place {
     });
     Place {
         tab: tab.number(),
-        body: under,
+        body,
         ground: theme.ground,
     }
 }

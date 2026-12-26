@@ -242,6 +242,8 @@ fn details(cells: &Cells<'_>, gpu: &Entity, card: &GpuCard) -> GpuDetails {
         pcie_replays: cell(Metric::GpuPcieReplays),
         pcie_recoveries: cell(Metric::GpuPcieRecoveries),
         pcie_errors: by_scope(cells, id, Metric::GpuPcieErrors, &PCIE_ERRORS),
+        errors: cell(Metric::GpuErrors),
+        error_code: cell(Metric::GpuErrorCode),
         cores: cell(Metric::GpuCores),
         memory_bandwidth_max: memory_bandwidth(
             &scoped(Metric::GpuClockMaximum, "memory"),

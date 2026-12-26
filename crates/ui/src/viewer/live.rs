@@ -20,8 +20,7 @@ use crate::num::{mark, saturate_u16};
 use crate::scene::{Canvas, Figure, Meteors, Sky};
 use crate::stage::{Place, rows_for_percent};
 use crate::theme::{LevelScale, ThemePalette};
-use crate::views::Tab;
-use crate::widgets::{Caps, Chart};
+use crate::widgets::Chart;
 
 /// GPUs side by side before a second row begins.
 const ABREAST: usize = 4;
@@ -56,7 +55,6 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, show: &Show<'_>) -> Place {
     let heart = Style::new().fg(theme.level_color(busiest));
     draw_brand(canvas, screen, heart, theme);
     draw_machine(canvas, screen, model, theme);
-    draw_keys(canvas, screen, show);
     let body = Rect::new(
         screen.x,
         screen.y + 1,
@@ -70,10 +68,10 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, show: &Show<'_>) -> Place {
         }
     }
     // A run that finished is worth a shower in its color.
-    let told = show.ui.finished.told();
-    let meteors = told.map_or(Meteors::Rare, |told| Meteors::Shower {
-        number: told.turn,
-        hue: theme.job_color(told.run.slot).into(),
+    let ended = show.ui.messages.just_ended();
+    let meteors = ended.map_or(Meteors::Rare, |(run, number)| Meteors::Shower {
+        number,
+        hue: theme.job_color(run.slot).into(),
     });
     canvas.sky(Sky {
         area: screen,
@@ -266,17 +264,6 @@ fn draw_machine(canvas: &mut Canvas<'_>, screen: Rect, model: &ViewModel, theme:
     canvas.line(place, &line);
 }
 
-/// Where the screen has no room for the panels, there is none to go back to.
-fn draw_keys(canvas: &mut Canvas<'_>, screen: Rect, show: &Show<'_>) {
-    let row = Rect::new(screen.x, screen.bottom() - 1, screen.width, 1);
-    let mut caps = Caps::new(canvas, row, show.theme);
-    if show.ui.asked.live {
-        caps.cap("0", "back");
-    }
-    caps.cap(&format!("1–{}", Tab::ALL.len()), "views");
-    caps.cap("q", "quit");
-}
-
 /// The rows of a GPU from the top, as far as there are any.
 struct Rows {
     area: Rect,
@@ -365,14 +352,7 @@ mod tests {
         for (columns, rows) in [(80, 24), (136, 40), (213, 41)] {
             for percent in [0.0, 7.0, 88.0, 100.0] {
                 let screen = text(&drawn(columns, rows, percent));
-                for word in [
-                    "DGXTOP",
-                    "GPU 0 · ",
-                    "VRAM",
-                    "CPU ",
-                    "0  back",
-                    "1–7  views",
-                ] {
+                for word in ["DGXTOP", "GPU 0 · ", "VRAM", "CPU "] {
                     assert!(
                         screen.contains(word),
                         "{word:?} at {columns}x{rows}:\n{screen}"

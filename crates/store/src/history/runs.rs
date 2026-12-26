@@ -135,26 +135,29 @@ pub(super) fn run_of(row: &Row<'_>) -> rusqlite::Result<Option<RunInfo>> {
     }))
 }
 
-const fn cause_columns(cause: EndCause) -> (&'static str, Option<u8>) {
+fn cause_columns(cause: EndCause) -> (&'static str, Option<u16>) {
     match cause {
         EndCause::SignaledByDgxtop(Signal::Sigterm) => ("dgxtop_sigterm", None),
         EndCause::SignaledByDgxtop(Signal::Sigkill) => ("dgxtop_sigkill", None),
-        EndCause::Signal(signal) => ("signal", Some(signal)),
-        EndCause::Exit(code) => ("exit", Some(code)),
+        EndCause::Signal(signal) => ("signal", Some(signal.into())),
+        EndCause::Exit(code) => ("exit", Some(code.into())),
         EndCause::OutOfMemory => ("oom", None),
+        EndCause::GpuError(code) => ("gpu_error", Some(code)),
         EndCause::NotVisible => ("not_visible", None),
         EndCause::WhileAway => ("while_away", None),
         EndCause::HostRestarted => ("host_restarted", None),
     }
 }
 
-fn cause_of(text: Option<&str>, code: Option<u8>) -> Option<EndCause> {
+fn cause_of(text: Option<&str>, code: Option<u16>) -> Option<EndCause> {
+    let byte = || u8::try_from(code?).ok();
     Some(match text? {
         "dgxtop_sigterm" => EndCause::SignaledByDgxtop(Signal::Sigterm),
         "dgxtop_sigkill" => EndCause::SignaledByDgxtop(Signal::Sigkill),
-        "signal" => EndCause::Signal(code?),
-        "exit" => EndCause::Exit(code?),
+        "signal" => EndCause::Signal(byte()?),
+        "exit" => EndCause::Exit(byte()?),
         "oom" => EndCause::OutOfMemory,
+        "gpu_error" => EndCause::GpuError(code?),
         "not_visible" => EndCause::NotVisible,
         "while_away" => EndCause::WhileAway,
         "host_restarted" => EndCause::HostRestarted,

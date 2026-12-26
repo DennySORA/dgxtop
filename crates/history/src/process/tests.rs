@@ -399,6 +399,37 @@ fn runs_end_with_the_cause_the_probe_shows() {
     assert_eq!(rig.runs.probe_targets(), []);
 }
 
+/// What the driver reported of a GPU explains how the runs on it ended just
+/// after: one of them where it was a program's own fault, all where the GPU
+/// failed them.
+#[test]
+fn an_error_of_a_gpu_ends_the_runs_it_was_the_fault_of() {
+    let ended = |code: u64| {
+        let mut rig = Rig::new();
+        let on_other = gpu_process(4, "render", &[(GPU_B, Some(GIB))]);
+        let rows = vec![train(1), train(2), train(3), on_other];
+        rig.list(1, rows.clone());
+        let mut failed = snapshot(2, process_table(2 * SECOND, rows));
+        for (metric, value) in [(Metric::GpuErrorCode, code), (Metric::GpuErrorTime, 1_500)] {
+            let value = testing::counted(value, 2 * SECOND);
+            put(&mut failed, metric, GPU_A, entity::SCOPE_GPU, value);
+        }
+        rig.runs.record(&failed, at(2), Some(&mut rig.blocks));
+        let ended_well = ProbeLiveness::Zombie(Some(ExitStatus::Exited(0)));
+        let gone = ProbeLiveness::Gone;
+        let readings = [(1, ended_well), (2, gone), (3, gone), (4, gone)];
+        let readings = readings.map(|(pid, liveness)| reading(pid, liveness));
+        rig.probe(3, None, readings.into());
+        [1, 2, 3, 4].map(|pid| rig.ended(pid).unwrap())
+    };
+    let (well, unknown) = (EndCause::Exit(0), EndCause::NotVisible);
+    let address = EndCause::GpuError(31);
+    assert_eq!(ended(31), [well, address, unknown, unknown]);
+    let off_the_bus = EndCause::GpuError(79);
+    assert_eq!(ended(79), [well, off_the_bus, off_the_bus, unknown]);
+    assert_eq!(ended(0), [well, unknown, unknown, unknown]);
+}
+
 /// The probe reads the process itself, after the table: it ends a run the
 /// table still lists, and on a busy host whose tables are all cut short.
 #[test]

@@ -22,7 +22,7 @@ use dgxtop_core::reading::{
 use dgxtop_core::schedule::{Beat, Delivery, Schedule, Wanted};
 use dgxtop_core::testing::{self, FakeClock, test_process_key};
 use dgxtop_core::users::UserNames;
-use dgxtop_core::view::{BannerLevel, ReaderState, ReaderStatus, SessionState, ViewModel};
+use dgxtop_core::view::{ReaderState, ReaderStatus, SessionState, Severity, ViewModel};
 use dgxtop_history::History;
 
 use crate::{Inbox, Manager, ManagerPorts, ManagerSetup, SessionHandle, StartSettings};
@@ -181,9 +181,9 @@ impl Bench {
         self.command(Command::Show(asked)).unwrap()
     }
 
-    fn told(&self) -> Vec<(About, BannerLevel, String)> {
+    fn told(&self) -> Vec<(About, Severity, String)> {
         let results = self.screen.drain_results(usize::MAX).into_iter();
-        let told = |result: CommandResult| (result.about, result.level, result.text);
+        let told = |result: CommandResult| (result.about, result.severity, result.text);
         results.map(told).collect()
     }
 
@@ -289,10 +289,7 @@ fn a_changed_setting_counts_at_once_and_is_saved() {
     let trouble = "settings not saved: disk full".to_owned();
     assert_eq!(model.settings_trouble.as_ref(), Some(&trouble));
     assert_eq!(model.settings.theme, Theme::Green, "it counts in this run");
-    assert_eq!(
-        bench.told(),
-        [(About::Setting, BannerLevel::Error, trouble)]
-    );
+    assert_eq!(bench.told(), [(About::Setting, Severity::Error, trouble)]);
 }
 
 #[test]
@@ -302,10 +299,7 @@ fn a_trouble_with_the_settings_file_is_told_first() {
         trouble: Some(trouble.clone()),
         ..StartSettings::default()
     });
-    assert_eq!(
-        bench.told(),
-        [(About::Setting, BannerLevel::Warning, trouble)]
-    );
+    assert_eq!(bench.told(), [(About::Setting, Severity::Warning, trouble)]);
 }
 
 fn kill(target: &ProcessKey) -> Command {
@@ -335,7 +329,7 @@ fn a_process_is_ended_by_its_worker() {
         (Stopping::Force, 4000)
     );
     let text = "signal not sent to pid 42: too many processes are being ended";
-    let refused = (About::Stop(target), BannerLevel::Error, text.to_owned());
+    let refused = (About::Stop(target), Severity::Error, text.to_owned());
     assert_eq!(bench.told(), [refused]);
 }
 
@@ -343,10 +337,10 @@ fn a_process_is_ended_by_its_worker() {
 /// without waiting for the next beat (D-109).
 #[test]
 fn what_became_of_a_stop_is_told() {
-    use BannerLevel::{Error, Info, Warning};
+    use Severity::{Error, Info, Warning};
     let mut bench = Bench::at_work();
     let gone = [ReadGroup::Process, ReadGroup::GpuProcess];
-    for (outcome, level, text, nudged) in [
+    for (outcome, severity, text, nudged) in [
         (
             StopOutcome::Sent,
             Info,
@@ -390,7 +384,7 @@ fn what_became_of_a_stop_is_told() {
             .unwrap();
         bench.turn();
         let about = About::Stop(test_process_key(42));
-        assert_eq!(bench.told(), [(about, level, text.to_owned())]);
+        assert_eq!(bench.told(), [(about, severity, text.to_owned())]);
         let mut again = bench.nudged(seen);
         again.sort_unstable();
         let mut nudged = nudged.to_vec();

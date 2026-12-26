@@ -4,7 +4,7 @@
 
 use crossterm::event::KeyCode;
 use dgxtop_core::identity::ProcessKey;
-use dgxtop_core::view::{BannerLevel, RunRowView, ViewModel};
+use dgxtop_core::view::{RunRowView, Severity, ViewModel};
 
 use super::steps::Step;
 use super::{Controller, Seen};
@@ -62,10 +62,15 @@ impl Controller {
         }
     }
 
-    /// Opens the history of the run that the screen says has finished.
-    pub(super) fn open_finished(&mut self, run: &ProcessKey, seen: &Seen<'_>) {
-        self.ui.finished.close(run, seen.now);
-        self.open(run.clone(), seen);
+    /// `f`: opens the history of the run that the message is about, which is
+    /// seen then.
+    pub(super) fn open_told_run(&mut self, seen: &Seen<'_>) {
+        let alerts = seen.alerts();
+        let message = self.ui.messages.now(alerts);
+        if let Some(run) = message.and_then(|(message, _)| message.run().cloned()) {
+            self.ui.messages.hide(alerts);
+            self.open(run, seen);
+        }
     }
 
     /// Opens the history of `run`, which was chosen on no list of runs.
@@ -173,7 +178,7 @@ impl Controller {
         );
         if runs.len() == 0 {
             let text = "nothing to delete: a running run stays until it ends";
-            self.say(BannerLevel::Info, text, seen);
+            self.say(Severity::Info, text, seen);
             return;
         }
         self.ui.mode = Mode::Asking(Question::DeleteRuns {
@@ -207,12 +212,12 @@ impl Controller {
         let opened = seen.runs().and_then(|view| view.opened.as_ref());
         let command = opened.map(|run| run.info.command.clone());
         self.clipboard = command.filter(|command| !command.is_empty());
-        let (level, text) = if self.clipboard.is_some() {
-            (BannerLevel::Info, "command line copied to the clipboard")
+        let (severity, text) = if self.clipboard.is_some() {
+            (Severity::Info, "command line copied to the clipboard")
         } else {
-            (BannerLevel::Warning, "no command line to copy")
+            (Severity::Warning, "no command line to copy")
         };
-        self.say(level, text, seen);
+        self.say(severity, text, seen);
     }
 }
 
