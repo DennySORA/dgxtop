@@ -256,8 +256,8 @@ one, after a confirmation; a run still running is kept.
   for months and quarters of an hour for years, in one file of at most about 40 MB that survives
   restarts and reboots. Process History lists the latest 512 runs. dgxtop records while it runs.
 - **Light.** Written in Rust. It reads once a second by default (`+` / `-`, down to 0.1 s), asks a GPU
-  for its slow values only while you look at them and draws only what changed: about 1 % of one CPU
-  core on a workstation with two GPUs. Movements are drawn at up to 60 frames a second.
+  for its slow values only while you look at them and draws only what changed: about 3 % of one CPU
+  core on a workstation with two GPUs, its flowing charts included. Movements are drawn at up to 60 frames a second.
 - **Any terminal size.** Wide, single-column and compact layouts, down to 40×10. In a small window
   a view goes on more pages instead of leaving something out, and a line that is too long loses its
   last figure whole, never half of one. Keyboard and mouse, and four color themes.
