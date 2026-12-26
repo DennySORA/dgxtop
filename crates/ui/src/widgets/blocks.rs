@@ -2,25 +2,37 @@
 //! keep their order, in as few columns as hold them with a blank row between
 //! two, else without, and the columns end close together. Blocks that do not
 //! all fit go on pages, which `↑`/`↓` turn (D-110), under a divider that
-//! says which page shows and what the next one holds (D-116).
+//! says which page shows and what the next one holds (D-116). On a short
+//! screen a block goes on where the next column or page begins, so no row
+//! stays empty and none is out of reach (D-170).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
-use super::bar::{Fill, draw_bar};
 use super::rows::RowCursor;
-use super::rule::{draw_divider, page_tails};
+use super::rule::{Tail, draw_divider, draw_on_border, page_tails};
 use crate::color::Rgb;
 use crate::format::{display_width, truncate_to_width};
 use crate::num::{mark, saturate_u16};
-use crate::scene::{Canvas, WHEEL_WIDTH, Wheel};
+use crate::scene::{Canvas, Mark, WHEEL_WIDTH, Wheel, whole_parts};
 use crate::theme::ThemePalette;
 
 /// The narrowest column: a key and most values whole.
 const LEAST_WIDTH: u16 = 44;
+/// The narrowest of two on a narrow screen, where one would leave half of it
+/// empty.
+const NARROW_WIDTH: u16 = 36;
 const MOST_COLUMNS: u16 = 4;
+/// Pages of fewer rows are filled to the last one.
+const SHORT_PAGE: u16 = 20;
+/// The fewest rows of a block that goes on elsewhere: its title and two more.
+const LEAST_PART: u16 = 3;
+/// Under a view's fixed top the pages have at least this many rows, the
+/// divider among them; where that leaves less, the top is a page itself.
+const LEAST_UNDER: u16 = 8;
 /// Columns between two columns of blocks.
 const COLUMN_GAP: u16 = 3;
 /// Columns between a key and its value.
@@ -28,6 +40,10 @@ const KEY_GAP: u16 = 2;
 /// Columns between the two values of a table's row.
 const CELL_GAP: u16 = 3;
 const BAR_WIDTH: u16 = 14;
+/// The widest bar where a column has the screen for itself, and the
+/// narrowest that shows anything.
+const WIDEST_BAR: u16 = 40;
+const LEAST_BAR: u16 = 3;
 
 /// A value: its styled spans.
 pub(crate) type Value = Vec<Span<'static>>;
@@ -37,15 +53,16 @@ pub(crate) type Value = Vec<Span<'static>>;
 pub(crate) enum Lead {
     /// A fan that turns, by how often the real one does in a minute.
     Fan(f64),
-    /// A bar, filled up to a share of 1.
+    /// A bar in the color of its value, filled up to a share of 1.
     Bar(f64),
 }
 
 impl Lead {
-    const fn width(self) -> u16 {
+    /// Its columns where a bar has `bar` of them.
+    const fn width(self, bar: u16) -> u16 {
         match self {
             Self::Fan(_) => WHEEL_WIDTH,
-            Self::Bar(_) => BAR_WIDTH,
+            Self::Bar(_) => bar,
         }
     }
 }
@@ -123,24 +140,96 @@ pub(crate) fn draw_blocks(
         return;
     };
     let under = rows.rest().unwrap_or_default();
-    let pages = if under.is_empty() {
-        Vec::new()
+    let tails = draw_page(canvas, under, blocks, page, theme);
+    draw_divider(canvas, divider, &tails, theme);
+}
+
+/// Draws page `page` of `blocks` into `area`, all there is inside a panel;
+/// what the divider would say stands on the lower border under it.
+pub(crate) fn draw_blocks_alone(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    blocks: &[Block],
+    page: usize,
+    theme: &ThemePalette,
+) {
+    let tails = draw_page(canvas, area, blocks, page, theme);
+    draw_on_border(canvas, area, &tails, theme);
+}
+
+/// Whether a fixed top of `top` rows leaves its pages in `height` rows too
+/// few of the `needed` ones, the divider among them.
+pub(crate) const fn crowds_out_the_pages(top: u16, needed: u16, height: u16) -> bool {
+    let left = height.saturating_sub(top);
+    left < needed && left < LEAST_UNDER
+}
+
+/// Draws page `page` of `blocks`, or the last one; what there is to say
+/// about the pages.
+fn draw_page(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    blocks: &[Block],
+    page: usize,
+    theme: &ThemePalette,
+) -> Vec<Tail> {
+    let (blocks, pages) = if area.is_empty() {
+        (Cow::Borrowed(blocks), Vec::new())
     } else {
-        paginate(blocks, (under.width, under.height))
+        laid_out(blocks, (area.width, area.height))
     };
     let last = pages.len().saturating_sub(1);
     let shown = page.min(last);
-    let next = pages.get(shown + 1).map(|page| &blocks[page.blocks()]);
-    let next = next
-        .into_iter()
-        .flatten()
-        .map(|block| block.title.to_owned());
-    let tails = page_tails((shown, pages.len()), &next.collect::<Vec<_>>(), "section");
-    draw_divider(canvas, divider, &tails, theme);
     canvas.pages(shown, last - shown);
     if let Some(page) = pages.get(shown) {
-        page.draw(canvas, under, blocks, theme);
+        page.draw(canvas, area, &blocks, theme);
     }
+    let next = pages.get(shown + 1).map(|page| &blocks[page.blocks()]);
+    let next = next.into_iter().flatten();
+    let next: Vec<String> = next.map(|block| block.title.to_owned()).collect();
+    page_tails((shown, pages.len()), next, "section")
+}
+
+/// `blocks` on pages of `width` × `rows`: whole while they fit on one, else
+/// cut where a column would keep a hole.
+fn laid_out(blocks: &[Block], (width, rows): (u16, u16)) -> (Cow<'_, [Block]>, Vec<Page>) {
+    let whole = paginate(blocks, (width, rows));
+    let holds_all = blocks.iter().all(|block| block.height() <= rows);
+    if holds_all && (whole.len() < 2 || rows >= SHORT_PAGE) {
+        return (Cow::Borrowed(blocks), whole);
+    }
+    let parts = cut(blocks, rows);
+    let pages = paginate(&parts, (width, rows));
+    (Cow::Owned(parts), pages)
+}
+
+/// `blocks`, one after the other in columns of `rows` rows. One that does
+/// not fit in what is left of a column goes on in the next under its title:
+/// on a short page, or when it is taller than a whole column.
+fn cut(blocks: &[Block], rows: u16) -> Vec<Block> {
+    let mut parts = Vec::new();
+    if rows < 2 {
+        return blocks.to_vec();
+    }
+    let mut left = rows;
+    for block in blocks {
+        let mut block = block.clone();
+        while block.height() > left {
+            let stays_whole = rows >= SHORT_PAGE && block.height() <= rows;
+            if !stays_whole && left >= LEAST_PART.min(rows) {
+                let rest = block.rows.split_off(usize::from(left) - 1);
+                let rest = Block {
+                    rows: rest,
+                    ..block
+                };
+                parts.push(std::mem::replace(&mut block, rest));
+            }
+            left = rows;
+        }
+        left -= block.height();
+        parts.push(block);
+    }
+    parts
 }
 
 /// The rows of the divider and all of `blocks` in `width` columns, with as
@@ -160,7 +249,9 @@ pub(crate) fn blocks_height(blocks: &[Block], width: u16) -> u16 {
 }
 
 fn most_columns(width: u16) -> u16 {
-    (width.saturating_add(COLUMN_GAP) / (LEAST_WIDTH + COLUMN_GAP)).clamp(1, MOST_COLUMNS)
+    let columns = |least: u16| width.saturating_add(COLUMN_GAP) / (least + COLUMN_GAP);
+    let narrow = columns(NARROW_WIDTH).min(2);
+    columns(LEAST_WIDTH).max(narrow).clamp(1, MOST_COLUMNS)
 }
 
 /// How wide each of `count` columns is.
@@ -187,7 +278,7 @@ fn widths(blocks: &[Block]) -> Widths {
     let values = |row: &BlockRow| {
         let cells = row.cells.iter().map(|value| width_of(value));
         let cells = cells.reduce(|before, value| before + CELL_GAP + value);
-        cells.unwrap_or(0) + row.lead.map_or(0, |lead| lead.width() + 1)
+        cells.unwrap_or(0) + row.lead.map_or(0, |lead| lead.width(BAR_WIDTH) + 1)
     };
     Widths {
         keys: saturate_u16(rows().map(|row| row.key.width()).max().unwrap_or(0)),
@@ -203,6 +294,8 @@ struct Page {
     column_width: u16,
     /// Blank rows between two blocks of a column.
     gap: u16,
+    /// The columns of its widest bar.
+    bar: u16,
 }
 
 /// `blocks` on pages of `width` × `rows`: each holds what fits from where
@@ -224,6 +317,7 @@ fn paginate(blocks: &[Block], (width, rows): (u16, u16)) -> Vec<Page> {
         pages.push(Page {
             column_width: column_width(width, columns.len()),
             gap,
+            bar: if most == 1 { WIDEST_BAR } else { BAR_WIDTH },
             columns,
         });
         start = end;
@@ -287,25 +381,27 @@ impl Page {
                 width: self.column_width.min(area.right().saturating_sub(x)),
                 ..area
             };
-            draw_column(canvas, place, &blocks[column.clone()], self.gap, theme);
+            draw_column(canvas, place, &blocks[column.clone()], self, theme);
             x = x.saturating_add(self.column_width + COLUMN_GAP);
         }
     }
 }
 
-/// Draws `blocks` under each other, their keys as wide as the widest.
+/// Draws `blocks` under each other, their keys as wide as the widest and
+/// their bars as wide as leaves every value beside them whole.
 fn draw_column(
     canvas: &mut Canvas<'_>,
     area: Rect,
     blocks: &[Block],
-    gap: u16,
+    page: &Page,
     theme: &ThemePalette,
 ) {
     let mut rows = RowCursor::new(area);
     let first = area.x + (widths(blocks).keys + KEY_GAP).min(area.width);
+    let bar = bar_width(blocks, area.right() - first).min(page.bar);
     for (index, block) in blocks.iter().enumerate() {
         if index > 0 {
-            rows.take(gap);
+            rows.take(page.gap);
         }
         let tables = block.rows.iter().filter(|row| row.cells.len() > 1);
         let values = tables
@@ -318,10 +414,21 @@ fn draw_column(
         }
         for block_row in &block.rows {
             if let Some(row) = rows.next_row() {
-                draw_row(canvas, row, block_row, columns, theme);
+                draw_row(canvas, row, block_row, (columns, bar), theme);
             }
         }
     }
+}
+
+/// The columns the values beside the bars of `blocks` leave them of `room`;
+/// none where that would show nothing.
+fn bar_width(blocks: &[Block], room: u16) -> u16 {
+    let rows = blocks.iter().flat_map(|block| &block.rows);
+    let beside = rows.filter(|row| matches!(row.lead, Some(Lead::Bar(_))));
+    let values = beside.filter_map(|row| row.cells.first());
+    let widest = values.map(|value| width_of(value)).max().unwrap_or(0);
+    let left = room.saturating_sub(widest + 1);
+    if left < LEAST_BAR { 0 } else { left }
 }
 
 /// `Clocks ───── now ─── max ──`: the title on a line that names a table's
@@ -351,13 +458,15 @@ fn draw_row(
     canvas: &mut Canvas<'_>,
     row: Rect,
     BlockRow { key, cells, lead }: &BlockRow,
-    [first, second]: [u16; 2],
+    ([first, second], bar): ([u16; 2], u16),
     theme: &ThemePalette,
 ) {
     canvas.write(row, &key.content, theme.label_style().patch(key.style));
     let Some(value) = cells.first() else { return };
     let color = value.first().and_then(|span| span.style.fg);
     let color = color.unwrap_or(theme.text).into();
+    let lead = lead.map(|lead| (lead, lead.width(bar)));
+    let lead = lead.filter(|(_, width)| *width > 0);
     let place = lead.map_or(first, |lead| {
         draw_lead(canvas, from(row, first), lead, color, theme)
     });
@@ -367,16 +476,17 @@ fn draw_row(
     }
 }
 
-/// Draws `lead` at the start of `row`; the column its value starts at.
+/// Draws `lead` in the first `width` columns of `row`; the column its value
+/// starts at.
 fn draw_lead(
     canvas: &mut Canvas<'_>,
     row: Rect,
-    lead: Lead,
+    (lead, width): (Lead, u16),
     color: Rgb,
     theme: &ThemePalette,
 ) -> u16 {
     let place = Rect {
-        width: lead.width().min(row.width),
+        width: width.min(row.width),
         ..row
     };
     match lead {
@@ -386,14 +496,19 @@ fn draw_lead(
             rpm: mark(rpm),
             color,
         }),
-        Lead::Bar(share) => draw_bar(canvas, place, &Fill::up_to(Some(share), None), theme),
+        Lead::Bar(share) => {
+            let end = mark(share.clamp(0.0, 1.0) * f64::from(place.width));
+            canvas.bar(place, (theme.track, true), [Mark { end, color }]);
+        }
     }
     place.right() + 1
 }
 
-/// Writes `value`; the span that does not fit ends in `…`.
+/// Writes the parts of `value` that fit whole; a first part that does not
+/// ends in `…`.
 fn draw_value(canvas: &mut Canvas<'_>, mut place: Rect, value: &[Span<'static>]) {
-    for span in value {
+    let whole = whole_parts(value, usize::from(place.width));
+    for span in value.iter().take(whole) {
         let text = truncate_to_width(&span.content, usize::from(place.width));
         canvas.write(place, &text, span.style);
         if text != span.content {
@@ -431,6 +546,42 @@ mod tests {
             Block::of(title, rows).unwrap()
         };
         heights.iter().zip(titles).map(block).collect()
+    }
+
+    /// Every row of every block is on one of the pages, however small they
+    /// are, under the title of its block.
+    #[test]
+    fn no_row_is_out_of_reach() {
+        let titles = ["one", "two", "three", "four", "five"];
+        let blocks = titles.into_iter().zip([4_usize, 1, 11, 7, 2]);
+        let blocks: Vec<Block> = blocks
+            .map(|(title, rows)| {
+                let row = |row| BlockRow::new(format!("{title}-{row}."), vec!["value".into()]);
+                Block::of(title, (0..rows).map(|index| Some(row(index)))).unwrap()
+            })
+            .collect();
+        for size in [
+            (38, 2),
+            (38, 6),
+            (58, 9),
+            (78, 5),
+            (78, 17),
+            (134, 11),
+            (209, 30),
+        ] {
+            let (_, pages) = laid_out(&blocks, size);
+            let mut shown = String::new();
+            for page in 0..pages.len() {
+                let screen = at_rest(Rect::new(0, 0, size.0, size.1), |canvas| {
+                    draw_page(canvas, canvas.area(), &blocks, page, ThemePalette::dark());
+                });
+                shown.push_str(&screen.text());
+            }
+            for row in blocks.iter().flat_map(|block| &block.rows) {
+                let key = row.key.content.as_ref();
+                assert_eq!(shown.matches(key).count(), 1, "{key} at {size:?}\n{shown}");
+            }
+        }
     }
 
     /// The blocks of an RTX 5080.

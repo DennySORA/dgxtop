@@ -5,7 +5,7 @@
 use dgxtop_core::view::{MetricCell, PressureView};
 use ratatui::text::{Line, Span};
 
-use super::figures::{named, separator};
+use super::figures::{gap, named, separator};
 use crate::format::value_text;
 use crate::theme::ThemePalette;
 
@@ -33,7 +33,8 @@ pub(super) fn telling(pressure: Option<&PressureView>) -> Option<&PressureView> 
 /// CPU has no `full`.
 pub(super) fn line(pressure: &PressureView, theme: &ThemePalette) -> Line<'static> {
     let mut line = short_line(pressure, theme);
-    line.push_span(Span::styled(format!("  {SPANS}"), theme.muted_style()));
+    line.push_span(gap(theme));
+    line.push_span(Span::styled(SPANS, theme.muted_style()));
     line
 }
 

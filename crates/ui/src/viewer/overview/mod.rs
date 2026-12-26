@@ -3,7 +3,9 @@
 //! The CPU stands beside the memory and the disks beside the network; the
 //! GPUs and the processes have rows of their own. Every row first gets the
 //! least it can be read in, then what it wants, one after the other; the
-//! processes take what is left. A folded panel keeps one row (D-114).
+//! processes take what is left. A folded panel keeps one row (D-114). The
+//! open CPU panel shows all its cores: where that takes too many rows beside
+//! the memory it has a row to itself, and others give way to it (D-170).
 
 use dgxtop_core::config::OverviewPanel;
 use ratatui::layout::{Rect, Size};
@@ -110,17 +112,24 @@ struct Row {
 }
 
 impl Row {
-    fn least(&self) -> u16 {
+    /// The fewest rows it can stand in, out of `available` ones.
+    fn least(&self, show: &Show<'_>, available: u16) -> u16 {
         if self.folded {
             return FOLDED;
         }
-        let rows = self.panels.iter().map(|(panel, _)| panel.rows);
+        let rows = self.panels.iter().map(|(panel, width)| {
+            if is_open(panel, show) {
+                cpu::least_open_rows(show, *width).clamp(panel.rows, available.max(panel.rows))
+            } else {
+                panel.rows
+            }
+        });
         rows.max().unwrap_or(0)
     }
 
     fn rank(&self, show: &Show<'_>) -> u8 {
         let ranks = self.panels.iter().map(|(panel, _)| {
-            if show.ui.cpu_open && panel.id == OverviewPanel::Cpu {
+            if is_open(panel, show) {
                 OPENED
             } else {
                 panel.rank
@@ -151,6 +160,10 @@ impl Row {
     }
 }
 
+fn is_open(panel: &Panel, show: &Show<'_>) -> bool {
+    show.ui.cpu_open && panel.id == OverviewPanel::Cpu
+}
+
 pub(super) fn draw(canvas: &mut Canvas<'_>, body: Rect, show: &Show<'_>) {
     place(body, show, |panel, area| {
         isolation::draw(canvas, area, panel_title(panel.id), show.theme, |canvas| {
@@ -166,8 +179,12 @@ fn place(body: Rect, show: &Show<'_>, mut put: impl FnMut(&'static Panel, Rect))
         put(&PROCESSES, body);
         return;
     }
-    let mut rows = rows(body.width, show);
-    while total(rows.iter().map(Row::least)) > body.height {
+    let needed = |rows: &[Row]| total(rows.iter().map(|row| row.least(show, body.height)));
+    let mut rows = rows_of(body.width, show, false);
+    if show.ui.cpu_open && needed(&rows) > body.height {
+        rows = rows_of(body.width, show, true);
+    }
+    while needed(&rows) > body.height {
         let last = (0..rows.len()).max_by_key(|index| rows[*index].rank(show));
         let Some(last) = last else { return };
         rows.remove(last);
@@ -185,8 +202,9 @@ fn place(body: Rect, show: &Show<'_>, mut put: impl FnMut(&'static Panel, Rect))
 }
 
 /// The panels a screen this wide shows, row by row. The folded ones of a
-/// row stand above the open ones, which share its width.
-fn rows(width: u16, show: &Show<'_>) -> Vec<Row> {
+/// row stand above the open ones, which share its width, but for the open
+/// CPU panel where it is to stand `alone`.
+fn rows_of(width: u16, show: &Show<'_>, alone: bool) -> Vec<Row> {
     let settings = &show.ui.settings;
     let mut rows = Vec::new();
     for members in GRID {
@@ -197,7 +215,12 @@ fn rows(width: u16, show: &Show<'_>) -> Vec<Row> {
             members.partition(|panel| settings.folds(panel.id.name()));
         for (panels, folded) in [(folded, true), (open, false)] {
             let needed = total(panels.iter().map(|panel| panel.columns));
-            let together = if needed <= width { panels.len() } else { 1 };
+            let has_opened = alone && panels.iter().any(|panel| is_open(panel, show));
+            let together = if needed > width || has_opened {
+                1
+            } else {
+                panels.len()
+            };
             rows.extend(panels.chunks(together.max(1)).map(|panels| Row {
                 panels: side_by_side(panels, width),
                 folded,
@@ -228,7 +251,7 @@ fn side_by_side(panels: &[&'static Panel], width: u16) -> Vec<(&'static Panel, u
 
 /// The height of each row out of `available` ones.
 fn heights(rows: &[Row], available: u16, show: &Show<'_>) -> Vec<u16> {
-    let mut heights: Vec<u16> = rows.iter().map(Row::least).collect();
+    let mut heights: Vec<u16> = rows.iter().map(|row| row.least(show, available)).collect();
     let mut spare = available - total(heights.iter().copied());
     let mut turns: Vec<usize> = (0..rows.len()).collect();
     turns.sort_by_key(|index| rows[*index].rank(show));

@@ -51,7 +51,7 @@ fn every_view_is_drawn_at_every_size() {
         WIDE,
         (300, 90),
     ];
-    let states: [(Tab, Change); 11] = [
+    let states: [(Tab, Change); 12] = [
         (Tab::Overview, |_| {}),
         (Tab::Overview, |ui| ui.zoomed = true),
         (Tab::Overview, |ui| ui.cpu_open = true),
@@ -62,6 +62,7 @@ fn every_view_is_drawn_at_every_size() {
         (Tab::Gpu, |_| {}),
         (Tab::OverviewHistory, |_| {}),
         (Tab::GpuHistory, |_| {}),
+        (Tab::System, |_| {}),
         (Tab::ProcessHistory, |_| {}),
         (Tab::ProcessHistory, |ui| {
             ui.history.opened_from = Some(ui.shown);
@@ -91,6 +92,31 @@ fn every_view_is_drawn_at_every_size() {
             small.contains("too small") && small.contains("q quit"),
             "{small}"
         );
+    }
+}
+
+/// However narrow the window is, every tab keeps its button, and the host
+/// gives way to them.
+#[test]
+fn every_tab_keeps_its_button() {
+    let (model, ui) = on(Tab::System);
+    for width in (40..=220).step_by(4) {
+        let screen = screen(&model, &ui, (width, 20));
+        let tabs = screen.scene.hits.iter();
+        let tabs = tabs.filter(|(area, hit)| area.y == 0 && matches!(hit, Hit::Tab(_)));
+        assert_eq!(tabs.count(), Tab::ALL.len(), "{width}\n{}", screen.text());
+    }
+}
+
+/// A low window keeps what matters most of the Overview: each GPU's load and
+/// memory, the RAM and the CPU.
+#[test]
+fn a_low_overview_keeps_the_figures_that_matter() {
+    for size in [(136, 20), (80, 16), (60, 20), (50, 30), (40, 40)] {
+        let text = screen(&overview(), &UiState::default(), size).text();
+        for figure in ["45.3%", "90.0%", "12.3 GiB / 64.0 GiB"] {
+            assert!(text.contains(figure), "{figure} at {size:?}\n{text}");
+        }
     }
 }
 

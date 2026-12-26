@@ -26,9 +26,9 @@ use header::Header;
 
 /// The smallest screen a view is drawn on, in columns and rows.
 const SMALLEST: (u16, u16) = (40, 10);
-/// The smallest the Overview's panels are drawn on; below it the live view
-/// says the same in fewer words.
-const SMALLEST_OVERVIEW: (u16, u16) = (80, 24);
+/// The smallest the Overview's panels are drawn on: the CPU, the memory and
+/// the GPUs. Below it the live view says the same in fewer words.
+const SMALLEST_OVERVIEW: (u16, u16) = (40, 14);
 
 /// What a screen is drawn from.
 #[derive(Debug, Clone, Copy)]

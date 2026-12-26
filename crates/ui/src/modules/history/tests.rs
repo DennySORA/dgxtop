@@ -232,6 +232,30 @@ fn a_runs_charts_go_on_pages_under_its_fixed_top() {
     assert_eq!(tall.scene.pages.below, 0);
 }
 
+/// On a screen too short for its header a run is named in one line over its
+/// charts; what the header says stands on the pages after them, and no chart
+/// is out of reach.
+#[test]
+fn a_short_screen_shows_all_of_a_run_on_pages() {
+    let view = process_history_view();
+    for size in [(40, 8), (60, 18), (80, 14)] {
+        let first = run_page_of(&view, 0, size);
+        let text = first.text();
+        assert!(first.row(1).contains("PID"), "{size:?}\n{text}");
+        assert!(first.contains("CPU · "), "{size:?}\n{text}");
+        let pages = first.scene.pages.below + 1;
+        let shown: Vec<Screen> = (0..pages)
+            .map(|page| run_page_of(&view, page, size))
+            .collect();
+        let bottom = shown[pages - 1].rows().pop().unwrap();
+        assert!(bottom.contains(&format!("{pages} of {pages}")), "{bottom}");
+        for words in ["self", "rss", "swap", "files", "tx", "started", "command"] {
+            let told = shown.iter().any(|page| page.contains(words));
+            assert!(told, "{words} at {size:?}");
+        }
+    }
+}
+
 /// Panics unless every band of a two-column `page` holds a panel at the
 /// right too.
 fn assert_bands_pair(page: &Screen, place: &str) {

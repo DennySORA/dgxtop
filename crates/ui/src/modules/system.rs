@@ -1,7 +1,7 @@
 //! The System view (D-167): the machine itself. On top stay one bar of who
 //! holds its RAM and one for the temperature of each of its parts; under the
 //! divider its fans, its kernel, its memory, its network, its drives and
-//! what it is, in blocks.
+//! what it is, in blocks. On a screen too short for that all of it is blocks.
 
 use dgxtop_core::entity::attributes;
 use dgxtop_core::num::ToF64Lossy;
@@ -22,8 +22,8 @@ use crate::num::saturate_u16;
 use crate::scene::{Canvas, Curve};
 use crate::theme::{LevelScale, ThemePalette};
 use crate::widgets::{
-    Block, BlockRow, Chart, Meter, RowCursor, Segment, blocks_height, draw_blocks,
-    draw_empty_panel, draw_panel, split_columns,
+    Block, BlockRow, Chart, Lead, Meter, RowCursor, Segment, blocks_height, crowds_out_the_pages,
+    draw_blocks, draw_blocks_alone, draw_empty_panel, draw_panel, split_columns,
 };
 
 /// Columns before the RAM's names and its bar.
@@ -60,10 +60,16 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let blocks = view.blocks(show.model.header.kernel.as_deref());
     let for_blocks = blocks_height(&blocks, inner.width);
     let grid = grid(saturate_u16(system.temperatures.len()), inner.width);
+    let top = view.memory_height(inner.width) + grid.1;
+    if crowds_out_the_pages(top, for_blocks, inner.height) {
+        let mut all = view.top_blocks();
+        all.extend(blocks);
+        draw_blocks_alone(canvas, inner, &all, show.ui.page(), theme);
+        return;
+    }
     // What the figures leave goes to the charts: a few rows for each part,
     // whose one row alone would tell nothing, and the rest for the RAM.
-    let figures = view.memory_height(inner.width) + grid.1 + for_blocks;
-    let spare = inner.height.saturating_sub(figures);
+    let spare = inner.height.saturating_sub(top + for_blocks);
     let of_a_part = (spare / (grid.1 + 2)).min(MOST_CHART_ROWS);
     let of_a_part = if of_a_part < 2 { 0 } else { of_a_part };
     let of_the_ram = (spare - of_a_part * grid.1).min(MOST_RAM_ROWS);
@@ -220,6 +226,33 @@ impl Machine<'_> {
                 .history(Some(chart))
                 .draw(canvas, place.intersection(area), theme);
         }
+    }
+
+    /// The RAM and the temperatures as blocks.
+    fn top_blocks(&self) -> Vec<Block> {
+        let theme = self.theme;
+        let total = self.system.memory_total.value_f64();
+        let total = total.filter(|total| *total > 0.0);
+        let holders = self.system.memory_parts.iter().map(|part| {
+            let color = Style::new().fg(theme.memory_holder_color(part.holder));
+            let held = Span::styled(format_bytes(part.bytes), color);
+            let share = total.map(|total| part.bytes.to_f64_lossy() / total);
+            let row = BlockRow::new(self.holder(part.holder), vec![held]);
+            Some(row.led_by(share.map(Lead::Bar)))
+        });
+        let temperatures = self.system.temperatures.iter().map(|part| {
+            let share = part.cell.value_f64();
+            let share = share.map(|celsius| celsius / TEMPERATURE_SCALE_C);
+            let row = reading(self.name(&part.label), &part.cell, theme)?;
+            Some(row.led_by(share.map(Lead::Bar)))
+        });
+        [
+            Block::of("RAM", holders),
+            Block::of("Temperatures", temperatures),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn blocks(&self, kernel: Option<&str>) -> Vec<Block> {

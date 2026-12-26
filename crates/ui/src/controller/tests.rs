@@ -339,7 +339,8 @@ fn digits_tab_and_clicks_switch_the_views() {
         ("2", Tab::Gpu),
         ("Tab", Tab::OverviewHistory),
         ("BackTab", Tab::Gpu),
-        ("6", Tab::System),
+        ("5", Tab::System),
+        ("6", Tab::ProcessHistory),
         ("7", Tab::Settings),
         ("Tab", Tab::Overview),
         ("BackTab", Tab::Settings),
@@ -408,7 +409,7 @@ fn a_selected_process_opens_its_whole_history() {
     let mut desk = Desk::new();
     let known = desk.runs().runs[1].key.clone();
     desk.processes().rows[0].key = known;
-    desk.keys("5 / x x Enter 1 Enter");
+    desk.keys("6 / x x Enter 1 Enter");
     assert_eq!(desk.tab(), Tab::Overview, "none is selected yet");
     assert_eq!(desk.selected(), Some(41));
     for back in ["Esc", "Enter"] {
@@ -423,7 +424,7 @@ fn a_selected_process_opens_its_whole_history() {
     desk.click("python3");
     assert_eq!(desk.tab(), Tab::ProcessHistory, "the second click");
     // From the list it leads back to the list.
-    desk.keys("5 Esc 5 Enter Enter");
+    desk.keys("6 Esc 6 Enter Enter");
     assert_eq!((desk.tab(), desk.opened()), (Tab::ProcessHistory, None));
 }
 
@@ -468,7 +469,7 @@ fn a_finished_run_is_told_once_and_for_a_while() {
 /// view, and leads back there.
 #[test]
 fn a_finished_run_opens_its_history() {
-    for prepare in ["1", "4", "6", "0", "4 0"] {
+    for prepare in ["1", "4", "5", "0", "4 0"] {
         for click in [false, true] {
             let mut desk = Desk::new();
             desk.keys(prepare);
@@ -550,7 +551,7 @@ fn a_filter_narrows_while_it_is_typed() {
     assert_eq!(desk.ui().mode, Mode::Normal);
     assert!(desk.screen().contains("filter \"worker\""));
     // The filter of the runs is another.
-    desk.keys("5");
+    desk.keys("6");
     assert!(desk.ui().filter().is_empty());
 }
 
@@ -933,7 +934,7 @@ fn an_opened_run_has_keys_of_its_own() {
     assert!(copied.ends_with("--preview-method auto"), "{copied}");
     assert_eq!(desk.notices(), ["command line copied to the clipboard"]);
     assert_eq!(desk.controller.take_clipboard(), None);
-    desk.keys("Esc 1 3 5");
+    desk.keys("Esc 1 3 6");
     assert_eq!(desk.opened(), Some(42), "it stays open");
     desk.runs().opened = None;
     desk.keys("y");
@@ -1109,7 +1110,7 @@ fn a_refused_change_goes_back() {
 fn a_screen_too_small_shields_the_panels() {
     let mut desk = Desk::new();
     desk.keys("j");
-    desk.size = (60, 18);
+    desk.size = (60, 12);
     desk.keys("K F9 j i s");
     assert_eq!(desk.selected(), Some(4242));
     assert!(desk.commands().is_empty() && desk.notices().is_empty());

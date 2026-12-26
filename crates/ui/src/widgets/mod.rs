@@ -19,7 +19,10 @@ mod scroll;
 mod table;
 
 pub(crate) use bar::{Fill, Segment, draw_bar};
-pub(crate) use blocks::{Block, BlockRow, Lead, Value, blocks_height, draw_blocks};
+pub(crate) use blocks::{
+    Block, BlockRow, Lead, Value, blocks_height, crowds_out_the_pages, draw_blocks,
+    draw_blocks_alone,
+};
 pub(crate) use chart::Chart;
 pub(crate) use choices::{Choice, draw_choices, light_box, light_row};
 pub(crate) use keys::{Caps, draw_keys, keys_width};
@@ -29,6 +32,6 @@ pub(crate) use panel::{
     note_on_border, paint_card, say,
 };
 pub(crate) use rows::{RowCursor, split_columns};
-pub(crate) use rule::{Tail, draw_divider, draw_rule, page_tails};
+pub(crate) use rule::{Tail, draw_divider, draw_on_border, draw_rule, page_tails};
 pub(crate) use scroll::{Window, draw_scrollbar};
 pub(crate) use table::{Column, Table, TableCell};

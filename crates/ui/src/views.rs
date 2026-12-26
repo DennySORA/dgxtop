@@ -1,9 +1,9 @@
 //! The tabs of the interface, in the order of their digits (D-36, D-91),
 //! the live view over them, and the names of the Overview's panels.
 //!
-//! The three history tabs are drawn from the same readings: the whole
-//! machine, one GPU (D-148), and the GPU processes with the run opened from
-//! their list (D-75). Work on a process (select, sort, filter, end) is on the
+//! The history tabs are drawn from the same readings: the whole machine, one
+//! GPU (D-148), and the GPU processes with the run opened from their list
+//! (D-75). Work on a process (select, sort, filter, end) is on the
 //! Overview's table.
 
 use crossterm::event::KeyCode;
@@ -19,8 +19,8 @@ pub(crate) enum Tab {
     Gpu,
     OverviewHistory,
     GpuHistory,
-    ProcessHistory,
     System,
+    ProcessHistory,
     Settings,
 }
 
@@ -69,8 +69,8 @@ impl Tab {
         Self::Gpu,
         Self::OverviewHistory,
         Self::GpuHistory,
-        Self::ProcessHistory,
         Self::System,
+        Self::ProcessHistory,
         Self::Settings,
     ];
 

@@ -127,13 +127,19 @@ impl<'a, 'b> Caps<'a, 'b> {
 
     /// The next key and what it does, if there is room for both.
     pub(crate) fn cap(&mut self, keys: &str, action: &str) {
+        self.cap_of(keys, action, "");
+    }
+
+    /// [`cap`](Self::cap) with the `figure` it changes after the action.
+    pub(crate) fn cap_of(&mut self, keys: &str, action: &str, figure: &str) {
         let cap = Rect::new(
             self.pen.x,
             self.pen.y,
             saturate_u16(display_width(keys)) + 2,
             1,
         );
-        let width = cap.width + 1 + saturate_u16(display_width(action));
+        let words = display_width(action) + display_width(figure);
+        let width = (cap.width + 1).saturating_add(saturate_u16(words));
         if self.pen.x.saturating_add(width) > self.right {
             return;
         }
@@ -147,6 +153,7 @@ impl<'a, 'b> Caps<'a, 'b> {
         self.pen.write(" ", style);
         self.pen.write(" ", theme.label_style());
         self.pen.action(keys, action);
+        self.pen.write(figure, theme.text_style());
         self.gap();
     }
 

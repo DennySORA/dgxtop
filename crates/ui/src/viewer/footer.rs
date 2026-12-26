@@ -21,9 +21,8 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, row: Rect, ui: &UiState, theme: &The
             caps.cap("q", "quit");
             caps.cap("0", "live");
             caps.cap("Tab", "view");
-            caps.cap("+/-", "interval");
             let interval = format_interval_ms(ui.settings.interval_ms);
-            caps.text(&format!(" {interval}"), theme.text_style());
+            caps.cap_of("+/-", "interval", &format!(" {interval}"));
         }
         Mode::Filter => {
             let room = usize::from(row.width).saturating_sub(KEYS_ROOM).max(8);

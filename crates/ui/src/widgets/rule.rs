@@ -34,11 +34,17 @@ const PAGE_KEYS: [&str; 2] = ["j/k/↑/↓ page", "j/k page"];
 /// What the divider over the pages of a view says (D-116): `page 1 of 3 ·
 /// next: PCIe, Thermal`, then the next page's count of `noun`s, then the
 /// place alone, each with the keys turning pages, then shorter keys and
-/// `1/3`; nothing on one page. `next` names what the next page holds.
-pub(crate) fn page_tails((page, count): (usize, usize), next: &[String], noun: &str) -> Vec<Tail> {
+/// `1/3`; nothing on one page. `next` names what the next page holds, what
+/// stands there in two parts once.
+pub(crate) fn page_tails(
+    (page, count): (usize, usize),
+    mut next: Vec<String>,
+    noun: &str,
+) -> Vec<Tail> {
     if count < 2 {
         return Vec::new();
     }
+    next.dedup();
     let [full, short] = PAGE_KEYS;
     let place = format!("page {} of {count}", page + 1);
     let mut tails = Vec::new();
@@ -104,6 +110,31 @@ pub(crate) fn draw_rule(
     }
 }
 
+/// Puts what a divider would say on the lower border under `inside`, all
+/// there is in a panel: a short screen has no row for one.
+pub(crate) fn draw_on_border(
+    canvas: &mut Canvas<'_>,
+    inside: Rect,
+    tails: &[Tail],
+    theme: &ThemePalette,
+) {
+    if !tails.is_empty() {
+        let border = Rect::new(inside.x, inside.bottom(), inside.width, 1);
+        draw_rule(
+            canvas,
+            border,
+            (&[], theme.border.into()),
+            &borrowed(tails),
+            theme,
+        );
+    }
+}
+
+fn borrowed(tails: &[Tail]) -> Vec<(&str, &str)> {
+    let tails = tails.iter();
+    tails.map(|(note, keys)| (note.as_str(), *keys)).collect()
+}
+
 /// [`draw_rule`] across `row` inside a panel, joined to the panel's borders
 /// at both sides (D-116), so it parts the panel's fixed top from what turns
 /// under it.
@@ -116,10 +147,7 @@ pub(crate) fn draw_divider(
     if row.is_empty() {
         return;
     }
-    let tails: Vec<(&str, &str)> = tails
-        .iter()
-        .map(|(note, keys)| (note.as_str(), *keys))
-        .collect();
+    let tails = borrowed(tails);
     let border = Rgb::from(theme.border);
     draw_rule(canvas, row, (&[], border), &tails, theme);
     for (x, joint) in [(row.x.checked_sub(1), "├"), (Some(row.right()), "┤")] {
@@ -138,8 +166,8 @@ mod tests {
     /// words.
     #[test]
     fn a_page_divider_gives_way_from_the_next_titles_on() {
-        let next = ["Tasks".to_owned(), "Disk".to_owned()];
-        let tails = page_tails((0, 2), &next, "panel");
+        let next = ["Tasks", "Tasks", "Disk"].map(str::to_owned).to_vec();
+        let tails = page_tails((0, 2), next.clone(), "panel");
         let tails: Vec<(&str, &str)> = tails
             .iter()
             .map(|(note, keys)| (note.as_str(), *keys))
@@ -155,8 +183,8 @@ mod tests {
                 ("1/2", ""),
             ]
         );
-        let last = page_tails((1, 2), &[], "panel");
+        let last = page_tails((1, 2), Vec::new(), "panel");
         assert_eq!(last[0], ("page 2 of 2".to_owned(), "j/k/↑/↓ page"));
-        assert_eq!(page_tails((0, 1), &next, "panel"), []);
+        assert_eq!(page_tails((0, 1), next, "panel"), []);
     }
 }

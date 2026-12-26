@@ -71,6 +71,16 @@ pub(crate) fn rows(show: &Show<'_>, width: u16) -> u16 {
     closed + sensors + Grid::of(cpu.cores.len(), inner, PREFERRED_CORE_ROWS).rows
 }
 
+/// The rows the open panel needs to show every core, `width` wide.
+pub(crate) fn least_open_rows(show: &Show<'_>, width: u16) -> u16 {
+    let Some(cpu) = show.model.modules.cpu.as_deref() else {
+        return EMPTY_PANEL_ROWS;
+    };
+    let inner = width.saturating_sub(2);
+    let text = saturate_u16(text_lines(cpu, inner, show.theme).len());
+    3 + text + LEAST_CHART_ROWS + Grid::of(cpu.cores.len(), inner, 1).rows
+}
+
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let theme = show.theme;
     let Some(cpu) = show.model.modules.cpu.as_deref() else {

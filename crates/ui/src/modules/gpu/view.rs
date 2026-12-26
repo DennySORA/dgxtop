@@ -1,7 +1,7 @@
 //! The GPU view (D-47 to D-52): one GPU, top to bottom: which one it is, its
 //! four live bars ([`readings`](super::readings)), and all else it reports in
 //! blocks under a divider ([`blocks`](super::blocks)), on pages where they do
-//! not all fit.
+//! not all fit. On a screen too short for that the bars are the first block.
 
 use dgxtop_core::entity::gpu_with_model;
 use dgxtop_core::view::{GpuCard, GpuView};
@@ -14,7 +14,10 @@ use crate::format::{clean, display_width};
 use crate::modules::Show;
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
-use crate::widgets::{Choice, RowCursor, draw_blocks, draw_choices, draw_titled_panel};
+use crate::widgets::{
+    Block, Choice, RowCursor, blocks_height, crowds_out_the_pages, draw_blocks, draw_blocks_alone,
+    draw_choices, draw_titled_panel,
+};
 
 /// The keys that act on the view, at the right of its title (D-70): the
 /// letters stand in for the arrows on a keyboard without them (D-111).
@@ -44,6 +47,17 @@ pub(super) fn draw(
         draw_choices(canvas, row, "gpu", choices, theme);
     }
     let readings = status_readings(shown);
+    let mut blocks = blocks(shown, show.model.header.kernel.as_deref(), theme);
+    let needed = blocks_height(&blocks, rows.width());
+    let top = saturate_u16(readings.len());
+    if crowds_out_the_pages(top, needed, rows.remaining()) {
+        let bars = readings.iter().map(|reading| Some(reading.row(theme)));
+        blocks.splice(0..0, Block::of("Now", bars));
+        if let Some(rest) = rows.rest() {
+            draw_blocks_alone(canvas, rest, &blocks, show.ui.page(), theme);
+        }
+        return;
+    }
     let values = readings.iter().map(|reading| display_width(&reading.value));
     let room = saturate_u16(values.max().unwrap_or(0));
     for reading in &readings {
@@ -52,7 +66,6 @@ pub(super) fn draw(
         }
     }
     if let Some(rest) = rows.rest() {
-        let blocks = blocks(shown, show.model.header.kernel.as_deref(), theme);
         draw_blocks(canvas, rest, &blocks, show.ui.page(), theme);
     }
 }

@@ -27,7 +27,8 @@ const GAP: &str = "  ";
 const OLD_INTERVALS: u64 = 3;
 const OLD_MS: u64 = 5_000;
 
-/// The host keeps its room beside the tabs, and so does what ranks higher.
+/// The host keeps its room beside the names of the tabs, and so does what
+/// ranks higher; beside their digits only while there is any.
 const HOST_RANK: u8 = 95;
 const TOTAL_POWER_RANK: u8 = 90;
 
@@ -39,6 +40,39 @@ pub(super) struct Header<'a> {
     pub tab: Tab,
     /// How long ago the readings came.
     pub age_ms: u64,
+}
+
+/// Which tabs have their name beside their digit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    All,
+    Shown,
+    None,
+}
+
+impl Named {
+    const WIDEST_FIRST: [Self; 3] = [Self::All, Self::Shown, Self::None];
+
+    fn label(self, tab: Tab, shown: Tab) -> String {
+        match self {
+            Self::All => format!(" {} {} ", tab.number(), tab.title()),
+            Self::Shown if tab == shown => Self::All.label(tab, shown),
+            Self::Shown | Self::None => format!(" {} ", tab.number()),
+        }
+    }
+
+    /// Columns between two tabs.
+    const fn gap(self) -> u16 {
+        match self {
+            Self::All | Self::Shown => 1,
+            Self::None => 0,
+        }
+    }
+
+    fn width(self, shown: Tab) -> u16 {
+        let widths = Tab::ALL.map(|tab| saturate_u16(self.label(tab, shown).len()) + self.gap());
+        widths.iter().sum()
+    }
 }
 
 impl Header<'_> {
@@ -53,31 +87,29 @@ impl Header<'_> {
             .map(|fact| fact.width() + GAP.len())
             .sum();
         let left = area.right().saturating_sub(after_brand);
-        let tabs = Rect::new(
-            after_brand,
-            area.y,
-            left.saturating_sub(saturate_u16(kept)),
-            1,
-        );
-        let after_tabs = self.draw_tabs(canvas, tabs, theme);
+        let beside = left.saturating_sub(saturate_u16(kept));
+        let named = Named::WIDEST_FIRST
+            .into_iter()
+            .find(|named| named.width(self.tab) <= beside)
+            .unwrap_or(Named::None);
+        let tabs = Rect::new(after_brand, area.y, left, 1);
+        let after_tabs = self.draw_tabs(canvas, tabs, named, theme);
         let room = usize::from(area.right().saturating_sub(after_tabs).saturating_sub(1));
         draw_facts(canvas, area, fitting(facts, room), theme);
     }
 
-    /// The tabs from the left of `area`; the column after the last. Where
-    /// their names do not all fit, only the one shown keeps its name.
-    fn draw_tabs(&self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) -> u16 {
-        let named = |tab: Tab| format!(" {} {} ", tab.number(), tab.title());
-        let all: usize = Tab::ALL.iter().map(|tab| named(*tab).len() + 1).sum();
-        let numbers_only = all > usize::from(area.width);
+    /// The tabs from the left of `area`; the column after the last.
+    fn draw_tabs(
+        &self,
+        canvas: &mut Canvas<'_>,
+        area: Rect,
+        named: Named,
+        theme: &ThemePalette,
+    ) -> u16 {
         let mut x = area.x;
         for tab in Tab::ALL {
             let shown = tab == self.tab;
-            let label = if numbers_only && !shown {
-                format!(" {} ", tab.number())
-            } else {
-                named(tab)
-            };
+            let label = named.label(tab, self.tab);
             let place = Rect::new(x, area.y, saturate_u16(label.len()), 1);
             if place.right() > area.right() {
                 break;
@@ -100,7 +132,7 @@ impl Header<'_> {
                 });
             }
             canvas.hit(place, Hit::Tab(tab));
-            x = place.right() + 1;
+            x = place.right() + named.gap();
         }
         x.min(area.right())
     }

@@ -41,7 +41,7 @@ use ratatui::layout::Rect;
 
 use self::axis::{Window, clock_ticks, draw_axis};
 use self::layout::{AXIS_ROWS, HistoryLayout, plan};
-use self::panels::{Panel, gpu_panels, machine_panels};
+use self::panels::{Panel, cut_to_fit, gpu_panels, machine_panels};
 use self::runs::draw_runs;
 use self::strip::{draw_strips, plot_width};
 use super::Show;
@@ -136,8 +136,9 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
         say(canvas, rows.rest().unwrap_or_default(), nothing, theme);
         return;
     }
-    let (strips, first) = (strip_counts(&panels), show.ui.page());
     let band_rows = rows.remaining().saturating_sub(AXIS_ROWS);
+    let panels = cut_to_fit(panels, band_rows.saturating_sub(1));
+    let (strips, first) = (strip_counts(&panels), show.ui.page());
     let mut layout = plan(inner.width, band_rows, &strips, first);
     // Panels that do not all fit scroll under a divider (D-116), which
     // takes a row from them.

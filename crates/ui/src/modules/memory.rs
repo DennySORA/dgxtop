@@ -82,7 +82,14 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         "Memory"
     };
     let keys = gpu.hidden.map_or_default(|_| SCROLL_KEYS);
-    let mut rows = RowCursor::new(draw_panel(canvas, area, title, keys, theme));
+    let inner = draw_panel(canvas, area, title, keys, theme);
+    if inner.height == 1 {
+        // The only row says all of it on the bar.
+        let value = [&memory.used, &memory.total].map(value_text).join(" / ");
+        draw_used(canvas, inner, memory, ("RAM", &value), theme);
+        return;
+    }
+    let mut rows = RowCursor::new(inner);
     rows.write(canvas, &[ram_line(memory, theme)]);
     if let Some(area) = rows.take(saturate_u16(gpu.lines.len())) {
         RowCursor::new(area).write(canvas, &gpu.lines);
@@ -95,7 +102,10 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     // the CPU panel beside it is taller (D-70).
     let used = rows.remaining().saturating_sub(saturate_u16(below.len()));
     if let Some(area) = rows.take(used.max(USED_ROWS)) {
-        draw_used(canvas, area, memory, theme);
+        let share = share_of(&memory.used, &memory.total);
+        let share = share.map(|share| format_percent(share * 100.0));
+        let value = share.unwrap_or_else(|| value_text(&memory.used));
+        draw_used(canvas, area, memory, ("used", &value), theme);
     }
     rows.write(canvas, &below);
 }
@@ -224,12 +234,14 @@ impl GpuLines {
 
 /// `used ▆▆▆▆▆▆▆▆▆ 19.2%` (D-43) over the used chart, both divided among
 /// the GPU processes and the system.
-fn draw_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, theme: &ThemePalette) {
+fn draw_used(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    memory: &MemoryView,
+    (name, value): (&str, &str),
+    theme: &ThemePalette,
+) {
     let ratio = share_of(&memory.used, &memory.total);
-    let value = ratio.map_or_else(
-        || value_text(&memory.used),
-        |ratio| format_percent(ratio * 100.0),
-    );
     let tracked = memory.gpu_process_trends.iter().map(|process| {
         let color = theme.process_color(process.slot);
         (Curve::from(&process.trend), color.into())
@@ -247,8 +259,8 @@ fn draw_used(canvas: &mut Canvas<'_>, area: Rect, memory: &MemoryView, theme: &T
         .parts(parts)
         .raise_low_columns()
         .fading(theme.surface);
-    let name = Span::styled("used", theme.memory_row_style(MemoryRow::Ram));
-    Meter::new(name, &value, ratio)
+    let name = Span::styled(name, theme.memory_row_style(MemoryRow::Ram));
+    Meter::new(name, value, ratio)
         .indent(LABEL_WIDTH)
         .value_end(PERCENT_WIDTH)
         .shares(used_segments(memory, theme))
@@ -499,7 +511,7 @@ mod tests {
     fn shown_used(view: &MemoryView, size: (u16, u16)) -> Screen {
         let theme = ThemePalette::dark();
         at_rest(Rect::new(0, 0, size.0, size.1), |canvas| {
-            draw_used(canvas, canvas.area(), view, theme);
+            draw_used(canvas, canvas.area(), view, ("used", "12.5%"), theme);
         })
     }
 

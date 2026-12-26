@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use dgxtop_core::commands::{Setting, ViewKind};
@@ -125,6 +126,33 @@ fn the_open_cpu_panel_comes_first() {
         ..UiState::default()
     };
     assert!(rows(&open) > rows(&UiState::default()));
+}
+
+/// On a small screen the open CPU panel has a row to itself and as many as
+/// its cores take; the memory and what ranks lower give way (D-170).
+#[test]
+fn the_open_cpu_panel_shows_its_cores_on_a_small_screen() {
+    let mut model = overview();
+    let cpu = Arc::make_mut(model.modules.cpu.as_mut().unwrap());
+    cpu.cores = std::iter::repeat_n(cpu.cores[0].clone(), 32).collect();
+    let mut ui = UiState::default();
+    let beside = places(&model, &ui, (80, 22));
+    assert_eq!(of(&beside, 0).y, of(&beside, 1).y);
+    ui.cpu_open = true;
+    let open = places(&model, &ui, (80, 22));
+    assert_eq!((of(&open, 0).width, names(&open)[0]), (80, "cpu"));
+    let needed = cpu::least_open_rows(
+        &Show {
+            model: &model,
+            ui: &ui,
+            theme: ThemePalette::dark(),
+        },
+        80,
+    );
+    assert!(of(&open, 0).height >= needed);
+    assert!(names(&open).contains(&"gpu"), "{open:?}");
+    let alone = places(&model, &ui, (60, 12));
+    assert_eq!(alone, [("cpu", Rect::new(0, 0, 60, 12))]);
 }
 
 /// `z` leaves the whole body to the processes (D-121), and a panel hidden

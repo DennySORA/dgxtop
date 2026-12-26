@@ -195,6 +195,13 @@ back.
 
 <img src="docs/images/screenshots/workstation-overview-history.png" alt="Overview History of a two-GPU workstation in 1-minute bars: CPU, memory, GPU utilization, GPU memory, GPU temperature, GPU power with energy, disk and network, and a table of each GPU's average and peak" width="100%">
 
+### System
+
+The machine itself. On top, who holds its RAM, as one bar and as a chart of the last minutes, and a
+bar for the temperature of each of its parts. Below, in blocks: its fans, the kernel's work, the
+memory in detail, the network, the drives, and what the machine is. What it does not tell gets no
+row.
+
 ### Process History
 
 Every GPU process as a run, the running ones always on top, then the newest first: when it started,
@@ -218,13 +225,6 @@ one, after a confirmation; a run still running is kept.
 
 <sub>The run's folder, program, cgroup and command line are masked.</sub>
 
-### System
-
-The machine itself. On top, who holds its RAM, as one bar and as a chart of the last minutes, and a
-bar for the temperature of each of its parts. Below, in blocks: its fans, the kernel's work, the
-memory in detail, the network, the drives, and what the machine is. What it does not tell gets no
-row.
-
 ## Capabilities
 
 - **Several GPUs per machine.** Tested on a DGX Spark (GB10) and on a workstation with an RTX 5080
@@ -239,8 +239,9 @@ row.
 - **Light.** Written in Rust. It reads once a second by default (`+` / `-`, down to 0.1 s), asks a GPU
   for its slow values only while you look at them and draws only what changed: about 1 % of one CPU
   core on a workstation with two GPUs. Movements are drawn at up to 60 frames a second.
-- **Any terminal size.** Wide, single-column and compact layouts, down to 40×10. Keyboard and mouse,
-  and four color themes.
+- **Any terminal size.** Wide, single-column and compact layouts, down to 40×10. In a small window
+  a view goes on more pages instead of leaving something out, and a line that is too long loses its
+  last figure whole, never half of one. Keyboard and mouse, and four color themes.
 - **Private.** No network access and no telemetry. Settings and history are files only you can
   read. Process History keeps the command lines, working folders and programs of GPU processes;
   environments are never stored.
@@ -365,7 +366,7 @@ keyboard without arrow keys, `h` / `j` / `k` / `l` stand in for `←` / `↓` / 
 
 | Key | Action |
 |---|---|
-| `1`–`7`, `Tab`, `Shift-Tab` | Overview, GPU, Overview History, GPU History, Process History, System, Settings (`F2` too) |
+| `1`–`7`, `Tab`, `Shift-Tab` | Overview, GPU, Overview History, GPU History, System, Process History, Settings (`F2` too) |
 | `0` | The live view: every GPU in large digits, to be read from across the room (`0`, `Esc` or a view's key leads back) |
 | `q`, `Ctrl-C` | Quit (`q` is text while typing a filter; `Ctrl-C` always quits) |
 | `+` / `-` | Faster / slower sampling |

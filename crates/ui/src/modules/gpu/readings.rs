@@ -12,12 +12,13 @@
 
 use dgxtop_core::view::{GpuCard, MetricCell, TEMPERATURE_SCALE_C, Trend};
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::Span;
 
 use crate::format::{format_value, value_text};
 use crate::scene::Canvas;
 use crate::theme::{LevelScale, ThemePalette};
-use crate::widgets::{Chart, Meter};
+use crate::widgets::{BlockRow, Chart, Lead, Meter};
 
 /// Bars of a GPU in the overview: utilization and memory.
 pub(super) const OVERVIEW_READINGS: usize = 2;
@@ -83,6 +84,17 @@ impl GpuReading<'_> {
             .value_room(shared)
             .history(history)
             .draw(canvas, area, theme);
+    }
+}
+
+impl GpuReading<'_> {
+    /// It as a row of a block.
+    pub(super) fn row(&self, theme: &ThemePalette) -> BlockRow {
+        let color = self
+            .level()
+            .map_or(theme.text, |level| theme.level_color(level));
+        let value = Span::styled(self.value.clone(), Style::new().fg(color));
+        BlockRow::new(self.label, vec![value]).led_by(self.ratio().map(Lead::Bar))
     }
 }
 

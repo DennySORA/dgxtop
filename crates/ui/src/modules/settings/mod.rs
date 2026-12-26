@@ -35,6 +35,8 @@ const SELECTION_MARKER: &str = "▶";
 const MARKER_WIDTH: u16 = 2;
 const NAME_WIDTH: u16 = 17;
 const VALUES_WIDTH: u16 = 39;
+/// The column what a value does begins at.
+const SENTENCE_AT: u16 = 1 + MARKER_WIDTH + NAME_WIDTH + VALUES_WIDTH;
 /// Columns of a value on a scale and of the scale beside it.
 const SCALE_VALUE_WIDTH: u16 = 8;
 const SCALE_WIDTH: u16 = 22;
@@ -101,12 +103,20 @@ fn draw_form(canvas: &mut Canvas<'_>, area: Rect, lines: &[Line], show: &Show<'_
     let theme = show.theme;
     let inner = draw_panel(canvas, area, "Settings", &KEYS, theme);
     let mut rows = RowCursor::new(inner);
+    // Where the rows have no room for what their values do, the border says
+    // it of the selected one.
+    let sentences = Field::all().map(|field| tells(field, show).len());
+    let beside = usize::from(inner.width.saturating_sub(SENTENCE_AT));
+    let has_room = sentences.max().is_none_or(|widest| widest <= beside);
     if let Some(trouble) = &show.model.settings_trouble {
         if let Some(row) = rows.next_row() {
             canvas.write(row, trouble, Style::new().fg(theme.warning));
         }
     } else {
-        note_on_border(canvas, area, SAVED, theme);
+        let selected = Field::all().nth(show.ui.setting);
+        let told = selected.filter(|_| !has_room);
+        let note = told.map_or(SAVED, |field| tells(field, show));
+        note_on_border(canvas, area, note, theme);
     }
     let Some(body) = rows.rest() else { return };
     let selected = lines
@@ -119,7 +129,9 @@ fn draw_form(canvas: &mut Canvas<'_>, area: Rect, lines: &[Line], show: &Show<'_
         match line {
             Line::Blank => {}
             Line::Heading(heading) => draw_heading(canvas, row, heading, theme),
-            Line::Field(index, field) => draw_field(canvas, row, (*index, *field), show),
+            Line::Field(index, field) => {
+                draw_field(canvas, row, (*index, *field), has_room, show);
+            }
         }
     }
     draw_scrollbar(canvas, body, window, theme);
@@ -131,8 +143,24 @@ fn draw_heading(canvas: &mut Canvas<'_>, row: Rect, heading: &'static str, theme
     draw_rule(canvas, row, (&lead, Rgb::from(theme.primary)), &[], theme);
 }
 
-/// `▶ Theme   dark  cyan  green  amber   the colors of the whole screen`.
-fn draw_field(canvas: &mut Canvas<'_>, row: Rect, (index, field): (usize, Field), show: &Show<'_>) {
+/// What the value of `field` does, or why it is not the one that was set.
+fn tells(field: Field, show: &Show<'_>) -> &'static str {
+    if field.is_held(show.model.held) {
+        HELD
+    } else {
+        field.tells(&show.ui.settings)
+    }
+}
+
+/// `▶ Theme   dark  cyan  green  amber   the colors of the whole screen`, the
+/// sentence where the rows have room for one.
+fn draw_field(
+    canvas: &mut Canvas<'_>,
+    row: Rect,
+    (index, field): (usize, Field),
+    has_room: bool,
+    show: &Show<'_>,
+) {
     let theme = show.theme;
     let selected = index == show.ui.setting;
     canvas.hit(row, Hit::Setting(index));
@@ -156,15 +184,16 @@ fn draw_field(canvas: &mut Canvas<'_>, row: Rect, (index, field): (usize, Field)
     } else {
         draw_values(canvas, values, field, show);
     }
-    let held = field.is_held(show.model.held);
-    let (text, style) = if held {
-        (HELD, Style::new().fg(theme.warning))
-    } else if selected {
-        (field.tells(&show.ui.settings), theme.text_style())
-    } else {
-        (field.tells(&show.ui.settings), theme.label_style())
-    };
-    canvas.write(columns.0, text, style);
+    if has_room {
+        let style = if field.is_held(show.model.held) {
+            Style::new().fg(theme.warning)
+        } else if selected {
+            theme.text_style()
+        } else {
+            theme.label_style()
+        };
+        canvas.write(columns.0, tells(field, show), style);
+    }
 }
 
 /// What is left of a row, given out from the left.

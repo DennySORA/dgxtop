@@ -21,7 +21,7 @@ use dgxtop_core::tiers::BarSize;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Widget};
 
 use crate::color::Rgb;
@@ -290,6 +290,25 @@ impl Scene {
     }
 }
 
+/// How many of the `spans` of a line its whole parts in `room` columns are;
+/// all of them where not even the first part fits, which is then cut.
+pub(crate) fn whole_parts(spans: &[Span<'_>], room: usize) -> usize {
+    let mut width = 0;
+    let mut whole = spans.len();
+    for (index, span) in spans.iter().enumerate() {
+        if index > 0 && width <= room && sets_apart(&span.content) {
+            whole = index;
+        }
+        width += span.width();
+    }
+    if width <= room { spans.len() } else { whole }
+}
+
+/// Whether `text` stands between two parts of a line: ` │ `, ` · `, blanks.
+fn sets_apart(text: &str) -> bool {
+    text.len() > 1 && matches!(text.trim(), "" | "│" | "·")
+}
+
 /// How much a scene held at some moment.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SceneMark {
@@ -337,10 +356,19 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Writes `line` from the left of `row`, as far as it fits.
+    /// Writes `line` from the left of `row`, as many of its parts as fit
+    /// whole: half a figure reads as another one.
     pub(crate) fn line(&mut self, row: Rect, line: &Line<'_>) {
-        if !row.is_empty() {
+        if row.is_empty() {
+            return;
+        }
+        let whole = whole_parts(&line.spans, usize::from(row.width));
+        if whole == line.spans.len() {
             self.cells.set_line(row.x, row.y, line, row.width);
+        } else {
+            let mut shown = line.clone();
+            shown.spans.truncate(whole);
+            self.cells.set_line(row.x, row.y, &shown, row.width);
         }
     }
 
@@ -501,5 +529,31 @@ impl<'a> Canvas<'a> {
 
     fn on_screen(&self, area: Rect) -> Rect {
         area.intersection(self.cells.area)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stage::at_rest;
+
+    /// A line that is too long loses its last parts whole; a part longer
+    /// than the row is cut.
+    #[test]
+    fn a_long_line_ends_with_its_last_whole_part() {
+        let parts = ["avail 38.7 GiB", " │ ", "cache 36.4 GiB", "  ", "buf 1 MiB"];
+        let line = Line::from_iter(parts.map(Span::raw));
+        for (width, shown) in [
+            (42, "avail 38.7 GiB │ cache 36.4 GiB  buf 1 MiB"),
+            (41, "avail 38.7 GiB │ cache 36.4 GiB"),
+            (31, "avail 38.7 GiB │ cache 36.4 GiB"),
+            (30, "avail 38.7 GiB"),
+            (9, "avail 38."),
+        ] {
+            let screen = at_rest(Rect::new(0, 0, width, 1), |canvas| {
+                canvas.line(canvas.area(), &line);
+            });
+            assert_eq!(screen.row(0).trim_end(), shown, "{width}");
+        }
     }
 }

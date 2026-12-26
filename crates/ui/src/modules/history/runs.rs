@@ -21,11 +21,11 @@ use dgxtop_core::view::{
 };
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 
 use super::axis::Window;
 use super::layout::{AXIS_ROWS, paginate, plan};
-use super::panels::Panel;
+use super::panels::{Panel, cut_to_fit};
 use super::run_header::header_lines;
 use super::strip::{Paint, Strip};
 use super::{draw_bands, draw_bar_row, strip_counts};
@@ -35,10 +35,12 @@ use crate::format::{
 };
 use crate::modules::Show;
 use crate::modules::figures::NOT_READ;
+use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::theme::ThemePalette;
 use crate::widgets::{
-    Column, RowCursor, Table, TableCell, draw_divider, draw_panel, light_row, page_tails, say,
+    Column, RowCursor, Table, TableCell, crowds_out_the_pages, draw_divider, draw_on_border,
+    draw_panel, light_row, page_tails, say,
 };
 
 const MARK: &str = "✓";
@@ -200,7 +202,9 @@ fn list_cells(
 }
 
 /// The run's page (module docs): its fixed top, the header and the bar
-/// sizes, then the divider and the page of charts shown.
+/// sizes, then the divider and the page of charts shown. On a short screen
+/// only the line that names it stays on top: the rest of the header stands
+/// on pages of its own after the charts, the divider's words on the border.
 fn draw_run(
     canvas: &mut Canvas<'_>,
     area: Rect,
@@ -213,21 +217,28 @@ fn draw_run(
     let detail = detail.filter(|detail| detail.info.key == run.key);
     let place = (area.width, history.whole_command);
     let mut rows = RowCursor::new(area);
-    let header = header_lines((run, detail), view.utc_offset_s, place, theme);
+    let mut header = header_lines((run, detail), view.utc_offset_s, place, theme);
+    let top = saturate_u16(header.len()) + 1;
+    let is_short = crowds_out_the_pages(top, u16::MAX, area.height);
+    let facts = header.split_off(if is_short { 1 } else { header.len() });
     rows.write(canvas, &header);
     let Some(detail) = detail else {
+        rows.write(canvas, &facts);
         let body = rows.rest().unwrap_or_default();
         say(canvas, body, "reading this run's history…", theme);
         return;
     };
-    let (Some(bar_row), Some(divider)) = (rows.next_row(), rows.next_row()) else {
+    let Some(bar_row) = rows.next_row() else {
         return;
     };
-    let panels = run_panels(run, detail, theme);
+    let divider = if is_short { None } else { rows.next_row() };
+    let body = rows.remaining();
+    let band_rows = body.saturating_sub(AXIS_ROWS);
+    let panels = cut_to_fit(run_panels(run, detail, theme), band_rows);
     let strips = strip_counts(&panels);
-    let band_rows = rows.remaining().saturating_sub(AXIS_ROWS);
     let pages = paginate(area.width, band_rows, &strips);
-    let last = pages.len().saturating_sub(1);
+    let facts: Vec<&[Line<'_>]> = facts.chunks(usize::from(body.max(1))).collect();
+    let last = (pages.len() + facts.len()).saturating_sub(1);
     let page = show.ui.page().min(last);
     let panels_of = |page: usize| pages.get(page).cloned().unwrap_or_default();
     let shown = panels_of(page);
@@ -237,16 +248,30 @@ fn draw_run(
     let notes = bar_notes(detail, history.run_bar, layout.below.panels);
     draw_bar_row(canvas, bar_row, sizes, std::iter::empty(), &notes, theme);
     let next = panels[panels_of(page + 1)].iter();
-    let next: Vec<String> = next.map(|panel| panel.title.clone()).collect();
-    let tails = page_tails((page, pages.len()), &next, "panel");
-    draw_divider(canvas, divider, &tails, theme);
-    let window = Window {
-        start_ns: detail.window_start_utc_ns,
-        end_ns: detail.window_end_utc_ns,
-        utc_offset_s: view.utc_offset_s,
-    };
-    let bands = (&layout, &panels[shown]);
-    draw_bands(canvas, &mut rows, bands, &window, theme);
+    let mut next: Vec<String> = next.map(|panel| panel.title.clone()).collect();
+    if next.is_empty() {
+        next.push("Details".to_owned());
+    }
+    let next = if page < last { next } else { Vec::new() };
+    let tails = page_tails((page, last + 1), next, "panel");
+    match divider {
+        Some(divider) => draw_divider(canvas, divider, &tails, theme),
+        None => draw_on_border(canvas, area, &tails, theme),
+    }
+    if let Some(facts) = page
+        .checked_sub(pages.len())
+        .and_then(|page| facts.get(page))
+    {
+        rows.write(canvas, facts);
+    } else {
+        let window = Window {
+            start_ns: detail.window_start_utc_ns,
+            end_ns: detail.window_end_utc_ns,
+            utc_offset_s: view.utc_offset_s,
+        };
+        let bands = (&layout, &panels[shown]);
+        draw_bands(canvas, &mut rows, bands, &window, theme);
+    }
     canvas.pages(page, last - page);
 }
 

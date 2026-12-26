@@ -76,6 +76,33 @@ impl<'a> Panel<'a> {
     }
 }
 
+/// `panels` in `rows` rows of bands: one with more strips than those hold
+/// goes on in another of its title, which names a strip that is alone there.
+pub(super) fn cut_to_fit(panels: Vec<Panel<'_>>, rows: u16) -> Vec<Panel<'_>> {
+    let most = usize::from(rows).saturating_sub(1).max(1);
+    let mut cut = Vec::with_capacity(panels.len());
+    for mut panel in panels {
+        if panel.strips.len() <= most {
+            cut.push(panel);
+            continue;
+        }
+        while !panel.strips.is_empty() {
+            let rest = panel.strips.split_off(most.min(panel.strips.len()));
+            let strips = std::mem::replace(&mut panel.strips, rest);
+            let title = match strips.as_slice() {
+                [alone] => format!("{} · {}", panel.title, alone.label.content.trim()),
+                _ => panel.title.clone(),
+            };
+            cut.push(Panel {
+                title,
+                strips,
+                ..panel
+            });
+        }
+    }
+    cut
+}
+
 /// The Overview History's panels: what is the same whichever GPU is looked
 /// at (D-148).
 pub(super) fn machine_panels<'a>(

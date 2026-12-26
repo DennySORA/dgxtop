@@ -12,10 +12,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::header::draw_brand;
-use crate::format::{clean, format_bytes, truncate_to_width, value_text};
+use crate::format::{clean, display_width, format_bytes, truncate_to_width, value_text};
 use crate::modules::Show;
 use crate::modules::figures::swatch;
-use crate::modules::gpu::{busiest_gpu, draw_memory, live_facts};
+use crate::modules::gpu::{busiest_gpu, draw_memory, live_facts, memory_width};
 use crate::num::{mark, saturate_u16};
 use crate::scene::{Canvas, Figure, Meteors, Sky};
 use crate::stage::{Place, rows_for_percent};
@@ -25,10 +25,14 @@ use crate::widgets::{Caps, Chart};
 
 /// GPUs side by side before a second row begins.
 const ABREAST: usize = 4;
-/// Columns between two GPUs.
+/// Columns between two GPUs, and on a screen too narrow for that.
 const GUTTER: u16 = 4;
-/// The highest digits and the highest skyline, in rows.
+const NARROW_GUTTER: u16 = 1;
+const NARROW: u16 = 80;
+/// The highest digits and the highest skyline, in rows, and the lowest
+/// digits that can be read; below them the number is plain text.
 const DIGIT_ROWS: u16 = 15;
+const LEAST_DIGIT_ROWS: u16 = 3;
 const SKYLINE_ROWS: u16 = 12;
 /// Rows of a GPU beside its digits and its skyline: its name, its memory,
 /// its readings, its process and a blank row above, between and below them.
@@ -39,6 +43,9 @@ const TEXT_COLUMNS: u16 = 64;
 /// from which on it shines in full.
 const ASLEEP: f32 = 0.42;
 const AWAKE: f64 = 0.15;
+/// Columns of the brand at the top left and the blanks around the words at
+/// its right.
+const BRAND_ROOM: u16 = 14;
 /// The share of the screen the lights rise over.
 const SKY_SHARE: u16 = 80;
 
@@ -56,13 +63,11 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, show: &Show<'_>) -> Place {
         screen.width,
         screen.height.saturating_sub(2),
     );
-    let cards = model
-        .modules
-        .gpu
-        .as_deref()
-        .map_or(&[][..], |gpu| gpu.cards.as_slice());
-    for (card, place) in cards.iter().zip(places(body, cards.len())) {
-        draw_gpu(canvas, place, card, model, theme);
+    if let Some(gpu) = model.modules.gpu.as_deref() {
+        let memory = memory_width(gpu);
+        for (card, place) in gpu.cards.iter().zip(places(body, gpu.cards.len())) {
+            draw_gpu(canvas, place, (card, memory), model, theme);
+        }
     }
     // A run that finished is worth a shower in its color.
     let told = show.ui.finished.told();
@@ -90,12 +95,17 @@ fn places(body: Rect, count: usize) -> Vec<Rect> {
     let lines = count.div_ceil(ABREAST).max(1);
     let abreast = count.div_ceil(lines).max(1);
     let (lines, abreast) = (saturate_u16(lines), saturate_u16(abreast));
-    let width = body.width.saturating_sub(GUTTER * (abreast + 1)) / abreast;
+    let gutter = if body.width < NARROW {
+        NARROW_GUTTER
+    } else {
+        GUTTER
+    };
+    let width = body.width.saturating_sub(gutter * (abreast + 1)) / abreast;
     let height = body.height / lines;
     (0..saturate_u16(count))
         .map(|index| {
             Rect::new(
-                body.x + GUTTER + index % abreast * (width + GUTTER),
+                body.x + gutter + index % abreast * (width + gutter),
                 body.y + index / abreast * height,
                 width,
                 height,
@@ -107,7 +117,7 @@ fn places(body: Rect, count: usize) -> Vec<Rect> {
 fn draw_gpu(
     canvas: &mut Canvas<'_>,
     area: Rect,
-    card: &GpuCard,
+    (card, memory): (&GpuCard, u16),
     model: &ViewModel,
     theme: &ThemePalette,
 ) {
@@ -115,12 +125,17 @@ fn draw_gpu(
     let digits = rows_for_percent(area.width)
         .min(DIGIT_ROWS)
         .min(area.height.saturating_sub(skyline + TEXT_ROWS));
+    let digits = if digits < LEAST_DIGIT_ROWS { 1 } else { digits };
     let used = digits + TEXT_ROWS + skyline;
     let mut rows = Rows {
         area,
         next: area.y + (area.height.saturating_sub(used)) / 3 + 1,
     };
-    let name = gpu_with_model(&clean(&card.label), &clean(&card.name));
+    let (label, name) = (clean(&card.label), clean(&card.name));
+    let mut name = gpu_with_model(&label, &name);
+    if display_width(&name) > usize::from(area.width) {
+        name = label;
+    }
     let name_style = theme
         .gpu_style(&card.label, theme.title_style())
         .add_modifier(Modifier::BOLD);
@@ -132,7 +147,8 @@ fn draw_gpu(
     let gauge = rows.take(1);
     if gauge.height > 0 {
         let left = gauge.x + (gauge.width - block) / 2;
-        draw_memory(canvas, Rect::new(left, gauge.y, block, 1), card, theme);
+        let gauge = Rect::new(left, gauge.y, block, 1);
+        draw_memory(canvas, gauge, (card, memory), theme);
     }
     rows.centered(canvas, &live_facts(card, theme, usize::from(area.width)));
     if let Some(line) = job(card, model, theme, usize::from(area.width)) {
@@ -147,12 +163,18 @@ fn draw_gpu(
 
 /// The utilization in large digits, or its state in words.
 fn draw_utilization(canvas: &mut Canvas<'_>, area: Rect, card: &GpuCard, theme: &ThemePalette) {
+    let text = value_text(&card.utilization);
     let Some(percent) = card.utilization.value_f64() else {
         let middle = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
-        let text = value_text(&card.utilization);
         center(canvas, middle, &Line::styled(text, theme.muted_style()));
         return;
     };
+    if area.height < LEAST_DIGIT_ROWS {
+        let style = theme.percent_style(&card.utilization);
+        let style = style.add_modifier(Modifier::BOLD);
+        center(canvas, area, &Line::styled(text, style));
+        return;
+    }
     let share = (percent / 100.0).clamp(0.0, 1.0);
     let awake = mark((share / AWAKE).min(1.0));
     let color = theme
@@ -208,13 +230,13 @@ fn job(
     Some(Line::from(spans))
 }
 
-/// The machine in a few words at the top right.
+/// The machine in a few words at the top right, as many as fit whole beside
+/// the brand.
 fn draw_machine(canvas: &mut Canvas<'_>, screen: Rect, model: &ViewModel, theme: &ThemePalette) {
-    let mut spans = Vec::new();
+    let mut facts: Vec<Line<'_>> = Vec::new();
     let mut fact = |name: &'static str, value: String, style: Style| {
-        spans.push(Span::styled(name, theme.label_style()));
-        spans.push(Span::styled(value, style));
-        spans.push(Span::raw("   "));
+        let name = Span::styled(name, theme.label_style());
+        facts.push(Line::from(vec![name, Span::styled(value, style)]));
     };
     if let Some(cpu) = model.modules.cpu.as_deref() {
         let style = theme.percent_style(&cpu.total);
@@ -229,15 +251,19 @@ fn draw_machine(canvas: &mut Canvas<'_>, screen: Rect, model: &ViewModel, theme:
         );
         fact("RAM ", value_text(&memory.used), style);
     }
-    spans.push(Span::styled(
-        clean(&model.header.host_name),
-        theme.title_style(),
-    ));
-    let line = Line::from(spans);
+    fact("", clean(&model.header.host_name), theme.title_style());
+    let room = screen.width.saturating_sub(BRAND_ROOM);
+    let mut line = Line::default();
+    for fact in facts {
+        let gap = if line.spans.is_empty() { "" } else { "   " };
+        let gap = Line::raw(gap);
+        if line.width() + gap.width() + fact.width() <= usize::from(room) {
+            line.extend(gap.into_iter().chain(fact));
+        }
+    }
     let width = saturate_u16(line.width());
-    let x = screen.right().saturating_sub(width + 1).max(screen.x + 12);
-    let room = screen.right().saturating_sub(x);
-    canvas.buffer_mut().set_line(x, screen.y, &line, room);
+    let place = Rect::new(screen.right() - width.min(room) - 1, screen.y, width, 1);
+    canvas.line(place, &line);
 }
 
 /// Where the screen has no room for the panels, there is none to go back to.

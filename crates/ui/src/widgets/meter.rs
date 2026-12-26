@@ -14,6 +14,11 @@ use crate::theme::ThemePalette;
 
 /// Columns before the bar: `util `, `VRAM `.
 const INDENT: u16 = 5;
+/// The shortest bar beside a figure with its whole, `1.3 GiB / 16 GiB`; a
+/// narrower meter tells the figure alone.
+const LEAST_BAR: u16 = 4;
+/// Between a figure and the whole it is of.
+const OF: &str = " / ";
 
 /// A bar with all that belongs to it.
 #[derive(Debug, Clone)]
@@ -89,20 +94,27 @@ impl<'a> Meter<'a> {
 
     pub(crate) fn draw(self, canvas: &mut Canvas<'_>, area: Rect, theme: &ThemePalette) {
         let indent = self.indent.min(area.width);
-        let wide = saturate_u16(display_width(self.value));
-        let end = self.value_end.max(wide);
-        let room = self.value_room.max(end).saturating_add(1);
+        let left = area.width - indent;
+        let taken = |text: &str| saturate_u16(display_width(text)) + 1;
+        let own = self.value.split_once(OF).map(|(figure, _)| figure);
+        let whole = taken(self.value).max(self.value_end + 1);
+        let own = own.filter(|_| left < whole + LEAST_BAR);
+        let (value, kept) = own.map_or((self.value, self.value_end), |own| (own, 0));
+        let wide = saturate_u16(display_width(value));
+        let end = kept.max(wide);
+        let kept = if own.is_some() { 0 } else { self.value_room };
+        let room = kept.max(end).saturating_add(1);
         let row = Rect {
             height: area.height.min(1),
             ..area
         };
         let bar = Rect {
             x: area.x + indent,
-            width: (area.width - indent).saturating_sub(room),
+            width: left.saturating_sub(room),
             ..row
         };
         let value_x = (bar.right() + 1 + end - wide).min(area.right());
-        let value = Rect {
+        let place = Rect {
             x: value_x,
             width: area.right() - value_x,
             ..row
@@ -116,7 +128,7 @@ impl<'a> Meter<'a> {
             ..row
         };
         canvas.write(name, &self.name.content, self.name.style);
-        canvas.write(value, self.value, style);
+        canvas.write(place, value, style);
         let fill = self
             .shares
             .map_or_else(|| Fill::up_to(self.ratio, self.level), Fill::Shares);
