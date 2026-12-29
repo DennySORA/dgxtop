@@ -587,6 +587,7 @@ mod tests {
             unit: Unit::Watts,
             scale_max: None,
             means: [vec![None], vec![Some(10.0); days]].concat(),
+            standing: Vec::new(),
             mean: None,
             peak: Some(80.0),
             held_s: 0.0,
@@ -604,6 +605,7 @@ mod tests {
                 },
                 charts: vec![chart(GB10, 3), chart(RTX, 1)],
                 disk,
+                is_partial: false,
             };
             add_recorded_power(&mut view, &history);
             let cards = view.cards.iter();

@@ -4,23 +4,47 @@
 use std::time::Duration;
 
 use crossterm::event::KeyCode;
-use dgxtop_core::bars::BarSize;
+use dgxtop_core::bars::{BarSize, Stretch};
+use dgxtop_core::commands::ViewKind;
 use dgxtop_core::event::folds::Fold;
 use dgxtop_core::event::problems::Problem;
 use dgxtop_core::event::report::event_text_with_history;
 use dgxtop_core::event::timeline::Window;
 use dgxtop_core::event::{EventClass, EventKind, Logged};
+use dgxtop_core::view::{HistoryView, ViewModel};
 use ratatui::layout::Rect;
 
 use super::steps::Step;
 use super::{Controller, Seen, sideways};
 use crate::modules::system::events::listed;
-use crate::state::{PowerInspection, Replay, SystemPage, SystemState};
+use crate::state::{BarsBy, PowerInspection, Replay, SystemPage, SystemState};
 use crate::views::Tab;
 
 /// The row under the cursor, the trouble of it that is told of, and that
 /// one's latest event.
 type Found<'a> = (&'a Fold, &'a Problem, &'a Logged);
+
+/// Charts begin with bars of which so much shows something.
+const FILLED: f64 = 0.5;
+
+/// The longest bars that what was `recorded` until now fills charts with,
+/// at most those that it is told in.
+fn fitting(recorded: &HistoryView) -> BarSize {
+    let axis = &recorded.axis;
+    let shown = i64::try_from(axis.shown()).unwrap_or(i64::MAX);
+    let is_filled = |bar: BarSize| {
+        let seconds = bar.step_s().unwrap_or(1).saturating_mul(shown);
+        let told = seconds
+            .unsigned_abs()
+            .div_ceil(axis.window.step_s.unsigned_abs().max(1));
+        recorded.recorded_share(usize::try_from(told).unwrap_or(usize::MAX)) >= FILLED
+    };
+    let mut bar = axis.bar;
+    while bar != bar.finer() && !is_filled(bar) {
+        bar = bar.finer();
+    }
+    bar
+}
 
 impl Controller {
     pub(super) fn key_on_system(&mut self, key: KeyCode, seen: &Seen<'_>) {
@@ -35,6 +59,37 @@ impl Controller {
             SystemPage::Machine => self.key_on_machine(key, seen),
             SystemPage::Power => self.key_on_power(key, seen),
             SystemPage::Class(_) => self.key_on_events(key, seen),
+        }
+    }
+
+    /// After a start hardly anything is recorded, and in bars of the usual
+    /// size the charts would stay blank for an hour. So the view begins with
+    /// those that fill them, until a size is picked or it is left (D-187).
+    pub(super) fn fit_the_bars(&mut self, model: &ViewModel) {
+        let is_shown = self.ui.asked.tab == Tab::System && self.ui.system.shows_recorded();
+        let history = &mut self.ui.history;
+        let usual = Stretch {
+            bar: BarSize::OF_THE_MACHINE,
+            until_s: None,
+        };
+        let is_open = history.bars_by == BarsBy::Nobody && history.charts == usual;
+        if !is_shown || !is_open || model.session.view != ViewKind::System {
+            return;
+        }
+        let recorded = model.modules.history.as_deref();
+        let recorded = recorded.filter(|it| it.axis.bar == usual.bar && !it.is_partial);
+        if let Some(recorded) = recorded {
+            history.charts.bar = fitting(recorded);
+            history.bars_by = BarsBy::System;
+        }
+    }
+
+    /// The other tabs have the usual bars again.
+    pub(super) fn unfit_the_bars(&mut self) {
+        let history = &mut self.ui.history;
+        if history.bars_by == BarsBy::System && self.ui.asked.tab != Tab::System {
+            history.bars_by = BarsBy::Nobody;
+            history.charts.bar = BarSize::OF_THE_MACHINE;
         }
     }
 

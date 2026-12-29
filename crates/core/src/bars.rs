@@ -217,6 +217,17 @@ impl Window {
         }
     }
 
+    /// The same with so many `more` bars at each end.
+    #[must_use]
+    pub fn wider_by(&self, more: usize) -> Self {
+        let before = i64::try_from(more).unwrap_or(0);
+        Self {
+            start_s: self.start_s - before * self.step_s,
+            count: self.count + 2 * more,
+            ..*self
+        }
+    }
+
     #[must_use]
     pub fn end_s(&self) -> i64 {
         self.bar_start_s(self.count)
@@ -316,6 +327,16 @@ mod tests {
         );
         let finer = [BarSize::OneMinute, BarSize::OneSecond].map(BarSize::finer);
         assert_eq!(finer, [BarSize::FifteenSeconds, BarSize::OneSecond]);
+    }
+
+    #[test]
+    fn a_wider_window_has_its_bars_at_the_same_times() {
+        let window = Window::ending_at(1_000, 15, 10, 0);
+        let wider = window.wider_by(3);
+        assert_eq!(wider.count, 16);
+        assert_eq!(wider.bar_start_s(3), window.start_s);
+        assert_eq!(wider.end_s(), window.end_s() + 45);
+        assert_eq!(window.wider_by(0), window);
     }
 
     #[test]

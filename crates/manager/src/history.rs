@@ -14,12 +14,15 @@ use dgxtop_core::bars::{Bar, BarSize, SPARE_BARS, Stretch, Window};
 use dgxtop_core::clock::{NANOS_PER_SECOND, TimeProvider, ms_to_ns};
 use dgxtop_core::commands::ViewKind;
 use dgxtop_core::identity::Series;
+use dgxtop_core::metric::Metric;
 use dgxtop_core::process_model::{RunDetail, RunRequest};
 use dgxtop_core::view::{
     HistoryChartKind, HistoryChartView, HistoryView, SessionState, TimeAxis, history_bars,
     system_bars,
 };
 use dgxtop_history::{History, Pages};
+
+use crate::black_box::AT_REST_NS;
 
 /// The last bar is read again after a twentieth of its time, but at least
 /// once a minute and at most with every beat.
@@ -206,7 +209,9 @@ impl HistoryCharts {
     ) -> (HistoryView, bool) {
         let disk = self.history.disk();
         let mut pages = self.history.open();
-        let charts = specs.iter().map(|spec| chart(&mut pages, spec, &window));
+        let latest_s = now.latest_s();
+        let charts = specs.iter();
+        let charts = charts.map(|spec| chart(&mut pages, spec, &window, latest_s));
         let charts = charts.collect();
         let first_s = pages.first_s().unwrap_or_else(|| now.latest_s());
         let is_waiting = pages.is_waiting();
@@ -216,6 +221,7 @@ impl HistoryCharts {
             axis: self.axis((bar, window), recorded, Some(now)),
             charts,
             disk,
+            is_partial: is_waiting,
         };
         (view, is_waiting)
     }
@@ -233,7 +239,8 @@ impl HistoryCharts {
         let mut pages = self.history.open();
         let detail = pages.run(request, self.utc_offset_s)?;
         let specs = pick(&detail.run.info.gpus).into_iter();
-        let gpu_charts = specs.map(|spec| chart(&mut pages, &spec, &detail.window));
+        let latest_s = now.latest_s();
+        let gpu_charts = specs.map(|spec| chart(&mut pages, &spec, &detail.window, latest_s));
         let gpu_charts = gpu_charts.collect();
         let is_waiting = pages.is_waiting();
         drop(pages);
@@ -295,10 +302,61 @@ const fn asked(session: &SessionState, columns: u16) -> Option<(Stretch, usize)>
     }
 }
 
+/// How many bars of `step_s` seconds can lie between two readings of
+/// `metric`: nobody looks at a mainboard's chip, and it is read once a
+/// minute.
+fn bars_apart(metric: Metric, step_s: i64) -> usize {
+    let is_of_the_board = matches!(
+        metric,
+        Metric::BoardTemperature | Metric::BoardVoltage | Metric::FanSpeed
+    );
+    let rest_s = (AT_REST_NS / NANOS_PER_SECOND).cast_signed();
+    let apart = usize::try_from((rest_s - 1) / step_s.max(1));
+    apart.ok().filter(|_| is_of_the_board).unwrap_or(0)
+}
+
+/// In each of `means` that is nothing the reading before, where after
+/// `apart` bars at most the next one follows or the time is `now`, the place
+/// of the first bar to come: it stood until then. After a longer time
+/// nothing is known, for dgxtop did not run.
+fn standing(means: &[Option<f64>], apart: usize, now: usize) -> Vec<Option<f64>> {
+    let mut stood = vec![None; means.len()];
+    let mut last: Option<(usize, f64)> = None;
+    for (at, read) in means.iter().enumerate() {
+        if read.is_none() && at != now {
+            continue;
+        }
+        if let Some((from, before)) = last.filter(|(from, _)| at - from <= apart + 1) {
+            stood[from + 1..at].fill(Some(before));
+        }
+        last = read.map(|read| (at, read)).or(last);
+    }
+    stood
+}
+
 /// One series over `window`, with the mean, the peak and the time held of
 /// the bars that show.
-fn chart(pages: &mut Pages<'_>, spec: &ChartSpec, window: &Window) -> HistoryChartView {
-    let bars = pages.bars(&spec.series, window);
+fn chart(
+    pages: &mut Pages<'_>,
+    spec: &ChartSpec,
+    window: &Window,
+    latest_s: i64,
+) -> HistoryChartView {
+    // What stands in the first bar was read before it.
+    let apart = bars_apart(spec.series.metric, window.step_s);
+    let wider = window.wider_by(apart);
+    let mut bars = pages.bars(&spec.series, &wider);
+    let mut stood = Vec::new();
+    if apart > 0 {
+        let means: Vec<Option<f64>> = bars.iter().map(Bar::mean).collect();
+        let passed = (latest_s - wider.start_s) / window.step_s + 1;
+        let now = usize::try_from(passed).unwrap_or(0);
+        stood = standing(&means, apart, now);
+        stood = stood.split_off(apart);
+        stood.truncate(window.count);
+        bars = bars.split_off(apart);
+        bars.truncate(window.count);
+    }
     let mut whole = Bar::default();
     for bar in bars.iter().skip(SPARE_BARS) {
         whole.merge(bar);
@@ -315,6 +373,7 @@ fn chart(pages: &mut Pages<'_>, spec: &ChartSpec, window: &Window) -> HistoryCha
         unit: spec.series.metric.unit(),
         scale_max: spec.scale_max,
         means: bars.iter().map(Bar::mean).collect(),
+        standing: stood,
         mean: whole.mean(),
         peak: whole.peak(),
         held_s: whole.held_s,
@@ -340,6 +399,7 @@ mod tests {
     const HOUR_S: i64 = 3_600;
     const DAY_S: i64 = 24 * HOUR_S;
     const GPU: &str = "gpu:GPU-a";
+    const CHIP: &str = "board:chip";
     /// A terminal whose plots have 60 columns: 120 bars.
     const COLUMNS: u16 = 86;
 
@@ -376,6 +436,14 @@ mod tests {
                 put(&mut snapshot, metric, CPU, SCOPE_HOST, level(busy));
                 let held = Metric::GpuMemoryFbUsed;
                 put(&mut snapshot, held, GPU, SCOPE_GPU, level(3e9));
+                // The board's chip is read once a minute.
+                let read_ns = now_ns - now_ns % (60 * SECOND);
+                let warm = Value {
+                    stale_ns: read_ns + 15 * SECOND,
+                    ..measured(44.0, read_ns)
+                };
+                let metric = Metric::BoardTemperature;
+                put(&mut snapshot, metric, CHIP, SCOPE_DEVICE, warm);
                 let job = gpu_process(10, "job", &[(GPU, Some(1 << 30))]);
                 snapshot.processes = process_table(now_ns, vec![job]);
                 assert!(self.charts.history.record(&snapshot));
@@ -487,6 +555,45 @@ mod tests {
         let before = desk.view(&earlier, &[cpu()]).drawn.unwrap().axis;
         assert_eq!(axis.end_s() - before.end_s(), 60, "half of what shows");
         assert_eq!((before.came_ns, before.is_earlier()), (None, true));
+    }
+
+    /// What is read once a minute stands until it is read again, also from
+    /// before the first bar on; not while dgxtop did not run.
+    #[test]
+    fn a_reading_stands_until_the_next_one() {
+        let mut desk = Desk::new(0);
+        // The chip is read for the first time as the recording begins.
+        desk.clock.advance_ms(20_000);
+        desk.record(50.0, 300);
+        let warm = Series::new(Metric::BoardTemperature, CHIP, SCOPE_DEVICE);
+        let specs = [spec(HistoryChartKind::PartTemperature, warm), cpu()];
+        for (bar, most) in [
+            (BarSize::OneSecond, 50),
+            (BarSize::FiveSeconds, 30),
+            (BarSize::FifteenSeconds, 12),
+        ] {
+            let view = desk.history(bar, &specs);
+            let [chip, cpu] = view.charts.as_slice() else {
+                panic!("two charts");
+            };
+            assert_eq!(cpu.standing, [], "read with every beat");
+            assert_eq!(chip.standing.len(), chip.means.len());
+            let read = chip.means.iter().flatten().count();
+            assert!((1..=most).contains(&read), "{read} of {bar:?}");
+            let known = cpu.means.iter().zip(chip.means.iter().zip(&chip.standing));
+            for (runs, (read, stood)) in known {
+                let told = usize::from(read.is_some()) + usize::from(stood.is_some());
+                assert_eq!(told, usize::from(runs.is_some()), "{bar:?}");
+            }
+        }
+        let view = desk.history(BarSize::OneMinute, &specs);
+        assert_eq!(view.charts[0].standing, [], "each bar has a reading");
+
+        desk.clock.advance_ms(180_000);
+        desk.record(50.0, 0);
+        let view = desk.history(BarSize::OneSecond, &specs);
+        let stood = view.charts[0].standing.iter().flatten().count();
+        assert_eq!(stood, 0, "nothing was read for three minutes");
     }
 
     /// A bar without data is a gap, and the chart's mean, peak and time

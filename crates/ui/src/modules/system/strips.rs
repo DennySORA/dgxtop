@@ -21,7 +21,7 @@ use crate::color::{Ramp, Rgb};
 use crate::format::display_width;
 use crate::modules::history::axis::{Tick, draw_border_axis};
 use crate::num::{mark, saturate_u16};
-use crate::scene::{Canvas, Hit, WHEEL_WIDTH, Wheel};
+use crate::scene::{Canvas, Curve, Hit, WHEEL_WIDTH, Wheel};
 use crate::theme::{LevelScale, Subject, ThemePalette};
 use crate::widgets::{
     Chart, draw_keys, draw_titled_panel, keys_width, parts_width, write_at_end, write_cut,
@@ -294,17 +294,74 @@ impl RailScale {
     }
 }
 
+/// What the bars of a chart show: what was read in the time of each, and
+/// where that is nothing the reading before while it still stood.
+#[derive(Debug, Clone)]
+pub(super) struct Bars {
+    shown: Vec<Option<f64>>,
+    /// Those of them that only stood.
+    standing: Vec<Option<f64>>,
+}
+
+/// How much of the panel a bar takes on that only stood.
+const PALE: f32 = 0.22;
+
+impl From<Vec<Option<f64>>> for Bars {
+    /// Those that were all read.
+    fn from(shown: Vec<Option<f64>>) -> Self {
+        Self {
+            shown,
+            standing: Vec::new(),
+        }
+    }
+}
+
+impl From<&HistoryChartView> for Bars {
+    fn from(recorded: &HistoryChartView) -> Self {
+        let standing = recorded.standing.clone();
+        let stood = standing.iter().copied().chain(std::iter::repeat(None));
+        let read = recorded.means.iter().zip(stood);
+        Self {
+            shown: read.map(|(read, stood)| read.or(stood)).collect(),
+            standing,
+        }
+    }
+}
+
+impl Bars {
+    fn known(&self) -> impl Iterator<Item = f64> {
+        self.shown.iter().copied().flatten()
+    }
+
+    fn map(&self, value: impl Fn(f64) -> f64) -> Self {
+        let mapped = |bars: &[Option<f64>]| bars.iter().map(|bar| bar.map(&value)).collect();
+        Self {
+            shown: mapped(&self.shown),
+            standing: mapped(&self.standing),
+        }
+    }
+
+    /// Their columns in `color`, pale where nothing new was read.
+    fn chart(&self, came_ns: Option<u64>, color: impl Into<Ramp>, theme: &ThemePalette) -> Chart {
+        let color = color.into();
+        let standing = self.standing.iter().copied();
+        let stood = standing.clone().flatten().reduce(f64::midpoint);
+        let pale = color.at(stood.unwrap_or(0.0)).mix(theme.surface, PALE);
+        // The columns keep their places while something new comes in.
+        let parts = (!self.standing.is_empty()).then(|| (Curve::of(standing), pale));
+        Chart::of_bars(&self.shown, came_ns, color)
+            .parts(parts.into_iter().collect())
+            .mark_gaps(NO_DATA, theme.border)
+    }
+}
+
 /// The bars of a rail on a scale of its own: teal around its nominal, red
 /// where the ATX standard ends.
-pub(super) fn rail_chart(rail: &str, volts: &[Option<f64>], theme: &ThemePalette) -> Chart {
-    let known = || volts.iter().copied().flatten();
-    let low = known().fold(f64::INFINITY, f64::min);
-    let high = known().fold(f64::NEG_INFINITY, f64::max);
+pub(super) fn rail_chart(rail: &str, volts: &Bars, theme: &ThemePalette) -> Chart {
+    let low = volts.known().fold(f64::INFINITY, f64::min);
+    let high = volts.known().fold(f64::NEG_INFINITY, f64::max);
     let scale = RailScale::of(rail, low, high);
-    let shares: Vec<Option<f64>> = volts
-        .iter()
-        .map(|volts| volts.map(|volts| scale.share(volts)))
-        .collect();
+    let shares = volts.map(|volts| scale.share(volts));
     let color = |color: Color| Rgb::from(color);
     let steady = color(theme.subject_color(Subject::Power));
     let (warning, danger) = (color(theme.warning), color(theme.danger));
@@ -314,9 +371,7 @@ pub(super) fn rail_chart(rail: &str, volts: &[Option<f64>], theme: &ThemePalette
     } else {
         Ramp::from(steady)
     };
-    Chart::of_bars(&shares, None, ramp)
-        .max(Some(1.0))
-        .mark_gaps(NO_DATA, theme.border)
+    shares.chart(None, ramp, theme).max(Some(1.0))
 }
 
 /// Draws `group` into `area`, its rows as tall as that lets them be.
@@ -485,10 +540,10 @@ pub(super) fn chart_of(
     top: Option<f64>,
     theme: &ThemePalette,
 ) -> Chart {
-    Chart::of_bars(&recorded.means, axis.came_ns, color)
+    Bars::from(recorded)
+        .chart(axis.came_ns, color, theme)
         .max(top.or(recorded.peak))
         .fading(theme.surface)
-        .mark_gaps(NO_DATA, theme.border)
 }
 
 /// A name in the color of the part it is of.
@@ -551,6 +606,37 @@ mod tests {
         });
         assert!(screen.row(1).contains("part 1"), "{}", screen.row(1));
         assert!(screen.row(1).contains("48°C"), "{}", screen.row(1));
+    }
+
+    /// Where nothing new was read the reading before stands, a little paler:
+    /// it is no gap, and what was read stays apart from it.
+    #[test]
+    fn a_reading_that_only_stood_is_paler() {
+        let theme = ThemePalette::dark();
+        let bars = Bars {
+            shown: [Some(50.0), Some(50.0), None].repeat(2),
+            standing: [None, Some(50.0), None].repeat(2),
+        };
+        let bars = Bars {
+            shown: bars.shown.iter().flat_map(|bar| [*bar; 2]).collect(),
+            standing: bars.standing.iter().flat_map(|bar| [*bar; 2]).collect(),
+        };
+        let color = Rgb(0, 200, 0);
+        let area = Rect::new(0, 0, 6, 1);
+        let screen = at_rest(area, |canvas| {
+            let chart = bars.chart(None, color, theme);
+            chart.max(Some(100.0)).draw(canvas, area);
+        });
+        let of = |column: u16| {
+            let cell = &screen.cells[(column, 0)];
+            (cell.symbol().to_owned(), cell.fg)
+        };
+        let (read, stood) = (of(0), of(1));
+        assert_eq!(read.1, Color::from(color));
+        assert_eq!(stood.0, read.0, "as high as the reading");
+        assert_ne!(stood.1, read.1);
+        assert_eq!(of(2).0, NO_DATA);
+        assert_eq!([of(3), of(4)], [read, stood]);
     }
 
     /// Noise stays flat, a dip to where the standard ends reaches the foot.

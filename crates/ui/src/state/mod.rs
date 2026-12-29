@@ -139,12 +139,25 @@ impl UiState {
     }
 }
 
+/// Who chose how long the bars of the chart pages are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BarsBy {
+    /// Nobody yet: they are the usual ones.
+    #[default]
+    Nobody,
+    /// The System view, by how much was recorded, until it is left (D-187).
+    System,
+    Owner,
+}
+
 /// What the history tabs show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HistoryState {
     /// The time that the chart pages show, and an opened run (D-78, D-80).
     pub charts: Stretch,
     pub run_charts: Stretch,
+    /// Who made the bars of the chart pages as long as they are.
+    pub bars_by: BarsBy,
     /// The GPU History shows one GPU, the picked one; else all of them side
     /// by side (D-173).
     pub one_gpu: bool,
@@ -171,6 +184,7 @@ impl Default for HistoryState {
                 until_s: None,
             },
             run_charts: Stretch::default(),
+            bars_by: BarsBy::default(),
             one_gpu: false,
             run: None,
             row: 0,

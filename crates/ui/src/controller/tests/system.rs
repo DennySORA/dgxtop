@@ -92,6 +92,61 @@ fn the_machine_goes_through_the_time_as_the_history_does() {
     assert_eq!(desk.bar(), BarSize::OneHour);
 }
 
+/// The charts now have `minutes` of the hour that they show.
+fn record_only(desk: &mut Desk, minutes: usize, is_partial: bool) {
+    let mut history = system_history();
+    for chart in &mut history.charts {
+        let before = chart.means.len() - minutes;
+        chart.means[..before].fill(None);
+    }
+    history.is_partial = is_partial;
+    desk.model.modules.history = Some(Arc::new(history));
+}
+
+/// Bars of a minute would leave the charts blank for an hour after a start:
+/// they begin with those that what was recorded fills. The histories keep
+/// theirs, and a size that was picked stays.
+#[test]
+fn the_charts_begin_with_bars_that_are_filled() {
+    for (minutes, bar) in [
+        (1, BarSize::OneSecond),
+        (4, BarSize::FiveSeconds),
+        (9, BarSize::FifteenSeconds),
+        (40, BarSize::OneMinute),
+    ] {
+        let mut desk = Desk::on(Tab::OverviewHistory);
+        record_only(&mut desk, minutes, false);
+        desk.keys("5");
+        assert_eq!(desk.bar(), bar, "{minutes} min");
+        desk.read();
+        assert_eq!(desk.model.session.charts.bar, bar, "asked for");
+        desk.keys("3");
+        assert_eq!(desk.bar(), BarSize::OneMinute);
+        desk.keys("5");
+        assert_eq!(desk.bar(), bar);
+        desk.keys("Z");
+        let picked = desk.bar();
+        assert!(picked > bar, "{picked:?}");
+        desk.keys("3 5");
+        assert_eq!(desk.bar(), picked);
+    }
+}
+
+/// What is still being read from the file does not count as missing.
+#[test]
+fn the_first_bars_wait_for_all_that_is_recorded() {
+    let mut desk = Desk::on(Tab::OverviewHistory);
+    record_only(&mut desk, 1, true);
+    desk.keys("5");
+    assert_eq!(desk.bar(), BarSize::OneMinute);
+    record_only(&mut desk, 40, false);
+    desk.read();
+    assert_eq!(desk.bar(), BarSize::OneMinute);
+    record_only(&mut desk, 1, false);
+    desk.read();
+    assert_eq!(desk.bar(), BarSize::OneMinute, "chosen once");
+}
+
 /// On the Power page the last seconds are what is finer than the finest bar.
 #[test]
 fn the_last_seconds_are_the_closest_look_at_the_power() {

@@ -131,7 +131,7 @@ impl Recorded<'_> {
             now: Span::styled(written(known().last()), theme.text_style()),
             most: Span::styled(written(known().reduce(f64::min)), theme.text_style()),
             mean: known().reduce(f64::max).map(|high| up_to(high, theme)),
-            chart: Some(rail_chart(&name, &chart.means, theme)),
+            chart: Some(rail_chart(&name, &chart.into(), theme)),
             name: part_name(name, theme),
             ..Strip::default()
         }

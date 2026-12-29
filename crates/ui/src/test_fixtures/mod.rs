@@ -651,6 +651,7 @@ pub(crate) fn history_view() -> HistoryView {
             unit,
             scale_max,
             means,
+            standing: Vec::new(),
             mean: Some(mean),
             peak: Some(peak),
             held_s: 3_600.0,
@@ -820,6 +821,7 @@ pub(crate) fn history_view() -> HistoryView {
             ),
         ],
         disk: DiskHistory::On,
+        is_partial: false,
     }
 }
 
@@ -1152,6 +1154,7 @@ pub(crate) fn process_history_view() -> dgxtop_core::view::ProcessHistoryView {
         unit: metric.unit(),
         scale_max: Some(top),
         means: bars(top),
+        standing: Vec::new(),
         mean: Some(top / 2.0),
         peak: Some(top),
         held_s: 1_800.0,

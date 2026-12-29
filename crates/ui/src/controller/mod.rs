@@ -31,7 +31,7 @@ use crate::modules::history::history_gpus;
 use crate::modules::settings::{Entry, Field};
 use crate::num::beside;
 use crate::scene::{Hit, Scene};
-use crate::state::{FilterText, Mode, Question, RunSet, SystemPage, UiState};
+use crate::state::{BarsBy, FilterText, Mode, Question, RunSet, SystemPage, UiState};
 use crate::views::{Look, Tab};
 use steps::Step;
 
@@ -138,6 +138,7 @@ impl Controller {
         self.ui.messages.follow(&model.finished, now);
         self.ui.arrive(model.session.view);
         self.settle_run(model);
+        self.fit_the_bars(model);
     }
 
     /// What became of a command, in the Manager's words.
@@ -445,6 +446,7 @@ impl Controller {
     /// Goes to `look`, which shows at once where its readings are there.
     fn look_at(&mut self, look: Look, seen: &Seen<'_>) {
         self.ui.asked = look;
+        self.unfit_the_bars();
         // The processes alone are for a moment on the Overview (D-121).
         self.ui.zoomed &= look.tab == Tab::Overview;
         if let Some(model) = seen.model {
@@ -548,6 +550,14 @@ impl Controller {
         }
     }
 
+    /// The same, whose bars the owner now picks.
+    fn picked_mut(&mut self) -> &mut Stretch {
+        if self.ui.asked.tab != Tab::ProcessHistory {
+            self.ui.history.bars_by = BarsBy::Owner;
+        }
+        self.stretch_mut()
+    }
+
     /// The axis of those charts; `None` on a tab without any.
     fn axis<'a>(&self, seen: &Seen<'a>) -> Option<&'a TimeAxis> {
         let modules = &seen.model?.modules;
@@ -575,7 +585,7 @@ impl Controller {
             self.ui.power = None;
         }
         let axis = self.axis(seen);
-        let shown = self.stretch_mut();
+        let shown = self.picked_mut();
         *shown = axis.map_or(Stretch { bar, until_s: None }, |axis| {
             axis.in_bars_of(*shown, bar)
         });
@@ -601,7 +611,7 @@ impl Controller {
             // From the middle of the column, which holds two bars.
             let bars = i64::from(plot.right().saturating_sub(column)) * 2 - 1;
             let time_s = axis.end_s() - bars * axis.window.step_s;
-            *self.stretch_mut() = axis.around(axis.bar.finer(), time_s);
+            *self.picked_mut() = axis.around(axis.bar.finer(), time_s);
         }
     }
 

@@ -290,7 +290,8 @@ shaders work on, PCIe, limits, fans, CUDA, driver and firmware.
 
 `5` opens on the inside of the machine: who holds the RAM, every temperature and fan it reports, how
 busy each drive is, the kernel and the connections. The charts go back in time as the histories do:
-`z` / `Z` for the size of a bar, `[` / `]` for earlier and later, a click to look closer. What your
+`z` / `Z` for the size of a bar, `[` / `]` for earlier and later, a click to look closer. Right after
+the first start they begin with bars of seconds, so there is something to see at once. What your
 hardware does not report gets no empty row.
 
 ### Hear about it only when it matters

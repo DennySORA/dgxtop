@@ -14,6 +14,7 @@ use crate::config::{HeldByCommandLine, Settings};
 use crate::event::EventsView;
 use crate::identity::{EntityId, ProcessKey, Series};
 use crate::metric::{Scalar, Unit};
+use crate::num::ToF64Lossy;
 use crate::process_history::{EndCause, RunEnd, RunInfo, RunMetric};
 use crate::process_table::GpuUsageKind;
 use crate::reading::AdapterId;
@@ -932,6 +933,10 @@ pub struct HistoryChartView {
     /// Its mean in each bar of the window; `None` where nothing was
     /// recorded.
     pub means: Vec<Option<f64>>,
+    /// In the bars of `means` without a reading the one before, where it
+    /// stood until the next: some things are read once a minute as long as
+    /// nobody looks at them. No bars at all where none can be without.
+    pub standing: Vec<Option<f64>>,
     /// Over the time the bars that show hold.
     pub mean: Option<f64>,
     /// The highest of a second there; of an older time, of a longer step.
@@ -1059,6 +1064,26 @@ pub struct HistoryView {
     pub axis: TimeAxis,
     pub charts: Vec<HistoryChartView>,
     pub disk: DiskHistory,
+    /// Some of it is still being read from the file.
+    pub is_partial: bool,
+}
+
+impl HistoryView {
+    /// The share of the latest `bars` bars of all charts together in which
+    /// something was recorded; none of none.
+    #[must_use]
+    pub fn recorded_share(&self, bars: usize) -> f64 {
+        let latest = self.charts.iter().map(|chart| {
+            let earlier = chart.means.len().saturating_sub(bars);
+            chart.means.iter().skip(earlier)
+        });
+        let (mut all, mut recorded) = (0_usize, 0_usize);
+        for mean in latest.flatten() {
+            all += 1;
+            recorded += usize::from(mean.is_some());
+        }
+        recorded.to_f64_lossy() / all.max(1).to_f64_lossy()
+    }
 }
 
 /// How the reader of one adapter does.

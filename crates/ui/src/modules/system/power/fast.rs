@@ -238,7 +238,7 @@ impl Peaks {
             now: Span::styled(self.told.map_or_else(String::new, volts), style),
             most: Span::styled(volts(self.lowest), style),
             mean: Some(up_to(self.highest, theme)),
-            chart: Some(rail_chart(name, &doubled(&self.columns), theme)),
+            chart: Some(rail_chart(name, &doubled(&self.columns).into(), theme)),
             ..strip
         })
     }

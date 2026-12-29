@@ -382,7 +382,7 @@ impl<'a> Recorded<'a> {
         let value =
             |value: Option<f64>| value.map_or_else(Span::default, |it| theme.value(volts(it)));
         let color = Style::new().fg(theme.part_color(&rail.name));
-        let chart = rail_chart(&rail.name, &(self.shown.bars)(rail.drawn), theme);
+        let chart = rail_chart(&rail.name, &(self.shown.bars)(rail.drawn).into(), theme);
         Strip {
             name: vec![Span::styled(rail.name.clone(), color)],
             now: value((self.shown.now)(rail.drawn)),

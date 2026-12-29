@@ -53,6 +53,7 @@ pub(crate) fn system_history() -> HistoryView {
         means: (0..count)
             .map(|bar| (bar >= SPARE_BARS + NOTHING_YET).then_some(value))
             .collect(),
+        standing: Vec::new(),
         mean: Some(value),
         peak: Some(value * 1.25),
         held_s: 3_000.0,

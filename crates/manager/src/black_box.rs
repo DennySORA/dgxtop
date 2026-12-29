@@ -24,7 +24,7 @@ const AT_WORK_NS: u64 = 2 * NANOS_PER_SECOND;
 const BOARD_AT_WORK_NS: u64 = 5 * NANOS_PER_SECOND;
 /// Every value there is takes 40 KiB, and the board's chip its time: at rest
 /// both can wait.
-const AT_REST_NS: u64 = 60 * NANOS_PER_SECOND;
+pub(crate) const AT_REST_NS: u64 = 60 * NANOS_PER_SECOND;
 /// Beats come a little early and late.
 const EARLY_NS: u64 = NANOS_PER_SECOND / 4;
 /// From here on the CPU or a GPU works hard, and a jump is large.
