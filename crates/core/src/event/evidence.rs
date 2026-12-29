@@ -322,6 +322,7 @@ fn named(column: &Column) -> String {
             what.strip_prefix("package ").unwrap_or(what)
         }
         Some(("Disk" | "Board", what)) => what,
+        _ if column.metric == Metric::DiskAwait => "wait",
         _ => label,
     };
     format!("{part} {what}")
@@ -484,6 +485,7 @@ mod tests {
         let package = |part| of(part, Metric::CpuTemperaturePackage);
         assert_eq!(package("CPU package 0"), "CPU temperature");
         assert_eq!(package("CPU package 1"), "CPU package 1 temperature");
+        assert_eq!(of("nvme0n1", Metric::DiskAwait), "nvme0n1 wait");
     }
 
     #[test]

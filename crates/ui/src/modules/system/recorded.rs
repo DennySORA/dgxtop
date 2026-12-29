@@ -241,8 +241,11 @@ impl<'a> Recorded<'a> {
         let drives = drives.filter(|column| column.metric == Metric::DiskBusy);
         let drives: Vec<&str> = drives.map(|column| column.part.as_str()).collect();
         let is_told = |column: &Column| {
-            let is_repeated =
-                column.metric == Metric::DiskBusy && lies_on_a_drive(&column.part, &drives);
+            let is_repeated = match column.metric {
+                Metric::DiskBusy => lies_on_a_drive(&column.part, &drives),
+                Metric::CpuTemperaturePackage => has_clusters(&column.part, &record.columns),
+                _ => false,
+            };
             tells(column.metric) && !is_repeated
         };
         let told: Vec<bool> = record.columns.iter().map(is_told).collect();
@@ -462,6 +465,16 @@ fn lies_on_a_drive(name: &str, drives: &[&str]) -> bool {
         };
         !number.is_empty() && number.bytes().all(|it| it.is_ascii_digit())
     })
+}
+
+/// Whether the temperature of `package` is only that of the hottest of its
+/// clusters (D-137), which `columns` have as well.
+fn has_clusters(package: &str, columns: &[Column]) -> bool {
+    let mut parts = columns
+        .iter()
+        .filter(|column| column.metric == Metric::CpuTemperatureCluster)
+        .filter_map(|column| column.part.strip_prefix(package));
+    parts.any(|cluster| cluster.starts_with(' '))
 }
 
 /// How much of a figure is much, where that is the same for every machine.
@@ -736,6 +749,32 @@ mod tests {
         );
         assert_eq!(busy(&["dm-0", "dm-1"]), ["dm-0 busy", "dm-1 busy"]);
         assert_eq!(busy(&["sda2"]), ["sda2 busy"]);
+    }
+
+    /// The temperature of a package without a sensor of its own is that of
+    /// its hottest cluster, and they are told of already (D-137).
+    #[test]
+    fn a_package_is_left_to_its_clusters() {
+        const PACKAGE: Metric = Metric::CpuTemperaturePackage;
+        const CLUSTER: Metric = Metric::CpuTemperatureCluster;
+        let warm = |parts: &[(&'static str, Metric)]| {
+            let columns = parts.iter();
+            let columns: Vec<_> = columns
+                .map(|(part, metric)| (*part, *metric, HIGHEST, &[40.0, 60.0][..]))
+                .collect();
+            let (groups, _) = told(&record(&columns));
+            let strips = groups.into_iter().flat_map(|group| group.strips);
+            strips.map(|strip| text(&strip.name)).collect::<Vec<_>>()
+        };
+        let clusters = [
+            ("CPU package 0 cluster:0e", CLUSTER),
+            ("CPU package 0 cluster:0p", CLUSTER),
+        ];
+        let all = [&[("CPU package 0", PACKAGE)], &clusters[..]].concat();
+        assert_eq!(warm(&all), ["CPU 0e heat", "CPU 0p heat"]);
+        assert_eq!(warm(&all[..1]), ["CPU heat"]);
+        let other = [("CPU package 1", PACKAGE), clusters[1]];
+        assert_eq!(warm(&other), ["CPU package 1 heat", "CPU 0p heat"]);
     }
 
     /// A limit that nobody changed is one line of words, one that was
