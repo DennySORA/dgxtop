@@ -447,6 +447,43 @@ fn the_fans_of_all_chips_are_counted_together() {
     );
 }
 
+/// The firmware says 0 of a fan that turns while another program asks it:
+/// only a 0 that stays is one, and a fan that stands is not doubted twice.
+#[test]
+fn a_fan_of_acpi_stands_only_if_it_says_so_again() {
+    let turns: Answer = Ok(level(2_191.0));
+    let gone: Answer = Err(Missing::Removed);
+    for (answers, expected, expected_waits) in [
+        (&[turns][..], turns, 0),
+        (&[STILL, turns], turns, 1),
+        (&[STILL, STILL, turns], turns, 2),
+        (&[STILL, STILL, STILL], STILL, 2),
+        (&[STILL, gone], gone, 1),
+        (&[gone], gone, 0),
+    ] {
+        let mut waits = 0;
+        let mut answers = answers.iter().copied();
+        let told = settled(|| answers.next().unwrap(), DOUBTS, || waits += 1);
+        assert_eq!((told, waits), (expected, expected_waits));
+        assert_eq!(answers.next(), None, "it is asked no more than needed");
+    }
+    let tree = Tree::new("hwmon-acpi-fan-stands");
+    let fan = |speed| [("fan1_input", speed)];
+    let folder = chip(&tree, 1, "platform/PNP0C0B:00", "acpi_fan", &fan("2191"));
+    chip(&tree, 2, BOARD, "nct6798", &fan("800"));
+    let mut hwmon = hwmon(&tree);
+    let fast = |answer| ("fan 1".to_owned(), ReadGroup::Sensors, answer);
+    let own = on_board("fan 2", Ok(level(800.0)));
+    assert_eq!(parts(&mut hwmon), [fast(turns), own.clone()]);
+    tree.write(&format!("{folder}/fan1_input"), "0\n");
+    assert_eq!(parts(&mut hwmon), [fast(STILL), own.clone()]);
+    let doubted: Vec<_> = hwmon.sensors.iter().map(|it| it.stands).collect();
+    assert_eq!(doubted, [Some(true), None], "the board's fans are believed");
+    tree.write(&format!("{folder}/fan1_input"), "2191\n");
+    assert_eq!(parts(&mut hwmon), [fast(turns), own]);
+    assert_eq!(hwmon.sensors[0].stands, Some(false));
+}
+
 #[test]
 fn a_part_of_the_board_is_known_by_its_chip_or_its_label() {
     let tree = Tree::new("hwmon-board");

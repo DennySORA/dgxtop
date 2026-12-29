@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use dgxtop_core::event::figures::{Column, Kept, Record};
+use dgxtop_core::event::figures::{Column, Kept, Record, short_part};
 use dgxtop_core::metric::{Metric, Unit};
 use ratatui::style::Style;
 use ratatui::text::Span;
@@ -103,10 +103,11 @@ const OTHERS: (&str, Subject) = ("Other readings", Subject::Software);
 
 /// What a figure is called after the name of its part, where its label would
 /// be too long there; a rail and a fan say themselves what they are.
-const NAMES: [(Metric, &str); 45] = [
+const NAMES: [(Metric, &str); 46] = [
     (Metric::BoardVoltage, ""),
     (Metric::HostPowerTotal, "power"),
     (Metric::CpuPowerPackage, "power"),
+    (Metric::CpuPowerCluster, "power"),
     (Metric::CpuPowerPlatform, "platform"),
     (Metric::GpuPowerPeak, "power peak"),
     (Metric::GpuPowerJump, "power jump"),
@@ -482,7 +483,7 @@ pub(super) fn names(metric: Metric, part: &str) -> (String, &'static str) {
     if is_pressure(metric) {
         return (words.to_owned(), "");
     }
-    (short_part(part).replace(" fan:", " fan "), words)
+    (short_part(part), words)
 }
 
 /// The part in its color, then what is told of it.
@@ -504,15 +505,6 @@ pub(super) fn written(metric: Metric, value: f64) -> String {
         metric if metric.unit() == Unit::Volts => volts(value),
         metric => format_value(value, metric.unit()),
     }
-}
-
-/// `CPU` of `CPU package 0`, `GPU 0` of `GPU 0 · RTX 5080`: its color says
-/// the rest.
-fn short_part(part: &str) -> &str {
-    if part == "CPU package 0" {
-        return "CPU";
-    }
-    part.split_once(" · ").map_or(part, |(number, _)| number)
 }
 
 /// What two readings come to that share a bar.
@@ -636,6 +628,20 @@ mod tests {
             [row("fan 1", "1200 rpm"), row("GPU 0 fan 0", "60.0%")]
         );
         assert_eq!(rows(&groups[3]), [row("machine free", "1.9 GiB")]);
+    }
+
+    /// The four sensors of a GB10's CPU are told apart where names are cut,
+    /// and called as they are among the temperatures of the machine.
+    #[test]
+    fn a_cluster_is_named_as_everywhere_else() {
+        let heat = |part: &str| {
+            let theme = ThemePalette::dark();
+            text(&named(Metric::CpuTemperatureCluster, part, theme))
+        };
+        assert_eq!(heat("CPU package 0 cluster:0e"), "CPU 0e heat");
+        assert_eq!(heat("CPU package 0 cluster:1p"), "CPU 1p heat");
+        let package = names(Metric::CpuTemperaturePackage, "CPU package 1");
+        assert_eq!(package.0, "CPU package 1");
     }
 
     /// A voltage is one row, its lowest with its highest under it, and only

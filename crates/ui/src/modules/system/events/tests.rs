@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
+use dgxtop_core::event::clues::Clue;
 use dgxtop_core::event::figures::Kept;
 use dgxtop_core::event::timeline::DAY_MS;
-use dgxtop_core::event::{Event, Logged};
+use dgxtop_core::event::{Event, EventsView, Logged};
 
 use super::before::even;
 use super::*;
@@ -297,6 +298,51 @@ fn the_days_show_how_often_each_kind_came() {
     let columns = shown.scene.hits.iter();
     let columns = columns.filter(|(area, hit)| area.width == 1 && matches!(hit, Hit::Event(_)));
     assert_eq!(columns.count(), 1, "{}", shown.text());
+}
+
+/// Where nothing went wrong a page tells what it looked for, each kind once
+/// and in the color of what is well.
+#[test]
+fn an_empty_page_tells_what_it_looked_for() {
+    let theme = ThemePalette::dark();
+    for class in EventClass::ALL {
+        let (model, ui) = page_of(class, Vec::new());
+        for size in SIZES {
+            let told = every_page(&model, &ui, size);
+            let is_told = |kind: &&EventKind| told.contains(&format!("✓ {}", kind.title()));
+            let kinds: Vec<_> = EventKind::ALL.iter().filter(is_told).collect();
+            let expected = EventKind::ALL.iter();
+            let expected = expected.filter(|kind| kind.class() == class);
+            let expected = expected.filter(|kind| **kind != EventKind::Restart);
+            assert_eq!(kinds, expected.collect::<Vec<_>>(), "{size:?}\n{told}");
+        }
+        let shown = screen(&model, &ui, (136, 38));
+        let title = shown.place_of("Nothing found").unwrap();
+        assert_eq!(shown[title].fg, theme.success);
+        let text = shown.text();
+        assert!(!text.contains("page 1 of"), "{text}");
+    }
+}
+
+/// Where nothing seen blames a part there is no suspect to name.
+#[test]
+fn traces_that_blame_no_part_are_no_suspects() {
+    let mut event = Event::new(EVENTS_MS, "nvidia", "Assertion failed");
+    event.clues = vec![Clue {
+        seen: "no memory was full: RAM 26.3 GiB free".to_owned(),
+        weighs: Vec::new(),
+    }];
+    let failed = Logged {
+        number: 1,
+        kind: EventKind::DriverError,
+        event,
+    };
+    let (model, ui) = page_of(EventClass::Gpu, vec![failed]);
+    let text = screen(&model, &ui, (136, 38)).text();
+    for told in ["Before it", "no memory was full"] {
+        assert!(text.contains(told), "{told}\n{text}");
+    }
+    assert!(!text.contains("Suspects"), "{text}");
 }
 
 #[test]

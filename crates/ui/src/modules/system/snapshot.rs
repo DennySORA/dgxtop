@@ -104,6 +104,8 @@ const OVER: [(&str, &str); 3] = [("avg10", "10 s"), ("avg60", "1 min"), ("avg300
 const MACHINE: &str = "machine";
 /// How much of a table's width the names of its rows may take.
 const NAME_SHARE: (usize, usize) = (2, 3);
+/// How the scope of a cluster of CPUs begins.
+const CLUSTER: &str = "cluster:";
 /// Scopes that say no more than the part does.
 const PLAIN_SCOPES: [&str; 8] = [
     "gpu",
@@ -136,12 +138,20 @@ pub(super) fn parts(record: &Record, columns: u16, theme: &ThemePalette) -> Vec<
     let mut unknown = Vec::new();
     for (name, value) in &record.everything {
         match parts_of_name(name) {
-            Some((part, metric, scope)) => readings.push(Reading {
-                part: clean(part),
-                metric,
-                scope: scope_words(scope),
-                value: *value,
-            }),
+            Some((part, metric, scope)) => {
+                // A cluster of a package is a part, as on the other pages.
+                let (part, scope) = if scope.starts_with(CLUSTER) {
+                    (format!("{part} {scope}"), String::new())
+                } else {
+                    (part.to_owned(), scope_words(scope))
+                };
+                readings.push(Reading {
+                    part: clean(&part),
+                    metric,
+                    scope,
+                    value: *value,
+                });
+            }
             None => unknown.push((clean(name), *value)),
         }
     }
@@ -689,6 +699,13 @@ mod tests {
             ("RAM", Metric::MemoryBuffers, "system", 4e8),
             ("RAM module 1", Metric::BoardTemperature, "device", 49.5),
             ("CPU package 0", Metric::CpuTemperatureCore, "core:8", 63.0),
+            (
+                "CPU package 0",
+                Metric::CpuTemperatureCluster,
+                "cluster:0p",
+                65.0,
+            ),
+            ("CPU package 0", Metric::CpuPowerCluster, "cluster:e", 4.5),
         ]);
         let unknown = "GPU 0 · gpu.of.tomorrow · gpu";
         record.everything.insert(unknown.to_owned(), 7.0);
@@ -698,6 +715,8 @@ mod tests {
             "RAM available  3.7 GiB",
             "buffers        381 MiB",
             "CPU core 8         63°C",
+            "CPU 0p heat        65°C",
+            "CPU e power        4.5 W",
             "RAM module 1 heat  50°C",
             "GPU 0 · gpu.of.tomorrow · gpu  7",
         ] {

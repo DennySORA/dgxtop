@@ -214,9 +214,15 @@ impl<'a> Details<'a> {
         if clues.is_empty() {
             return None;
         }
-        let title = Style::new().fg(theme.warning).add_modifier(Modifier::BOLD);
-        let mut section = self.section(vec![Span::styled("Suspects", title)]);
         let suspects = suspects(clues);
+        // What was seen may blame no part at all.
+        let title = if suspects.is_empty() {
+            Span::styled("Before it", theme.title_style())
+        } else {
+            let color = Style::new().fg(theme.warning);
+            Span::styled("Suspects", color.add_modifier(Modifier::BOLD))
+        };
+        let mut section = self.section(vec![title]);
         let whole: i32 = suspects.iter().map(|(_, weight)| *weight).sum();
         for (part, weight) in &suspects {
             let share = f64::from(*weight) / f64::from(whole);

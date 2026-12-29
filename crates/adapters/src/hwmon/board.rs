@@ -27,7 +27,7 @@ const PARTS: [(&str, Option<&str>, &str); 9] = [
 ];
 /// The fans ACPI turns. The firmware knows their speed at once; a
 /// mainboard's chip works 50 ms for one of its values.
-const QUICK: &str = "acpi_fan";
+const OF_ACPI: &str = "acpi_fan";
 
 /// Who made the board.
 pub(super) const MAKER: &str = "/sys/class/dmi/id/board_vendor";
@@ -51,6 +51,11 @@ const ASUS_RAILS: [(u32, &str, f64); 2] = [(1, "+5 V", 5.0), (4, "+12 V", 12.0)]
 /// Whether the chip called `name` watches a mainboard and its voltages.
 pub(super) fn is_monitor(name: &str) -> bool {
     MONITORS.iter().any(|chip| name.starts_with(chip))
+}
+
+/// Whether the firmware tells the speed of the chip's fans.
+pub(super) fn is_of_acpi(chip: &Chip) -> bool {
+    chip.key.starts_with(OF_ACPI)
 }
 
 /// What a voltage is called, and what it was divided by on the way to the
@@ -150,7 +155,7 @@ impl<'chips> Part<'chips> {
             Kind::Voltage => (EntityKind::Sensor, sensor(), Metric::BoardVoltage),
             _ => (EntityKind::Sensor, sensor(), Metric::BoardTemperature),
         };
-        let group = if chip.key.starts_with(QUICK) {
+        let group = if is_of_acpi(chip) {
             ReadGroup::Sensors
         } else {
             ReadGroup::Board

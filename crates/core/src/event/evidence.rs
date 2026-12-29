@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::figures::{Column, Kept, Moment, full_name};
+use super::figures::{Column, Kept, Moment, full_name, short_part};
 use super::{FullMemory, span_words};
 use crate::entity::{SCOPE_GPU, SCOPE_SYSTEM};
 use crate::metric::{Metric, Unit};
@@ -312,13 +312,15 @@ impl<'a> Evidence<'a> {
     }
 }
 
-/// `GPU 0 power peak`: what a value is of, then what it is, without the word
+/// `GPU 0 power peak`: what a value is of, then what it is, without the words
 /// for the kind of part that its name tells already.
 fn named(column: &Column) -> String {
-    let Column { part, metric, .. } = column;
-    let label = metric.label();
+    let part = short_part(&column.part);
+    let label = column.metric.label();
     let what = match label.split_once(' ') {
-        Some((kind @ ("CPU" | "GPU"), what)) if part.starts_with(kind) => what,
+        Some((kind @ ("CPU" | "GPU"), what)) if part.starts_with(kind) => {
+            what.strip_prefix("package ").unwrap_or(what)
+        }
         Some(("Disk" | "Board", what)) => what,
         _ => label,
     };
@@ -479,6 +481,9 @@ mod tests {
         assert_eq!(of("nvme0n1", Metric::DiskReadBps), "nvme0n1 read");
         let chipset = of("chipset", Metric::BoardTemperature);
         assert_eq!(chipset, "chipset temperature");
+        let package = |part| of(part, Metric::CpuTemperaturePackage);
+        assert_eq!(package("CPU package 0"), "CPU temperature");
+        assert_eq!(package("CPU package 1"), "CPU package 1 temperature");
     }
 
     #[test]

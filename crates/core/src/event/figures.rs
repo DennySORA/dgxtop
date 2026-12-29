@@ -41,6 +41,21 @@ impl Column {
     }
 }
 
+/// The one package most machines have.
+const ONLY_PACKAGE: &str = "CPU package 0";
+
+/// What the part of a column is called where people read it: `CPU` for `CPU
+/// package 0`, `CPU 0p` for its `cluster:0p`, `GPU 0 fan 1`, and `GPU 0` for
+/// `GPU 0 · RTX 5080`, whose color says the rest.
+#[must_use]
+pub fn short_part(part: &str) -> String {
+    let part = part.split_once(BETWEEN).map_or(part, |(number, _)| number);
+    let of_the_package = part.strip_prefix(ONLY_PACKAGE);
+    let (start, rest) = of_the_package.map_or(("", part), |rest| ("CPU", rest));
+    let rest = rest.replace(" cluster:", " ").replace(" fan:", " fan ");
+    format!("{start}{rest}")
+}
+
 /// Between the three that make a name in [`Moment::everything`].
 const BETWEEN: &str = " · ";
 
@@ -223,6 +238,22 @@ pub(crate) mod tests {
             boot: "boot".to_owned(),
             figures,
             ..Moment::default()
+        }
+    }
+
+    #[test]
+    fn a_part_has_a_short_name() {
+        for (part, short) in [
+            ("CPU package 0", "CPU"),
+            ("CPU package 1", "CPU package 1"),
+            ("CPU package 0 cluster:0p", "CPU 0p"),
+            ("CPU package 1 cluster:0p", "CPU package 1 0p"),
+            ("GPU 0 · RTX 5080", "GPU 0"),
+            ("GPU 1 fan:0", "GPU 1 fan 0"),
+            ("+12 V", "+12 V"),
+            ("", ""),
+        ] {
+            assert_eq!(short_part(part), short, "{part}");
         }
     }
 

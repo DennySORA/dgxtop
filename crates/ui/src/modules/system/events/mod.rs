@@ -11,16 +11,18 @@ mod list;
 
 use crossterm::event::KeyCode;
 use dgxtop_core::event::folds::Fold;
-use dgxtop_core::event::{EventClass, EventKind, EventsView};
+use dgxtop_core::event::{EventClass, EventKind};
 use dgxtop_core::view::ViewModel;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
 use self::days::Days;
 use self::details::Details;
-use super::flow::{Flow, GAP};
+use super::flow::{Flow, GAP, Part};
+use super::sections::Section;
 use super::strips::Heads;
+use super::words::Told;
 use crate::format::{clean, format_local_datetime};
 use crate::modules::Show;
 use crate::scene::{Canvas, Hit};
@@ -64,15 +66,7 @@ pub(super) fn draw(
     let state = &show.ui.system;
     let rows = listed(show.model, SystemPage::Class(class));
     let Some(at) = state.row_in(&rows) else {
-        let title = "Nothing found";
-        draw_empty_panel(
-            canvas,
-            area,
-            title,
-            &why_nothing(&show.model.events),
-            show.theme,
-        );
-        return Vec::new();
+        return draw_nothing(canvas, area, class, show);
     };
     let is_beside = area.width >= BESIDE_WIDTH;
     if state.is_open {
@@ -181,15 +175,43 @@ fn draw_details(
     }
 }
 
-/// Why a list is empty: nothing is there, or the journal is not read yet, or
-/// cannot be.
-fn why_nothing(view: &EventsView) -> String {
-    let nothing = if view.is_ready {
-        "nothing of this kind went wrong as far back as the system's journal goes"
-    } else {
-        "reading the system's journal"
-    };
-    view.trouble.clone().unwrap_or_else(|| nothing.to_owned())
+/// What a page looked for, where it found none of it; or why it could not
+/// look.
+fn draw_nothing(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    class: EventClass,
+    show: &Show<'_>,
+) -> Vec<Tail> {
+    let (theme, view) = (show.theme, &show.model.events);
+    let not_yet = (!view.is_ready).then_some("reading the system's journal");
+    if let Some(why) = view.trouble.as_deref().or(not_yet) {
+        draw_empty_panel(canvas, area, "What happened", why, theme);
+        return Vec::new();
+    }
+    let good = Style::new().fg(theme.success).add_modifier(Modifier::BOLD);
+    let mut section = Section::new(vec![Span::styled("Nothing found", good)], area.width);
+    let far = "nothing of this kind went wrong as far back as the system's journal goes";
+    section.row(vec![Span::styled(far, theme.text_style())]);
+    // A restart is told of with the others and is no trouble.
+    let kinds = EventKind::ALL.iter();
+    let kinds = kinds.filter(|kind| kind.class() == class && **kind != EventKind::Restart);
+    let widest = kinds.clone().map(|kind| kind.title().len()).max();
+    let widest = widest.unwrap_or(0);
+    for kind in kinds {
+        let lead = vec![
+            Span::styled("✓ ", good),
+            theme.value(format!("{:widest$}  ", kind.title())),
+        ];
+        // Its words are in no color: none of it happened.
+        section.told(lead, &Told::plain(kind.meaning(), theme.label_style()));
+    }
+    let flow = Flow::new(vec![Part::Words(section)], area, 1);
+    let count = flow.pages().max(1);
+    let page = show.ui.page().min(count - 1);
+    canvas.pages(page, count - 1 - page);
+    flow.draw(canvas, &[area], page, &Heads::of_the_system(), theme);
+    page_tails((page, count), Vec::new(), "part", PAGE_KEYS_TURN)
 }
 
 /// Red for what stopped or broke something, amber for the rest.

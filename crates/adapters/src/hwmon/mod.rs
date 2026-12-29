@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::entity::{self, Entity, HOST, SCOPE_DEVICE, SCOPE_PLATFORM};
@@ -62,7 +64,19 @@ struct Sensor {
     /// Whether a fan ever turned. Where nobody connected one its speed is 0
     /// for ever.
     has_turned: Option<bool>,
+    /// Whether a fan of ACPI stood still at the last reading. Its firmware
+    /// says 0 as well while another program asks it (D-189), so the first 0
+    /// is asked for again.
+    stands: Option<bool>,
 }
+
+/// What a fan tells that stands still.
+const STILL: Answer = Ok(Scalar::Real(0.0));
+/// How long to wait before a 0 is asked for again, and how often. On a DGX
+/// Spark beside a program that asks every millisecond, 221 of 3740 answers
+/// were 0, and none of them 2 ms later.
+const DOUBT: Duration = Duration::from_millis(2);
+const DOUBTS: usize = 2;
 
 impl fmt::Debug for Hwmon {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,7 +111,7 @@ impl Sensor {
         if matches!(fault, Some(Ok(1..))) {
             return Err(Missing::SensorFault);
         }
-        let level = self.value.level(buffer, self.divisor)?;
+        let level = self.level(buffer)?;
         if let Some(has_turned) = &mut self.has_turned {
             *has_turned |= level != Scalar::Real(0.0);
             if !*has_turned {
@@ -106,6 +120,32 @@ impl Sensor {
         }
         Ok(level)
     }
+
+    fn level(&mut self, buffer: &mut Vec<u8>) -> Answer {
+        let Self { value, divisor, .. } = self;
+        let mut ask = || value.level(buffer, *divisor);
+        let Some(stands) = &mut self.stands else {
+            return ask();
+        };
+        let doubts = if *stands { 0 } else { DOUBTS };
+        let told = settled(ask, doubts, || thread::sleep(DOUBT));
+        *stands = told == STILL;
+        told
+    }
+}
+
+/// What `ask` tells: a 0 only if it is still there after so many `doubts`,
+/// before each of which it waits.
+fn settled(mut ask: impl FnMut() -> Answer, doubts: usize, mut wait: impl FnMut()) -> Answer {
+    let mut told = ask();
+    for _ in 0..doubts {
+        if told != STILL {
+            break;
+        }
+        wait();
+        told = ask();
+    }
+    told
 }
 
 /// The drivers whose temperatures are known by their labels.
@@ -272,12 +312,14 @@ impl Chip {
 
     fn sensor(&self, root: &Root, channel: &Channel, group: ReadGroup) -> Sensor {
         let keep = |file: &String| root.keep(&format!("{}/{file}", self.folder));
+        let is_fan = channel.kind == Kind::Fan;
         Sensor {
             group,
             value: keep(&channel.file),
             fault: channel.fault.as_ref().map(keep),
             divisor: channel.kind.divisor(),
-            has_turned: (channel.kind == Kind::Fan).then_some(false),
+            has_turned: is_fan.then_some(false),
+            stands: (is_fan && board::is_of_acpi(self)).then_some(false),
         }
     }
 
