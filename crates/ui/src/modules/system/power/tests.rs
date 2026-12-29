@@ -52,6 +52,16 @@ fn columns_in(shown: &Screen, row: u16, color: ratatui::style::Color) -> usize {
         .count()
 }
 
+/// A look into the poll at `index` of what `model` recorded.
+fn inspection(model: &ViewModel, index: usize) -> Option<PowerInspection> {
+    Some(PowerInspection {
+        trace: model.power.clone()?,
+        index,
+        event: None,
+        back_page: 0,
+    })
+}
+
 /// Every part and every rail has a row in its own color, with the last and
 /// the highest, or of a voltage the lowest it was.
 #[test]
@@ -62,12 +72,7 @@ fn the_last_seconds_have_a_row_for_each_part() {
     for (name, color, last, most) in [
         ("GPU 0 ", theme.gpu_color(0), "240 W", "240 W"),
         ("GPU 1 ", theme.gpu_color(1), "20 W", "20 W"),
-        (
-            "CPU package 0",
-            theme.subject_color(Subject::Cpu),
-            "95 W",
-            "95 W",
-        ),
+        ("CPU ", theme.subject_color(Subject::Cpu), "95 W", "95 W"),
         (
             "+12 V ",
             theme.subject_color(Subject::Power),
@@ -145,7 +150,7 @@ fn watts_stand_against_the_limit_of_their_part() {
     };
     for (name, next, share) in [
         ("GPU 0 ", "GPU 1 ", 240.0 / 300.0),
-        ("CPU package 0", "GPU 0 ", 95.0 / 125.0),
+        ("CPU ", "GPU 0 ", 95.0 / 125.0),
     ] {
         let (drawn, rows) = share_drawn(name, next, share);
         assert!(
@@ -153,6 +158,32 @@ fn watts_stand_against_the_limit_of_their_part() {
             "{name}: {drawn} of {rows}\n{}",
             shown.text()
         );
+    }
+}
+
+/// A trace, a chart and a limit each have a name of their own for the only
+/// package. On the page it is the `CPU`, as on all the others.
+#[test]
+fn the_cpu_has_one_name() {
+    for (name, expected) in [
+        ("CPU package 0", "CPU"),
+        ("CPU 0", "CPU"),
+        ("CPU 0 PL1", "CPU PL1"),
+        ("CPU package 1", "CPU package 1"),
+        ("CPU 1 PL1", "CPU 1 PL1"),
+        ("CPU 05", "CPU 05"),
+        ("GPU 0 · RTX 5080", "GPU 0 · RTX 5080"),
+    ] {
+        assert_eq!(called(name), expected);
+    }
+    let (model, mut ui) = page();
+    for power in [None, inspection(&model, 50)] {
+        ui.power = power;
+        let shown = screen(&model, &ui, PANE);
+        assert!(shown.contains("CPU  "), "{}", shown.text());
+        for other in ["CPU package 0", "CPU 0"] {
+            assert!(!shown.contains(other), "{other}\n{}", shown.text());
+        }
     }
 }
 
@@ -237,16 +268,7 @@ fn the_recorded_power_goes_back_in_time() {
 #[test]
 fn a_poll_tells_what_it_read() {
     let (model, mut ui) = page();
-    let trace = model.power.clone().unwrap();
-    let inspect = |index| {
-        Some(PowerInspection {
-            trace: trace.clone(),
-            index,
-            event: None,
-            back_page: 0,
-        })
-    };
-    ui.power = inspect(50);
+    ui.power = inspection(&model, 50);
     let shown = screen(&model, &ui, PANE);
     for text in [
         "Poll 51 of 300",
@@ -258,7 +280,7 @@ fn a_poll_tells_what_it_read() {
         assert!(shown.contains(text), "{text}\n{}", shown.text());
     }
     assert!(shown.row_of("▼").is_some(), "{}", shown.text());
-    ui.power = inspect(51);
+    ui.power = inspection(&model, 51);
     let shown = screen(&model, &ui, PANE);
     let row = shown
         .rows()

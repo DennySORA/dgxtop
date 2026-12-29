@@ -12,11 +12,10 @@ use dgxtop_core::event::power::{Limit, Trace};
 use dgxtop_core::event::timeline::Window;
 use ratatui::text::Span;
 
-use super::is_of;
+use super::{is_of, part};
 use crate::color::Rgb;
-use crate::format::clean;
 use crate::modules::history::axis::{Tick, ticks_between};
-use crate::modules::system::strips::{Group, Scale, Strip, part_name, rail_chart, up_to, volts};
+use crate::modules::system::strips::{Group, Scale, Strip, rail_chart, up_to, volts};
 use crate::modules::system::timeline::position;
 use crate::num::saturate_u16;
 use crate::scene::{Curve, Hit};
@@ -193,7 +192,7 @@ impl Peaks {
             .filter_map(|(at, shown)| Some((saturate_u16(at), Hit::Power(shown?.1))))
             .collect();
         (!hits.is_empty()).then(|| Strip {
-            name: part_name(clean(name), theme),
+            name: vec![part(name, theme)],
             hits,
             ..Strip::default()
         })

@@ -8,7 +8,7 @@ use dgxtop_core::num::ToF64Lossy;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
-use super::part;
+use super::{called, part};
 use crate::format::{clean, format_duration_ms, format_local_second};
 use crate::modules::system::events::{timestamp, utc_ns};
 use crate::modules::system::sections::{Cell, Section};
@@ -98,7 +98,7 @@ pub(super) fn earlier(
         let before = format_duration_ms(before_us.max(0).to_f64_lossy() / 1_000.0);
         let (_, name) = reading.of;
         vec![
-            Cell::name(clean(name), Style::new().fg(theme.part_color(name))),
+            Cell::name(called(name), Style::new().fg(theme.part_color(name))),
             Cell::of(reading.figure.span(theme)),
             Cell::figures(&before, theme.muted_style()),
         ]
@@ -176,7 +176,7 @@ fn readings(frame: &Frame) -> impl Iterator<Item = Reading<'_>> {
 /// The name of a part, and what was read of it.
 type Read = (Span<'static>, Vec<Span<'static>>);
 
-/// `CPU package 0  95.00 W over 100.00 ms`
+/// `CPU  95.00 W over 100.00 ms`
 fn of_cpu(cpu: &Cpu, theme: &ThemePalette) -> Read {
     let mut told = vec![theme.value(format!("{:.2} W", cpu.watts))];
     if cpu.interval_ms > 0.0 {

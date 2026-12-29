@@ -176,9 +176,20 @@ fn is_of(limit: &Limit, name: &str) -> bool {
     is_same_gpu || package(name).is_some_and(|it| package(&limit.name) == Some(it))
 }
 
+/// What the part `name` is called on every page of the view: the first
+/// package is the `CPU`, which a trace knows as `CPU package 0`, a chart as
+/// `CPU 0` and its limits as `CPU 0 PL1`.
+fn called(name: &str) -> String {
+    let name = clean(name);
+    let mut first = ["CPU package 0", "CPU 0"].into_iter();
+    let after = first.find_map(|first| name.strip_prefix(first));
+    let after = after.filter(|after| after.is_empty() || after.starts_with(' '));
+    after.map_or_else(|| name.clone(), |after| format!("CPU{after}"))
+}
+
 /// The name of a part in its color.
 fn part(name: &str, theme: &ThemePalette) -> Span<'static> {
-    let name = clean(name);
+    let name = called(name);
     let color = theme.part_color(&name);
     Span::styled(name, Style::new().fg(color))
 }

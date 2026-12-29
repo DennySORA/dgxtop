@@ -8,7 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 
 use super::limits::{self, Changes, Reached};
-use super::{fast, is_of};
+use super::{called, fast, is_of};
 use crate::format::{clean, format_energy, format_value};
 use crate::modules::Show;
 use crate::modules::system::sections::Section;
@@ -90,7 +90,7 @@ impl Recorded<'_> {
     /// where it has one.
     fn of_watts(&self, chart: &HistoryChartView) -> Strip {
         let theme = self.theme;
-        let subject = clean(&chart.subject);
+        let subject = called(&chart.subject);
         let name = if subject.is_empty() {
             "machine".to_owned()
         } else {
@@ -143,7 +143,7 @@ impl Recorded<'_> {
         let theme = self.theme;
         let joules = |chart: &HistoryChartView| Some(chart.mean? * chart.held_s);
         let parts = self.parts();
-        let parts = parts.filter_map(|chart| Some((clean(&chart.subject), joules(chart)?)));
+        let parts = parts.filter_map(|chart| Some((called(&chart.subject), joules(chart)?)));
         let mut parts: Vec<(String, f64)> = parts.collect();
         let told: f64 = parts.iter().map(|(_, joules)| joules).sum();
         let machine = self.machine().find_map(joules);
