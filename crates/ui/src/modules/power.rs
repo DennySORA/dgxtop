@@ -191,7 +191,8 @@ impl Panel<'_> {
         }
         for gpu in &frame.gpu {
             let style = self.theme.gpu_style(&gpu.name, self.theme.label_style());
-            self.text(&format!("{}  {}", gpu.name, gpu.id), style);
+            let source = if gpu.instant { " · instant field" } else { "" };
+            self.text(&format!("{}  {}{source}", gpu.name, gpu.id), style);
             if gpu.samples.is_empty() {
                 self.text("No new driver samples", self.theme.muted_style());
             }

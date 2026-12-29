@@ -10,7 +10,10 @@ use dgxtop_core::num::ToF64Lossy;
 use dgxtop_core::reading::Missing;
 use dgxtop_core::text::sanitize_display;
 
-use super::{Device, Driver, Gpu as Card, Library, NO_GPU, POWER_LIMITS, open_library};
+use super::{
+    Device, Driver, FieldId, Gpu as Card, Library, NO_GPU, POWER, POWER_LIMITS, POWER_WINDOW_US,
+    SampleValue, open_library,
+};
 use crate::nvml::MAX_ATTRIBUTE_BYTES;
 use crate::power::{frame, why};
 
@@ -28,6 +31,7 @@ pub struct GpuReader {
 struct Tracked {
     card: Card,
     cursor_us: u64,
+    stream_us: u64,
 }
 
 impl fmt::Debug for GpuReader {
@@ -67,7 +71,12 @@ impl GpuReader {
             .map(|card| {
                 let previous = self.cards.iter().find(|seen| seen.card.uuid == card.uuid);
                 let cursor_us = previous.map_or(now_us, |seen| seen.cursor_us);
-                Tracked { card, cursor_us }
+                let stream_us = previous.map_or(now_us, |seen| seen.stream_us);
+                Tracked {
+                    card,
+                    cursor_us,
+                    stream_us,
+                }
             })
             .collect();
         if self.cards.is_empty() {
@@ -121,7 +130,25 @@ impl Tracked {
         }
         // A wall clock correction must not strand the cursor in the future.
         self.cursor_us = self.cursor_us.min(now_us);
-        let points = match driver.power_points(&device, Some(self.cursor_us)) {
+        self.stream_us = self.stream_us.min(now_us);
+        let stream = driver.power_points(&device, Some(self.cursor_us));
+        // Some devices expose an instant field but no sample history.
+        // Leave the normal gaps of an idle card alone. Switch back on
+        // the first new native sample and keep one cursor across sources.
+        let instant = match &stream {
+            Ok(points) if points.is_empty() => now_us - self.stream_us > POWER_WINDOW_US,
+            Ok(_) => {
+                self.stream_us = now_us;
+                false
+            }
+            Err(reason) => *reason == Missing::Unsupported,
+        };
+        let points = if instant {
+            instant_power(driver, &device)
+        } else {
+            stream
+        };
+        let points = match points {
             Ok(points) => points,
             Err(reason) => {
                 reading
@@ -146,9 +173,27 @@ impl Tracked {
         reading.gpu.push(Gpu {
             id: self.card.uuid.clone(),
             name,
+            instant,
             samples,
         });
     }
+}
+
+/// Use the field's own timestamp so a cached reading cannot appear as
+/// a sequence of independent measurements.
+fn instant_power(driver: &Library, device: &Device<'_>) -> Result<Vec<(u64, u64)>, Missing> {
+    let fields = driver.told(device.field_values_for(&[FieldId(POWER[1])]))?;
+    let field = driver.told(fields.into_iter().next().ok_or(Missing::Failed)?)?;
+    let stamp = u64::try_from(field.timestamp).map_err(|_negative| Missing::Invalid)?;
+    if stamp == 0 {
+        return Err(Missing::Invalid);
+    }
+    let milliwatts = match driver.told(field.value)? {
+        SampleValue::U32(value) => u64::from(value),
+        SampleValue::U64(value) => value,
+        _ => return Err(Missing::Invalid),
+    };
+    Ok(vec![(stamp, milliwatts)])
 }
 
 fn limit(driver: &Library, device: &Device<'_>) -> Result<f64, Missing> {

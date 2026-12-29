@@ -252,7 +252,8 @@ the latest reading of each part. Their peaks can happen at different times.
   over the actual interval shown. Board sensors can refresh much more slowly. The trace keeps
   each named rail, its range and any alarms the chip reports.
 - GPU readings keep the driver's timestamps down to microseconds. An idle card may supply few
-  readings. A stalled driver leaves a gap while the other parts keep recording.
+  readings. When the stream stays empty, dgxtop tries the timestamped instant power field
+  and labels those readings. A stalled driver leaves a gap while the other parts keep recording.
 - Where available, CPU and GPU limits are read about once a second. **Hardware & kernel**
   keeps the previous and new settings, observation times and nearby local journal entries.
   A nearby command or device handoff alone cannot establish what caused a change.

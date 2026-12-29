@@ -23,6 +23,9 @@ pub struct Cpu {
 pub struct Gpu {
     pub name: String,
     pub id: String,
+    /// True for a direct NVML instant field when the sample stream is missing.
+    #[serde(default)]
+    pub instant: bool,
     /// Driver timestamps (Unix microseconds), watts. Never repeat a stale
     /// reading to fill in the space between two real samples.
     pub samples: Vec<(i64, f64)>,
@@ -206,10 +209,16 @@ impl Trace {
         };
         let end = self.frames.last().map_or(first.at_ms, |f| f.at_ms);
         let watts = self.watts_since(i64::MIN);
+        let mut instant = BTreeSet::new();
         let mut rails = BTreeMap::<&str, Vec<&Rail>>::new();
         let mut limits = BTreeMap::new();
         let mut issues = BTreeSet::new();
         for frame in &self.frames {
+            for gpu in &frame.gpu {
+                if gpu.instant && !gpu.samples.is_empty() {
+                    instant.insert(&gpu.name);
+                }
+            }
             for rail in &frame.rails {
                 rails.entry(&rail.name).or_default().push(rail);
             }
@@ -235,6 +244,11 @@ impl Trace {
                 .map(|l| format!("{} {:.1} W", l.name, l.watts))
                 .collect();
             lines.push(format!("Last limits · {}", limits.join(" · ")));
+        }
+        for name in instant {
+            lines.push(format!(
+                "{name} · sampled the instant power field while the driver stream was empty"
+            ));
         }
         lines.extend(issues.into_iter().cloned());
         lines
