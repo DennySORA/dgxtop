@@ -86,6 +86,7 @@ impl Recorder {
         if is_first || trouble.is_some() {
             self.find_a_stop_without_the_journal(losses);
         }
+        self.read_limits(now_ms);
         if is_first || trouble != self.trouble {
             (self.trouble, self.is_ready) = (trouble, true);
             self.has_news = true;
@@ -105,6 +106,9 @@ impl Recorder {
             stood_ms: known.stood_ms,
             drives: known.drives,
             closed_ms: known.closed_ms,
+            limits: known.limits,
+            journal_limits: known.journal_limits,
+            limit_cursor: known.limit_cursor,
             ..Progress::default()
         };
     }
@@ -115,8 +119,9 @@ impl Recorder {
         for logged in std::mem::take(&mut self.earlier) {
             let event = &logged.event;
             // Only the journal gives an event its lines.
-            let is_told_again =
-                event.at_ms >= first_ms && (!event.lines.is_empty() || self.is_end_known(&logged));
+            let is_told_again = logged.kind != EventKind::PowerLimit
+                && event.at_ms >= first_ms
+                && (!event.lines.is_empty() || self.is_end_known(&logged));
             if is_told_again {
                 self.log.let_go(logged.number);
             } else {

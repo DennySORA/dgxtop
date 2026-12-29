@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use self::details::Details;
 pub(super) use self::details::FIGURES;
 use super::Show;
-use crate::format::{clean, counted, format_local_short};
+use crate::format::{clean, counted, format_local_datetime, format_local_short};
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::state::SystemPage;
@@ -26,6 +26,27 @@ use crate::widgets::{
 };
 
 /// The keys of the list and of an opened event, the fullest first.
+pub(super) const MACHINE_KEYS: &[&str] = &[
+    "h/l/←/→ page · j/k/↑/↓ select · Enter open · p power · t timeline · y copy · e export",
+    "h/l page · j/k select · Enter open · p power · t timeline · y copy · e export",
+    "←/→ page · Enter open · p power · t timeline · e export",
+    "Enter open · p power · t timeline",
+    "Enter open · p power",
+    "Enter open",
+];
+pub(super) const POWER_LIST_KEYS: &[&str] = &[
+    "h/l/←/→ page · j/k/↑/↓ select · Enter open · p samples · t timeline · y copy · e export",
+    "←/→ page · Enter open · p samples · t timeline · y copy · e export",
+    "Enter open · p samples · t timeline",
+    "Enter open · p samples",
+    "Enter open",
+];
+pub(super) const POWER_OPENED_KEYS: &[&str] = &[
+    "Enter back · p samples · t timeline · y copy · e export",
+    "Enter back · p samples · t timeline",
+    "Enter back · p samples",
+    "Enter back",
+];
 pub(super) const LIST_KEYS: &[&str] = &[
     "h/l/←/→ page · j/k/↑/↓ select · Enter open · t timeline · y copy · e export",
     "h/l page · j/k select · Enter open · t timeline · y copy · e export",
@@ -62,7 +83,7 @@ const MOST_FINDINGS: u16 = 6;
 pub(crate) fn listed(model: &ViewModel, page: SystemPage) -> Vec<&Problem> {
     match page {
         SystemPage::Machine => model.events.findings(model.now_ms),
-        SystemPage::Timeline => Vec::new(),
+        SystemPage::Timeline | SystemPage::Power => Vec::new(),
         SystemPage::Class(class) => model.events.of(class).collect(),
     }
 }
@@ -280,11 +301,17 @@ pub(super) const fn utc_ns(at_ms: i64) -> i64 {
     at_ms.saturating_mul(1_000_000)
 }
 
+pub(super) fn timestamp(ms: i64, offset_s: i32) -> String {
+    let time = format_local_datetime(utc_ns(ms), offset_s);
+    format!("{time}.{:03}", ms.rem_euclid(1_000))
+}
+
 /// `GPU & driver 3`
 pub(super) fn page_name(page: SystemPage, model: &ViewModel) -> String {
     let title = match page {
         SystemPage::Machine => return "Machine".to_owned(),
         SystemPage::Timeline => return "Timeline".to_owned(),
+        SystemPage::Power => return "Power".to_owned(),
         SystemPage::Class(class) => class.title(),
     };
     match listed(model, page).len() {

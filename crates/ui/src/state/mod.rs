@@ -12,11 +12,13 @@ mod replay;
 mod settings;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use dgxtop_core::action::Signal;
 use dgxtop_core::bars::{BarSize, Stretch};
 use dgxtop_core::commands::{Command, ViewKind};
 use dgxtop_core::event::EventClass;
+use dgxtop_core::event::power::Trace;
 use dgxtop_core::event::problems::Problem;
 use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::view::{RunRowView, SessionState};
@@ -53,6 +55,7 @@ pub(crate) struct UiState {
     pub processes: ProcessList,
     pub history: HistoryState,
     pub system: SystemState,
+    pub power: Option<PowerInspection>,
     pub replay: Replay,
     pub settings: ShownSettings,
     /// The row under the cursor of their form.
@@ -203,16 +206,18 @@ pub(crate) enum SystemPage {
     #[default]
     Machine,
     Class(EventClass),
+    Power,
     Timeline,
 }
 
 impl SystemPage {
-    pub(crate) const ALL: [Self; 2 + EventClass::ALL.len()] = [
+    pub(crate) const ALL: [Self; 3 + EventClass::ALL.len()] = [
         Self::Machine,
         Self::Class(EventClass::Crashes),
         Self::Class(EventClass::Gpu),
         Self::Class(EventClass::Hardware),
         Self::Class(EventClass::Programs),
+        Self::Power,
         Self::Timeline,
     ];
 
@@ -220,6 +225,15 @@ impl SystemPage {
         let at = Self::ALL.iter().position(|page| *page == self);
         Self::ALL[beside(at.unwrap_or(0), Self::ALL.len(), forward)]
     }
+}
+
+/// Keep the same readings under the cursor even as the rolling recorder advances.
+#[derive(Debug, Clone)]
+pub(crate) struct PowerInspection {
+    pub trace: Arc<Trace>,
+    pub event: Option<i64>,
+    pub index: usize,
+    pub back_page: usize,
 }
 
 /// What the System view shows.

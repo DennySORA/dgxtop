@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dgxtop_core::event::power::Frame;
 use dgxtop_core::reading::AdapterId;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -19,6 +20,8 @@ use super::serve::{Answer, Numbered, Question};
 /// The option this program is started with to be the process of an adapter,
 /// named after it.
 pub const CHILD_OPTION: &str = "--adapter-host";
+/// The fast NVML sampler runs independently of device and process discovery.
+pub const POWER_HOST: &str = "power-nvml";
 /// The running program, even where its file has been replaced since: both
 /// ends of the pipes are then the same.
 const THIS_PROGRAM: &str = "/proc/self/exe";
@@ -58,9 +61,13 @@ impl Process {
 
     /// Starts this program as the process of `adapter`.
     pub(super) fn start(&self, adapter: AdapterId) -> io::Result<Pipes> {
+        self.spawn(adapter.name())
+    }
+
+    fn spawn(&self, name: &str) -> io::Result<Pipes> {
         let mut child = Command::new(THIS_PROGRAM)
             .arg0("dgxtop")
-            .args([CHILD_OPTION, adapter.name()])
+            .args([CHILD_OPTION, name])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -113,6 +120,64 @@ impl Process {
             }
             thread::sleep(GONE_CHECK);
         }
+    }
+}
+
+/// Fast power readings go over their own pipe so a slow query on either
+/// NVML reader cannot hold the other one up. Only one request is in flight.
+#[derive(Debug, Default)]
+pub struct PowerChild {
+    process: Process,
+    pipes: Option<Pipes>,
+    pending: bool,
+}
+
+impl PowerChild {
+    /// Starts the child on demand. A timeout leaves the request in flight,
+    /// so the caller can check for shutdown before waiting again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the process cannot run or its reply is invalid.
+    pub fn read_until(&mut self, deadline: Instant) -> io::Result<Option<Frame>> {
+        if self.pipes.is_none() && self.process.ending().is_none() {
+            return Err(io::Error::other("driver still holds the previous reader"));
+        }
+        let pipes = match &mut self.pipes {
+            Some(pipes) => pipes,
+            None => self.pipes.insert(self.process.spawn(POWER_HOST)?),
+        };
+        if !self.pending {
+            pipes.questions.write_all(b"\n")?;
+            self.pending = true;
+        }
+        let line = match pipes.next_line(deadline) {
+            Ok(line) => line,
+            Err(Silence::Late) => return Ok(None),
+            Err(Silence::Broken(why)) => return Err(io::Error::other(why)),
+            Err(Silence::Ended | Silence::Held) => {
+                return Err(io::Error::other("power reader stopped responding"));
+            }
+        };
+        self.pending = false;
+        serde_json::from_slice(&line)
+            .map(Some)
+            .map_err(io::Error::other)
+    }
+
+    /// Stop asking the GPU. A process stuck in the kernel retains its slot
+    /// until reaped, so restarts cannot accumulate hung children.
+    pub fn stop(&mut self) {
+        if self.pipes.take().is_some() {
+            self.pending = false;
+            self.process.end();
+        }
+    }
+}
+
+impl Drop for PowerChild {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

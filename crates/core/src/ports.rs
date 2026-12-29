@@ -54,6 +54,8 @@ pub enum ControlCompletion {
     HistoryRead,
     /// Something went wrong with the machine, or was found in its journal.
     Events(Arc<EventsView>),
+    /// The newest fast power window. Independent of journal refreshes.
+    Power(Arc<crate::event::power::Trace>),
     /// The package about the machine's errors was written to this file, or
     /// not: why, in words.
     Exported(Result<String, String>),

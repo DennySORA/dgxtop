@@ -13,6 +13,8 @@
 //! ```
 
 mod events;
+mod power;
+pub use self::power::print_power;
 mod settings;
 mod stops;
 mod timeline;
@@ -173,7 +175,7 @@ impl Monitor {
         let probe = (!host.is_replay).then(|| beside.probe(history.clone()));
         let probe = probe.transpose()?;
         let records = !host.is_replay && !cli.prints_a_page;
-        let black_box = records.then(|| beside.events(&host, on_disk, &inbox));
+        let black_box = records.then(|| beside.events(&host, on_disk, &inbox, &schedule));
         let timeline = on_disk
             .map(|paths| timeline::start(paths.events_file.clone(), &mut beside))
             .transpose()?;
@@ -366,14 +368,16 @@ impl Beside {
         host: &Host,
         on_disk: Option<&StatePaths>,
         inbox: &Inbox,
+        schedule: &Arc<Schedule>,
     ) -> Result<Sender<Moment>, Failure> {
         let file = on_disk.map(|paths| paths.events_file.clone());
         let file = file.map(|file| EventFile::new(file, Arc::clone(&self.logger)));
         let boot = host.boot.as_str().to_owned();
         let (completions, logger) = (inbox.completions(), Arc::clone(&self.logger));
         let (send, moments) = bounded(MOMENTS);
+        let power = power::start(self, schedule, inbox, on_disk, &boot)?;
         self.helper("events", move || {
-            events::record(&boot, file, &moments, &completions, &logger);
+            events::record(&boot, file, &moments, &completions, &logger, power);
         })?;
         Ok(send)
     }

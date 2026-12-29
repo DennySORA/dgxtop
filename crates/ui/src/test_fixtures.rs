@@ -898,6 +898,7 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
         settings_trouble: None,
         finished: Vec::new(),
         events: Arc::new(events()),
+        power: None,
         now_ms: EVENTS_MS + 3_600_000,
         utc_offset_s: 0,
     }

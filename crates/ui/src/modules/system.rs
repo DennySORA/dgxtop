@@ -17,7 +17,7 @@ use ratatui::text::Span;
 use super::Show;
 use super::entries::{dotted, fan, part_of, reading, reading_in, share, words};
 use super::figures::{NOT_READ, named, swatch};
-use super::{events, timeline};
+use super::{events, power, timeline};
 use crate::color::Rgb;
 use crate::format::{clean, format_bytes, format_duration_ms, format_link_speed, value_text};
 use crate::num::saturate_u16;
@@ -32,8 +32,9 @@ use crate::widgets::{
 
 /// The keys where nothing is listed.
 const EMPTY_KEYS: &[&str] = &[
-    "h/l/←/→ page · t timeline · e export",
-    "h/l page · t timeline · e export",
+    "h/l/←/→ page · p power · t timeline · e export",
+    "h/l page · p power · t timeline · e export",
+    "←/→ page · p power",
     "←/→ page",
 ];
 /// Columns before the RAM's names and its bar.
@@ -69,11 +70,27 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
             || "System".to_owned(),
             |product| format!("System · {product}"),
         );
-    let has_events = !events::listed(show.model, state.page).is_empty();
+    let listed = events::listed(show.model, state.page);
+    let has_events = !listed.is_empty();
     let is_open = state.is_open && has_events;
+    let recorded = state
+        .row_in(&listed)
+        .and_then(|index| show.model.events.latest(listed[index]))
+        .is_some_and(|logged| {
+            logged
+                .event
+                .power
+                .as_ref()
+                .is_some_and(|power| !power.frames.is_empty())
+        });
     let keys = match state.page {
+        _ if show.ui.power.is_some() => power::INSPECT_KEYS,
+        SystemPage::Power => power::keys(show),
         SystemPage::Timeline => timeline::keys(&show.ui.replay),
+        _ if is_open && recorded => events::POWER_OPENED_KEYS,
         _ if is_open => events::OPENED_KEYS,
+        SystemPage::Machine if has_events => events::MACHINE_KEYS,
+        _ if recorded => events::POWER_LIST_KEYS,
         _ if has_events => events::LIST_KEYS,
         _ => EMPTY_KEYS,
     };
@@ -83,6 +100,10 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         draw_choices(canvas, row, "system", pages(show), theme);
         inner.y += 1;
         inner.height -= 1;
+    }
+    if show.ui.power.is_some() || state.page == SystemPage::Power {
+        power::draw(canvas, inner, show);
+        return;
     }
     if state.is_timeline() {
         timeline::draw(canvas, inner, show);

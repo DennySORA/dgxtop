@@ -6,7 +6,9 @@
 //! zone here once again; `thermal` reads those of the CPU.
 
 mod board;
+pub(crate) mod clusters;
 mod drives;
+pub(crate) mod rails;
 
 use std::collections::BTreeSet;
 use std::fmt;

@@ -2,20 +2,13 @@
 //! terminals (and tmux with `set-clipboard on`) honour; a terminal that
 //! does not ignores it. Nothing is read back.
 
-/// Text copied at most; terminals refuse longer OSC 52 payloads.
-pub const MAX_COPY_BYTES: usize = 8192;
-
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// `ESC ] 52 ; c ; <base64> BEL` setting the clipboard to `text`, cut at
-/// [`MAX_COPY_BYTES`] on a character boundary.
+/// `ESC ] 52 ; c ; <base64> BEL` setting the clipboard to the whole text.
+/// Truncation would silently turn a power trace into invalid JSON.
 pub fn osc52(text: &str) -> Vec<u8> {
-    let mut end = text.len().min(MAX_COPY_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
     let mut sequence = b"\x1b]52;c;".to_vec();
-    sequence.extend(base64(&text.as_bytes()[..end]));
+    sequence.extend(base64(text.as_bytes()));
     sequence.push(0x07);
     sequence
 }
@@ -52,11 +45,11 @@ mod tests {
     }
 
     #[test]
-    fn osc52_wraps_the_text_and_bounds_it() {
+    fn osc52_keeps_the_whole_document() {
         assert_eq!(osc52("hi"), b"\x1b]52;c;aGk=\x07");
-        let long = "é".repeat(MAX_COPY_BYTES);
+        let long = "é".repeat(8192);
         let sequence = osc52(&long);
         let payload = sequence.len() - b"\x1b]52;c;\x07".len();
-        assert!(payload <= MAX_COPY_BYTES.div_ceil(3) * 4);
+        assert_eq!(payload, long.len().div_ceil(3) * 4);
     }
 }

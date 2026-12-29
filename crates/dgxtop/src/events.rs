@@ -9,8 +9,9 @@ use std::process::ExitCode;
 
 use dgxtop_adapters::system_log::HostLog;
 use dgxtop_core::clock::{NANOS_PER_MILLI, TimeProvider as _};
+use dgxtop_core::event::EventKind;
 use dgxtop_core::event::figures::Moment;
-use dgxtop_core::event::report::{Told, document, event_text};
+use dgxtop_core::event::report::{Told, document, event_text, event_text_with_history};
 use dgxtop_core::event::system::StoredEvents;
 use dgxtop_core::event::timeline::{GAP_MS, Window};
 use dgxtop_history::events::Recorder;
@@ -54,7 +55,12 @@ pub fn print_incident(cli: &Cli, number: i64) -> Result<ExitCode, Failure> {
             "event {number} was an orderly restart and has no incident"
         ))
     })?;
-    let event = event_text(&logged, local_utc_offset_s());
+    let offset = local_utc_offset_s();
+    let event = if logged.kind == EventKind::SuddenStop {
+        event_text_with_history(&logged, offset, &EventFile::stop_comparison(&path)?)
+    } else {
+        event_text(&logged, offset)
+    };
     let mut output = BufWriter::new(io::stdout().lock());
     match stream(&path, window, &event, &mut output) {
         Ok(()) => Ok(ExitCode::SUCCESS),

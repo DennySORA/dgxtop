@@ -18,6 +18,7 @@ mod cli;
 mod diagnostics;
 mod events;
 mod failure;
+mod fast_gpu;
 mod modes;
 mod monitor;
 mod package;
@@ -44,6 +45,8 @@ fn main() -> ExitCode {
         modes::check_config(&cli)
     } else if cli.diagnostics_json {
         diagnostics::print_document(&cli)
+    } else if cli.power_json {
+        monitor::print_power(&cli)
     } else if cli.events_json {
         events::print_document(&cli)
     } else if let Some(number) = cli.incident_json {

@@ -19,9 +19,9 @@ const DAY_MS: i64 = 86_400_000;
 /// Errors of the hardware longer ago say little about now.
 const RECENT_MS: i64 = 60 * DAY_MS;
 /// The part of the record that led to the stop.
-const END_MS: i64 = 30_000;
+pub(super) const END_MS: i64 = 30_000;
 /// A jump that a power supply notices.
-const LARGE_JUMP_W: f64 = 80.0;
+pub(super) const LARGE_JUMP_W: f64 = 80.0;
 /// Below this the machine did next to nothing.
 const LOW_LOAD_W: f64 = 120.0;
 /// So close to the most it ever stood, it was at its limit.
@@ -31,8 +31,8 @@ const LONG_ENOUGH_S: f64 = 3_600.0;
 /// ATX allows 5 %; a rail that sinks this far under a load is weak.
 const SAG: f64 = 0.03;
 const ALLOWED: f64 = 0.05;
-const HOT_CPU_C: f64 = 98.0;
-const HOT_GPU_C: f64 = 90.0;
+pub(super) const HOT_CPU_C: f64 = 98.0;
+pub(super) const HOT_GPU_C: f64 = 90.0;
 /// So many programs that crash in the days before are no coincidence.
 const MANY_PROGRAMS: usize = 4;
 /// Who comes second is named from this part of the first one's sum on, and
@@ -337,7 +337,7 @@ fn of_the_voltages(record: &Record) -> Vec<Clue> {
         }
     }
     if is_watched && clues.is_empty() {
-        let seen = "the measured voltages held; a dip shorter than a second is not seen";
+        let seen = "the measured voltages held, but a dip between sensor updates can be missed";
         clues.push(Clue::new(seen, &[]));
     }
     // The lowest and the highest of a rail tell the same.

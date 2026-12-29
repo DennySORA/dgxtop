@@ -155,7 +155,7 @@ pub struct Survived {
 }
 
 /// From this share of its cores on a processor is busy.
-const BUSY_PERCENT: f64 = 90.0;
+pub(super) const BUSY_PERCENT: f64 = 90.0;
 
 impl Survived {
     /// Takes in a moment that is `seconds` long and long enough ago.

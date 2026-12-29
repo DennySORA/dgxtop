@@ -5,6 +5,8 @@
 //! range it declares. Only root may read it: anyone else is refused, which
 //! is no zero.
 
+pub(crate) mod quick;
+
 use std::fmt;
 use std::sync::Arc;
 

@@ -88,6 +88,10 @@ pub struct Cli {
     )]
     pub events_json: bool,
 
+    /// Print the latest local high-frequency power readings for this boot. Does not start a recorder.
+    #[arg(long, conflicts_with_all = ["check_config","diagnostics_json","events_json","incident_json","export_report","snapshot_json","replay","version","any_user"])]
+    pub power_json: bool,
+
     /// Stream a stored problem and all available readings from six hours before through six hours after it as JSON. Use the event number from --events-json. May include private log and program details.
     #[arg(
         long,

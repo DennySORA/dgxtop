@@ -28,8 +28,8 @@ use dgxtop_core::schedule::{Delivery, Schedule};
 use self::child::Process;
 use self::reader::{Reader, Surroundings};
 
-pub use self::child::CHILD_OPTION;
-pub use self::serve::serve;
+pub use self::child::{CHILD_OPTION, POWER_HOST, PowerChild};
+pub use self::serve::{serve, serve_power};
 
 /// Where an adapter works.
 pub enum Place {

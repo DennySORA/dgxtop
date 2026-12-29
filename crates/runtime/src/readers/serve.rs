@@ -7,6 +7,7 @@ use std::io::{BufRead, Write, stdin, stdout};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use dgxtop_core::event::power::Frame;
 use dgxtop_core::identity::Pid;
 use dgxtop_core::isolated::isolated;
 use dgxtop_core::reading::{Adapter, AdapterId, Catalog, READ_DEADLINE_MS, ReadGroup, Readings};
@@ -73,6 +74,36 @@ fn told(panic: &str) -> String {
     format!("panicked: {panic}")
 }
 
+fn prepare_child() {
+    // The closed pipe ends a process that waits for a question. One that
+    // hangs in a driver is ended by the kernel, together with the thread
+    // that started it; where the kernel refuses that, the pipe is left.
+    set_pdeathsig(Signal::SIGKILL).unwrap_or_default();
+    // Started through /proc/self/exe, it would be listed as `exe`.
+    set_name(c"dgxtop").unwrap_or_default();
+}
+
+fn reply(answers: &mut impl Write, value: &impl Serialize) -> bool {
+    let Ok(mut line) = serde_json::to_vec(value) else {
+        return false;
+    };
+    line.push(b'\n');
+    answers.write_all(&line).is_ok() && answers.flush().is_ok()
+}
+
+/// One empty line asks for all power samples since the last request. The
+/// caller creates the reader lazily, after the parent-death signal is set.
+pub fn serve_power(mut sample: impl FnMut() -> Frame) -> ExitCode {
+    prepare_child();
+    let mut answers = stdout().lock();
+    for line in stdin().lock().lines() {
+        if !matches!(line, Ok(question) if question.is_empty()) || !reply(&mut answers, &sample()) {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// The process of one adapter: this program, started by a reader.
 ///
 /// Answers the reader's questions on its standard input until that is closed.
@@ -81,12 +112,7 @@ pub fn serve(
     adapter: AdapterId,
     make: impl FnOnce(AdapterId) -> Option<Box<dyn Adapter>>,
 ) -> ExitCode {
-    // The closed pipe ends a process that waits for a question. One that
-    // hangs in a driver is ended by the kernel, together with the thread
-    // that started it; where the kernel refuses that, the pipe is left.
-    set_pdeathsig(Signal::SIGKILL).unwrap_or_default();
-    // Started through /proc/self/exe, it would be listed as `exe`.
-    set_name(c"dgxtop").unwrap_or_default();
+    prepare_child();
     let mut worker = isolated(|| make(adapter))
         .map_err(|panic| told(&panic))
         .and_then(|built| built.ok_or_else(|| "it cannot run in its own process".to_owned()));
@@ -100,11 +126,7 @@ pub fn serve(
             Ok(adapter) => ask(adapter.as_mut(), &what),
             Err(why) => Err(why.clone()),
         };
-        let Ok(mut line) = serde_json::to_vec(&Numbered { number, what }) else {
-            return ExitCode::FAILURE;
-        };
-        line.push(b'\n');
-        if answers.write_all(&line).is_err() || answers.flush().is_err() {
+        if !reply(&mut answers, &Numbered { number, what }) {
             return ExitCode::FAILURE;
         }
     }

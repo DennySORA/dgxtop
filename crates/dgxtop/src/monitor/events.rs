@@ -21,6 +21,7 @@ pub(super) fn record(
     moments: &Receiver<Moment>,
     completions: &Sender<ControlCompletion>,
     logger: &Arc<dyn Logger>,
+    mut power: super::power::Bridge,
 ) {
     let store = file.map(|file| Box::new(file) as Box<dyn EventStore>);
     let in_memory = || Recorder::open(boot, Box::new(HostLog), None);
@@ -30,6 +31,14 @@ pub(super) fn record(
         in_memory()
     });
     let Ok(mut recorder) = opened else { return };
+    let archive = power.recover(&mut recorder).unwrap_or_else(|error| {
+        logger.log(
+            LogLevel::Warn,
+            SOURCE,
+            &format!("reading fast records: {error}"),
+        );
+        None
+    });
     let mut last_trouble = None;
     let tell = |recorder: &mut Recorder| {
         if let Some(events) = recorder.news() {
@@ -38,9 +47,23 @@ pub(super) fn record(
         }
     };
     tell(&mut recorder);
-    for moment in moments {
+    for mut moment in moments {
+        power.observe(&mut recorder, &mut moment);
         // The same trouble every few seconds is one line in the log.
         let trouble = recorder.take(moment).err().map(|error| error.to_string());
+        if trouble.is_none()
+            && let Some(ring) = &archive
+        {
+            for boot in recorder.committed_power() {
+                if let Err(error) = ring.retire(&boot) {
+                    logger.log(
+                        LogLevel::Warn,
+                        SOURCE,
+                        &format!("keeping backup for {boot}: {error}"),
+                    );
+                }
+            }
+        }
         if let Some(why) = trouble.as_ref().filter(|_| trouble != last_trouble) {
             logger.log(LogLevel::Warn, SOURCE, why);
         }

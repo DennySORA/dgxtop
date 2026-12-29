@@ -17,6 +17,29 @@ pub(super) const ASK_FOR_THE_END: [&str; 4] = [
     "--output-fields=MESSAGE,SYSLOG_IDENTIFIER",
 ];
 
+/// Ask for policy and driver activity separately, without reading arbitrary
+/// shell sessions into the diagnostic history. Only parsed facts are kept.
+pub(super) const POWER_LINES: &str = concat!(
+    r"--grep=^(power limits \(CPU long|CPU long/short W: |Power limit for GPU |",
+    r"\[gpu-passthrough\] Return|(?:nvidia|vfio-pci) [[:xdigit:]:.]+: vgaarb:)",
+    r"|COMMAND=\S*/nvidia-smi .*?(?:-pl\s|--power-limit[= ])",
+);
+pub(super) const POWER_WRITERS: [&str; 13] = [
+    "_TRANSPORT=kernel",
+    "+",
+    "SYSLOG_IDENTIFIER=power-cap",
+    "+",
+    "SYSLOG_IDENTIFIER=nvidia-smi",
+    "+",
+    "SYSLOG_IDENTIFIER=run-vm.sh",
+    "+",
+    "SYSLOG_IDENTIFIER=sudo",
+    "+",
+    "SYSLOG_IDENTIFIER=crash-recorder",
+    "+",
+    "SYSLOG_IDENTIFIER=python3",
+];
+
 /// As text for a reader, with times to the microsecond.
 pub(super) const ASK_FOR_TEXT: [&str; 3] = ["--no-pager", "--quiet", "--output=short-iso-precise"];
 

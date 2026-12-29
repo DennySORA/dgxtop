@@ -8,6 +8,7 @@ pub mod filesystem;
 pub mod hwmon;
 pub mod network;
 pub mod nvml;
+pub mod power;
 pub mod powercap;
 pub mod process_action;
 pub mod procfs;

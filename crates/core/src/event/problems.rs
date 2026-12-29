@@ -100,11 +100,11 @@ pub(super) fn problems(events: &[Logged]) -> Vec<Problem> {
 fn what(logged: &Logged) -> String {
     use EventKind::{
         DriverError, GpuFailure, GpuProgramError, HardwareError, KernelCrash, KernelMessage,
-        Lockup, SuddenStop,
+        Lockup, PowerLimit, SuddenStop,
     };
     match logged.kind {
         // Each has its own minutes before it and its own cause.
-        SuddenStop | KernelCrash | Lockup => logged.number.to_string(),
+        SuddenStop | KernelCrash | Lockup | PowerLimit => logged.number.to_string(),
         DriverError | GpuFailure | GpuProgramError | HardwareError | KernelMessage => {
             without_numbers(&logged.event.summary).collect()
         }
@@ -142,6 +142,7 @@ impl EventsView {
     pub fn new(events: Vec<Logged>, trouble: Option<String>, is_ready: bool) -> Self {
         Self {
             problems: problems(&events),
+            comparison: super::comparison::History::of(&events),
             events,
             trouble,
             is_ready,

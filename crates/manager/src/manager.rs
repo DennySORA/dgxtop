@@ -136,6 +136,7 @@ pub struct Manager {
     watches: Watches,
     black_box: BlackBox,
     events: Arc<EventsView>,
+    power: Option<Arc<dgxtop_core::event::power::Trace>>,
     users: UserNames,
     utc_offset_s: i32,
     pub(crate) session: Session,
@@ -194,6 +195,7 @@ impl Manager {
             watches: Watches::default(),
             black_box: BlackBox::new(ports.black_box),
             events: Arc::default(),
+            power: None,
             users: setup.users,
             utc_offset_s: setup.utc_offset_s,
             session,
@@ -332,6 +334,11 @@ impl Manager {
 
     // ----- the screen -------------------------------------------------------
 
+    pub(crate) fn take_power(&mut self, power: Arc<dgxtop_core::event::power::Trace>) {
+        self.power = Some(power);
+        self.frame.is_outdated = true;
+    }
+
     pub(crate) fn take_events(&mut self, events: Arc<EventsView>) {
         self.events = events;
         self.frame.is_outdated = true;
@@ -391,6 +398,7 @@ impl Manager {
             processes: &self.runs,
             opened_run,
             events: &self.events,
+            power: self.power.as_ref(),
             users: &self.users,
             utc_offset_s: self.utc_offset_s,
         });

@@ -2,6 +2,7 @@
 //! before that.
 
 use dgxtop_core::event::clues::{Traces, of_a_sudden_stop, power_losses_of};
+use dgxtop_core::event::comparison::{AFTER_CRASH, AFTER_HANG};
 use dgxtop_core::event::figures::Record;
 use dgxtop_core::event::system::{BootSeen, EndedBoot, SystemLine};
 use dgxtop_core::event::{Event, EventKind, Logged, span_words};
@@ -44,6 +45,9 @@ impl Recorder {
         // seen in the black box. Keep the original readings in that case.
         let provisional = self.progress.provisional_stops.remove(&ended.id);
         let number = if ended.is_closed {
+            if self.power.traces.contains_key(&ended.id) {
+                self.power.pending.push(ended.id.clone());
+            }
             if let Some(number) = provisional {
                 self.log.dismiss_stop(number);
             }
@@ -147,8 +151,16 @@ impl Recorder {
         // The black box may have seen more than the journal kept.
         let watched = self.moments.iter().filter(|it| it.boot == ended.id);
         let watched_ms = watched.map(|it| it.at_ms).max();
-        let at_ms = watched_ms.unwrap_or(last_ms).max(last_ms);
+        let fast = self
+            .power
+            .traces
+            .get(&ended.id)
+            .and_then(|trace| trace.frames.last())
+            .map(|frame| frame.at_ms)
+            .filter(|time| *time <= back_ms);
+        let at_ms = watched_ms.into_iter().chain(fast).fold(last_ms, i64::max);
         let known = self.known_before(EventKind::SuddenStop, at_ms);
+        let recorded_power = known.and_then(|event| event.power.clone());
         // The drives were asked then; since then they counted others.
         let losses = known.map_or(losses, |event| power_losses_of(&event.clues));
         let known = known.and_then(|event| event.record.clone());
@@ -159,8 +171,8 @@ impl Recorder {
         let incident = ended.incident.filter(|it| is_of_the_end(it.last_ms));
         let incident = incident.and_then(|it| self.log.find(it.number));
         let how = match incident.map(|it| it.kind) {
-            Some(EventKind::KernelCrash) => "restarted after a kernel crash",
-            Some(_) => "restarted after a standstill",
+            Some(EventKind::KernelCrash) => AFTER_CRASH,
+            Some(_) => AFTER_HANG,
             None => "no shutdown",
         };
         let away = span_words((back_ms - at_ms) / 1_000);
@@ -177,6 +189,10 @@ impl Recorder {
             events: self.log.events(),
         });
         event.record = record;
+        event.power = self
+            .power
+            .for_stop(&ended.id, at_ms, back_ms)
+            .or(recorded_power);
         for line in lines.iter().chain(&self.system.crash_dump(at_ms)) {
             event.add_line(line);
         }

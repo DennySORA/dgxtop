@@ -4,10 +4,13 @@
 //! one ([`figures`]) and what they say about the part to blame ([`clues`]).
 
 pub mod clues;
+pub mod comparison;
 pub mod evidence;
 pub mod figures;
+pub mod limits_before;
 pub mod log;
 pub mod package;
+pub mod power;
 pub mod problems;
 pub mod report;
 pub mod system;
@@ -151,7 +154,9 @@ kinds! {
     HardwareError = "hardware_error", Hardware, Keep::Forever, true, "hardware error",
         "The firmware or the kernel reported a part that failed.";
     VoltageOff = "voltage_off", Hardware, Keep::Forever, true, "voltage off",
-        "A voltage of the power supply left the 5 % the ATX standard allows: suspect the power supply and its cables.";
+        "A supply rail left its expected range or the board reported an alarm. A latched alarm can outlast a dip.";
+    PowerLimit = "power_limit", Hardware, Keep::Forever, false, "power limit changed",
+        "A measured CPU or GPU power limit changed. Check the new watts against the intended setting. Nearby system activity is context, not proof of the cause.";
     DriveError = "drive_error", Hardware, Keep::Forever, true, "drive error",
         "A drive did not answer or could not read or write. Save its data and check it and its cable.";
     FileSystemError = "file_system_error", Hardware, Keep::Forever, true, "file system error",
@@ -219,7 +224,7 @@ impl EventKind {
     /// Whether one is told of together with the same one shortly before.
     #[must_use]
     pub const fn is_counted(self) -> bool {
-        !matches!(self, Self::SuddenStop | Self::Restart)
+        !matches!(self, Self::SuddenStop | Self::Restart | Self::PowerLimit)
     }
 
     /// Whether it is looked into where it happened, who took part and what
@@ -238,6 +243,20 @@ pub struct FullMemory {
     pub times: u32,
     /// How often it was measured then.
     pub of: u32,
+}
+
+/// Two actual readings of a power limit. The write may be anywhere between
+/// them, particularly when a GPU was unavailable to the host in between.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitChange {
+    #[serde(default)]
+    pub boot: String,
+    pub id: String,
+    pub before_w: f64,
+    pub after_w: f64,
+    pub previous_ms: i64,
+    pub observed_ms: i64,
+    pub source: String,
 }
 
 /// Something that happened to the machine.
@@ -260,6 +279,9 @@ pub struct Event {
     /// The machine's last minutes before it, where dgxtop watched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record: Option<Record>,
+    /// A boot-specific trace recovered independently of the journal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power: Option<std::sync::Arc<power::Trace>>,
     /// Where the kernel or a driver stood, as its report says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<Trace>,
@@ -267,6 +289,8 @@ pub struct Event {
     pub versions: Versions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_memory_full: Option<FullMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_change: Option<LimitChange>,
 }
 
 impl Event {
@@ -324,6 +348,9 @@ impl Event {
     /// cause (D-182).
     #[must_use]
     pub fn telling_lines(&self, kind: EventKind) -> Vec<&str> {
+        if kind == EventKind::PowerLimit {
+            return self.lines.iter().map(String::as_str).collect();
+        }
         // The last words of a boot are of whoever happened to speak.
         let is_of_everyone = matches!(kind, EventKind::SuddenStop | EventKind::Restart);
         let is_telling = |line: &&str| {
@@ -365,6 +392,8 @@ pub struct EventsView {
     pub events: Vec<Logged>,
     /// What the pages list of them.
     pub problems: Vec<Problem>,
+    /// Compact summaries of the machine's stops, shared across draws.
+    pub comparison: comparison::History,
     /// Why what the system writes down cannot be read.
     pub trouble: Option<String>,
     /// The journal was read to its end.
@@ -420,6 +449,13 @@ mod tests {
     #[test]
     fn what_the_owner_must_hear_of_is_kept_for_good() {
         for kind in EventKind::ALL {
+            // A limit can be the last known setting before a stop, even
+            // months later. Retain it without flagging a hardware failure.
+            if *kind == EventKind::PowerLimit {
+                assert!(!kind.is_serious());
+                assert_eq!(kind.keep(), Keep::Forever);
+                continue;
+            }
             assert_eq!(kind.is_serious(), kind.keep() == Keep::Forever, "{kind:?}");
         }
     }

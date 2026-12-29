@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use serde_json::{Value, json};
 
 use super::clues::verdict;
+use super::comparison::History;
 use super::figures::{Column, Moment};
 use super::problems::Problem;
 use super::report::{self, Told, iso_time};
@@ -30,6 +31,7 @@ const CALLERS: usize = 4;
 /// The files of the package, and of a folder for each incident.
 pub const README: &str = "README.md";
 pub const EVENTS: &str = "events.json";
+pub const POWER: &str = "power.json";
 pub const NOW: &str = "now.json";
 pub const SOURCES: &str = "sources.json";
 pub const MACHINE: &str = "machine.txt";
@@ -58,9 +60,10 @@ impl Incident<'_> {
 
     /// Its events, with all that is known of them.
     #[must_use]
-    pub fn events(&self, offset_s: i32) -> Value {
+    pub fn events(&self, offset_s: i32, history: &History) -> Value {
         let events = self.troubles.iter();
-        let events = events.map(|(_, logged)| report::event(logged, offset_s));
+        let events =
+            events.map(|(_, logged)| report::event_with_history(logged, offset_s, history));
         json!(events.collect::<Vec<_>>())
     }
 }
@@ -178,6 +181,17 @@ pub fn readme(told: &Told<'_>, view: &EventsView, host: &str) -> String {
         )
         .unwrap_or_default();
     }
+    if let Some(latest) = view
+        .events
+        .iter()
+        .find(|it| it.kind == super::EventKind::SuddenStop)
+    {
+        text.push_str("## Sudden stops on this machine\n\n");
+        for line in view.comparison.lines(latest) {
+            writeln!(text, "- {line}").unwrap_or_default();
+        }
+        text.push('\n');
+    }
     text.push_str("## The troubles\n\n");
     let incidents = incidents(view);
     if incidents.is_empty() {
@@ -239,6 +253,11 @@ fn trouble(problem: &Problem, logged: &Logged, offset_s: i32) -> String {
     for clue in &event.clues {
         fact("hint", clue.seen.clone());
     }
+    if let Some(trace) = &event.power {
+        for line in trace.lines() {
+            fact("power trace", line);
+        }
+    }
     let versions = &event.versions;
     if let Some(driver) = versions.driver() {
         fact("NVIDIA driver", driver);
@@ -261,8 +280,8 @@ fn how_to_read() -> String {
     let files = [
         (
             EVENTS.to_owned(),
-            "every event with the system's own lines, the machine's last minutes before it and \
-             what speaks for or against a cause; `how_to_read` in it explains each field",
+            "all events and their logs, readings, power traces when available and comparisons \
+             across stops. See `how_to_read` for each field",
         ),
         (
             format!("{INCIDENTS}/*/{EVENTS}"),
@@ -280,6 +299,10 @@ fn how_to_read() -> String {
             format!("{INCIDENTS}/*/{READINGS}"),
             "what dgxtop measured then, a row every few seconds, with the programs that worked \
              most and those that held most of a GPU's memory",
+        ),
+        (
+            POWER.to_owned(),
+            "latest on-disk 30 seconds of local power readings in this boot",
         ),
         (
             NOW.to_owned(),

@@ -72,6 +72,7 @@ pub(crate) struct Moment<'a> {
     pub(crate) opened_run: Option<&'a OpenedRun>,
     /// What went wrong with the machine.
     pub(crate) events: &'a Arc<EventsView>,
+    pub(crate) power: Option<&'a Arc<dgxtop_core::event::power::Trace>>,
     /// Who owns a process (D-138).
     pub(crate) users: &'a UserNames,
     /// Local time's offset from UTC, seconds east.
@@ -116,6 +117,7 @@ pub(crate) fn view_model(moment: &Moment<'_>) -> ViewModel {
         settings_trouble: moment.settings.trouble().map(note_text),
         finished: runs::finished_runs(moment),
         events: Arc::clone(moment.events),
+        power: moment.power.cloned(),
         now_ms: moment.present.utc_ns_of(moment.now_ns) / NANOS_PER_MILLI.cast_signed(),
         utc_offset_s: moment.utc_offset_s,
     }

@@ -7,6 +7,8 @@
 mod classify;
 mod journal;
 mod kernel_report;
+mod limits;
+mod power;
 mod stops;
 #[cfg(test)]
 mod tests;
@@ -60,6 +62,7 @@ pub struct Recorder {
     /// What is still to be examined, and the boot it was in.
     unexamined: BTreeMap<i64, String>,
     moments: VecDeque<Moment>,
+    power: power::Recovered,
     /// Tail of `moments` awaiting a successful write.
     unsaved: usize,
     /// Only a committed journal read may expire unprotected samples.
@@ -70,6 +73,8 @@ pub struct Recorder {
     lately: VecDeque<(i64, String)>,
     /// The report that the kernel is still writing.
     open: Option<Open>,
+    /// Nearby GPU handoffs and commands from the local journal.
+    limit_hints: Vec<limits::Hint>,
     trouble: Option<String>,
     write_error: Option<String>,
     is_ready: bool,
@@ -113,11 +118,13 @@ impl Recorder {
             earlier: Vec::new(),
             unexamined: BTreeMap::new(),
             moments: stored.moments.into(),
+            power: power::Recovered::default(),
             unsaved: 0,
             expire_before_ms: i64::MIN,
             gpus: BTreeMap::new(),
             lately: VecDeque::new(),
             open: None,
+            limit_hints: Vec::new(),
             trouble: None,
             write_error: None,
             is_ready: false,
@@ -257,6 +264,7 @@ impl Recorder {
             return Err(error);
         }
         self.saved_ms = Some(now_ms);
+        self.power.committed();
         // Give a previously available journal one day to recover. After
         // that use the black box alone so a broken journal cannot fill the
         // drive. Anchor expiry to the read, even across a long suspend.

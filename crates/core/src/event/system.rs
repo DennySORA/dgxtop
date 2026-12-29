@@ -66,6 +66,12 @@ pub trait SystemLog: Send {
     ///
     /// Returns an `InfraError` when the journal cannot be read.
     fn after(&mut self, cursor: Option<&str>) -> Result<SystemLines, InfraError>;
+    /// Optional local records of power policy changes. Keeping this cursor
+    /// separate lets existing installations recover historical transitions
+    /// without re-numbering incidents or advancing the crash recorder.
+    fn power_after(&mut self, _cursor: Option<&str>) -> SystemLines {
+        SystemLines::default()
+    }
     /// The last lines of `boot`, whoever wrote them, with their times.
     fn end_of(&mut self, boot: &str) -> Vec<(i64, String)>;
     /// Empty where no drive tells or nobody may ask.
@@ -109,6 +115,18 @@ pub struct EndedBoot {
     pub number: i64,
 }
 
+/// Last observed limits in a single boot. An absent device keeps its last
+/// value so a GPU coming back from another driver can still be compared.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitBaseline {
+    pub boot: String,
+    pub readings: BTreeMap<String, (i64, f64)>,
+    /// Model names in the order of a journal snapshot, where available.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
 /// What is known from one run to the next beside the events.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,6 +152,9 @@ pub struct Progress {
     /// Beginning of an interruption of a previously readable journal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outage_ms: Option<i64>,
+    pub limits: LimitBaseline,
+    pub journal_limits: LimitBaseline,
+    pub limit_cursor: Option<String>,
 }
 
 /// Everything the store has.

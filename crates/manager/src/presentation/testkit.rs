@@ -75,6 +75,7 @@ impl Stage {
             opened_run: self.opened_run.as_ref(),
             users: &self.users,
             events: &self.events,
+            power: None,
             utc_offset_s: 3_600,
         }
     }

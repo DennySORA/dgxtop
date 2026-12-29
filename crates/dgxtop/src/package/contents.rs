@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use dgxtop_adapters::system_log::{LinesOf, copy_journal};
 use dgxtop_core::event::EventsView;
+use dgxtop_core::event::comparison::History;
 use dgxtop_core::event::package::{
-    self, EVENTS, INCIDENTS, Incident, KERNEL_LOG, LOG, MACHINE, NOW, READINGS, README, SOURCES,
-    SYSTEM_LOG, Sheet,
+    self, EVENTS, INCIDENTS, Incident, KERNEL_LOG, LOG, MACHINE, NOW, POWER, READINGS, README,
+    SOURCES, SYSTEM_LOG, Sheet,
 };
 use dgxtop_core::event::report::{Told, document};
 use dgxtop_core::event::timeline::Window;
@@ -61,12 +62,16 @@ pub fn write(folder: &Path, paths: &StatePaths, at_ms: i64) -> Result<(), Failur
     fs::write(folder.join(EVENTS), events)?;
     fs::write(folder.join(MACHINE), machine())?;
     or_why(&folder.join(LOG), |file| end_of(&paths.log_file, file))?;
-    let looks = [(NOW, "--snapshot-json"), (SOURCES, "--diagnostics-json")];
+    let looks = [
+        (POWER, "--power-json"),
+        (NOW, "--snapshot-json"),
+        (SOURCES, "--diagnostics-json"),
+    ];
     let looks = looks.map(|(name, question)| Look::start(folder.join(name), question, paths));
     for incident in package::incidents(&view) {
         let folder = folder.join(INCIDENTS).join(incident.folder(offset_s));
         fs::create_dir_all(&folder)?;
-        write_incident(&folder, &incident, paths, offset_s)?;
+        write_incident(&folder, &incident, paths, offset_s, &view.comparison)?;
     }
     for look in looks {
         look?.finish()?;
@@ -79,8 +84,9 @@ fn write_incident(
     incident: &Incident<'_>,
     paths: &StatePaths,
     offset_s: i32,
+    history: &History,
 ) -> Result<(), Failure> {
-    let events = serde_json::to_string_pretty(&incident.events(offset_s))?;
+    let events = serde_json::to_string_pretty(&incident.events(offset_s, history))?;
     fs::write(folder.join(EVENTS), events)?;
     for (name, of) in [
         (KERNEL_LOG, LinesOf::Kernel),
@@ -178,7 +184,11 @@ impl Look {
         program
             .arg(question)
             .arg("--config")
-            .arg(&paths.config_file)
+            .arg(&paths.config_file);
+        if question == "--power-json" {
+            program.arg("--state-dir").arg(&paths.state_dir);
+        }
+        program
             .stdin(Stdio::null())
             .stdout(File::create(file)?)
             .stderr(Stdio::null());

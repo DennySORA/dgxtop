@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
+use dgxtop_adapters::power::GpuReader;
 use dgxtop_adapters::replay::{Recording, Replay};
 use dgxtop_core::clock::TimeProvider;
 use dgxtop_core::ports::Logger;
@@ -19,7 +20,7 @@ use dgxtop_core::snapshot::Host;
 use dgxtop_core::users::UserNames;
 use dgxtop_runtime::clock::BootClock;
 use dgxtop_runtime::host::{this_host, user_names};
-use dgxtop_runtime::readers::{Place, Readers, serve};
+use dgxtop_runtime::readers::{POWER_HOST, Place, Readers, serve, serve_power};
 
 use crate::cli::Cli;
 use crate::failure::Failure;
@@ -101,6 +102,14 @@ const fn has_own_process(adapter: AdapterId) -> bool {
 /// `--adapter-host NAME`: the process of one adapter, which its reader
 /// started.
 pub fn serve_one(name: &str) -> Result<ExitCode, Failure> {
+    if name == POWER_HOST {
+        let mut reader = None;
+        return Ok(serve_power(|| {
+            reader
+                .get_or_insert_with(|| GpuReader::new(Arc::new(BootClock)))
+                .read()
+        }));
+    }
     let adapter = AdapterId::LIVE.into_iter().find(|id| id.name() == name);
     let adapter = adapter.filter(|adapter| has_own_process(*adapter));
     let adapter = adapter.ok_or_else(|| {

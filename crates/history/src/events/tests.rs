@@ -14,6 +14,7 @@ const S: i64 = 1_000;
 #[derive(Default)]
 struct Machine {
     lines: Vec<SystemLine>,
+    policy: Vec<SystemLine>,
     drives: Vec<DriveCounters>,
     is_mute: bool,
     stored: StoredEvents,
@@ -31,6 +32,15 @@ fn of(shared: &Shared) -> std::sync::MutexGuard<'_, Machine> {
 struct Fake(Shared);
 
 impl SystemLog for Fake {
+    fn power_after(&mut self, cursor: Option<&str>) -> SystemLines {
+        let machine = of(&self.0);
+        let from: usize = cursor.map_or(0, |value| value.parse().unwrap());
+        SystemLines {
+            lines: machine.policy[from..].to_vec(),
+            cursor: Some(machine.policy.len().to_string()),
+        }
+    }
+
     fn after(&mut self, cursor: Option<&str>) -> Result<SystemLines, InfraError> {
         let machine = of(&self.0);
         if machine.is_mute {
@@ -148,6 +158,87 @@ fn drive(unsafe_stops: u64) -> DriveCounters {
 
 fn kinds(events: &[Logged]) -> Vec<EventKind> {
     events.iter().map(|logged| logged.kind).collect()
+}
+
+/// The last limit change was still in the ring when the machine went down.
+/// The journal saw it as well. Preserve the UUID and just one event even
+/// if writing both the event and its cursor fails on the first attempt.
+#[test]
+fn a_recovered_limit_survives_a_failed_commit_and_a_second_restart() {
+    use dgxtop_core::event::power::{Frame, Limit, Trace};
+
+    let shared = Shared::default();
+    let policy = |at, text| line(at, "a", LineOf::HardwareWatch, text);
+    of(&shared)
+        .lines
+        .push(line(1, "a", LineOf::JournalStarted, "boot"));
+    of(&shared).policy.push(policy(
+        2,
+        "CPU long/short W: [65, 80] | Card A 90 W, Card B 75 W",
+    ));
+    let card = |watts| Limit {
+        id: "GPU-f1".to_owned(),
+        name: "GPU 1 Card B · 0000:02:00.0".to_owned(),
+        watts,
+    };
+    let mut first = recorder(&shared, "a");
+    first.observe_limit(2 * S, &card(75.0));
+    first.take(moment(3, "a", 20.0)).unwrap();
+    drop(first);
+    of(&shared).policy.extend([
+        policy(
+            4,
+            "power limits (CPU long, CPU short, GPUs) are now [65, 80, 90] W",
+        ),
+        policy(50, "[gpu-passthrough] Returning 0000:02:00.0 to host"),
+        policy(
+            51,
+            "power limits (CPU long, CPU short, GPUs) are now [65, 80, 90, 120] W",
+        ),
+    ]);
+    of(&shared)
+        .lines
+        .push(line(100, "b", LineOf::JournalStarted, "boot"));
+    let trace = Trace {
+        boot: "a".to_owned(),
+        frames: vec![Frame {
+            at_ms: 51 * S,
+            limits: vec![card(120.0)],
+            ..Frame::default()
+        }],
+    };
+    let mut second = recorder(&shared, "b");
+    second.recover_power(vec![trace.clone()]);
+    second.observe_limit(101 * S, &card(75.0));
+    of(&shared).fail_save = true;
+    assert!(second.take(moment(101, "b", 20.0)).is_err());
+    assert_eq!(second.committed_power(), Vec::<String>::new());
+    assert_eq!(of(&shared).stored.events, []);
+    second.take(moment(102, "b", 20.0)).unwrap();
+    assert_eq!(second.committed_power(), ["a"]);
+    second.close().unwrap();
+    let mut again = recorder(&shared, "b");
+    again.recover_power(vec![trace]);
+    again.take(moment(103, "b", 20.0)).unwrap();
+    let machine = of(&shared);
+    let stop = machine
+        .stored
+        .events
+        .iter()
+        .find(|it| it.kind == EventKind::SuddenStop)
+        .unwrap();
+    assert!(stop.event.power.is_some());
+    assert_eq!(stop.event.at_ms, 51 * S);
+    let mut changes = machine
+        .stored
+        .events
+        .iter()
+        .filter(|it| it.kind == EventKind::PowerLimit);
+    let event = &changes.next().unwrap().event;
+    assert_eq!(event.limit_change.as_ref().unwrap().id, "GPU-f1");
+    assert!(event.summary.contains("75 W → 120 W (+45 W) · VM handoff"));
+    assert!(changes.next().is_none());
+    drop(machine);
 }
 
 #[test]

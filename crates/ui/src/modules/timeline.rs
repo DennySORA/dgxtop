@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 
 use super::Show;
 use super::events::{FIGURES, utc_ns};
+use super::power::voltage_plot;
 use crate::color::Rgb;
 use crate::format::{
     NOT_AVAILABLE, clean, counted, format_bytes, format_local_datetime, format_local_second,
@@ -203,7 +204,12 @@ fn snapshot(
     }
 }
 
-fn page_start(canvas: &mut Canvas<'_>, area: Rect, count: usize, show: &Show<'_>) -> usize {
+pub(super) fn page_start(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    count: usize,
+    show: &Show<'_>,
+) -> usize {
     let height = usize::from(area.height).max(1);
     let pages = count.div_ceil(height).max(1);
     let page = show.ui.page().min(pages - 1);
@@ -328,6 +334,7 @@ impl Series<'_> {
     fn formatted(&self, value: f64) -> String {
         match self.column.metric {
             Metric::DiskAwait => format!("{value:.2} ms"),
+            Metric::BoardVoltage => format!("{value:.3} V"),
             Metric::CpuUtilizationIowait => format!("{value:.2}%"),
             metric if PRESSURE.iter().any(|item| item.0 == metric) => format!("{value:.2}%"),
             metric => format_value(value, metric.unit()),
@@ -383,7 +390,7 @@ const fn combine(earlier: f64, later: f64, kept: Kept) -> f64 {
     }
 }
 
-fn position(window: Window, at: i64, count: usize) -> usize {
+pub(super) fn position(window: Window, at: i64, count: usize) -> usize {
     let span = window.to_ms.saturating_sub(window.from_ms).max(1);
     let n = i64::try_from(count).unwrap_or(i64::MAX);
     let elapsed = at.saturating_sub(window.from_ms).clamp(0, span);
@@ -489,7 +496,7 @@ impl Track {
         if plot.width == 0 {
             return;
         }
-        let bars = series.bars(self.window, usize::from(plot.width) * 2);
+        let mut bars = series.bars(self.window, usize::from(plot.width) * 2);
         let kept = series.column.kept;
         let summary = bars
             .iter()
@@ -508,7 +515,9 @@ impl Track {
                 theme.text_style(),
             );
         }
+        canvas.hit(plot, Hit::Timeline(plot));
         let chart = match unit {
+            Unit::Volts => return voltage_plot(canvas, plot, &mut bars, theme, false),
             Unit::Percent if PRESSURE.iter().any(|item| item.0 == series.column.metric) => {
                 Chart::of_bars(&bars, None, theme.ramp(LevelScale::PRESSURE))
             }
@@ -524,6 +533,5 @@ impl Track {
             }
         };
         chart.mark_gaps("·", theme.border).draw(canvas, plot);
-        canvas.hit(plot, Hit::Timeline(plot));
     }
 }

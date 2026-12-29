@@ -41,6 +41,7 @@ impl Manager {
             ControlCompletion::Stop(report) => self.on_stop(report),
             ControlCompletion::HistoryRead => self.outdate_frame(),
             ControlCompletion::Events(events) => self.take_events(events),
+            ControlCompletion::Power(trace) => self.take_power(trace),
             ControlCompletion::Exported(written) => self.on_exported(written),
         }
     }

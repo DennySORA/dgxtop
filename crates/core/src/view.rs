@@ -1198,6 +1198,7 @@ pub struct ViewModel {
     pub finished: Vec<FinishedRun>,
     /// What went wrong with the machine (D-177).
     pub events: Arc<EventsView>,
+    pub power: Option<Arc<crate::event::power::Trace>>,
     /// When it was made, in Unix milliseconds.
     pub now_ms: i64,
     /// Local time's offset from UTC, seconds east.

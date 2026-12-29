@@ -176,7 +176,7 @@ away:
 | `Crashes & hangs` | Sudden stops, kernel crashes, standstills | for good |
 | `GPU & driver` | Failures of the GPU itself | for good |
 | | Errors of the driver, errors of a program on the GPU, a GPU held back by heat or power | 90 days |
-| `Hardware & kernel` | Errors of the CPU, memory, drives and file systems, voltages out of range | for good |
+| `Hardware & kernel` | Errors of the CPU, memory, drives and file systems, voltage alarms, changes to CPU and GPU power limits | for good |
 | | Corrected PCIe errors, a CPU that got too warm | 90 days |
 | | Other errors of the kernel | 30 days |
 | `Apps & services` | Out of memory | for good |
@@ -238,10 +238,32 @@ seconds under load. When something goes wrong it puts them beside what the syste
 - **How to go on.** The versions of driver and kernel, the words to search for and where to report it,
   so a trouble that nobody has seen before can be looked into as well.
 
-Press `t` for the full timeline.
+Press `t` for the full timeline. Open a sudden stop to see which programs and loads it shared
+with earlier stops. Resets after a hang or a kernel crash are compared separately. Older events
+can lack readings. The comparison tells you how many stops had enough information.
 
-> The suspects are hints, not proof. A swing shorter than about 20 ms, or a voltage that dips
-> between two readings, is not seen.
+### Inspect the last 30 seconds of power · `5` then `p`
+
+Open **Power** from Machine or from a stop with a saved trace. Each device has its own scale.
+Click a peak or a voltage change to see the readings there. Dots mark gaps. The right edge shows
+the latest reading of each part. Their peaks can happen at different times.
+
+- The CPU and the board are polled independently about every 50 ms. Package power is the mean
+  over the actual interval shown. Board sensors can refresh much more slowly. The trace keeps
+  each named rail, its range and any alarms the chip reports.
+- GPU readings keep the driver's timestamps down to microseconds. An idle card may supply few
+  readings. A stalled driver leaves a gap while the other parts keep recording.
+- Where available, CPU and GPU limits are read about once a second. **Hardware & kernel**
+  keeps the previous and new settings, observation times and nearby local journal entries.
+  A nearby command or device handoff alone cannot establish what caused a change.
+
+The recorder runs only while dgxtop monitors this machine. With disk history enabled it syncs
+short batches about every 100 ms. On the next boot it attaches the last available window to
+the stop. A power cut can still lose the last batch, and a dip between sensor updates can go
+unseen. These readings cannot establish the cause of an electrical failure by themselves.
+
+`y` copies the trace as JSON. For terminals that reject large clipboard messages, the local
+report also includes `power.json` from this boot and the saved traces in `events.json`.
 
 ### Know your hardware · `2` and `5`
 
@@ -309,10 +331,15 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | `c` `m` `t` `p` `i` `n` / `u` `v` `t` `p`, `o` | Fold a panel; unfold all |
 | `s` | In Overview History: memory pressure |
 | **System** | |
-| `←` / `→` | Machine, Crashes & hangs, GPU & driver, Hardware & kernel, Apps & services, Timeline |
+| `←` / `→` | Machine, Crashes & hangs, GPU & driver, Hardware & kernel, Apps & services, Power, Timeline |
 | `↑` / `↓`, `Enter`, `y` | Select an event; open it; copy it for a person or an AI |
 | `e` | Write everything about the errors into one package |
 | `t` | Replay the last 24 hours from Machine or the hours around the selected problem |
+| **Power** | |
+| `p` from Machine or a recorded stop | Open the live or saved power trace |
+| `Enter`, click a chart | Freeze at the latest reading or inspect the selected point |
+| `,` / `.`, `[` / `]`, `Home` / `End` | Move by one poll, one second, or to the first or last poll |
+| `Enter` / `Esc`, `c`, `y` | Return, find the latest limit change, or copy the full trace |
 | **Timeline** | |
 | `a` | Fit the available readings to the chart |
 | `z` / `Z`, click a chart | Zoom in or out, or zoom in where you click |
@@ -336,6 +363,7 @@ dgxtop -t amber                  # colors: dark, cyan, green or amber
 dgxtop --read-only               # processes cannot be ended
 dgxtop | less                    # the Overview once, as plain text: also into a file or a mail
 dgxtop --export-report           # everything about the machine's errors in one package
+dgxtop --power-json              # the latest local power trace of this boot
 dgxtop --events-json             # what went wrong with this machine, for a person or an AI
 dgxtop --incident-json NUMBER    # all readings around a problem listed by --events-json
 dgxtop --snapshot-json           # every value once, for scripts

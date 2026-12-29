@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::clues::{Clue, suspects, verdict};
+use super::comparison::History;
 use super::figures::{Moment, Record, Survived};
 use super::timeline::Window;
 use super::{Event, EventKind, EventsView, Logged};
@@ -26,7 +27,7 @@ pub struct Told<'a> {
     pub trouble: Option<&'a str>,
 }
 
-const GUIDE: [&str; 11] = [
+const GUIDE: [&str; 14] = [
     "This is what dgxtop knows of the errors of one machine. Times are local. Fields ending in _ms use Unix milliseconds.",
     "problems: each trouble once, as the screen of dgxtop lists it; latest_event is the number of its event. What the kernel says at every start is only among the events.",
     "events: the latest first. times is how often it happened from at to last. lines are the system's own, without registers and other programs' stacks.",
@@ -38,6 +39,9 @@ const GUIDE: [&str; 11] = [
     "record: the machine's last minutes before the event as a table. A column is named part: metric kept unit; highest and lowest are of the time since the row before.",
     "gpu.power.peak and gpu.power.jump come from the driver's samples of about 20 ms. Shorter swings and the voltages between two readings are not seen.",
     "stood_before: the most load this machine went through without stopping while dgxtop watched.",
+    "stop_comparison: every retained sudden stop, grouped by whether a hang or kernel crash preceded it. Peak ranges use the last 30 s. Missing readings are excluded. Program names come from the last full snapshot and count once per stop. Presence alone cannot establish cause.",
+    "power_trace: high-frequency readings saved around a stop. Frame times are Unix milliseconds. Each GPU sample gives Unix microseconds and watts. Per-device peaks may occur at different times.",
+    "limit_change: previous and observed limits. The transition happened between the two readings. Nearby activity does not establish who changed the setting.",
 ];
 
 /// The whole document.
@@ -76,6 +80,7 @@ pub fn document(told: &Told<'_>) -> Value {
         "written_at": iso_time(told.now_ms, told.utc_offset_s),
         "journal_trouble": told.trouble,
         "stood_before": told.survived,
+        "stop_comparison": view.comparison,
         "kinds": kinds.collect::<Map<_, _>>(),
         "problems": problems,
         "events": events.collect::<Vec<_>>(),
@@ -86,12 +91,28 @@ pub fn document(told: &Told<'_>) -> Value {
 /// One event alone, as text to paste.
 #[must_use]
 pub fn event_text(logged: &Logged, utc_offset_s: i32) -> String {
-    let mut document = event(logged, utc_offset_s);
+    event_text_with_history(logged, utc_offset_s, &History::default())
+}
+
+/// A copied event and a CLI incident carry the same comparison as the screen.
+#[must_use]
+pub fn event_text_with_history(logged: &Logged, utc_offset_s: i32, history: &History) -> String {
+    let mut document = event_with_history(logged, utc_offset_s, history);
     if let Some(document) = document.as_object_mut() {
         document.insert("meaning".to_owned(), logged.kind.meaning().into());
         document.insert("how_to_read".to_owned(), json!(GUIDE));
     }
     serde_json::to_string_pretty(&document).unwrap_or_default()
+}
+
+pub(super) fn event_with_history(logged: &Logged, offset_s: i32, history: &History) -> Value {
+    let mut output = event(logged, offset_s);
+    let comparison = history.lines(logged);
+    if !comparison.is_empty() {
+        output["stop_comparison"] = json!(history);
+        output["comparison_notes"] = json!(comparison);
+    }
+    output
 }
 
 #[derive(Serialize)]
@@ -118,6 +139,8 @@ pub(super) fn event(logged: &Logged, offset_s: i32) -> Value {
         trace,
         versions,
         gpu_memory_full,
+        limit_change,
+        power,
     } = event;
     let mut told = json!({
         "number": number,
@@ -168,6 +191,12 @@ pub(super) fn event(logged: &Logged, offset_s: i32) -> Value {
         }
         if let Some(record) = record {
             told.insert("record".to_owned(), table(record, offset_s));
+        }
+        if let Some(change) = limit_change {
+            told.insert("limit_change".to_owned(), json!(change));
+        }
+        if let Some(trace) = power.as_deref() {
+            told.insert("power_trace".to_owned(), trace.document());
         }
     }
     told

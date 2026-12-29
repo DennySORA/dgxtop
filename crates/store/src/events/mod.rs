@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dgxtop_core::errors::InfraError;
+use dgxtop_core::event::comparison::History;
 use dgxtop_core::event::figures::Moment;
 use dgxtop_core::event::log::LogChanges;
 use dgxtop_core::event::system::{EventStore, Progress, StoredEvents};
@@ -76,6 +77,39 @@ impl EventFile {
             .optional()
             .map(Option::flatten)
             .map_err(failure(READING))
+    }
+
+    /// Build the same comparison as the screen without materializing other
+    /// incidents' raw traces, logs or readings together in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InfraError` if reading the events fails.
+    pub fn stop_comparison(path: &Path) -> Result<History, InfraError> {
+        let connection = reader(path)?;
+        let mut statement = connection
+            .prepare("SELECT number,kind,body FROM events WHERE kind IN (?1, ?2, ?3)")
+            .map_err(failure(READING))?;
+        let kinds = [
+            EventKind::SuddenStop,
+            EventKind::Restart,
+            EventKind::PowerLimit,
+        ];
+        let rows = statement
+            .query_map(kinds.map(EventKind::id), logged)
+            .map_err(failure(READING))?;
+        let mut history = History::default();
+        let mut markers = Vec::new();
+        for result in rows {
+            if let Some(mut item) = result.map_err(failure(READING))? {
+                history.take(&item);
+                item.event.power = None;
+                item.event.record = None;
+                item.event.lines.clear();
+                markers.push(item);
+            }
+        }
+        Ok(history.with_limits(&markers))
     }
 
     /// Visits the complete samples in chronological order, both ends

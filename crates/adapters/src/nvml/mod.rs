@@ -13,6 +13,7 @@ mod gpm;
 mod processes;
 mod questions;
 mod software;
+pub use driver::power::GpuReader;
 
 use std::fmt;
 use std::sync::Arc;

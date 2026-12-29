@@ -5,6 +5,8 @@
 //! by its place in the driver's list and then whether it is still the one
 //! with that UUID, which together take a few microseconds.
 
+pub(super) mod power;
+
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
@@ -176,14 +178,18 @@ pub(super) trait Driver: Send {
 
 /// Loads the library the system has, which finds the driver.
 pub(super) fn open(clock: &Arc<dyn TimeProvider>) -> Result<Box<dyn Driver>, String> {
+    Ok(Box::new(open_library(clock)?))
+}
+
+fn open_library(clock: &Arc<dyn TimeProvider>) -> Result<Library, String> {
     let nvml = Nvml::init().map_err(|error| why_not_open(&error))?;
-    Ok(Box::new(Library {
+    Ok(Library {
         clock: Arc::clone(clock),
         errors: OnceCell::new(),
         gpm: OnceCell::new(),
         nvml: Arc::new(nvml),
         is_lost: Cell::new(false),
-    }))
+    })
 }
 
 fn why_not_open(error: &NvmlError) -> String {
@@ -317,18 +323,31 @@ impl Library {
         values.collect()
     }
 
-    /// The highest and the largest rise among the driver's own samples of
-    /// the power.
-    fn power_samples(&self, device: &Device<'_>) -> Vec<Raw> {
-        let samples = match self.told(device.samples(Sampling::Power, None)) {
-            Ok(samples) => samples,
-            Err(why) => return vec![Err(why); 2],
+    /// The driver gives power in milliwatts on its own microsecond clock.
+    fn power_points(
+        &self,
+        device: &Device<'_>,
+        since_us: Option<u64>,
+    ) -> Result<Vec<(u64, u64)>, Missing> {
+        let samples = match device.samples(Sampling::Power, since_us) {
+            Err(NvmlError::NotFound) if since_us.is_some() => return Ok(Vec::new()),
+            answer => self.told(answer)?,
         };
         let samples = samples.into_iter().filter_map(|sample| match sample.value {
             SampleValue::U32(milliwatts) => Some((sample.timestamp, milliwatts.into())),
             _ => None,
         });
-        power_swing(samples.collect()).map_or_else(
+        Ok(samples.collect())
+    }
+
+    /// The highest and the largest rise among the driver's own samples of
+    /// the power.
+    fn power_samples(&self, device: &Device<'_>) -> Vec<Raw> {
+        let samples = match self.power_points(device, None) {
+            Ok(samples) => samples,
+            Err(why) => return vec![Err(why); 2],
+        };
+        power_swing(samples).map_or_else(
             || vec![Err(Missing::Unsupported); 2],
             |swing| swing.map(Ok).to_vec(),
         )

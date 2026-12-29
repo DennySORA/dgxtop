@@ -422,6 +422,7 @@ impl Controller {
             Hit::Bar(size) => self.take_bar(*size, seen),
             Hit::Chart(plot) => self.look_closer(*plot, column, seen),
             Hit::Timeline(plot) => self.zoom_timeline(*plot, column),
+            Hit::Power(index) => self.pick_power(*index, seen),
             Hit::Run(key) => self.click_run(key, seen),
             Hit::SystemPage(page) => self.show_system(*page),
             Hit::Event(number) => self.click_event(*number, seen),
@@ -467,6 +468,7 @@ impl Controller {
             _ if gone => {}
             _ if self.look_at_the_present(seen) => {}
             Tab::ProcessHistory if self.ui.history.opened_from.is_some() => self.close_run(seen),
+            Tab::System if self.ui.power.is_some() => self.leave_power(),
             Tab::System if self.ui.system.is_timeline() => self.leave_timeline(),
             Tab::System if self.ui.system.is_open => self.close_event(),
             Tab::Overview if self.ui.zoomed => self.ui.zoomed = false,

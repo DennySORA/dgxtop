@@ -11,6 +11,7 @@ pub(crate) mod gpu;
 pub(crate) mod history;
 pub(crate) mod memory;
 pub(crate) mod network;
+mod power;
 mod pressure;
 pub(crate) mod processes;
 mod rates;

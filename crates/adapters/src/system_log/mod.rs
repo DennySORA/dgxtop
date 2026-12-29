@@ -40,26 +40,15 @@ fn quiet(program: &str) -> Command {
 
 impl SystemLog for HostLog {
     fn after(&mut self, cursor: Option<&str>) -> Result<SystemLines, InfraError> {
-        let failed = |error| InfraError::from_io("reading the journal", &error);
         let mut command = quiet(JOURNAL);
         command.args(journal::ASK);
-        if let Some(cursor) = cursor {
-            command.arg(format!("--after-cursor={cursor}"));
-        }
-        command.args(journal::matches());
-        let mut child = command.stdout(Stdio::piped()).spawn().map_err(failed)?;
-        let mut found = SystemLines {
-            cursor: cursor.map(str::to_owned),
-            ..SystemLines::default()
-        };
-        if let Some(output) = child.stdout.take() {
-            for line in BufReader::new(output).lines() {
-                journal::take(&line.map_err(failed)?, &mut found);
-            }
-        }
-        // It says 1 where nothing was found.
-        child.wait().map_err(failed)?;
-        Ok(found)
+        read_lines(&mut command, cursor, journal::matches())
+    }
+
+    fn power_after(&mut self, cursor: Option<&str>) -> SystemLines {
+        let mut command = quiet(JOURNAL);
+        command.args(journal::ASK).arg(journal::POWER_LINES);
+        read_lines(&mut command, cursor, journal::POWER_WRITERS).unwrap_or_default()
     }
 
     fn end_of(&mut self, boot: &str) -> Vec<(i64, String)> {
@@ -80,6 +69,31 @@ impl SystemLog for HostLog {
     fn crash_dump(&mut self, from_ms: i64) -> Vec<String> {
         crash_dump(Path::new(DUMPS), from_ms)
     }
+}
+
+fn read_lines(
+    command: &mut Command,
+    cursor: Option<&str>,
+    matches: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Result<SystemLines, InfraError> {
+    let failed = |error| InfraError::from_io("reading the journal", &error);
+    if let Some(cursor) = cursor {
+        command.arg(format!("--after-cursor={cursor}"));
+    }
+    command.args(matches);
+    let mut child = command.stdout(Stdio::piped()).spawn().map_err(failed)?;
+    let mut found = SystemLines {
+        cursor: cursor.map(str::to_owned),
+        ..SystemLines::default()
+    };
+    if let Some(output) = child.stdout.take() {
+        for line in BufReader::new(output).lines() {
+            journal::take(&line.map_err(failed)?, &mut found);
+        }
+    }
+    // It says 1 where nothing was found.
+    child.wait().map_err(failed)?;
+    Ok(found)
 }
 
 /// Whose lines of the journal are wanted.

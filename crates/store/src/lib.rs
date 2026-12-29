@@ -10,6 +10,7 @@ pub mod events;
 pub mod history;
 pub mod lock;
 pub mod paths;
+pub mod power;
 #[cfg(test)]
 mod scratch;
 pub mod settings;

@@ -190,6 +190,8 @@ pub(crate) enum Hit {
     Chart(Rect),
     /// Looks closer at the time of a recorded reading.
     Timeline(Rect),
+    /// The frame that supplied a peak on a fast power chart.
+    Power(usize),
     /// Selects this run, or opens the selected one.
     Run(ProcessKey),
     /// Shows this page of the System view.
