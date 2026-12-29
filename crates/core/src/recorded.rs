@@ -12,9 +12,9 @@ use crate::metric::Metric;
 use crate::process_history::{RunFigures, RunInfo};
 
 /// The metrics the charts of the machine and of its GPUs draw or summarize
-/// (D-46, D-48, D-50, D-106, D-135, D-137, D-148): the only series the
+/// (D-46, D-48, D-50, D-106, D-135, D-137, D-148, D-187): the only series the
 /// history keeps beside the runs'.
-pub const CHARTED_METRICS: [Metric; 20] = [
+pub const CHARTED_METRICS: [Metric; 31] = [
     Metric::CpuUtilizationTotal,
     Metric::MemoryUsed,
     Metric::MemoryPressureSomeAvg10,
@@ -35,6 +35,17 @@ pub const CHARTED_METRICS: [Metric; 20] = [
     Metric::DiskWriteBps,
     Metric::NetRxBps,
     Metric::NetTxBps,
+    Metric::MemoryKernel,
+    Metric::MemoryDevices,
+    Metric::MemoryPrograms,
+    Metric::MemoryShared,
+    Metric::MemoryFiles,
+    Metric::MemoryFree,
+    Metric::CpuTemperatureCluster,
+    Metric::BoardTemperature,
+    Metric::BoardVoltage,
+    Metric::FanSpeed,
+    Metric::DiskBusy,
 ];
 
 /// Whether the history keeps `series`: one of [`CHARTED_METRICS`], and of
@@ -276,6 +287,7 @@ mod tests {
         assert!(kept(Metric::GpuPowerDraw, "gpu:GPU-1"));
         assert!(kept(Metric::MemoryPressureSomeAvg10, entity::MEMORY));
         assert!(!kept(Metric::MemoryPressureSomeAvg60, entity::MEMORY));
-        assert!(!kept(Metric::CpuTemperatureCluster, "cpu.package.0"));
+        assert!(kept(Metric::CpuTemperatureCluster, "cpu.package.0"));
+        assert!(!kept(Metric::MemoryDirty, entity::MEMORY));
     }
 }

@@ -17,13 +17,17 @@ pub(crate) struct Choice {
     pub text: String,
     pub chosen: bool,
     pub color: Option<Color>,
+    /// What waits there, in the color of how much it matters: ` 3`.
+    pub badge: Option<(String, Color)>,
     pub hit: Hit,
 }
 
 impl Choice {
     /// Its columns with a blank one at each side.
     fn width(&self) -> u16 {
-        saturate_u16(display_width(&self.text)) + 2
+        let badge = self.badge.as_ref();
+        let badge = badge.map_or(0, |(text, _)| display_width(text) + 1);
+        saturate_u16(display_width(&self.text) + badge) + 2
     }
 }
 
@@ -69,6 +73,15 @@ pub(crate) fn draw_choices(
             (None, false) => theme.muted_style(),
         };
         canvas.write(place, &text, style);
+        if let Some((badge, color)) = &choice.badge {
+            let wide = saturate_u16(display_width(badge)) + 1;
+            let at = Rect {
+                x: place.right() - wide,
+                width: wide,
+                ..place
+            };
+            canvas.write(at, badge, bold_if(Style::new().fg(*color), true));
+        }
         if choice.chosen {
             light_box(canvas, place, of, choice.color, theme);
         }
@@ -142,6 +155,7 @@ mod tests {
         let row = |chosen: usize, width: u16| {
             let sizes = ["1m", "5m", "10m", "30m", "1h", "24h"].into_iter();
             let choices = sizes.enumerate().map(|(index, size)| Choice {
+                badge: None,
                 text: size.to_owned(),
                 chosen: index == chosen,
                 color: None,

@@ -4,20 +4,17 @@
 pub(crate) mod cpu;
 pub(crate) mod disk;
 mod entries;
-pub(crate) mod events;
 pub(crate) mod figures;
 pub(crate) mod folds;
 pub(crate) mod gpu;
 pub(crate) mod history;
 pub(crate) mod memory;
 pub(crate) mod network;
-mod power;
 mod pressure;
 pub(crate) mod processes;
 mod rates;
 pub(crate) mod settings;
 pub(crate) mod system;
-mod timeline;
 
 pub(crate) use self::rates::CHARTED_RATE_ROWS;
 

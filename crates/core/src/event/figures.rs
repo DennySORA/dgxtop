@@ -41,10 +41,22 @@ impl Column {
     }
 }
 
+/// Between the three that make a name in [`Moment::everything`].
+const BETWEEN: &str = " · ";
+
 /// What a value is called in [`Moment::everything`].
 #[must_use]
 pub fn full_name(part: &str, metric_id: &str, scope: &str) -> String {
-    format!("{part} · {metric_id} · {scope}")
+    [part, metric_id, scope].join(BETWEEN)
+}
+
+/// The part, the metric and the scope of such a name; `None` where this
+/// version does not know the metric.
+#[must_use]
+pub fn parts_of_name(name: &str) -> Option<(&str, Metric, &str)> {
+    let (rest, scope) = name.rsplit_once(BETWEEN)?;
+    let (part, metric_id) = rest.rsplit_once(BETWEEN)?;
+    Some((part, Metric::from_id(metric_id)?, scope))
 }
 
 /// What was measured up to one moment.
@@ -238,6 +250,18 @@ pub(crate) mod tests {
             "readable without this program"
         );
         assert_eq!(Record::of(&[]), None);
+    }
+
+    #[test]
+    fn a_full_name_can_be_read_again() {
+        let metric = Metric::GpuFanSpeed;
+        for (part, scope) in [("GPU 0", "fan:0"), ("GPU 1 · RTX 3060", "gpu"), ("", "")] {
+            let name = full_name(part, metric.id(), scope);
+            assert_eq!(parts_of_name(&name), Some((part, metric, scope)));
+        }
+        for unknown in ["", "uptime", "GPU 0 · gpu", "GPU 0 · gpu.of.tomorrow · gpu"] {
+            assert_eq!(parts_of_name(unknown), None, "{unknown}");
+        }
     }
 
     #[test]

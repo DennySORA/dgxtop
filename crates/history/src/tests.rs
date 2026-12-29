@@ -6,7 +6,7 @@ use std::thread;
 
 use dgxtop_core::bars::{Bar, BarSize, Stretch, Window};
 use dgxtop_core::clock::TimeProvider;
-use dgxtop_core::entity;
+use dgxtop_core::entity::{self, Entity, EntityKind, attributes, block_layer};
 use dgxtop_core::errors::InfraError;
 use dgxtop_core::identity::{ProcessKey, Series};
 use dgxtop_core::metric::Metric;
@@ -285,6 +285,29 @@ fn only_charted_series_are_kept_and_each_reading_once() {
         series(Metric::GpuTemperature, GPU),
     ];
     assert_eq!(kept, expected);
+}
+
+/// How busy a drive is, is kept once: not for each partition on it, nor for
+/// a device that nobody says is a drive.
+#[test]
+fn a_drives_load_is_kept_without_its_partitions() {
+    let store = Store::default();
+    let (rig, mut file) = Rig::on(0, &store);
+    let devices = ["disk:nvme0n1", "disk:nvme0n1p3", "disk:unknown"];
+    let busy = devices.map(|device| (Metric::DiskBusy, device, Some(60.0)));
+    let mut snapshot = rig.read(&busy);
+    for (device, layer) in [
+        (devices[0], block_layer::DISK),
+        (devices[1], block_layer::PARTITION),
+    ] {
+        let entity = Entity::new(device, EntityKind::BlockDevice, device);
+        let entity = entity.with(attributes::BLOCK_LAYER, layer);
+        testing::add(&mut snapshot, entity);
+    }
+    let _probed = rig.history.record(&snapshot);
+    rig.keeper.tick(Some(&mut file), &rig.logger);
+    let kept: Vec<Series> = store.kept().series.values().cloned().collect();
+    assert_eq!(kept, [series(Metric::DiskBusy, devices[0])]);
 }
 
 /// Each new container brings an interface: past the limit the series whose

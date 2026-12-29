@@ -201,79 +201,138 @@ impl Trace {
         watts
     }
 
-    /// What the individual parts saw. Do not sum independent peaks.
+    /// The milliseconds from the first poll to the last one.
+    #[must_use]
+    pub fn span_ms(&self) -> i64 {
+        let ends = self.frames.first().zip(self.frames.last());
+        ends.map_or(0, |(first, last)| last.at_ms.saturating_sub(first.at_ms))
+    }
+
+    /// What each part drew, by its name. Do not sum independent peaks.
+    #[must_use]
+    pub fn drawn(&self) -> Vec<Drawn<'_>> {
+        let end_ms = self.frames.last().map_or(0, |frame| frame.at_ms);
+        let watts = self.watts_since(i64::MIN).into_iter();
+        let drawn = watts.map(|((name, _), watts)| Drawn {
+            name,
+            peak: watts.peak,
+            peak_before_ms: end_ms.saturating_sub(watts.peak_us / 1_000).max(0),
+            rise: (watts.rise > 0.0).then(|| (watts.rise, watts.rise_us.to_f64_lossy() / 1_000.0)),
+            readings: watts.count,
+        });
+        drawn.collect()
+    }
+
+    /// How each voltage stood, by its name.
+    fn stood(&self) -> Vec<Stood<'_>> {
+        let mut rails = BTreeMap::<&str, Stood<'_>>::new();
+        for rail in self.frames.iter().flat_map(|frame| &frame.rails) {
+            let stood = rails.entry(&rail.name).or_insert(Stood {
+                name: &rail.name,
+                low: rail.volts,
+                high: rail.volts,
+                polls: 0,
+                flagged: 0,
+            });
+            stood.low = stood.low.min(rail.volts);
+            stood.high = stood.high.max(rail.volts);
+            stood.polls += 1;
+            stood.flagged += usize::from(rail.warning());
+        }
+        rails.into_values().collect()
+    }
+
+    /// The last limit of each device, and what could not be read.
+    #[must_use]
+    pub fn limits(&self) -> Vec<&Limit> {
+        let limits = self.frames.iter().flat_map(|frame| &frame.limits);
+        let last: BTreeMap<&str, &Limit> = limits.map(|it| (it.id.as_str(), it)).collect();
+        last.into_values().collect()
+    }
+
+    #[must_use]
+    pub fn issues(&self) -> BTreeSet<&str> {
+        let issues = self.frames.iter().flat_map(|frame| &frame.issues);
+        issues.map(String::as_str).collect()
+    }
+
+    /// The same in words, for the export and for whoever compares stops.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
-        let Some(first) = self.frames.first() else {
+        let Some(last) = self.frames.last() else {
             return vec!["No fast readings".to_owned()];
         };
-        let end = self.frames.last().map_or(first.at_ms, |f| f.at_ms);
-        let watts = self.watts_since(i64::MIN);
-        let mut instant = BTreeSet::new();
-        let mut rails = BTreeMap::<&str, Vec<&Rail>>::new();
-        let mut limits = BTreeMap::new();
-        let mut issues = BTreeSet::new();
-        for frame in &self.frames {
-            for gpu in &frame.gpu {
-                if gpu.instant && !gpu.samples.is_empty() {
-                    instant.insert(&gpu.name);
-                }
-            }
-            for rail in &frame.rails {
-                rails.entry(&rail.name).or_default().push(rail);
-            }
-            for limit in &frame.limits {
-                limits.insert(&limit.id, limit);
-            }
-            issues.extend(&frame.issues);
-        }
-        let span = end.saturating_sub(first.at_ms).to_f64_lossy() / 1_000.0;
+        let seconds = self.span_ms().to_f64_lossy() / 1_000.0;
         let mut lines = vec![format!(
-            "{span:.2} s · {} polls · individual device peaks",
+            "{seconds:.2} s · {} polls · individual device peaks",
             self.frames.len()
         )];
-        lines.extend(watts.iter().map(|((name, _), stats)| stats.line(name, end)));
-        lines.extend(
-            rails
-                .into_iter()
-                .filter_map(|(name, values)| voltage_line(name, &values)),
-        );
+        let watts = self.watts_since(i64::MIN);
+        let watts = watts.iter();
+        lines.extend(watts.map(|((name, _), watts)| watts.line(name, last.at_ms)));
+        lines.extend(self.stood().iter().map(Stood::line));
+        let limits = self.limits().into_iter();
+        let limits: Vec<_> = limits
+            .map(|limit| format!("{} {:.1} W", limit.name, limit.watts))
+            .collect();
         if !limits.is_empty() {
-            let limits: Vec<_> = limits
-                .values()
-                .map(|l| format!("{} {:.1} W", l.name, l.watts))
-                .collect();
             lines.push(format!("Last limits · {}", limits.join(" · ")));
         }
-        for name in instant {
-            lines.push(format!(
-                "{name} · sampled the instant power field while the driver stream was empty"
-            ));
-        }
-        lines.extend(issues.into_iter().cloned());
+        let gpus = self.frames.iter().flat_map(|frame| &frame.gpu);
+        let instant = gpus.filter(|gpu| gpu.instant && !gpu.samples.is_empty());
+        let instant: BTreeSet<&str> = instant.map(|gpu| gpu.name.as_str()).collect();
+        lines.extend(instant.into_iter().map(|name| {
+            format!("{name} · sampled the instant power field while the driver stream was empty")
+        }));
+        lines.extend(self.issues().into_iter().map(str::to_owned));
         lines
     }
 }
 
-fn voltage_line(name: &str, values: &[&Rail]) -> Option<String> {
-    let volts = values.iter().map(|v| v.volts);
-    let low = volts.clone().reduce(f64::min)?;
-    let high = volts.reduce(f64::max)?;
-    let warnings = values.iter().filter(|v| v.warning()).count();
-    let warning = if warnings == 0 {
-        String::new()
-    } else {
-        format!(" · {warnings} flagged")
-    };
-    if high - low < 0.0005 {
-        return Some(format!(
-            "{name}  {low:.3} V · {} polls{warning}",
-            values.len()
-        ));
+/// What one part drew over a trace.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drawn<'a> {
+    pub name: &'a str,
+    /// The most watts, and how long before the trace's end.
+    pub peak: f64,
+    pub peak_before_ms: i64,
+    /// The largest rise between two readings within 100 ms, in watts, and
+    /// the milliseconds that it took; `None` where none was that close.
+    pub rise: Option<(f64, f64)>,
+    pub readings: usize,
+}
+
+/// How one voltage stood over a trace.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stood<'a> {
+    name: &'a str,
+    low: f64,
+    high: f64,
+    polls: usize,
+    /// The polls in which its chip gave alarm, or it left the ATX standard.
+    flagged: usize,
+}
+
+impl Stood<'_> {
+    fn line(&self) -> String {
+        let Self {
+            name,
+            low,
+            high,
+            polls,
+            flagged,
+        } = *self;
+        let warning = if flagged == 0 {
+            String::new()
+        } else {
+            format!(" · {flagged} flagged")
+        };
+        if high - low < 0.0005 {
+            return format!("{name}  {low:.3} V · {polls} polls{warning}");
+        }
+        format!(
+            "{name}  {low:.3}–{high:.3} V · swing {:.3} V · {polls} polls{warning}",
+            high - low
+        )
     }
-    Some(format!(
-        "{name}  {low:.3}–{high:.3} V · swing {:.3} V · {} polls{warning}",
-        high - low,
-        values.len()
-    ))
 }

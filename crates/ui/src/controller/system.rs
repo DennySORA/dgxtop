@@ -1,9 +1,11 @@
-//! The System view's keys: its pages, the cursor in a list of troubles and
-//! the one opened from it (D-177, D-182).
+//! The System view's keys: its pages, the time their charts show, the cursor
+//! in a list of troubles and the one opened from it (D-177, D-182, D-187).
 
 use std::time::Duration;
 
 use crossterm::event::KeyCode;
+use dgxtop_core::bars::BarSize;
+use dgxtop_core::event::folds::Fold;
 use dgxtop_core::event::problems::Problem;
 use dgxtop_core::event::report::event_text_with_history;
 use dgxtop_core::event::timeline::Window;
@@ -12,52 +14,96 @@ use ratatui::layout::Rect;
 
 use super::steps::Step;
 use super::{Controller, Seen, sideways};
-use crate::modules::events::listed;
+use crate::modules::system::events::listed;
 use crate::state::{PowerInspection, Replay, SystemPage, SystemState};
 use crate::views::Tab;
 
+/// The row under the cursor, the trouble of it that is told of, and that
+/// one's latest event.
+type Found<'a> = (&'a Fold, &'a Problem, &'a Logged);
+
 impl Controller {
     pub(super) fn key_on_system(&mut self, key: KeyCode, seen: &Seen<'_>) {
-        let state = &mut self.ui.system;
-        match key {
-            _ if let Some(forward) = sideways(key) => {
-                let page = state.page.beside(forward);
-                self.show_system(page);
-            }
-            _ if state.is_timeline() => self.timeline_key(key, seen),
+        if let Some(forward) = sideways(key) {
+            let page = self.ui.system.page.beside(forward);
+            self.show_system(page);
+            return;
+        }
+        match self.ui.system.page {
+            SystemPage::Timeline => self.timeline_key(key, seen),
             _ if self.ui.power.is_some() => self.power_key(key, seen),
-            KeyCode::Char('p') if state.page == SystemPage::Machine && !state.is_open => {
-                self.show_system(SystemPage::Power);
+            SystemPage::Machine => self.key_on_machine(key, seen),
+            SystemPage::Power => self.key_on_power(key, seen),
+            SystemPage::Class(_) => self.key_on_events(key, seen),
+        }
+    }
+
+    fn key_on_machine(&mut self, key: KeyCode, seen: &Seen<'_>) {
+        match key {
+            KeyCode::Char('p') => self.show_system(SystemPage::Power),
+            _ => self.key_on_any_page(key, seen),
+        }
+    }
+
+    /// The last seconds are what is finer than the finest recorded bar:
+    /// `z` leads to them and `Z` or `[` away from them.
+    fn key_on_power(&mut self, key: KeyCode, seen: &Seen<'_>) {
+        let is_recorded = self.ui.system.recorded_power;
+        let finest = BarSize::ALL[1];
+        match key {
+            KeyCode::Char('z') if is_recorded && self.ui.history.charts.bar == finest => {
+                self.show_last_seconds();
             }
-            KeyCode::Char('p') => self.inspect_power(seen),
-            KeyCode::Enter if state.page == SystemPage::Power => self.inspect_power(seen),
-            KeyCode::Char('c') if state.page == SystemPage::Power => {
+            KeyCode::Char('Z' | '[') if !is_recorded => self.take_bar(finest, seen),
+            KeyCode::Char('z' | ']') if !is_recorded => {}
+            KeyCode::Char('p') | KeyCode::Enter => self.inspect_power(seen),
+            KeyCode::Char('c') => {
                 self.show_system(SystemPage::Class(EventClass::Hardware));
-                self.ui.system.event = seen.model.and_then(|model| {
-                    model
-                        .events
-                        .of(EventClass::Hardware)
-                        .find(|problem| problem.kind == EventKind::PowerLimit)
-                        .map(|problem| problem.number)
-                });
+                let mut rows = self.listed(seen).into_iter();
+                let changed = rows.find(|row| row.kind == EventKind::PowerLimit);
+                self.ui.system.event = changed.map(|row| row.number);
             }
-            KeyCode::Char('y') if state.page == SystemPage::Power => {
-                let text = seen
-                    .model
-                    .and_then(|model| model.power.as_ref())
-                    .map(|trace| trace.text());
-                self.copy(text, "power samples", seen);
+            KeyCode::Char('y') => {
+                let trace = seen.model.and_then(|model| model.power.as_ref());
+                self.copy(trace.map(|trace| trace.text()), "power samples", seen);
             }
+            _ => self.key_on_any_page(key, seen),
+        }
+    }
+
+    fn key_on_events(&mut self, key: KeyCode, seen: &Seen<'_>) {
+        match key {
+            KeyCode::Char('p') => self.inspect_power(seen),
+            KeyCode::Char('[' | ']') => self.step_occurrence(key == KeyCode::Char(']'), seen),
+            KeyCode::Char('z' | 'Z') => {
+                let state = &mut self.ui.system;
+                state.day_width = state.day_width.step(key == KeyCode::Char('z'));
+            }
+            KeyCode::Enter if self.ui.system.is_open => self.close_event(),
+            KeyCode::Enter => self.open_event(seen),
+            KeyCode::Char('y') => self.copy_event(seen),
+            _ => self.key_on_any_page(key, seen),
+        }
+    }
+
+    /// What a key does on every page but the timeline.
+    fn key_on_any_page(&mut self, key: KeyCode, seen: &Seen<'_>) {
+        match key {
             KeyCode::Char('t') => {
                 let found = self.under_the_cursor(seen);
                 self.open_timeline(found);
             }
-            KeyCode::Enter if state.is_open => self.close_event(),
-            KeyCode::Enter => self.open_event(seen),
-            KeyCode::Char('y') => self.copy_event(seen),
             KeyCode::Char('e') => self.export(seen),
+            _ if self.ui.system.shows_recorded() => self.key_on_charts(key, seen),
             _ => self.step_or_fold(key, seen),
         }
+    }
+
+    /// The Power page without the recorded time, as the seconds come.
+    pub(super) fn show_last_seconds(&mut self) {
+        self.ui.power = None;
+        self.ui.system.recorded_power = false;
+        self.ui.pages[Tab::System as usize] = 0;
     }
 
     pub(super) fn show_system(&mut self, page: SystemPage) {
@@ -78,7 +124,7 @@ impl Controller {
         let live = self.ui.system.page == SystemPage::Power;
         let (source, event) = if live {
             (seen.model.and_then(|model| model.power.as_ref()), None)
-        } else if let Some((_, logged)) = self.under_the_cursor(seen) {
+        } else if let Some((.., logged)) = self.under_the_cursor(seen) {
             (logged.event.power.as_ref(), Some(logged.number))
         } else {
             self.show_system(SystemPage::Power);
@@ -142,6 +188,9 @@ impl Controller {
             KeyCode::Home => 0,
             KeyCode::End => last,
             KeyCode::Enter | KeyCode::Char('p') => return self.leave_power(),
+            KeyCode::Char('Z') if power.event.is_none() => {
+                return self.take_bar(BarSize::ALL[1], seen);
+            }
             KeyCode::Char('y') => {
                 let text = power.trace.text();
                 return self.copy(Some(text), "power samples", seen);
@@ -152,18 +201,19 @@ impl Controller {
         self.ui.pages[Tab::System as usize] = 0;
     }
 
-    fn open_timeline(&mut self, found: Option<(&Problem, &Logged)>) {
+    fn open_timeline(&mut self, found: Option<Found<'_>>) {
         let back_page = self.ui.page();
         let back = if self.ui.system.is_timeline() {
             SystemState::default()
         } else {
             let mut back = self.ui.system.clone();
-            if let Some((problem, _)) = found {
-                back.event = Some(problem.number);
+            if let Some((row, problem, _)) = found {
+                back.event = Some(row.number);
+                back.occurrence = Some(problem.number);
             }
             back
         };
-        let logged = found.map(|(_, logged)| logged);
+        let logged = found.map(|(.., logged)| logged);
         self.ui.replay.start(logged, back, back_page);
         if let Some(reader) = &self.timeline {
             self.ui.replay.now_ms = reader.now_ms();
@@ -191,6 +241,7 @@ impl Controller {
         let replay = &mut self.ui.replay;
         match key {
             KeyCode::Char('t') => return self.leave_timeline(),
+            KeyCode::Char('e') => return self.export(seen),
             KeyCode::Char('r') => replay.reset(),
             KeyCode::Char('a') if !replay.inspecting() => replay.fit(),
             KeyCode::Enter => replay.inspect(),
@@ -241,41 +292,86 @@ impl Controller {
         self.ui.replay.poll(&**reader, now)
     }
 
-    /// Whether `step` goes along the troubles listed. On the first page
-    /// `PgUp`/`PgDn` turn what stands under them.
+    /// Shows `span` milliseconds of the timeline.
+    pub(super) fn show_span(&mut self, span: i64) {
+        self.ui.replay.show_span(span);
+        self.ui.pages[Tab::System as usize] = 0;
+    }
+
+    /// Whether `step` goes along the troubles listed. `PgUp`/`PgDn` turn
+    /// what is told of the one under the cursor.
     pub(super) fn steps_on_events(&self, step: Step, seen: &Seen<'_>) -> bool {
+        let is_along_the_list = !matches!(step, Step::PageUp | Step::PageDown);
         let state = &self.ui.system;
-        let is_of_the_list = match state.page {
-            SystemPage::Timeline | SystemPage::Power => false,
-            SystemPage::Machine => !matches!(step, Step::PageUp | Step::PageDown),
-            SystemPage::Class(_) => true,
-        };
-        is_of_the_list && self.ui.power.is_none() && !state.is_open && !self.listed(seen).is_empty()
+        is_along_the_list
+            && self.ui.power.is_none()
+            && !state.is_open
+            && !self.listed(seen).is_empty()
     }
 
     pub(super) fn step_to_event(&mut self, step: Step, seen: &Seen<'_>) {
-        let problems = self.listed(seen);
-        let state = &mut self.ui.system;
-        let shown = seen.scene.events();
-        if let Some(row) = step.row(state.row_in(&problems), problems.len(), shown) {
-            state.event = Some(problems[row].number);
+        let rows = self.listed(seen);
+        let at = self.ui.system.row_in(&rows);
+        if let Some(row) = step.row(at, rows.len(), seen.scene.events()) {
+            self.select_event(rows[row].number);
         }
     }
 
-    /// The first click puts the cursor on a trouble, the second opens it.
+    /// Puts the cursor on the row of this number, on its latest trouble.
+    fn select_event(&mut self, number: i64) {
+        let state = &mut self.ui.system;
+        if state.event != Some(number) {
+            state.event = Some(number);
+            state.occurrence = None;
+            self.ui.pages[Tab::System as usize] = 0;
+        }
+    }
+
+    /// `[`/`]`: the trouble before or after the one told of, where the row
+    /// under the cursor holds several.
+    fn step_occurrence(&mut self, later: bool, seen: &Seen<'_>) {
+        let Some(view) = seen.model.map(|model| &model.events) else {
+            return;
+        };
+        let rows = self.listed(seen);
+        let state = &mut self.ui.system;
+        let Some(row) = state.row_in(&rows).and_then(|at| rows.get(at)) else {
+            return;
+        };
+        let at = state.occurrence_in(row, view);
+        let next = if later {
+            at.checked_sub(1)
+        } else {
+            Some(at + 1).filter(|next| *next < row.count())
+        };
+        let Some(problem) = next.and_then(|next| view.member(row, next)) else {
+            return;
+        };
+        // The row stays the one when a new trouble comes.
+        state.event = Some(row.number);
+        self.show_occurrence(problem.number);
+    }
+
+    pub(super) const fn show_occurrence(&mut self, number: i64) {
+        self.ui.system.occurrence = Some(number);
+        self.ui.pages[Tab::System as usize] = 0;
+    }
+
+    /// The first click puts the cursor on a row, the second opens it.
     pub(super) fn click_event(&mut self, number: i64, seen: &Seen<'_>) {
         let under = self.under_the_cursor(seen);
-        let is_under = under.is_some_and(|(problem, _)| problem.number == number);
-        self.ui.system.event = Some(number);
-        if is_under {
+        if under.is_some_and(|(row, ..)| row.number == number) {
             self.open_event(seen);
+        } else {
+            self.select_event(number);
         }
     }
 
     fn open_event(&mut self, seen: &Seen<'_>) {
-        if let Some((problem, _)) = self.under_the_cursor(seen) {
+        if let Some((row, problem, _)) = self.under_the_cursor(seen) {
             // It stays the one when a new one comes.
-            self.ui.system.event = Some(problem.number);
+            self.ui.system.event = Some(row.number);
+            self.ui.system.occurrence = Some(problem.number);
             self.ui.system.is_open = true;
             self.ui.pages[Tab::System as usize] = 0;
         }
@@ -289,7 +385,7 @@ impl Controller {
     /// `y`: all that is known of the event goes to the clipboard, for a
     /// person or a program that looks for the cause.
     fn copy_event(&mut self, seen: &Seen<'_>) {
-        let text = self.under_the_cursor(seen).and_then(|(_, logged)| {
+        let text = self.under_the_cursor(seen).and_then(|(.., logged)| {
             let model = seen.model?;
             Some(event_text_with_history(
                 logged,
@@ -300,15 +396,17 @@ impl Controller {
         self.copy(text, "event", seen);
     }
 
-    fn listed<'a>(&self, seen: &Seen<'a>) -> Vec<&'a Problem> {
+    fn listed<'a>(&self, seen: &Seen<'a>) -> Vec<&'a Fold> {
         let model = seen.model;
         model.map_or_default(|model| listed(model, self.ui.system.page))
     }
 
-    /// The trouble under the cursor and its latest event.
-    fn under_the_cursor<'a>(&self, seen: &Seen<'a>) -> Option<(&'a Problem, &'a Logged)> {
-        let problems = self.listed(seen);
-        let problem = *problems.get(self.ui.system.row_in(&problems)?)?;
-        Some((problem, seen.model?.events.latest(problem)?))
+    fn under_the_cursor<'a>(&self, seen: &Seen<'a>) -> Option<Found<'a>> {
+        let state = &self.ui.system;
+        let rows = self.listed(seen);
+        let row = *rows.get(state.row_in(&rows)?)?;
+        let view = &*seen.model?.events;
+        let problem = view.member(row, state.occurrence_in(row, view))?;
+        Some((row, problem, view.latest(problem)?))
     }
 }

@@ -163,7 +163,7 @@ restart of the machine. `Enter` opens it with its command and charts. `e` shows 
 
 ### Have every error collected · `5`
 
-<img src="docs/images/errors.png" alt="The page GPU and driver of a workstation: nine troubles with their first and last time, those of NVIDIA's driver marked, and below them the selected one with the versions, the words to search for and the driver's own lines" width="100%">
+<img src="docs/images/errors.png" alt="The page GPU and driver of a workstation: nine troubles by day with how often each happened, those of NVIDIA's driver marked, and below them a chart of each day. Beside the list stands the selected one with the driver's own lines, the versions and the words to search for" width="100%">
 
 <sub>The real record of a workstation, found in its system log.</sub>
 
@@ -182,10 +182,15 @@ away:
 | `Apps & services` | Out of memory | for good |
 | | Crashed programs and failed services | 30 days |
 
-The view opens on `Machine`, which begins with what was found in the last 7 days, the gravest first.
-The same trouble is one row with its first and last time and a count, and `◆` marks what NVIDIA's
-driver is part of. `Enter` opens a row: what it means, the versions, the words to search for, where to
-report it and the lines of the log that tell something.
+The number beside a page says how many troubles wait there: red when the machine or a part of it failed
+in the last 7 days, amber for the rest of these days, gray for what is older. The list stands at the
+left. At the right is all about the selected one: what it means, the parts to suspect, the lines of the
+log that tell something, the versions, the words to search for and where to report it. Every part of
+the machine has one color wherever it is named, and failures are red in every sentence.
+
+The same trouble again and again is one row with `×N`, its first and its last time. `[` / `]` go through
+them one by one. The strip below the list shows the days on which they came. `◆` marks what NVIDIA's
+driver is part of, and `Enter` gives the selected trouble the whole screen.
 
 It also finds what happened while dgxtop was closed, and before it was installed, as far back as the
 system's log goes. Linux shows that log to root and to the groups `adm` and `systemd-journal`.
@@ -203,9 +208,14 @@ sample in its time range and a count of gaps.
 ### Replay the hours around a problem · `5` then `t`
 
 On **System → Machine**, press `t` for the last **24 hours**. Select a problem in an event list
-and press `t` for **six hours before and six hours after**. For repeated errors the range runs from
-six hours before the first to six hours after the last. For a sudden stop it extends six hours
-past the next boot. An orderly restart alone saves no extra readings.
+and press `t` for **six hours before and six hours after**, or up to now. For repeated errors the range
+runs from six hours before the first to six hours after the last. For a sudden stop it extends six
+hours past the next boot. An orderly restart alone saves no extra readings.
+
+What moved is drawn: power, voltages, load, temperatures, fans, memory, waiting and drives, each under
+its own title. What held is told in words under **Held steady**. The troubles of that time stand beside
+the charts. `Enter` opens everything that was known at the cursor as tables, the GPUs beside each
+other and a row for each CPU, drive, file system and network.
 
 At startup dgxtop checks the log, keeps the readings it still has and resumes recording.
 Time with the machine or dgxtop off stays blank. Overlapping events share the same samples,
@@ -215,13 +225,12 @@ Use `a` to fit the captured span. Zoom to an hour or less for individual samples
 Compare disk throughput, IOPS, queue depth and wait time with CPU, memory and I/O pressure.
 These readings describe the machine as a whole.
 
-**Events file** shows the size of the database. **Recent samples** estimates one day's worth of
-stored readings at the recent rate, excluding indexes and transaction logs. Actual disk writes
-can be higher.
+**events file** is the size of the database, followed by about how much a day of readings takes at the
+recent rate, without indexes and transaction logs. Actual disk writes can be higher.
 
 ### Find out why the GPU hung or the machine died · `5`
 
-<img src="docs/images/standstill.png" alt="A standstill opened: blender is stuck in a function of NVIDIA's driver for ten minutes and six programs wait; who called it, the suspect software, the full GPU memory and nine more clues, the versions, the words to search for, and the readings of the minutes before" width="100%">
+<img src="docs/images/standstill.png" alt="A standstill opened: blender is stuck in a function of NVIDIA's driver for ten minutes and six programs wait; who called it, the suspects software and drive with nine clues, and charts of the five minutes before: power, voltage, load, temperature, memory and the busiest programs" width="100%">
 
 <sub>A real case: a program hung in the driver of a GPU, and the machine had to be restarted.</sub>
 
@@ -242,11 +251,15 @@ Press `t` for the full timeline. Open a sudden stop to see which programs and lo
 with earlier stops. Resets after a hang or a kernel crash are compared separately. Older events
 can lack readings. The comparison tells you how many stops had enough information.
 
-### Inspect the last 30 seconds of power · `5` then `p`
+### Follow the power, now and over days · `5` then `p`
 
-Open **Power** from Machine or from a stop with a saved trace. Each device has its own scale.
-Click a peak or a voltage change to see the readings there. Dots mark gaps. The right edge shows
-the latest reading of each part. Their peaks can happen at different times.
+**Power** shows the last 30 seconds of every part and voltage. `Z` goes on into the recorded hours and
+days with the bar sizes of the histories, and `z` comes back. Beside the charts stand the energy each
+part used and how near its peak came to the power limit that held at that time.
+
+Open a stop with a saved trace and press `p` for its last seconds. Each device has its own scale.
+Click a peak or a voltage change to see the readings there and what every other part read last before
+it. Dots mark gaps. Their peaks can happen at different times.
 
 - The CPU and the board are polled independently about every 50 ms. Package power is the mean
   over the actual interval shown. Board sensors can refresh much more slowly. The trace keeps
@@ -273,11 +286,12 @@ report also includes `power.json` from this boot and the saved traces in `events
 `2` shows all a GPU tells about itself: why its clocks are held back and for how long, what its
 shaders work on, PCIe, limits, fans, CUDA, driver and firmware.
 
-<img src="docs/images/system.png" alt="System view: what was found in the last seven days, who holds the RAM, nine temperatures, fans, seven voltages, kernel, drives, network and the machine" width="100%">
+<img src="docs/images/system.png" alt="System view: charts of the last half hour for who holds the RAM, seven temperatures, five fans and three drives, and beside them the memory in detail, the drives, the kernel and the machine" width="100%">
 
-`5` opens on what was found lately and the rest of the machine: who holds the RAM, every temperature,
-fan and voltage it reports, the drives and the connections. What your hardware does not report gets no
-empty row.
+`5` opens on the inside of the machine: who holds the RAM, every temperature and fan it reports, how
+busy each drive is, the kernel and the connections. The charts go back in time as the histories do:
+`z` / `Z` for the size of a bar, `[` / `]` for earlier and later, a click to look closer. What your
+hardware does not report gets no empty row.
 
 ### Hear about it only when it matters
 
@@ -333,11 +347,15 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | `s` | In Overview History: memory pressure |
 | **System** | |
 | `←` / `→` | Machine, Crashes & hangs, GPU & driver, Hardware & kernel, Apps & services, Power, Timeline |
-| `↑` / `↓`, `Enter`, `y` | Select an event; open it; copy it for a person or an AI |
+| `z` / `Z`, `[` / `]`, click, `Esc` | On Machine and Power: shorter or longer bars; earlier or later; look closer; back to now |
+| `↑` / `↓`, `Enter`, `y` | Select a trouble; open it; copy it for a person or an AI |
+| `[` / `]`, `z` / `Z` | In a list of troubles: the one before or after in a row with `×N`; fewer or more days in the strip |
+| `PgUp` / `PgDn` | Turn the pages of the selected trouble |
 | `e` | Write everything about the errors into one package |
 | `t` | Replay the last 24 hours from Machine or the hours around the selected problem |
 | **Power** | |
 | `p` from Machine or a recorded stop | Open the live or saved power trace |
+| `Z` / `z` | From the last 30 seconds into the recorded time, and back |
 | `Enter`, click a chart | Freeze at the latest reading or inspect the selected point |
 | `,` / `.`, `[` / `]`, `Home` / `End` | Move by one poll, one second, or to the first or last poll |
 | `Enter` / `Esc`, `c`, `y` | Return, find the latest limit change, or copy the full trace |
@@ -345,7 +363,7 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | `a` | Fit the available readings to the chart |
 | `z` / `Z`, click a chart | Zoom in or out, or zoom in where you click |
 | `[` / `]`, `,` / `.` | Pan earlier or later, move the cursor |
-| `Enter`, `r`, `Esc` | Inspect a reading, reset the range, go back |
+| `Enter`, `r`, `Esc` | Everything known at the cursor, reset the range, go back |
 | **Process History** | |
 | `↑` / `↓`, `g` / `G`, `/` | Select; first or last; find |
 | `Enter`, `e`, `y` | Open the run; its whole command; copy that |

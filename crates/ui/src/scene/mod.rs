@@ -190,14 +190,24 @@ pub(crate) enum Hit {
     Chart(Rect),
     /// Looks closer at the time of a recorded reading.
     Timeline(Rect),
+    /// Shows so many milliseconds of the timeline.
+    Span(i64),
+    /// Puts the timeline's cursor on this time.
+    Moment(i64),
     /// The frame that supplied a peak on a fast power chart.
     Power(usize),
     /// Selects this run, or opens the selected one.
     Run(ProcessKey),
     /// Shows this page of the System view.
     SystemPage(SystemPage),
-    /// Selects the trouble of this number, or opens the selected one.
+    /// Selects the row of troubles of this number, or opens the selected one.
     Event(i64),
+    /// Nothing, but the wheel turns what is told of a trouble.
+    Details,
+    /// Tells of the trouble of this number, one of several in a row.
+    Occurrence(i64),
+    /// Shows the last seconds of the power instead of the recorded time.
+    LastSeconds,
     /// Opens the CPU panel, or closes it.
     Cpu,
     /// Nothing, but the wheel scrolls the memory panel's GPU processes.

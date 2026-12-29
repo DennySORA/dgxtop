@@ -264,13 +264,11 @@ impl Group {
         }
     }
 
-    fn programs(&self) -> String {
+    fn programs(&self) -> Compared {
         let known = self.with_program_list;
         if known < 2 {
-            return format!(
-                "Program lists: {known}/{} · need two to compare",
-                self.stops
-            );
+            let told = format!("{known}/{} · need two to compare", self.stops);
+            return Compared::missing("Program lists", told);
         }
         let mut repeated: Vec<_> = self
             .program_events
@@ -279,41 +277,47 @@ impl Group {
             .collect();
         repeated.sort_by_key(|(_, ids)| Reverse(ids.len()));
         if repeated.is_empty() {
-            return format!("No program repeated across {known} recorded lists");
+            let told = format!("none repeated across {known} recorded lists");
+            return Compared::known("Programs", told);
         }
         let names = repeated
             .into_iter()
             .map(|(name, ids)| format!("{name} {}/{known}", ids.len()));
-        format!(
-            "Recurring programs (presence only): {}",
-            names.collect::<Vec<_>>().join(", ")
-        )
+        Compared::known("Programs seen again", names.collect::<Vec<_>>().join(", "))
     }
 
-    fn lines(&self, selected: &Stop) -> Vec<String> {
+    fn compared(&self, selected: &Stop) -> Vec<Compared> {
         let power = format!(
-            "Drive power loss: {} yes · {} no · {} unknown",
+            "{} yes · {} no · {} unknown",
             self.with_power_loss,
             self.with_drive_counters - self.with_power_loss,
             self.stops - self.with_drive_counters
         );
+        let mut lines = vec![Compared {
+            is_known: self.with_drive_counters > 0,
+            ..Compared::known("Drive power loss", power)
+        }];
+        if selected.ending != Ending::Abrupt && self.with_power_loss > 0 {
+            let told = "a forced restart can raise it too";
+            lines.push(Compared::known("Drive counter", told));
+        }
+        let limits = selected.last_limit_changes.iter();
+        lines.extend(limits.map(|line| Compared::known("Limit change", line)));
+        let has_pattern = self.with_readings > 1;
         let readings = format!(
-            "Last 30 s: {}/{} with readings · peaks across devices",
+            "{}/{} with readings · peaks across devices",
             self.with_readings, self.stops
         );
-        let mut lines = vec![power];
-        if selected.ending != Ending::Abrupt && self.with_power_loss > 0 {
-            lines.push("Forced restarts can also increment the drive counter".to_owned());
-        }
-        lines.extend(
-            selected
-                .last_limit_changes
-                .iter()
-                .map(|line| format!("Limit change: {line}")),
-        );
-        lines.extend([self.programs(), readings]);
-        if self.with_readings < 2 {
-            lines.push("Too few recorded stops to establish a load pattern".to_owned());
+        lines.extend([
+            self.programs(),
+            Compared {
+                is_known: has_pattern,
+                ..Compared::known("Last 30 s", readings)
+            },
+        ]);
+        if !has_pattern {
+            let told = "too few recorded stops to tell";
+            lines.push(Compared::missing("Load pattern", told));
             return lines;
         }
         let mut recurring = Vec::new();
@@ -323,9 +327,9 @@ impl Group {
             }
         }
         if !recurring.is_empty() {
-            lines.push(format!(
-                "Repeated where measured: {}",
-                recurring.join(" · ")
+            lines.push(Compared::known(
+                "Repeated where measured",
+                recurring.join(" · "),
             ));
         }
         for (name, range) in &self.peak_ranges {
@@ -345,9 +349,36 @@ impl Group {
             } else {
                 format!("{low:.0}–{high:.0} over {measured} stops · max #{highest_event}")
             };
-            lines.push(format!("{name}: {this} here · {span}"));
+            lines.push(Compared::known(*name, format!("{this} here · {span}")));
         }
         lines
+    }
+}
+
+/// One line of a comparison: what was looked at, and what came of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compared {
+    pub what: String,
+    pub told: String,
+    /// There was something to compare. A line without that says what is
+    /// missing, which whoever reads an export has to know.
+    pub is_known: bool,
+}
+
+impl Compared {
+    fn known(what: impl Into<String>, told: impl Into<String>) -> Self {
+        Self {
+            what: what.into(),
+            told: told.into(),
+            is_known: true,
+        }
+    }
+
+    fn missing(what: impl Into<String>, told: impl Into<String>) -> Self {
+        Self {
+            is_known: false,
+            ..Self::known(what, told)
+        }
     }
 }
 
@@ -415,9 +446,18 @@ impl History {
         self
     }
 
-    /// The group containing this stop. The group total includes this event.
+    /// All of [`Self::compared`] in words: `Drive power loss: 1 yes · …`.
     #[must_use]
     pub fn lines(&self, selected: &Logged) -> Vec<String> {
+        let compared = self.compared(selected).into_iter();
+        compared
+            .map(|Compared { what, told, .. }| format!("{what}: {told}"))
+            .collect()
+    }
+
+    /// The group containing this stop. The group total includes this event.
+    #[must_use]
+    pub fn compared(&self, selected: &Logged) -> Vec<Compared> {
         if selected.kind != EventKind::SuddenStop {
             return Vec::new();
         }
@@ -432,18 +472,24 @@ impl History {
             .iter()
             .map(|(kind, group)| format!("{} {}", group.stops, kind.label()));
         let total = self.stops.len();
-        let noun = if total == 1 { "stop" } else { "stops" };
-        let mut lines = vec![format!(
-            "{total} retained {noun} · {}",
-            kinds.collect::<Vec<_>>().join(" · ")
-        )];
-        lines.push(format!(
-            "Compared separately: {} · {} including #{}",
-            stop.ending.label(),
+        let kinds = kinds.collect::<Vec<_>>().join(" · ");
+        let own = format!(
+            "the {} {} ones, #{} among them",
             group.stops,
+            stop.ending.label(),
             stop.number
-        ));
-        lines.extend(group.lines(stop));
+        );
+        let mut lines = vec![
+            Compared {
+                is_known: total > 1,
+                ..Compared::known("Stops", format!("{total} on record · {kinds}"))
+            },
+            Compared {
+                is_known: self.groups.len() > 1,
+                ..Compared::known("Compared with", own)
+            },
+        ];
+        lines.extend(group.compared(stop));
         lines
     }
 }

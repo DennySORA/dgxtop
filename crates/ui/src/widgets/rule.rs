@@ -102,6 +102,12 @@ pub(crate) fn draw_rule(
         }
     }
     let Some((note, keys)) = tail else { return };
+    // On a border the times of a chart may stand there.
+    for at in end..row.right() {
+        if let Some(cell) = canvas.buffer_mut().cell_mut((at, row.y)) {
+            cell.set_symbol(" ");
+        }
+    }
     let mut x = end;
     if !note.is_empty() {
         let text = format!(" {note} ");
@@ -165,6 +171,23 @@ pub(crate) fn draw_divider(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::at_rest;
+
+    /// What stood on a border before does not show between a note and its
+    /// keys.
+    #[test]
+    fn a_tail_leaves_nothing_of_what_stood_there() {
+        let theme = ThemePalette::dark();
+        let inside = Rect::new(1, 0, 40, 1);
+        let screen = at_rest(Rect::new(0, 0, 42, 2), |canvas| {
+            let border = Rect::new(0, 1, 42, 1);
+            canvas.write(border, &"20:37".repeat(8), theme.text_style());
+            let tails = page_tails((0, 2), Vec::new(), "part", ARROWS_TURN);
+            draw_on_border(canvas, inside, &tails, theme);
+        });
+        let row = screen.row(1);
+        assert!(row.contains("─ page 1 of 2  j/k/↑/↓ page"), "{row}");
+    }
 
     /// A page's divider (D-116) names the page and what comes next, the
     /// next page's titles giving way first, then the keys' arrows, then the

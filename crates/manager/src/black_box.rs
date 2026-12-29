@@ -168,7 +168,9 @@ impl BlackBox {
                 .map(|silent_ns| utc_ms - ns_to_ms(silent_ns).cast_signed()),
             ..Moment::default()
         };
-        if is_due(self.full_ns, if works_hard { EVERY_NS } else { AT_REST_NS }) {
+        // At the first one few readers have answered yet.
+        let is_first = self.sent_ns == 0;
+        if !is_first && is_due(self.full_ns, if works_hard { EVERY_NS } else { AT_REST_NS }) {
             moment.everything = everything(snapshot, self.full_ns, now_ns);
             moment.programs = programs(snapshot);
             moment.gpus = places(snapshot);
@@ -210,11 +212,13 @@ fn part(snapshot: &Snapshot, entry: &Entry) -> Option<String> {
         return is_whole.then(|| "CPU".to_owned());
     }
     let entity = snapshot.entity(&series.entity)?;
-    // Keep traffic on the physical drive. A partition or a mapped volume
-    // can report that very same write again. Full snapshots keep all layers.
+    // Keep the work of a drive on the physical one. A partition or a mapped
+    // volume can report that very same write again. Full snapshots keep all
+    // layers.
     if matches!(
         series.metric,
-        Metric::DiskReadBps
+        Metric::DiskBusy
+            | Metric::DiskReadBps
             | Metric::DiskWriteBps
             | Metric::DiskReadIops
             | Metric::DiskWriteIops
@@ -402,9 +406,41 @@ mod tests {
         assert_eq!(peak(&moments[1]), Some(250.0));
         assert_eq!(peak(&moments[2]), Some(90.0), "of its own time alone");
         assert_eq!(moments[0].highest(Metric::CpuUtilizationTotal), Some(10.0));
-        assert!(moments[0].everything.len() >= 3, "each CPU is in there");
-        assert_eq!(moments[0].gpus["0000:0a:00"], "GPU 0");
+        assert!(moments[0].everything.is_empty(), "not all answered yet");
+        assert!(moments[1].everything.len() >= 3, "each CPU is in there");
+        assert_eq!(moments[1].gpus["0000:0a:00"], "GPU 0");
         assert!(bench.schedule.look(0).nudged.contains(&ReadGroup::Board));
+    }
+
+    /// The partition of a drive does no work of its own; the full reading
+    /// has it all the same.
+    #[test]
+    fn a_drive_works_once_whatever_lies_on_it() {
+        let mut bench = bench();
+        for (id, name, layer) in [
+            ("disk:a", "nvme0n1", block_layer::DISK),
+            ("disk:b", "nvme0n1p3", block_layer::PARTITION),
+        ] {
+            let drive = Entity::new(id, EntityKind::BlockDevice, name);
+            let drive = drive.with(attributes::BLOCK_LAYER, layer);
+            add(&mut bench.snapshot, drive);
+            for metric in [Metric::DiskBusy, Metric::DiskReadBps] {
+                let reading = measured(80.0, S);
+                put(&mut bench.snapshot, metric, id, SCOPE_DEVICE, reading);
+            }
+        }
+        bench.beat(1, 10.0, 90.0);
+        let moment = bench.moments.try_iter().last().unwrap();
+        for metric in [Metric::DiskBusy, Metric::DiskReadBps] {
+            let columns = moment.figures.iter().map(|(column, _)| column);
+            let parts = columns.filter(|column| column.metric == metric);
+            let parts: Vec<&str> = parts.map(|column| column.part.as_str()).collect();
+            assert_eq!(parts, ["nvme0n1"], "{metric:?}");
+        }
+        bench.beat(11, 10.0, 90.0);
+        let moment = bench.moments.try_iter().last().unwrap();
+        let full = moment.everything.iter();
+        assert_eq!(full.filter(|(name, _)| name.contains("p3")).count(), 2);
     }
 
     #[test]

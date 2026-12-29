@@ -1,21 +1,22 @@
-//! What the screen lists of the events (D-182): each trouble once, however
-//! often it came, and nothing that this machine says all the time. The
-//! export has every event.
+//! What is told of the events (D-182): each trouble once, however often it
+//! came, and nothing that this machine says all the time.
+//!
+//! The export has every event, and the screen has a [row](super::folds) for
+//! those that are equal and came one after the other.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use super::log::without_numbers;
-use super::timeline::DAY_MS;
 use super::{EventClass, EventKind, EventsView, Logged};
 
-/// For so long something is worth a look on the first page.
-const FINDING_MS: i64 = 7 * DAY_MS;
 /// Stands for the part of a name that is another one each time.
 const ANY: &str = "*";
 /// Random letters that could still be a word are fewer.
 const HEX_NAME: usize = 6;
+/// The letters in each group of a UUID.
+const UUID: [usize; 5] = [8, 4, 4, 4, 12];
 /// `tmpyGHoLL`: what programs call their temporary things.
 const TEMPORARY: (&str, usize) = ("tmp", 8);
 
@@ -25,8 +26,8 @@ pub struct Problem {
     /// The number of its first event: it stays while more of them come.
     pub number: i64,
     pub kind: EventKind,
-    /// The place of its latest event in [`EventsView::events`].
-    pub latest: usize,
+    /// The places of its events in [`EventsView::events`], the latest first.
+    events: Vec<usize>,
     /// What it happened to: `backup-job-*-*.service`.
     pub subject: String,
     pub times: u64,
@@ -35,6 +36,11 @@ pub struct Problem {
 }
 
 impl Problem {
+    /// The place of its latest event.
+    pub(super) fn latest(&self) -> Option<usize> {
+        self.events.first().copied()
+    }
+
     /// How soon it is to be looked at, 0 first; `None` for what has its page
     /// and is no trouble of the machine.
     const fn rank(&self) -> Option<u8> {
@@ -56,7 +62,7 @@ pub(super) fn problems(events: &[Logged]) -> Vec<Problem> {
     let mut found: Vec<(Problem, usize)> = Vec::new();
     let listed = events.iter().enumerate();
     // A restart as it should be is no trouble.
-    for (latest, logged) in listed.filter(|(_, it)| it.kind != EventKind::Restart) {
+    for (at, logged) in listed.filter(|(_, it)| it.kind != EventKind::Restart) {
         let (kind, event) = (logged.kind, &logged.event);
         let subject = pattern(&event.subject);
         let (first_ms, last_ms) = (event.at_ms, event.last_ms.max(event.at_ms));
@@ -67,7 +73,7 @@ pub(super) fn problems(events: &[Logged]) -> Vec<Problem> {
                 let problem = Problem {
                     number: logged.number,
                     kind,
-                    latest,
+                    events: vec![at],
                     subject,
                     times,
                     first_ms,
@@ -78,6 +84,7 @@ pub(super) fn problems(events: &[Logged]) -> Vec<Problem> {
             Entry::Occupied(place) => {
                 if let Some((problem, separate)) = found.get_mut(*place.get()) {
                     problem.number = logged.number;
+                    problem.events.push(at);
                     problem.times += times;
                     problem.first_ms = problem.first_ms.min(first_ms);
                     problem.last_ms = problem.last_ms.max(last_ms);
@@ -92,7 +99,7 @@ pub(super) fn problems(events: &[Logged]) -> Vec<Problem> {
         problem.kind != EventKind::KernelMessage || *separate == 1
     };
     let mut told: Vec<Problem> = found.into_iter().filter(is_told).map(|it| it.0).collect();
-    told.sort_by_key(|problem| (Reverse(problem.last_ms), problem.latest));
+    told.sort_by_key(|problem| (Reverse(problem.last_ms), problem.latest()));
     told
 }
 
@@ -120,12 +127,27 @@ fn pattern(name: &str) -> String {
     if !name.contains(['-', '@']) || name.contains(' ') {
         return name.to_owned();
     }
+    // Some groups of a UUID look like words: `beef`, `7daa`.
+    let short = around_uuid(name).map(|(before, after)| format!("{before}{ANY}{after}"));
+    let name = short.as_deref().unwrap_or(name);
     let parts = name.split_inclusive(is_between).map(|part| {
         let word = part.trim_end_matches(is_between);
         let end = part.strip_prefix(word).unwrap_or_default();
         format!("{}{end}", if is_made_up(word) { ANY } else { word })
     });
     parts.collect()
+}
+
+/// What stands before the first UUID of `name`, and after it.
+fn around_uuid(name: &str) -> Option<(&str, &str)> {
+    let length = UUID.iter().sum::<usize>() + UUID.len() - 1;
+    name.char_indices().find_map(|(at, _)| {
+        let (before, rest) = name.split_at_checked(at)?;
+        let (uuid, after) = rest.split_at_checked(length)?;
+        let is_uuid = uuid.split('-').map(str::len).eq(UUID)
+            && uuid.bytes().all(|it| it == b'-' || it.is_ascii_hexdigit());
+        is_uuid.then_some((before, after))
+    })
 }
 
 fn is_made_up(word: &str) -> bool {
@@ -140,8 +162,10 @@ impl EventsView {
     /// `events`, the latest first, and what the pages list of them.
     #[must_use]
     pub fn new(events: Vec<Logged>, trouble: Option<String>, is_ready: bool) -> Self {
+        let problems = problems(&events);
         Self {
-            problems: problems(&events),
+            folds: super::folds::folds(&problems, &events),
+            problems,
             comparison: super::comparison::History::of(&events),
             events,
             trouble,
@@ -157,17 +181,15 @@ impl EventsView {
 
     #[must_use]
     pub fn latest(&self, problem: &Problem) -> Option<&Logged> {
-        self.events.get(problem.latest)
+        self.events.get(problem.latest()?)
     }
 
-    /// The troubles of the machine in the last days up to `now_ms`, the
-    /// gravest first.
-    #[must_use]
-    pub fn findings(&self, now_ms: i64) -> Vec<&Problem> {
-        self.gravest(now_ms - FINDING_MS)
+    /// Each time `problem` came, the latest first.
+    pub fn events_of(&self, problem: &Problem) -> impl Iterator<Item = &Logged> {
+        problem.events.iter().filter_map(|at| self.events.get(*at))
     }
 
-    /// Those since `from_ms`.
+    /// The troubles of the machine since `from_ms`, the gravest first.
     pub(super) fn gravest(&self, from_ms: i64) -> Vec<&Problem> {
         let recent = self.problems.iter();
         let recent = recent.filter(|problem| problem.last_ms >= from_ms);
@@ -182,6 +204,7 @@ impl EventsView {
 #[cfg(test)]
 mod tests {
     use super::super::Event;
+    use super::super::timeline::DAY_MS;
     use super::*;
 
     fn view(events: &[(EventKind, i64, &str, &str)]) -> EventsView {
@@ -247,6 +270,30 @@ mod tests {
         );
     }
 
+    /// The groups of a UUID have different numbers of digits: they are one
+    /// name all the same.
+    #[test]
+    fn a_uuid_in_a_name_is_another_one_each_time() {
+        for (name, told) in [
+            (
+                "tmux-spawn-2a1e6b0c-7daa-4b1c-9e2f-0123456789ab.scope",
+                "tmux-spawn-*.scope",
+            ),
+            (
+                "tmux-spawn-beefbeef-beef-dead-cafe-abcdefabcdef.scope",
+                "tmux-spawn-*.scope",
+            ),
+            (
+                "run@00000000-1111-2222-3333-444444444444-é.service",
+                "run@*-é.service",
+            ),
+            ("beefbeef-beef-dead-cafe-abcdef", "*-beef-dead-cafe-*"),
+            ("fail2ban-server.service", "fail2ban-server.service"),
+        ] {
+            assert_eq!(pattern(name), told);
+        }
+    }
+
     #[test]
     fn every_stop_stands_for_itself_and_an_orderly_restart_is_no_trouble() {
         let view = view(&[
@@ -310,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gravest_of_the_last_days_comes_first() {
+    fn the_gravest_comes_first() {
         let view = view(&[
             (EventKind::SuddenStop, 1, "machine", "no shutdown"),
             (EventKind::Lockup, 20, "nvidia", "stuck"),
@@ -323,12 +370,12 @@ mod tests {
             (EventKind::DriverError, 21, "nvidia", "NVRM: it failed"),
             (EventKind::ServiceFailure, 22, "a.service", "exit-code"),
         ]);
-        let kinds = |now_day| {
-            let found = view.findings(now_day * DAY_MS);
+        let kinds = |from_day| {
+            let found = view.gravest(from_day * DAY_MS);
             found.iter().map(|it| it.kind).collect::<Vec<_>>()
         };
         assert_eq!(
-            kinds(22),
+            kinds(15),
             [
                 EventKind::Lockup,
                 EventKind::DriverError,
@@ -336,5 +383,6 @@ mod tests {
             ]
         );
         assert_eq!(kinds(40), []);
+        assert_eq!(kinds(0)[..2], [EventKind::Lockup, EventKind::SuddenStop]);
     }
 }

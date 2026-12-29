@@ -8,6 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 
 use super::keys::{draw_keys, keys_width};
+use super::parts::write_cut;
 use super::rows::RowCursor;
 use crate::color::Rgb;
 use crate::format::{display_width, truncate_to_width, wrap_words};
@@ -34,14 +35,15 @@ pub(crate) fn draw_panel(
     theme: &ThemePalette,
 ) -> Rect {
     let title = Span::styled(title, theme.section_title_style(title));
-    draw_titled_panel(canvas, area, &title, keys, theme)
+    draw_titled_panel(canvas, area, &[title], keys, theme)
 }
 
-/// [`draw_panel`] with a title in a style of its own.
+/// [`draw_panel`] with a title of parts in styles of their own; the first
+/// one's color is the panel's.
 pub(crate) fn draw_titled_panel(
     canvas: &mut Canvas<'_>,
     area: Rect,
-    title: &Span<'_>,
+    title: &[Span<'_>],
     keys: &[&str],
     theme: &ThemePalette,
 ) -> Rect {
@@ -49,16 +51,15 @@ pub(crate) fn draw_titled_panel(
     if area.width < 2 || area.height < 2 {
         return Rect { height: 0, ..area };
     }
-    let hue = title
-        .style
-        .fg
-        .map_or_else(|| Rgb::from(theme.border), Rgb::from);
+    let hue = title.first().and_then(|span| span.style.fg);
+    let hue = hue.map_or_else(|| Rgb::from(theme.border), Rgb::from);
     draw_surface(canvas.buffer_mut(), area, hue, theme);
     let inside = area.width - 2;
-    let label = truncate_to_width(&format!(" {} ", title.content), usize::from(inside));
     let top = Rect::new(area.x + 1, area.y, inside, 1);
-    canvas.write(top, &label, title.style);
-    let free = inside.saturating_sub(saturate_u16(display_width(&label)));
+    let mut label = vec![Span::raw(" ")];
+    label.extend(title.iter().cloned());
+    label.push(Span::raw(" "));
+    let free = inside.saturating_sub(write_cut(canvas, top, &label));
     let fits = |keys: &&&str| keys_width(keys) + LEAST_RULE <= free;
     if let Some(keys) = keys.iter().find(fits)
         && !canvas.is_printed()

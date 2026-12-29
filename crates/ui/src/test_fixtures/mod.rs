@@ -1,6 +1,8 @@
 //! Readings for unit tests, the same every time: every module filled with
 //! realistic values, missing states and gaps in the history.
 
+mod system;
+
 use std::sync::Arc;
 
 use dgxtop_core::bars::{BarSize, SPARE_BARS, Window};
@@ -31,6 +33,10 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::text::Line;
 
+pub(crate) use self::system::{
+    LIMITED, NOTHING_YET, Recorder, equal_stops, every_page, lowered_limit, playback, samples,
+    system_history,
+};
 use crate::color::Rgb;
 use crate::modules::Show;
 use crate::scene::Canvas;
@@ -515,7 +521,7 @@ pub(crate) fn system_view() -> SystemView {
         temperatures: vec![
             part("CPU 0p", 45.0),
             part("SoC", 44.8),
-            part("GPU 0 · GB10", 44.0),
+            part("Wi-Fi", 44.0),
             part("nvme0n1", 39.85),
         ],
         fans: vec![fan("fan 1", 2_142.0), fan("fan 2", 2_192.0)],
@@ -535,15 +541,12 @@ pub(crate) fn system_view() -> SystemView {
             await_ms: ok(0.4, Unit::Milliseconds),
             temperature: ok(39.85, Unit::DegC),
         }],
-        links: network_view().interfaces.into_iter().take(1).collect(),
         connections: network_view().connections,
         kernel: KernelView {
             context_switches: ok(4_350.0, Unit::CountPerSecond),
             interrupts: ok(3_810.0, Unit::CountPerSecond),
             tasks_started: ok(12.0, Unit::CountPerSecond),
-            tasks_running: exact(2, Unit::Count),
             tasks_blocked: exact(0, Unit::Count),
-            tasks_total: exact(912, Unit::Count),
             throttle_time: Vec::new(),
             cpus_held_back: exact(0, Unit::Count),
         },
@@ -883,6 +886,11 @@ pub(crate) fn on(tab: Tab) -> (ViewModel, UiState) {
 }
 
 pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
+    let mut modules = full_modules();
+    if view == ViewKind::System {
+        // The Manager charts for each view what that one draws.
+        modules.history = Some(Arc::new(system_history()));
+    }
     ViewModel {
         frame_revision,
         generated_boot_ns: NOW_NS,
@@ -891,7 +899,7 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
             view,
             ..SessionState::default()
         },
-        modules: full_modules(),
+        modules,
         alerts: Vec::new(),
         settings: Settings::default(),
         held: HeldByCommandLine::default(),
@@ -905,7 +913,7 @@ pub(crate) fn view_model(view: ViewKind, frame_revision: u64) -> ViewModel {
 }
 
 /// When the latest of [`events`] happened.
-const EVENTS_MS: i64 = 1_760_000_000_000;
+pub(crate) const EVENTS_MS: i64 = 1_760_000_000_000;
 
 /// A standstill of NVIDIA's driver after its errors, in all its words.
 fn standstill() -> [Logged; 2] {
@@ -978,13 +986,19 @@ pub(crate) fn events() -> EventsView {
                     ),
                     figure("GPU 0", Metric::GpuPowerPeak, Kept::Highest, 200.0 + swing),
                     figure("GPU 0", Metric::GpuPowerJump, Kept::Highest, swing),
-                    figure("CPU", Metric::CpuUtilizationTotal, Kept::Highest, 97.0),
+                    figure(
+                        "CPU",
+                        Metric::CpuUtilizationTotal,
+                        Kept::Highest,
+                        92.0 + swing / 30.0,
+                    ),
                     figure(
                         "+12 V",
                         Metric::BoardVoltage,
                         Kept::Lowest,
                         12.1 - swing / 600.0,
                     ),
+                    figure("+5 V", Metric::BoardVoltage, Kept::Lowest, 5.0),
                 ],
                 everything: (0..40).map(|one| (format!("value {one}"), 1.5)).collect(),
                 programs: vec!["python 4242 · CPU 98 % · GPU 0 97 %".to_owned()],

@@ -1,6 +1,6 @@
 //! The System view (D-167): the machine itself. Who holds its RAM, how warm
 //! its parts are, what its fans, its drives, its connections and its kernel
-//! do, and what it is.
+//! do, and what it is. How a GPU does stands in its own views (D-187).
 //!
 //! A part the machine does not tell of is not in the view.
 
@@ -11,24 +11,24 @@ use dgxtop_core::metric::Metric;
 use dgxtop_core::reading::SampleKind;
 use dgxtop_core::snapshot::Entry;
 use dgxtop_core::view::{
-    DriveView, FanView, InterfaceView, KernelView, MemoryCounters, MemoryHolder, MemoryPart,
-    MetricCell, PartTemperature, SystemView,
+    DriveView, FanView, KernelView, MemoryCounters, MemoryHolder, MemoryPart, MetricCell,
+    PartTemperature, SystemView,
 };
 
 use super::cells::Cells;
 use super::cpu::rows_of;
 use super::disk::drive_temperature;
-use super::fans::{card_fans, fastest, machine_fans};
-use super::gpus::{gpus, unified_gpus};
+use super::fans::machine_fans;
+use super::gpus::unified_gpus;
 use super::labels::label_text;
-use super::network::{connections, interface_view, ranked_interfaces};
+use super::network::connections;
 
 /// What an adapter calls a pin of the board that nobody names.
 const UNNAMED_PIN: &str = "voltage pin";
 /// Rows kept of each list.
 const MAX_ROWS: usize = 32;
 /// Who holds the RAM, in the order they are drawn in: together all of it.
-const HOLDERS: [(MemoryHolder, Metric); 6] = [
+pub(super) const HOLDERS: [(MemoryHolder, Metric); 6] = [
     (MemoryHolder::Kernel, Metric::MemoryKernel),
     (MemoryHolder::Devices, Metric::MemoryDevices),
     (MemoryHolder::Programs, Metric::MemoryPrograms),
@@ -68,15 +68,12 @@ pub(crate) fn system_view(cells: &Cells<'_>, points: usize) -> SystemView {
         fans: fans(cells),
         voltages: voltages(cells),
         drives: drives(cells),
-        links: links(cells),
         connections: connections(cells),
         kernel: KernelView {
             context_switches: all(Metric::CpuContextSwitches),
             interrupts: all(Metric::CpuInterrupts),
             tasks_started: host(Metric::CpuTasksStarted),
-            tasks_running: host(Metric::CpuTasksRunning),
             tasks_blocked: host(Metric::CpuTasksBlocked),
-            tasks_total: host(Metric::CpuTasksTotal),
             throttle_time: rows_of(cells, Metric::CpuThrottleTime),
             cpus_held_back: all(Metric::CpuHeldBack),
         },
@@ -84,15 +81,19 @@ pub(crate) fn system_view(cells: &Cells<'_>, points: usize) -> SystemView {
     }
 }
 
-/// The rails that have a name: what a pin without one measures only its
-/// maker knows.
 fn voltages(cells: &Cells<'_>) -> Vec<(String, MetricCell)> {
-    let rails = cells.each(EntityKind::Sensor, Metric::BoardVoltage);
-    let rails = rails.into_iter();
-    let named = rails.filter(|(label, _)| !label.starts_with(UNNAMED_PIN));
-    named
+    let rails = named_rails(cells).into_iter();
+    rails
         .map(|(label, entry)| (label, cells.cell_of(entry)))
         .collect()
+}
+
+/// The rails that have a name: what a pin without one measures only its
+/// maker knows.
+pub(super) fn named_rails<'a>(cells: &Cells<'a>) -> Vec<(String, &'a Entry)> {
+    let mut rails = cells.each(EntityKind::Sensor, Metric::BoardVoltage);
+    rails.retain(|(label, _)| !label.starts_with(UNNAMED_PIN));
+    rails
 }
 
 /// Who holds the RAM; nobody while one of the parts is not known.
@@ -107,28 +108,30 @@ fn memory_parts(cells: &Cells<'_>, points: usize) -> Vec<MemoryPart> {
     parts.into_iter().collect::<Option<_>>().unwrap_or_default()
 }
 
-/// Every part with a sensor: the CPU, the GPUs, the drives, the rest of the
-/// board.
+/// How warm each part is, now and lately.
 fn part_temperatures(cells: &Cells<'_>, points: usize) -> Vec<PartTemperature> {
-    let soc = cells.snapshot.values.of(Metric::SocTemperature).iter();
-    let soc = soc.map(|entry| ("SoC".to_owned(), entry));
-    let gpus = gpus(cells.snapshot).into_iter().filter_map(|gpu| {
-        let entry = cells.entry(Metric::GpuTemperature, gpu.id.as_str())?;
-        Some((name_of(gpu), entry))
-    });
-    let drives = whole_drives(cells).into_iter().filter_map(|drive| {
-        let entry = drive_temperature(cells, drive)?;
-        Some((label_text(&drive.name), entry))
-    });
-    let board = cells.each(EntityKind::Sensor, Metric::BoardTemperature);
-    let parts = cpu_temperatures(cells).chain(soc).chain(gpus);
-    let parts = parts.chain(drives).chain(board);
+    let parts = warm_parts(cells).into_iter();
     let parts = parts.map(|(label, entry)| PartTemperature {
         label,
         cell: cells.cell_of(entry),
         trend: cells.trends.trend(&entry.series, points),
     });
-    let told = parts.filter(|part| part.cell.is_reported());
+    parts.collect()
+}
+
+/// Every part with a sensor that tells something: the CPU, the drives, the
+/// rest of the board.
+pub(super) fn warm_parts<'a>(cells: &Cells<'a>) -> Vec<(String, &'a Entry)> {
+    let soc = cells.snapshot.values.of(Metric::SocTemperature).iter();
+    let soc = soc.map(|entry| ("SoC".to_owned(), entry));
+    let drives = whole_drives(cells).into_iter().filter_map(|drive| {
+        let entry = drive_temperature(cells, drive)?;
+        Some((label_text(&drive.name), entry))
+    });
+    let board = cells.each(EntityKind::Sensor, Metric::BoardTemperature);
+    let parts = cpu_temperatures(cells).chain(soc);
+    let parts = parts.chain(drives).chain(board);
+    let told = parts.filter(|(_, entry)| cells.cell_of(entry).is_reported());
     told.take(MAX_ROWS).collect()
 }
 
@@ -158,26 +161,17 @@ fn cpu_temperatures<'a>(cells: &Cells<'a>) -> impl Iterator<Item = (String, &'a 
     })
 }
 
-/// The machine's own fans, then the fastest on each GPU's card.
 fn fans(cells: &Cells<'_>) -> Vec<FanView> {
-    let cards = gpus(cells.snapshot).into_iter().filter_map(|gpu| {
-        let fastest = fastest(card_fans(cells, gpu))?;
-        Some(FanView {
-            label: name_of(gpu),
-            ..fastest
-        })
-    });
-    let fans = machine_fans(cells).into_iter().chain(cards);
-    fans.take(MAX_ROWS).collect()
+    machine_fans(cells).into_iter().take(MAX_ROWS).collect()
 }
 
 /// `GPU 0 · RTX 5080`.
-fn name_of(gpu: &Entity) -> String {
+pub(super) fn name_of(gpu: &Entity) -> String {
     gpu_with_model(&gpu.gpu_label(), &label_text(&gpu.name))
 }
 
 /// The drives themselves, not what is built on them.
-fn whole_drives<'a>(cells: &Cells<'a>) -> Vec<&'a Entity> {
+pub(super) fn whole_drives<'a>(cells: &Cells<'a>) -> Vec<&'a Entity> {
     let entities = cells.snapshot.entities.values();
     let is_drive = |entity: &&Entity| {
         entity.kind == EntityKind::BlockDevice
@@ -210,14 +204,6 @@ fn drives(cells: &Cells<'_>) -> Vec<DriveView> {
     whole_drives(cells).into_iter().map(view).collect()
 }
 
-/// The interfaces with a link, the lately busier first.
-fn links(cells: &Cells<'_>) -> Vec<InterfaceView> {
-    let interfaces = ranked_interfaces(cells).into_iter();
-    let linked = interfaces.filter(|interface| interface.number(attributes::LINK_SPEED).is_some());
-    let views = linked.map(|interface| interface_view(cells, interface));
-    views.take(MAX_ROWS).collect()
-}
-
 fn attributes(cells: &Cells<'_>) -> Vec<(String, String)> {
     let host = cells.snapshot.entity(&HOST.into());
     let told = |key: &&str| Some(((*key).to_owned(), label_text(host?.attribute(key)?)));
@@ -228,14 +214,11 @@ fn attributes(cells: &Cells<'_>) -> Vec<(String, String)> {
 mod tests {
     use crate::presentation::testkit::a_second_of;
     use dgxtop_core::entity::{
-        CPU, SCOPE_DEVICE, SCOPE_GPU, SCOPE_INTERFACE, SCOPE_SOC, SCOPE_SYSTEM, SOC, block_device,
-        network_interface,
+        CPU, SCOPE_DEVICE, SCOPE_GPU, SCOPE_SOC, SCOPE_SYSTEM, SOC, block_device,
     };
-    use dgxtop_core::identity::EntityId;
     use dgxtop_core::reading::Missing;
     use dgxtop_core::snapshot::{Snapshot, Value};
     use dgxtop_core::testing::{add, counted, measured, missing, put, snapshot};
-    use dgxtop_core::view::MetricCell;
 
     use super::*;
 
@@ -322,14 +305,8 @@ mod tests {
         }
         let soc = measured(43.0, 1);
         put(&mut snapshot, Metric::SocTemperature, SOC, SCOPE_SOC, soc);
-        let warm = measured(41.0, 1);
-        part(
-            &mut snapshot,
-            gpu("NVIDIA GB10"),
-            Metric::GpuTemperature,
-            SCOPE_GPU,
-            warm,
-        );
+        let (chip, warm) = (gpu("NVIDIA GB10"), measured(41.0, 1));
+        part(&mut snapshot, chip, Metric::GpuTemperature, SCOPE_GPU, warm);
         let unread = missing(Missing::Unsupported, 1);
         for (name, answer) in [
             ("Wi-Fi", measured(40.0, 1)),
@@ -343,17 +320,10 @@ mod tests {
 
         let told = view(&snapshot).temperatures;
         let labels: Vec<&str> = told.iter().map(|part| part.label.as_str()).collect();
-        let expected = [
-            "CPU 0e",
-            "CPU 0p",
-            "SoC",
-            "GPU 0 · GB10",
-            "Wi-Fi",
-            "chipset",
-        ];
-        assert_eq!(labels, expected, "and nothing without a value");
+        let expected = ["CPU 0e", "CPU 0p", "SoC", "Wi-Fi", "chipset"];
+        assert_eq!(labels, expected, "no GPU and nothing without a value");
         assert_eq!(told[1].cell.value_f64(), Some(48.0));
-        assert_eq!(told[3].trend.steps, [Some(41.0); 4]);
+        assert_eq!(told[3].trend.steps, [Some(40.0); 4]);
 
         // A package with a sensor of its own is the CPU.
         put(
@@ -366,10 +336,9 @@ mod tests {
         assert_eq!(view(&snapshot).temperatures[0].label, "CPU");
     }
 
-    /// `GPU 0 · RTX 5080` for the fans of its card: `fan 0` of two cards
-    /// would be one name for two.
+    /// Those on a GPU's card stand in the GPU view.
     #[test]
-    fn the_fans_are_the_machines_and_one_for_each_card() {
+    fn the_fans_are_the_machines_own() {
         let mut snapshot = snapshot();
         for (name, turns) in [("fan 2", 1_065.0), ("fan 1", 1_181.0)] {
             let fan = Entity::new(name, EntityKind::Fan, name);
@@ -377,26 +346,18 @@ mod tests {
             part(&mut snapshot, fan, Metric::FanSpeed, SCOPE_DEVICE, turns);
         }
         let card = gpu("NVIDIA GeForce RTX 5080");
-        let slow = measured(40.0, 1);
-        part(&mut snapshot, card, Metric::GpuFanSpeed, "fan:0", slow);
-        let fast = measured(45.0, 1);
-        put(&mut snapshot, Metric::GpuFanSpeed, GPU, "fan:1", fast);
+        let asked = measured(40.0, 1);
+        part(&mut snapshot, card, Metric::GpuFanSpeed, "fan:0", asked);
         let told = view(&snapshot).fans;
-        let told = told.iter().map(|fan| {
-            let turns = [&fan.rpm, &fan.speed].map(MetricCell::value_f64);
-            (fan.label.as_str(), turns)
-        });
-        let expected = [
-            ("fan 1", [Some(1_181.0), None]),
-            ("fan 2", [Some(1_065.0), None]),
-            ("GPU 0 · RTX 5080", [None, Some(45.0)]),
-        ];
+        let told = told.iter();
+        let told = told.map(|fan| (fan.label.as_str(), fan.rpm.value_f64()));
+        let expected = [("fan 1", Some(1_181.0)), ("fan 2", Some(1_065.0))];
         assert_eq!(told.collect::<Vec<_>>(), expected);
     }
 
-    /// Not the partitions of a drive, and no interface that is no cable.
+    /// Not the partitions of a drive.
     #[test]
-    fn drives_and_links_are_the_things_themselves() {
+    fn a_drive_is_the_thing_itself() {
         let mut snapshot = snapshot();
         let device = |minor, name: &str, layer| {
             Entity::new(block_device(259, minor), EntityKind::BlockDevice, name)
@@ -412,19 +373,6 @@ mod tests {
             let busy = measured(2.7, 1);
             put(&mut snapshot, Metric::DiskBusy, id, SCOPE_DEVICE, busy);
         }
-        let mut link = |index, name: &str, speed: Option<&str>| {
-            let id: EntityId = network_interface("net:1", index);
-            let link = Entity::new(id.clone(), EntityKind::NetworkInterface, name);
-            let link = match speed {
-                Some(speed) => link.with(attributes::LINK_SPEED, speed),
-                None => link,
-            };
-            add(&mut snapshot, link);
-            let rate = measured(660.0, 1);
-            put(&mut snapshot, Metric::NetRxBps, id, SCOPE_INTERFACE, rate);
-        };
-        link(2, "enP7s7", Some("1000"));
-        link(3, "wlP9s9", None);
         let host = Entity::new(HOST, EntityKind::Host, "spark");
         let host = host.with(attributes::PRODUCT, "NVIDIA DGX Spark");
         add(&mut snapshot, host);
@@ -438,13 +386,6 @@ mod tests {
         assert_eq!(drive.model.as_deref(), Some("SAMSUNG MZALC4T0HBL1"));
         assert_eq!(drive.link.as_deref(), Some("Gen5 x4"));
         assert_eq!(drive.busy.value_f64(), Some(2.7));
-        let [link] = &told.links[..] else {
-            panic!("one link: {:?}", told.links)
-        };
-        assert_eq!(
-            (link.name.as_str(), link.link_speed),
-            ("enP7s7", Some(1_000))
-        );
         assert_eq!(told.kernel.cpus_held_back.value_f64(), Some(0.0));
         let product = (
             attributes::PRODUCT.to_owned(),

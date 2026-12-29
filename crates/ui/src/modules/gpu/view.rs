@@ -35,10 +35,17 @@ pub(super) fn draw(
     let title = format!("{} · {}", clean(&shown.label), clean(&shown.name));
     let style = theme.gpu_style(&shown.label, theme.section_title_style(&title));
     let title = Span::styled(title, style);
-    let mut rows = RowCursor::new(draw_titled_panel(canvas, area, &title, SWITCH_KEYS, theme));
+    let mut rows = RowCursor::new(draw_titled_panel(
+        canvas,
+        area,
+        &[title],
+        SWITCH_KEYS,
+        theme,
+    ));
     if let Some(row) = rows.next_row() {
         // The models tell which card each is (D-122).
         let choices = gpu.cards.iter().map(|card| Choice {
+            badge: None,
             text: gpu_with_model(&clean(&card.label), &clean(&card.name)),
             chosen: card.entity_id == shown.entity_id,
             color: theme.gpu_label_color(&card.label),

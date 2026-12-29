@@ -202,12 +202,13 @@ fn not_kept(error: &InfraError) -> String {
 
 /// The bytes of the closed blocks of a level that are kept: with a file days
 /// of seconds even of a busy machine, months of minutes and years of
-/// quarters, 32 MiB in all.
+/// quarters, 35 MiB in all.
 const fn budget(level: Level, on_disk: bool) -> usize {
     const MIB: usize = 1 << 20;
     match (level, on_disk) {
-        (Level::Second | Level::Quarter, true) => 12 * MIB,
+        (Level::Second, true) => 15 * MIB,
         (Level::Minute, true) => 8 * MIB,
+        (Level::Quarter, true) => 12 * MIB,
         (Level::Second, false) => 4 * MIB,
         (Level::Minute | Level::Quarter, false) => 2 * MIB,
     }

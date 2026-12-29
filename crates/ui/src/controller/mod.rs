@@ -385,15 +385,12 @@ impl Controller {
         if seen.scene.covered || seen.scene.tab.is_none() {
             return;
         }
-        let is_on_a_list = matches!(over, Some(Hit::Event(_)));
-        let on_the_machine = self.ui.asked.tab == Tab::System
-            && self.ui.system.page == SystemPage::Machine
-            && !is_on_a_list;
+        // Beside the list of troubles turns what is told of one.
+        let is_beside = matches!(over, Some(Hit::Details | Hit::Occurrence(_)));
         match step {
             _ if over == Some(&Hit::MemoryProcesses) => self.scroll_memory(step, seen),
-            // Under the list of the first page its blocks turn.
-            Step::Up if on_the_machine => self.step(Step::PageUp, seen),
-            Step::Down if on_the_machine => self.step(Step::PageDown, seen),
+            Step::Up if is_beside => self.step(Step::PageUp, seen),
+            Step::Down if is_beside => self.step(Step::PageDown, seen),
             _ => self.step(step, seen),
         }
     }
@@ -422,12 +419,16 @@ impl Controller {
             Hit::Bar(size) => self.take_bar(*size, seen),
             Hit::Chart(plot) => self.look_closer(*plot, column, seen),
             Hit::Timeline(plot) => self.zoom_timeline(*plot, column),
+            Hit::Span(span) => self.show_span(*span),
+            Hit::Moment(at_ms) => self.ui.replay.look_at(*at_ms),
             Hit::Power(index) => self.pick_power(*index, seen),
             Hit::Run(key) => self.click_run(key, seen),
             Hit::SystemPage(page) => self.show_system(*page),
             Hit::Event(number) => self.click_event(*number, seen),
+            Hit::Occurrence(number) => self.show_occurrence(*number),
+            Hit::LastSeconds => self.show_last_seconds(),
             Hit::Cpu => self.ui.cpu_open = !self.ui.cpu_open,
-            Hit::MemoryProcesses => {}
+            Hit::MemoryProcesses | Hit::Details => {}
             Hit::Unfold(panel) => self.toggle_fold(panel, seen),
             Hit::Setting(row) if self.ui.setting == *row => self.press(KeyCode::Enter, seen),
             Hit::Setting(row) => self.ui.setting = *row,
@@ -553,6 +554,9 @@ impl Controller {
         let history = &self.ui.history;
         match self.ui.asked.tab {
             Tab::OverviewHistory | Tab::GpuHistory => Some(&modules.history.as_deref()?.axis),
+            Tab::System if self.ui.system.shows_recorded() && self.ui.power.is_none() => {
+                Some(&modules.history.as_deref()?.axis)
+            }
             Tab::ProcessHistory if history.opened_from.is_some() => {
                 let opened = modules.process_history.as_deref()?.opened.as_ref();
                 let opened = opened.filter(|run| Some(&run.info.key) == history.run.as_ref());
@@ -564,6 +568,12 @@ impl Controller {
 
     /// How much one bar covers (D-77, D-78); the time in the middle stays.
     fn take_bar(&mut self, bar: BarSize, seen: &Seen<'_>) {
+        if self.ui.asked.tab == Tab::System && self.ui.system.page == SystemPage::Power {
+            // There a bar is of the recorded time, not of the last seconds
+            // or those looked into.
+            self.ui.system.recorded_power = true;
+            self.ui.power = None;
+        }
         let axis = self.axis(seen);
         let shown = self.stretch_mut();
         *shown = axis.map_or(Stretch { bar, until_s: None }, |axis| {

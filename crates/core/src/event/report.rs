@@ -29,7 +29,7 @@ pub struct Told<'a> {
 
 const GUIDE: [&str; 14] = [
     "This is what dgxtop knows of the errors of one machine. Times are local. Fields ending in _ms use Unix milliseconds.",
-    "problems: each trouble once, as the screen of dgxtop lists it; latest_event is the number of its event. What the kernel says at every start is only among the events.",
+    "problems: each trouble once. The screen of dgxtop shows equal ones that came one after the other as one row. latest_event is the number of its event. What the kernel says at every start is only among the events.",
     "events: the latest first. times is how often it happened from at to last. lines are the system's own, without registers and other programs' stacks.",
     "trace: what the kernel's own report says: the program, the CPU it kept busy (none: it only waited), the function it was in, the stack with the nearest function first, and the programs that waited.",
     "search_for finds what others wrote of the same trouble; report_to is where the vendor takes a new report.",

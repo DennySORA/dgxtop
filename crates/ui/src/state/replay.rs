@@ -14,7 +14,8 @@ use super::SystemState;
 const REFRESH_MS: i64 = 10_000;
 const MINUTE: i64 = 60_000;
 const INSPECT_MS: i64 = 10 * MINUTE;
-const SPANS: [i64; 7] = [
+/// How much time shows at once, the shortest first.
+pub(crate) const SPANS: [i64; 7] = [
     30_000,
     2 * MINUTE,
     INSPECT_MS,
@@ -75,14 +76,33 @@ impl Replay {
                     to_ms,
                 }
             },
-            |it| it.window,
+            |it| Window {
+                to_ms: self.so_far(it.window),
+                ..it.window
+            },
         )
+    }
+
+    /// Where the time around an incident ends: what is still to come would
+    /// be a blank in every chart.
+    fn so_far(&self, window: Window) -> i64 {
+        let now_ms = self.now_ms.div_euclid(REFRESH_MS) * REFRESH_MS;
+        if now_ms <= window.from_ms {
+            return window.to_ms;
+        }
+        window.to_ms.min(now_ms)
     }
 
     pub(crate) fn window(&self) -> Window {
         self.inspection
             .or(self.fixed)
             .unwrap_or_else(|| self.bounds())
+    }
+
+    /// Whether there is time to go to before the one shown, and after it.
+    pub(crate) fn has_beside(&self) -> (bool, bool) {
+        let (bounds, shown) = (self.bounds(), self.window());
+        (shown.from_ms > bounds.from_ms, shown.to_ms < bounds.to_ms)
     }
 
     /// Only the visible timeline asks for a read. While a refresh is in
@@ -201,6 +221,20 @@ impl Replay {
         self.position(at_ms, next, at_ms);
     }
 
+    /// Puts the cursor on `at_ms` in the time shown.
+    pub(crate) fn look_at(&mut self, at_ms: i64) {
+        let window = self.window();
+        self.fixed = Some(window);
+        self.pointer = Some(at_ms.clamp(window.from_ms, window.to_ms));
+    }
+
+    /// Shows `span` milliseconds around the cursor.
+    pub(crate) fn show_span(&mut self, span: i64) {
+        self.inspection = None;
+        let cursor = self.cursor();
+        self.position(cursor, span, cursor);
+    }
+
     pub(crate) const fn inspecting(&self) -> bool {
         self.inspection.is_some()
     }
@@ -242,4 +276,45 @@ impl Replay {
 
 fn width(window: Window) -> i64 {
     window.to_ms.saturating_sub(window.from_ms).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT_MS: i64 = 1_800_000_000_000;
+
+    /// Two hours after a trouble there are eight hours to show around it,
+    /// not twelve with a blank for those that are still to come.
+    #[test]
+    fn the_time_around_a_trouble_ends_with_the_present() {
+        let around = Window {
+            from_ms: AT_MS - 6 * HOUR_MS,
+            to_ms: AT_MS + 6 * HOUR_MS,
+        };
+        let mut replay = Replay {
+            incident: Some(Incident {
+                number: 1,
+                at_ms: AT_MS,
+                kind: "sudden stop",
+                window: around,
+            }),
+            ..Replay::default()
+        };
+        // What time it is is only known with the first answer.
+        assert_eq!(replay.window(), around);
+        replay.now_ms = AT_MS + 2 * HOUR_MS + 3_000;
+        let so_far = Window {
+            to_ms: AT_MS + 2 * HOUR_MS,
+            ..around
+        };
+        assert_eq!(replay.window(), so_far);
+        assert_eq!(replay.has_beside(), (false, false));
+        replay.zoom(true, AT_MS);
+        assert_eq!(width(replay.window()), 6 * HOUR_MS);
+        assert_eq!(replay.has_beside(), (true, false));
+        replay.reset();
+        replay.now_ms = AT_MS + DAY_MS;
+        assert_eq!(replay.window(), around);
+    }
 }

@@ -1,0 +1,573 @@
+//! The charts of the System page (D-187): panels of rows that all have the
+//! same columns, so what happened to one part is seen above what the next
+//! one did at that time.
+//!
+//! `chipset     48°C  ▂▂▃▃▅▅▆▆▅▃▂▂   61°C`: what it is of in its color, what
+//! it is now, its course over the time shown and the most it was. The names
+//! of these columns and what the panel comes to stand on its upper border,
+//! the clock on its lower one: a chart that fills its panel tells its scale.
+
+use std::sync::Arc;
+
+use dgxtop_core::event::clues::nominal_volts;
+use dgxtop_core::view::{
+    HistoryChartView, SYSTEM_MOST_COLUMNS, SYSTEM_NAME_COLUMNS, SYSTEM_NOW_COLUMNS, TimeAxis,
+};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::Span;
+
+use crate::color::{Ramp, Rgb};
+use crate::format::display_width;
+use crate::modules::history::axis::{Tick, draw_border_axis};
+use crate::num::{mark, saturate_u16};
+use crate::scene::{Canvas, Hit, WHEEL_WIDTH, Wheel};
+use crate::theme::{LevelScale, Subject, ThemePalette};
+use crate::widgets::{
+    Chart, draw_keys, draw_titled_panel, keys_width, parts_width, write_at_end, write_cut,
+};
+
+/// Marks a column where nothing was recorded.
+const NO_DATA: &str = "┈";
+/// Stands over the column that the cursor is on.
+const POINTER: &str = "▼";
+/// Stands over a column in which something went wrong.
+const MARK: &str = "●";
+/// The rows of a panel's two borders.
+pub(super) const BORDERS: u16 = 2;
+/// A strip gets no taller: from here on more rows say nothing more.
+const MOST_ROWS: u16 = 4;
+
+/// What stands where in a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Columns {
+    pub name: u16,
+    pub now: u16,
+    pub most: u16,
+}
+
+/// The places of a row's parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Places {
+    pub name: Rect,
+    /// Its last column stays blank before the plot.
+    pub now: Rect,
+    pub plot: Rect,
+    /// Its first column stays blank after the plot.
+    pub most: Rect,
+}
+
+impl Heads<'_> {
+    /// Those of the page's charts, without a clock.
+    pub(super) const fn of_the_system() -> Self {
+        Self {
+            columns: Columns::SYSTEM,
+            now: "now",
+            most: "max",
+            ticks: &[],
+            marks: &[],
+            pointer: None,
+            hit: Hit::Chart,
+        }
+    }
+}
+
+impl Columns {
+    /// Those the Manager counts the bars of a plot with.
+    pub(super) const SYSTEM: Self = Self {
+        name: SYSTEM_NAME_COLUMNS,
+        now: SYSTEM_NOW_COLUMNS,
+        most: SYSTEM_MOST_COLUMNS,
+    };
+
+    /// The columns of the plots in a panel of so many `columns` with its
+    /// borders.
+    pub(super) const fn plot(self, columns: u16) -> u16 {
+        columns.saturating_sub(BORDERS + self.name + self.now + self.most)
+    }
+
+    pub(super) fn places(self, area: Rect) -> Places {
+        let at = |x: u16, width: u16| Rect {
+            x: x.min(area.right()),
+            width: width.min(area.right().saturating_sub(x)),
+            ..area
+        };
+        let beside = self.name + self.now + self.most;
+        let plot = area.width.saturating_sub(beside);
+        let now = area.x + self.name;
+        Places {
+            name: at(area.x, self.name),
+            now: at(now, self.now),
+            plot: at(now + self.now, plot),
+            most: at(now + self.now + plot, self.most),
+        }
+    }
+}
+
+/// One row, or several where there is room, of a panel.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Strip {
+    pub name: Vec<Span<'static>>,
+    pub now: Span<'static>,
+    pub most: Span<'static>,
+    /// `avg 41°C`, or the highest of a rail, under the most where the strip
+    /// has a second row.
+    pub mean: Option<Span<'static>>,
+    pub chart: Option<Chart>,
+    /// The turns a minute of the fan that it is of.
+    pub turns: Option<f64>,
+    /// What a click on a column of its plot does, where that is not the same
+    /// on all of them.
+    pub hits: Vec<(u16, Hit)>,
+}
+
+/// What stands under one title.
+#[derive(Debug, Clone)]
+pub(super) struct Group {
+    pub title: &'static str,
+    pub subject: Subject,
+    /// What it comes to: `hottest chipset 48°C`.
+    pub fact: Vec<Span<'static>>,
+    /// The keys that act on its charts, where no fact stands.
+    pub keys: &'static str,
+    pub strips: Vec<Strip>,
+    /// The most rows each of them gets.
+    pub tallest: u16,
+    /// What the last column of this one is called, if not as the others'.
+    pub most: Option<&'static str>,
+    /// One chart beside all of the rows, which are its legend.
+    pub stack: Option<Chart>,
+}
+
+impl Group {
+    /// The panel of `strips`, unless there are none.
+    pub(super) fn of(
+        (title, subject): (&'static str, Subject),
+        strips: Vec<Strip>,
+    ) -> Option<Self> {
+        (!strips.is_empty()).then(|| Self {
+            title,
+            subject,
+            fact: Vec::new(),
+            keys: "",
+            strips,
+            tallest: MOST_ROWS,
+            most: None,
+            stack: None,
+        })
+    }
+
+    /// The rows it needs with its borders.
+    pub(super) fn least(&self) -> u16 {
+        saturate_u16(self.strips.len()) + BORDERS
+    }
+
+    /// What of it fills `rows` rows, and the rest of it. One chart beside
+    /// all of its rows stays whole.
+    pub(super) fn split(mut self, rows: u16) -> (Self, Option<Self>) {
+        if self.stack.is_some() {
+            return (self, None);
+        }
+        let rest = split_rows(&mut self.strips, rows);
+        let rest = rest.map(|strips| Self {
+            strips,
+            ..self.clone()
+        });
+        (self, rest)
+    }
+}
+
+/// Leaves in `all` what fills a panel of `rows` rows with its borders; the
+/// rest, which is never one row alone.
+pub(super) fn split_rows<T>(all: &mut Vec<T>, rows: u16) -> Option<Vec<T>> {
+    let room = usize::from(rows.saturating_sub(BORDERS)).max(1);
+    if all.len() <= room {
+        return None;
+    }
+    let is_lone = all.len() == room + 1 && room > 1;
+    Some(all.split_off(room - usize::from(is_lone)))
+}
+
+/// The heads of the columns, and the time the plots show.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Heads<'a> {
+    pub columns: Columns,
+    /// `now`, or `last` of a time that is over.
+    pub now: &'static str,
+    pub most: &'static str,
+    pub ticks: &'a [Tick],
+    /// The columns of the plots in which something went wrong.
+    pub marks: &'a [(u16, Color)],
+    /// The column of the plots that the cursor is on.
+    pub pointer: Option<u16>,
+    /// What a click on a plot does.
+    pub hit: fn(Rect) -> Hit,
+}
+
+/// How values are told: in the color of their level where it is known how
+/// much of them is much, and drawn against `top`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Scale {
+    pub levels: Option<LevelScale>,
+    pub top: Option<f64>,
+}
+
+impl Scale {
+    pub(super) const PERCENT: Self = Self::of_hundred(LevelScale::PERCENT);
+    pub(super) const TEMPERATURE: Self = Self::of_hundred(LevelScale::TEMPERATURE);
+    pub(super) const FAN: Self = Self::of_hundred(LevelScale::FAN);
+    /// Seldom more than a few percent, and never of a whole.
+    pub(super) const PRESSURE: Self = Self {
+        levels: Some(LevelScale::PRESSURE),
+        top: None,
+    };
+
+    const fn of_hundred(levels: LevelScale) -> Self {
+        Self {
+            levels: Some(levels),
+            top: Some(100.0),
+        }
+    }
+
+    /// Of watts, which can reach over the `limit` of their part for a moment.
+    pub(super) const fn of_limit(limit: f64, reached: f64) -> Self {
+        Self {
+            levels: Some(LevelScale::share_of(limit)),
+            top: Some(limit.max(reached)),
+        }
+    }
+
+    /// The style that `value` is written in.
+    pub(super) fn style(self, value: f64, theme: &ThemePalette) -> Style {
+        let level = |levels: LevelScale| theme.level_color(levels.level(value));
+        Style::new().fg(self.levels.map_or(theme.text, level))
+    }
+
+    /// The colors of its bars, all in `color` where no level is known.
+    pub(super) fn ramp(self, color: Color, theme: &ThemePalette) -> Ramp {
+        let one = || Ramp::from(Rgb::from(color));
+        self.levels.map_or_else(one, |levels| theme.ramp(levels))
+    }
+}
+
+/// `12.096 V`
+pub(super) fn volts(value: f64) -> String {
+    format!("{value:.3} V")
+}
+
+/// `to 12.096`, under the lowest that a rail was.
+pub(super) fn up_to(high: f64, theme: &ThemePalette) -> Span<'static> {
+    Span::styled(format!("to {high:.3}"), theme.muted_style())
+}
+
+/// Where and how a rail's volts are drawn: what it may leave its nominal by
+/// fills the height, so noise stays flat and a dip is seen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct RailScale {
+    lowest: f64,
+    span: f64,
+}
+
+/// A rail may be so far off its nominal by the ATX standard; one without a
+/// nominal is drawn within at least as much around where it stands.
+const RAIL_REACH: f64 = 0.05;
+/// The lowest reading still has so much of a row.
+const RAIL_FOOT: f64 = 0.06;
+
+impl RailScale {
+    /// Of `rail`, which stood between `low` and `high` over the time shown.
+    pub(super) fn of(rail: &str, low: f64, high: f64) -> Self {
+        let middle = nominal_volts(rail).unwrap_or_else(|| low.midpoint(high));
+        let reach = (middle * RAIL_REACH).max(middle - low).max(high - middle);
+        Self {
+            lowest: middle - reach,
+            span: 2.0 * reach,
+        }
+    }
+
+    /// `volts` as a share of the height.
+    pub(super) fn share(self, volts: f64) -> f64 {
+        if self.span <= 0.0 {
+            return RAIL_FOOT;
+        }
+        ((volts - self.lowest) / self.span).clamp(RAIL_FOOT, 1.0)
+    }
+}
+
+/// The bars of a rail on a scale of its own: teal around its nominal, red
+/// where the ATX standard ends.
+pub(super) fn rail_chart(rail: &str, volts: &[Option<f64>], theme: &ThemePalette) -> Chart {
+    let known = || volts.iter().copied().flatten();
+    let low = known().fold(f64::INFINITY, f64::min);
+    let high = known().fold(f64::NEG_INFINITY, f64::max);
+    let scale = RailScale::of(rail, low, high);
+    let shares: Vec<Option<f64>> = volts
+        .iter()
+        .map(|volts| volts.map(|volts| scale.share(volts)))
+        .collect();
+    let color = |color: Color| Rgb::from(color);
+    let steady = color(theme.subject_color(Subject::Power));
+    let (warning, danger) = (color(theme.warning), color(theme.danger));
+    let ramp = if nominal_volts(rail).is_some() {
+        let colors = [danger, warning, steady, steady, steady, warning, danger];
+        Ramp::new(Arc::from(colors), 0.0, 1.0)
+    } else {
+        Ramp::from(steady)
+    };
+    Chart::of_bars(&shares, None, ramp)
+        .max(Some(1.0))
+        .mark_gaps(NO_DATA, theme.border)
+}
+
+/// Draws `group` into `area`, its rows as tall as that lets them be.
+pub(super) fn draw_group(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    group: Group,
+    heads: &Heads<'_>,
+    theme: &ThemePalette,
+) {
+    let title = Span::styled(group.title, theme.subject_title(group.subject));
+    let inner = draw_titled_panel(canvas, area, &[title], &[], theme);
+    if inner.is_empty() {
+        return;
+    }
+    let places = heads.columns.places(inner);
+    draw_heads(canvas, area, &places, &group, heads, theme);
+    let count = saturate_u16(group.strips.len()).max(1);
+    let (each, mut over) = (inner.height / count, inner.height % count);
+    if let Some(stack) = group.stack {
+        stack.draw(canvas, places.plot);
+        canvas.hit(places.plot, (heads.hit)(places.plot));
+        // The rows of a legend stand evenly: what is left over is under them.
+        over = 0;
+    }
+    let mut y = inner.y;
+    for (index, strip) in (0..).zip(group.strips) {
+        let height = (each + u16::from(index < over)).min(inner.bottom().saturating_sub(y));
+        if height > 0 {
+            strip.draw(canvas, Rect { y, height, ..inner }, heads, theme);
+        }
+        y += height;
+    }
+}
+
+/// The names of the columns on the upper border over them, between these
+/// what the panel comes to, and the clock on the lower border.
+fn draw_heads(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    places: &Places,
+    group: &Group,
+    heads: &Heads<'_>,
+    theme: &ThemePalette,
+) {
+    let on = |place: Rect, y: u16| Rect {
+        y,
+        height: 1,
+        ..place
+    };
+    let head = |canvas: &mut Canvas<'_>, place: Rect, name: &str| {
+        if !name.is_empty() {
+            let name = Span::styled(format!(" {name} "), theme.label_style());
+            write_at_end(canvas, place, &[name]);
+        }
+    };
+    let title = saturate_u16(display_width(group.title)) + 2;
+    if title <= places.name.width + 2 {
+        head(canvas, on(places.now, area.y), heads.now);
+    }
+    head(
+        canvas,
+        on(places.most, area.y),
+        group.most.unwrap_or(heads.most),
+    );
+    if !group.fact.is_empty() {
+        let mut fact = vec![Span::raw(" ")];
+        fact.extend(group.fact.iter().cloned());
+        fact.push(Span::raw(" "));
+        let start = places.plot.x.max(area.x + 1 + title);
+        let width = parts_width(&fact);
+        if start + width <= places.plot.right() {
+            write_cut(canvas, Rect::new(start, area.y, width, 1), &fact);
+        }
+    }
+    let keys = keys_width(group.keys);
+    if group.fact.is_empty() && keys > 0 && keys + 2 <= places.plot.width {
+        let place = Rect::new(places.plot.x, area.y, keys + 2, 1);
+        canvas.write(place, &" ".repeat(usize::from(keys + 2)), Style::new());
+        draw_keys(canvas, (place.x + 1, area.y), group.keys, theme);
+    }
+    let foot = on(places.plot, area.bottom().saturating_sub(1));
+    draw_border_axis(canvas, foot, heads.ticks, theme);
+    let marks = heads
+        .marks
+        .iter()
+        .map(|(column, color)| (*column, MARK, *color));
+    let pointer = heads.pointer.map(|column| (column, POINTER, theme.accent));
+    for (column, mark, color) in marks.chain(pointer) {
+        if column < places.plot.width {
+            let place = Rect::new(places.plot.x + column, area.y, 1, 1);
+            canvas.write(place, mark, Style::new().fg(color));
+        }
+    }
+}
+
+impl Strip {
+    pub(super) fn draw(
+        self,
+        canvas: &mut Canvas<'_>,
+        area: Rect,
+        heads: &Heads<'_>,
+        theme: &ThemePalette,
+    ) {
+        let places = heads.columns.places(area);
+        let top = |place: Rect| Rect { height: 1, ..place };
+        let turns = self.turns.filter(|_| places.name.width > WHEEL_WIDTH);
+        let wheel = if turns.is_some() { WHEEL_WIDTH } else { 0 };
+        let name = Rect {
+            width: places.name.width.saturating_sub(wheel + 1),
+            ..top(places.name)
+        };
+        write_cut(canvas, name, &self.name);
+        if let Some(turns) = turns {
+            let color = self.name.first().and_then(|name| name.style.fg);
+            canvas.wheel(Wheel {
+                x: places.name.right() - WHEEL_WIDTH,
+                y: area.y,
+                rpm: mark(turns),
+                color: color.unwrap_or(theme.text).into(),
+            });
+        }
+        let now = Rect {
+            width: places.now.width.saturating_sub(1),
+            ..top(places.now)
+        };
+        write_at_end(canvas, now, &[self.now]);
+        write_at_end(canvas, top(places.most), &[self.most]);
+        if area.height > 1
+            && let Some(mean) = self.mean
+        {
+            let under = Rect {
+                y: area.y + 1,
+                ..top(places.most)
+            };
+            write_at_end(canvas, under, &[mean]);
+        }
+        if let Some(chart) = self.chart
+            && !places.plot.is_empty()
+        {
+            chart.draw(canvas, places.plot);
+            if self.hits.is_empty() {
+                canvas.hit(places.plot, (heads.hit)(places.plot));
+            }
+            for (column, hit) in self.hits {
+                let x = places.plot.x + column;
+                let bar = Rect {
+                    x,
+                    width: 1,
+                    ..places.plot
+                };
+                canvas.hit(bar.intersection(places.plot), hit);
+            }
+        } else if !places.plot.is_empty() && !self.name.is_empty() {
+            let gaps = NO_DATA.repeat(usize::from(places.plot.width));
+            canvas.write(top(places.plot), &gaps, theme.border_style());
+        }
+    }
+}
+
+/// The bars of `recorded` against `top`, or its own peak.
+pub(super) fn chart_of(
+    recorded: &HistoryChartView,
+    axis: &TimeAxis,
+    color: impl Into<Ramp>,
+    top: Option<f64>,
+    theme: &ThemePalette,
+) -> Chart {
+    Chart::of_bars(&recorded.means, axis.came_ns, color)
+        .max(top.or(recorded.peak))
+        .fading(theme.surface)
+        .mark_gaps(NO_DATA, theme.border)
+}
+
+/// A name in the color of the part it is of.
+pub(super) fn part_name(name: String, theme: &ThemePalette) -> Vec<Span<'static>> {
+    let style = Style::new().fg(theme.part_color(&name));
+    vec![Span::styled(name, style)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stage::at_rest;
+
+    fn group(title: &'static str, strips: usize) -> Group {
+        let strip = |at: usize| Strip {
+            name: vec![Span::raw(format!("part {at}"))],
+            now: Span::raw("48°C"),
+            most: Span::raw("61°C"),
+            mean: Some(Span::raw("avg 50°C")),
+            chart: Some(Chart::of_bars(&[Some(48.0); 40], None, Rgb::default())),
+            ..Strip::default()
+        };
+        Group {
+            title,
+            subject: Subject::Cooling,
+            fact: vec![Span::raw("hottest part 1")],
+            keys: "",
+            strips: (1..=strips).map(strip).collect(),
+            tallest: MOST_ROWS,
+            most: None,
+            stack: None,
+        }
+    }
+
+    /// The borders name the columns over them, and every part of a row
+    /// stands under its name; the last one ends one column before the
+    /// corner, as the title begins one after it.
+    #[test]
+    fn a_panel_says_what_its_columns_are() {
+        let heads = Heads::of_the_system();
+        let area = Rect::new(0, 0, 80, 4);
+        let screen = at_rest(area, |canvas| {
+            let group = group("Temperature", 2);
+            draw_group(canvas, area, group, &heads, ThemePalette::dark());
+        });
+        let (head, row) = (screen.row(0), screen.row(1));
+        let ends = |text: &str, word: &str| {
+            let before = text.split_once(word).unwrap().0;
+            display_width(before) + display_width(word)
+        };
+        assert!(head.contains("hottest part 1"), "{head}");
+        assert_eq!(ends(&head, "now"), ends(&row, "48°C"));
+        assert_eq!(ends(&head, "max") + 1, ends(&row, "61°C"));
+        assert!(row.contains("part 1"), "{row}");
+        // In a narrow place the plot gives way before a word does.
+        let narrow = Rect::new(0, 0, 30, 4);
+        let screen = at_rest(narrow, |canvas| {
+            let group = group("Temperature", 2);
+            draw_group(canvas, narrow, group, &heads, ThemePalette::dark());
+        });
+        assert!(screen.row(1).contains("part 1"), "{}", screen.row(1));
+        assert!(screen.row(1).contains("48°C"), "{}", screen.row(1));
+    }
+
+    /// Noise stays flat, a dip to where the standard ends reaches the foot.
+    #[test]
+    fn a_rail_is_drawn_against_what_it_may_be() {
+        let scale = RailScale::of("+12 V", 11.98, 12.02);
+        assert!((scale.share(12.0) - 0.5).abs() < 1e-9);
+        assert!((scale.share(12.02) - scale.share(11.98)).abs() < 0.04);
+        assert!((scale.share(12.6) - 1.0).abs() < 1e-9);
+        assert!((scale.share(11.0) - RAIL_FOOT).abs() < 1e-9);
+        // Further out than allowed: all of it is still told apart.
+        let far = RailScale::of("+12 V", 10.8, 12.0);
+        assert!(far.share(11.1) > far.share(10.9));
+        // A rail without a nominal is drawn around where it stands.
+        let core = RailScale::of("CPU core", 1.10, 1.30);
+        assert!(core.share(1.10) < core.share(1.30));
+        let nothing = RailScale::of("CPU core", 0.0, 0.0);
+        assert!((nothing.share(0.0) - RAIL_FOOT).abs() < 1e-9);
+    }
+}

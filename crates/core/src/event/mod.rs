@@ -7,6 +7,7 @@ pub mod clues;
 pub mod comparison;
 pub mod evidence;
 pub mod figures;
+pub mod folds;
 pub mod limits_before;
 pub mod log;
 pub mod package;
@@ -21,14 +22,18 @@ use serde::{Deserialize, Serialize};
 
 use self::clues::Clue;
 use self::figures::Record;
+use self::folds::Fold;
 use self::problems::Problem;
 use self::trace::{Trace, Versions};
 
 /// Lines kept with an event at most, and the bytes of one.
 pub const MOST_LINES: usize = 48;
 pub const LINE_BYTES: usize = 400;
-/// Words of a line that tells of a failure, in small letters.
-const FAILURES: [&str; 24] = [
+/// What a stop's summary says after what it was: another time every time.
+const AWAY: &str = ", back after ";
+/// Words of a line that tells of a failure, in small letters, or how they
+/// begin.
+pub const FAILURES: [&str; 24] = [
     "fail",
     "error",
     "assert",
@@ -319,6 +324,14 @@ impl Event {
         }
     }
 
+    /// The summary without for how long the machine was away: what equal
+    /// stops have in common.
+    #[must_use]
+    pub fn how(&self) -> &str {
+        let summary = self.summary.as_str();
+        summary.split_once(AWAY).map_or(summary, |(how, _)| how)
+    }
+
     /// What finds the reports of others about the same trouble.
     #[must_use]
     pub fn search(&self, kind: EventKind) -> Option<String> {
@@ -390,8 +403,10 @@ pub struct Logged {
 pub struct EventsView {
     /// The latest first.
     pub events: Vec<Logged>,
-    /// What the pages list of them.
+    /// Each trouble among them once.
     pub problems: Vec<Problem>,
+    /// What the pages list of those.
+    pub folds: Vec<Fold>,
     /// Compact summaries of the machine's stops, shared across draws.
     pub comparison: comparison::History,
     /// Why what the system writes down cannot be read.

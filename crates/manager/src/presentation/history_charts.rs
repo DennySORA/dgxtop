@@ -1,19 +1,23 @@
 //! Which series the history is drawn of: on the history view what the
-//! Overview shows, over a longer time (D-46, D-50), on the GPU view the power
-//! of the GPUs whose bar needs the highest draw recorded (D-118).
+//! Overview shows, over a longer time (D-46, D-50), on the System view what
+//! only a look inside the machine tells (D-187), on the GPU view the power of
+//! the GPUs whose bar needs the highest draw recorded (D-118).
 
 use std::collections::BTreeSet;
 
 use dgxtop_core::entity::{CPU, Entity, HOST, MEMORY, PACKAGE_PREFIX, SOC};
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::Metric;
+use dgxtop_core::snapshot::Entry;
 use dgxtop_core::view::{HistoryChartKind, TEMPERATURE_SCALE_C};
 
 use super::cells::Cells;
 use super::disk::charted_disk;
+use super::fans::turning;
 use super::gpus::{gpus, has_unified_memory, model_of};
 use super::labels::label_text;
 use super::network::ranked_interfaces;
+use super::system::{HOLDERS, name_of, named_rails, warm_parts, whole_drives};
 use crate::history::ChartSpec;
 
 /// GPUs charted at most.
@@ -44,6 +48,39 @@ pub(crate) fn history_charts(cells: &Cells<'_>, shown: &[ChartSpec]) -> Vec<Char
     let busiest = || ranked_interfaces(cells).into_iter().next();
     if let Some(interface) = kept(HistoryChartKind::NetworkReceive).or_else(busiest) {
         charts.add_interface(interface);
+    }
+    charts.specs
+}
+
+/// The charts of the System view (D-187), each with the name its row has
+/// there: who holds the RAM, then every temperature, fan and drive, and what
+/// the machine draws of which rail.
+pub(crate) fn system_charts(cells: &Cells<'_>) -> Vec<ChartSpec> {
+    use HistoryChartKind as Kind;
+    let mut charts = Charts::of(cells);
+    let ram = ram_total(cells);
+    for (holder, metric) in HOLDERS {
+        charts.add(Kind::MemoryHeld(holder), "", metric, MEMORY, ram);
+    }
+    for (label, entry) in warm_parts(cells) {
+        charts.add_entry(Kind::PartTemperature, &label, entry, CELSIUS);
+    }
+    for (label, entry) in turning(cells) {
+        charts.add_entry(Kind::FanSpeed, &label, entry, None);
+    }
+    for drive in whole_drives(cells) {
+        let (id, name) = (drive.id.as_str(), label_text(&drive.name));
+        charts.add(Kind::DriveBusy, &name, Metric::DiskBusy, id, PERCENT);
+    }
+    for (label, entry) in named_rails(cells) {
+        charts.add_entry(Kind::BoardVoltage, &label, entry, None);
+    }
+    charts.add(Kind::TotalPower, "", Metric::HostPowerTotal, HOST, None);
+    charts.add_packages(Kind::CpuPower, Metric::CpuPowerPackage, None);
+    for gpu in gpus(cells.snapshot).into_iter().take(MAX_GPUS) {
+        let (id, name) = (gpu.id.as_str(), name_of(gpu));
+        let limit = cells.cell(Metric::GpuPowerLimit, id).value_f64();
+        charts.add(Kind::GpuPower, &name, Metric::GpuPowerDraw, id, limit);
     }
     charts.specs
 }
@@ -121,9 +158,18 @@ impl<'c, 'a> Charts<'c, 'a> {
         entity: &str,
         scale_max: Option<f64>,
     ) {
-        let Some(entry) = self.cells.entry(metric, entity) else {
-            return;
-        };
+        if let Some(entry) = self.cells.entry(metric, entity) {
+            self.add_entry(kind, subject, entry, scale_max);
+        }
+    }
+
+    fn add_entry(
+        &mut self,
+        kind: HistoryChartKind,
+        subject: &str,
+        entry: &Entry,
+        scale_max: Option<f64>,
+    ) {
         let series = entry.series.clone();
         self.specs.push(ChartSpec {
             kind,
@@ -249,11 +295,12 @@ impl<'c, 'a> Charts<'c, 'a> {
 mod tests {
     use dgxtop_core::entity::{
         EntityKind, SCOPE_DEVICE, SCOPE_GPU, SCOPE_HOST, SCOPE_INTERFACE, SCOPE_SOC, SCOPE_SYSTEM,
-        attributes,
+        attributes, block_layer,
     };
     use dgxtop_core::recorded::is_charted;
     use dgxtop_core::snapshot::Snapshot;
-    use dgxtop_core::testing::{add, measured, put, snapshot};
+    use dgxtop_core::testing::{self, add, measured, put, snapshot};
+    use dgxtop_core::view::MemoryHolder;
     use dgxtop_state::Trends;
 
     use super::*;
@@ -453,6 +500,82 @@ mod tests {
             .values
             .retain(|entry| entry.series.entity.as_str() != NVME);
         assert_eq!(disk(&charts_beside(&snapshot, &shown)), "sda");
+    }
+
+    /// The System view names every part as its row does, and all it draws is
+    /// kept, so its charts go back in time as the history's do.
+    #[test]
+    fn the_system_view_charts_the_inside_of_the_machine() {
+        let mut snapshot = everything();
+        for (_, metric) in HOLDERS {
+            tell(&mut snapshot, metric, MEMORY, SCOPE_SYSTEM, 8e9);
+        }
+        for (id, kind, name, metric, value) in [
+            (
+                "sensor:in0",
+                EntityKind::Sensor,
+                "+12 V",
+                Metric::BoardVoltage,
+                12.1,
+            ),
+            (
+                "sensor:in7",
+                EntityKind::Sensor,
+                "voltage pin 7",
+                Metric::BoardVoltage,
+                0.9,
+            ),
+            (
+                "sensor:temp1",
+                EntityKind::Sensor,
+                "chipset",
+                Metric::BoardTemperature,
+                48.0,
+            ),
+            ("fan:1", EntityKind::Fan, "fan 1", Metric::FanSpeed, 1_160.0),
+        ] {
+            add(&mut snapshot, Entity::new(id, kind, name));
+            tell(&mut snapshot, metric, id, SCOPE_DEVICE, value);
+        }
+        let disk = Entity::new(NVME, EntityKind::BlockDevice, "nvme0n1");
+        let whole = disk.with(attributes::BLOCK_LAYER, block_layer::DISK);
+        add(&mut snapshot, whole);
+        tell(&mut snapshot, Metric::DiskBusy, NVME, SCOPE_DEVICE, 3.0);
+
+        let charts = system_charts(&cells(&snapshot, &Trends::default()));
+        let shown = charts.iter();
+        let shown = shown.map(|chart| (chart.kind, chart.subject.as_str(), chart.scale_max));
+        let shown: Vec<(Kind, &str, Option<f64>)> = shown.collect();
+        let ram = Some(64e9);
+        assert_eq!(
+            shown,
+            [
+                (Kind::MemoryHeld(MemoryHolder::Kernel), "", ram),
+                (Kind::MemoryHeld(MemoryHolder::Devices), "", ram),
+                (Kind::MemoryHeld(MemoryHolder::Programs), "", ram),
+                (Kind::MemoryHeld(MemoryHolder::Shared), "", ram),
+                (Kind::MemoryHeld(MemoryHolder::Cache), "", ram),
+                (Kind::MemoryHeld(MemoryHolder::Free), "", ram),
+                (Kind::PartTemperature, "CPU", CELSIUS),
+                (Kind::PartTemperature, "CPU 0p", CELSIUS),
+                (Kind::PartTemperature, "SoC", CELSIUS),
+                (Kind::PartTemperature, "nvme0n1", CELSIUS),
+                (Kind::PartTemperature, "chipset", CELSIUS),
+                (Kind::FanSpeed, "fan 1", None),
+                (Kind::DriveBusy, "nvme0n1", PERCENT),
+                (Kind::BoardVoltage, "+12 V", None),
+                (Kind::TotalPower, "", None),
+                (Kind::CpuPower, "CPU 0", None),
+                (Kind::CpuPower, "CPU 1", None),
+                (Kind::GpuPower, "GPU 0 · GB10", None),
+                (Kind::GpuPower, "GPU 1 · RTX", Some(72.0)),
+            ]
+        );
+        for chart in &charts {
+            assert!(is_charted(&chart.series), "{:?}", chart.series);
+        }
+        let nothing = system_charts(&cells(&testing::snapshot(), &Trends::default()));
+        assert_eq!(nothing, []);
     }
 
     #[test]

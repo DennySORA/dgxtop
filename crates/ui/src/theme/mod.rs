@@ -5,6 +5,7 @@
 mod colors;
 mod levels;
 mod palettes;
+mod subjects;
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -20,6 +21,7 @@ use crate::color::{Ramp, Rgb, mix_oklab};
 use crate::format::{CellTone, cell_tone, gpu_number};
 pub(crate) use colors::MemoryRow;
 pub(crate) use levels::LevelScale;
+pub(crate) use subjects::Subject;
 
 /// The number `color` has on a terminal of sixteen colors, where it names
 /// something that must not be mistaken for something else there.

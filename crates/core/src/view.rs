@@ -477,7 +477,8 @@ pub struct MemoryPart {
 }
 
 /// The machine itself (D-167): where its memory is, how warm its parts are,
-/// what its fans, its drives and its kernel do.
+/// what its fans, its drives and its kernel do. What another view shows of it
+/// is not here (D-187).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemView {
     pub memory_total: MetricCell,
@@ -492,7 +493,6 @@ pub struct SystemView {
     /// The rails of the power supply and what the board makes of them.
     pub voltages: Vec<(String, MetricCell)>,
     pub drives: Vec<DriveView>,
-    pub links: Vec<InterfaceView>,
     pub connections: ConnectionsView,
     pub kernel: KernelView,
     /// The machine and what it runs, by attribute key
@@ -550,9 +550,7 @@ pub struct KernelView {
     pub context_switches: MetricCell,
     pub interrupts: MetricCell,
     pub tasks_started: MetricCell,
-    pub tasks_running: MetricCell,
     pub tasks_blocked: MetricCell,
-    pub tasks_total: MetricCell,
     /// How long heat slowed each CPU package down since the boot.
     pub throttle_time: Vec<LabeledCell>,
     /// CPUs whose firmware gave them less than was asked for.
@@ -820,6 +818,51 @@ pub const fn history_bars(columns: u16) -> usize {
     if plot == 0 { 1 } else { plot * 2 }
 }
 
+/// From this width on the System page has two panes (D-187): what it draws
+/// at the left, what that means in words at the right.
+pub const SYSTEM_TWO_PANES_WIDTH: u16 = 104;
+/// The columns of a row of its charts beside the plot: what it is of, what
+/// it is now, and the most it was, each with the space after it.
+pub const SYSTEM_NAME_COLUMNS: u16 = 20;
+pub const SYSTEM_NOW_COLUMNS: u16 = 10;
+pub const SYSTEM_MOST_COLUMNS: u16 = 10;
+/// The narrowest and the widest its right pane is.
+const SYSTEM_SIDE_COLUMNS: (u16, u16) = (46, 76);
+
+/// The columns of the System page's right pane on a terminal `columns` wide:
+/// three eighths of it; none where the panes stand under each other.
+#[must_use]
+pub const fn system_side_columns(columns: u16) -> u16 {
+    if columns < SYSTEM_TWO_PANES_WIDTH {
+        return 0;
+    }
+    let (least, most) = SYSTEM_SIDE_COLUMNS;
+    let share = columns / 8 * 3;
+    if share < least {
+        least
+    } else if share > most {
+        most
+    } else {
+        share
+    }
+}
+
+/// Columns of a plot on the System page of a terminal `columns` wide.
+#[must_use]
+pub const fn system_plot_columns(columns: u16) -> u16 {
+    let side = system_side_columns(columns);
+    let gap = if side == 0 { 0 } else { 1 };
+    let beside = SYSTEM_NAME_COLUMNS + SYSTEM_NOW_COLUMNS + SYSTEM_MOST_COLUMNS;
+    columns.saturating_sub(side + gap + 2 + beside)
+}
+
+/// The bars such a plot shows, as [`history_bars`].
+#[must_use]
+pub const fn system_bars(columns: u16) -> usize {
+    let plot = system_plot_columns(columns) as usize;
+    if plot == 0 { 1 } else { plot * 2 }
+}
+
 /// What a history chart shows (D-46); the Viewer picks its words and colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryChartKind {
@@ -855,6 +898,14 @@ pub enum HistoryChartKind {
     /// (D-148).
     GpuMemoryActivity,
     GpuFanSpeed,
+    /// What the System page draws of the machine's inside (D-187): who
+    /// holds the RAM, how warm each part is, how fast each fan turns, what
+    /// each rail of the board gives and how busy each drive is.
+    MemoryHeld(MemoryHolder),
+    PartTemperature,
+    FanSpeed,
+    BoardVoltage,
+    DriveBusy,
 }
 
 impl HistoryChartKind {

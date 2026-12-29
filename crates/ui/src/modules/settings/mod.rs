@@ -259,6 +259,7 @@ impl Columns {
 fn draw_values(canvas: &mut Canvas<'_>, place: Rect, field: Field, show: &Show<'_>) {
     let values = field.values(&show.ui.settings).into_iter();
     let choices = values.map(|value| Choice {
+        badge: None,
         text: value.text,
         chosen: value.chosen,
         color: value.color,

@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use dgxtop_compression::{Grain, Track};
 use dgxtop_core::bars::{Bar, Window};
 use dgxtop_core::course::{Course, Told};
+use dgxtop_core::entity::{attributes, block_layer};
 use dgxtop_core::identity::Series;
+use dgxtop_core::metric::Metric;
 use dgxtop_core::recorded::{CHARTED_METRICS, StoredSeries, is_charted};
 use dgxtop_core::snapshot::{Snapshot, Value};
 
@@ -61,7 +63,7 @@ impl ChartedSeries {
         let told = CHARTED_METRICS
             .into_iter()
             .flat_map(|metric| snapshot.values.of(metric))
-            .filter(|entry| is_charted(&entry.series));
+            .filter(|entry| is_kept(&entry.series, snapshot));
         for entry in told {
             let is_told = entry.current(now.boot_ns).is_some();
             let line = match self.0.get_mut(&entry.series) {
@@ -120,6 +122,17 @@ impl ChartedSeries {
             })
             .collect()
     }
+}
+
+/// How busy a drive is, is kept of the drive alone: its partitions and the
+/// volumes on them have no chart.
+fn is_kept(series: &Series, snapshot: &Snapshot) -> bool {
+    let is_drive = || {
+        let device = snapshot.entity(&series.entity);
+        let layer = device.and_then(|device| device.attribute(attributes::BLOCK_LAYER));
+        layer == Some(block_layer::DISK)
+    };
+    is_charted(series) && (series.metric != Metric::DiskBusy || is_drive())
 }
 
 /// A mean is taken to be of three intervals at most, not of the hours the

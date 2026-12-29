@@ -1,0 +1,293 @@
+//! The keys and clicks of the System view.
+
+use dgxtop_core::bars::BarSize;
+use dgxtop_core::event::timeline::DAY_MS;
+use dgxtop_core::event::{EventClass, EventsView};
+
+use super::*;
+use crate::state::{DayWidth, SystemPage};
+use crate::test_fixtures::{
+    EVENTS_MS, LIMITED, Recorder, equal_stops, lowered_limit, samples, system_history,
+};
+
+/// Gives the System view the charts, the samples and the recorder that it
+/// has in the program.
+fn equip(desk: &mut Desk) {
+    desk.model.modules.history = Some(Arc::new(system_history()));
+    desk.model.power = Some(Arc::new(samples(EVENTS_MS)));
+    desk.controller.timeline = Some(Arc::new(Recorder));
+}
+
+fn desk() -> Desk {
+    let mut desk = Desk::on(Tab::System);
+    equip(&mut desk);
+    desk
+}
+
+/// The same with three equal stops, after these `keys`, each on the screen
+/// that the one before it left.
+pub(super) fn prepare(desk: &mut Desk, keys: &str) {
+    equip(desk);
+    desk.model.events = Arc::new(EventsView::new(equal_stops(3), None, true));
+    for key in keys.split(' ') {
+        desk.keys(key);
+        desk.wait(1);
+    }
+}
+
+fn desk_with(events: Vec<dgxtop_core::event::Logged>) -> Desk {
+    let mut desk = desk();
+    desk.model.events = Arc::new(EventsView::new(events, None, true));
+    desk
+}
+
+impl Desk {
+    fn page(&self) -> SystemPage {
+        self.ui().system.page
+    }
+
+    fn bar(&self) -> BarSize {
+        self.ui().history.charts.bar
+    }
+}
+
+/// `←`/`→` and a click on a name lead to every page and round again.
+#[test]
+fn the_pages_stand_beside_each_other() {
+    let mut desk = desk();
+    for page in SystemPage::ALL {
+        assert_eq!(desk.page(), page);
+        desk.keys("l");
+    }
+    assert_eq!(desk.page(), SystemPage::Machine);
+    desk.keys("Left");
+    assert_eq!(desk.page(), SystemPage::Timeline);
+    desk.click("Hardware & kernel");
+    assert_eq!(desk.page(), SystemPage::Class(EventClass::Hardware));
+}
+
+/// The charts of the machine change their time with the keys of the history
+/// tabs, and share it with them.
+#[test]
+fn the_machine_goes_through_the_time_as_the_history_does() {
+    let mut desk = desk();
+    assert_eq!(desk.bar(), BarSize::OneMinute);
+    desk.keys("Z");
+    let wider = desk.bar();
+    assert!(wider > BarSize::OneMinute, "{wider:?}");
+    desk.keys("z");
+    assert_eq!(desk.bar(), BarSize::OneMinute);
+    desk.click_on(&Hit::Bar(BarSize::OneHour));
+    assert_eq!(desk.bar(), BarSize::OneHour);
+    desk.keys("[");
+    assert!(desk.ui().history.charts.until_s.is_some());
+    desk.keys("Esc");
+    assert_eq!(
+        desk.ui().history.charts.until_s,
+        None,
+        "back at the present"
+    );
+    assert_eq!(desk.page(), SystemPage::Machine);
+    desk.keys("3");
+    assert_eq!(desk.bar(), BarSize::OneHour);
+}
+
+/// On the Power page the last seconds are what is finer than the finest bar.
+#[test]
+fn the_last_seconds_are_the_closest_look_at_the_power() {
+    let mut desk = desk();
+    desk.keys("p");
+    assert_eq!(desk.page(), SystemPage::Power);
+    let is_recorded = |desk: &Desk| desk.ui().system.recorded_power;
+    assert!(!is_recorded(&desk));
+    desk.keys("z ]");
+    assert!(!is_recorded(&desk), "nothing is finer or later");
+    desk.keys("Z");
+    assert!(is_recorded(&desk));
+    assert_eq!(desk.bar(), BarSize::ALL[1]);
+    desk.keys("Z");
+    assert_eq!(desk.bar(), BarSize::ALL[2]);
+    desk.keys("z z");
+    assert!(!is_recorded(&desk));
+    desk.click_on(&Hit::Bar(BarSize::OneHour));
+    assert!(is_recorded(&desk));
+    desk.click("last 30s");
+    assert!(!is_recorded(&desk));
+}
+
+/// What is chosen on a history tab is no choice of the Power page.
+#[test]
+fn a_bar_picked_on_another_tab_leaves_the_last_seconds() {
+    let mut desk = desk();
+    desk.keys("p 3 Z 5");
+    assert_eq!(desk.page(), SystemPage::Power);
+    assert!(!desk.ui().system.recorded_power);
+}
+
+/// Several stops in one row: `[` goes to the one before, `]` to the one
+/// after, a click to any, and what is opened stays when a new one comes.
+#[test]
+fn equal_stops_are_gone_through_one_by_one() {
+    let mut desk = desk_with(equal_stops(3));
+    desk.keys("l");
+    assert!(desk.screen().contains("1 of 3"), "{}", desk.screen().text());
+    desk.keys("[");
+    assert!(desk.screen().contains("2 of 3"));
+    desk.keys("[ [ [");
+    assert!(
+        desk.screen().contains("3 of 3"),
+        "the first is the last one"
+    );
+    desk.keys("]");
+    assert!(desk.screen().contains("2 of 3"));
+    desk.click_on(&Hit::Occurrence(200));
+    assert!(desk.screen().contains("1 of 3"));
+    desk.keys("[ Enter");
+    assert!(desk.ui().system.is_open);
+    let mut events = equal_stops(3);
+    let mut new = events[0].clone();
+    new.number = 201;
+    new.event.at_ms += DAY_MS / 24;
+    new.event.last_ms = new.event.at_ms + 40_000;
+    events.insert(0, new);
+    desk.model.events = Arc::new(EventsView::new(events, None, true));
+    desk.read();
+    let shown = desk.screen();
+    assert!(
+        shown.contains("3 of 4") && shown.contains("#199"),
+        "{}",
+        shown.text()
+    );
+    desk.keys("Esc");
+    assert!(!desk.ui().system.is_open);
+}
+
+/// The first click puts the cursor on a trouble, the second opens it; the
+/// wheel beside the list turns what is told of it.
+#[test]
+fn the_mouse_picks_opens_and_turns() {
+    let mut desk = desk();
+    desk.keys("l");
+    desk.click_on(&Hit::Event(98));
+    assert_eq!(desk.ui().system.event, Some(98));
+    assert!(!desk.ui().system.is_open);
+    let details = desk.screen().area_of(&Hit::Details).unwrap();
+    let place = (details.x + 1, details.y + 1);
+    desk.mouse(MouseEventKind::ScrollDown, place);
+    assert_eq!(desk.ui().system.event, Some(98), "the list stays");
+    desk.click_on(&Hit::Event(98));
+    assert!(desk.ui().system.is_open);
+}
+
+#[test]
+fn the_days_get_wider_and_narrower() {
+    let mut desk = desk();
+    desk.keys("l z");
+    assert_eq!(desk.ui().system.day_width, DayWidth::Wide);
+    desk.keys("z Z Z Z");
+    assert_eq!(desk.ui().system.day_width, DayWidth::Half);
+}
+
+/// The timeline opens at the trouble under the cursor, goes through its time
+/// and comes back to it.
+#[test]
+fn the_timeline_opens_at_a_trouble_and_comes_back_to_it() {
+    let mut desk = desk();
+    desk.keys("l j t");
+    desk.wait(1);
+    assert_eq!(desk.page(), SystemPage::Timeline);
+    let shown = desk.screen();
+    assert!(shown.contains("#98 standstill"), "{}", shown.text());
+    let span = |desk: &Desk| {
+        let window = desk.ui().replay.window();
+        window.to_ms - window.from_ms
+    };
+    desk.click_on(&Hit::Span(3_600_000));
+    desk.wait(1);
+    assert_eq!(span(&desk), 3_600_000);
+    desk.keys("z");
+    assert_eq!(span(&desk), 600_000);
+    desk.wait(1);
+    let before = desk.ui().replay.window().from_ms;
+    desk.keys("[");
+    assert_eq!(desk.ui().replay.window().from_ms, before - 300_000);
+    desk.wait(1);
+    desk.keys("Esc");
+    assert_eq!(desk.page(), SystemPage::Class(EventClass::Crashes));
+    assert_eq!(desk.ui().system.event, Some(98));
+}
+
+/// A click on what went wrong puts the cursor there without moving the time.
+#[test]
+fn a_trouble_of_the_time_shown_leads_the_cursor_to_it() {
+    let mut desk = desk();
+    desk.keys("t");
+    desk.wait(1);
+    let window = desk.ui().replay.window();
+    desk.click_on(&Hit::Moment(EVENTS_MS));
+    assert_eq!(desk.ui().replay.cursor(), EVENTS_MS);
+    assert_eq!(desk.ui().replay.window(), window);
+}
+
+/// From the limits the way leads to who changed them.
+#[test]
+fn a_limit_leads_to_its_last_change() {
+    let mut events = equal_stops(1);
+    events.push(lowered_limit(12, EVENTS_MS - DAY_MS));
+    let mut desk = desk_with(events);
+    desk.keys("p c");
+    assert_eq!(desk.page(), SystemPage::Class(EventClass::Hardware));
+    assert_eq!(desk.ui().system.event, Some(12));
+    let shown = desk.screen();
+    assert!(shown.contains("power limit changed"), "{}", shown.text());
+    let place = LIMITED.split_once(" · ").unwrap().1;
+    assert!(shown.contains(place), "{}", shown.text());
+}
+
+/// A poll of the last seconds stays while others come, and the keys go along
+/// them.
+#[test]
+fn a_poll_is_looked_into_and_left_again() {
+    let mut desk = desk();
+    desk.keys("p p");
+    let index = |desk: &Desk| desk.ui().power.as_ref().map(|power| power.index);
+    assert_eq!(index(&desk), Some(299));
+    desk.model.power = Some(Arc::new(samples(EVENTS_MS + 5_000)));
+    desk.read();
+    assert!(desk.screen().contains("Poll 300 of 300"));
+    desk.keys(", [");
+    assert_eq!(index(&desk), Some(288));
+    desk.keys("Home");
+    assert_eq!(index(&desk), Some(0));
+    desk.keys("y");
+    assert!(desk.controller.clipboard.is_some());
+    desk.keys("Esc");
+    assert_eq!(index(&desk), None);
+    assert_eq!(desk.page(), SystemPage::Power);
+    // Another time than that of the polls leads away from them.
+    desk.keys("p Z");
+    assert_eq!(index(&desk), None);
+    assert!(desk.ui().system.recorded_power);
+    desk.click("last 30s");
+    desk.keys("p");
+    assert!(index(&desk).is_some());
+    desk.click("last 30s");
+    assert_eq!(index(&desk), None);
+    assert!(!desk.ui().system.recorded_power);
+    // A trouble without samples has none to look into.
+    let mut desk = desk_with(equal_stops(1));
+    desk.keys("l p");
+    assert_eq!(index(&desk), None);
+}
+
+/// Without a recorder the timeline says so and can be left.
+#[test]
+fn the_timeline_without_a_recorder_can_be_left() {
+    let mut desk = desk();
+    desk.controller.timeline = None;
+    desk.keys("t");
+    desk.wait(1);
+    assert!(desk.screen().contains("needs an active recorder"));
+    desk.keys("Enter z , Esc Esc");
+    assert_eq!(desk.page(), SystemPage::Machine);
+}

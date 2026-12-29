@@ -1,0 +1,104 @@
+//! The row over the charts of the System page that says what time they show
+//! (D-187): the sizes of a bar as on the history tabs, with the same keys,
+//! then the time itself while it is over, or how much of it was recorded.
+
+use dgxtop_core::bars::BarSize;
+use dgxtop_core::view::HistoryView;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+
+use crate::format::display_width;
+use crate::modules::Show;
+use crate::modules::history::axis::{earlier_time, with_time_keys};
+use crate::modules::history::{ZOOM_KEYS, recorded_notes, size_choices};
+use crate::num::saturate_u16;
+use crate::scene::Canvas;
+use crate::theme::ThemePalette;
+use crate::widgets::{Choice, draw_choices, draw_keys, keys_width};
+
+/// What stands before the sizes is the closest look there is: it only opens.
+const ZOOM_OUT_KEY: &str = "Z zoom out";
+
+/// Blank columns between the choices and what stands at the right end.
+const GAP: u16 = 2;
+
+/// Draws the sizes of a bar, one of them lit unless `lead` is chosen, which
+/// stands before them, and at the right end the time shown and its keys.
+pub(super) fn draw(canvas: &mut Canvas<'_>, row: Rect, lead: Option<Choice>, show: &Show<'_>) {
+    let theme = show.theme;
+    let is_led = lead.as_ref().is_some_and(|lead| lead.chosen);
+    let sizes = size_choices(&BarSize::ALL[1..], show.ui.history.charts.bar);
+    let sizes = sizes.into_iter().map(|size| Choice {
+        chosen: size.chosen && !is_led,
+        ..size
+    });
+    let rest = draw_choices(canvas, row, "bar", lead.into_iter().chain(sizes), theme);
+    let history = show.model.modules.history.as_deref();
+    let history = history.filter(|_| !is_led);
+    let axis = history.map(|history| &history.axis);
+    let zoom = if is_led { ZOOM_OUT_KEY } else { ZOOM_KEYS };
+    let keys = with_time_keys(&[zoom], axis);
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    write_tail(canvas, rest, (&notes(history, theme), &keys), theme);
+}
+
+/// `12-25 22:14 – 23:44` while that is not the present, else how much of the
+/// time shown was recorded, the fullest first.
+fn notes(history: Option<&HistoryView>, theme: &ThemePalette) -> Vec<(String, Color)> {
+    let Some(history) = history else {
+        return Vec::new();
+    };
+    let earlier = earlier_time(&history.axis);
+    if !earlier.is_empty() {
+        let time = earlier.trim_start_matches(" · ").to_owned();
+        return vec![(time, theme.warning)];
+    }
+    let notes = recorded_notes(history).into_iter();
+    notes.map(|note| (note, theme.text_muted)).collect()
+}
+
+/// Writes at the right end of `rest` the first of `notes` that fits before
+/// the first of `keys`, else the first of these alone.
+fn write_tail(
+    canvas: &mut Canvas<'_>,
+    rest: Rect,
+    (notes, keys): (&[(String, Color)], &[&str]),
+    theme: &ThemePalette,
+) {
+    let both = notes
+        .iter()
+        .flat_map(|note| keys.iter().map(move |keys| (Some(note), *keys)));
+    let alone = keys.iter().map(|keys| (None, *keys));
+    let mut fitting = both.chain(alone);
+    fitting.find(|(note, keys)| write_end(canvas, rest, (*note, keys), theme));
+}
+
+/// The columns that [`write_end`] needs for `note` without any keys.
+pub(super) fn end_width(note: &str) -> u16 {
+    saturate_u16(display_width(note)) + 2 * GAP
+}
+
+/// Writes `note` and then `keys` at the right end of `rest`, if there is
+/// room for both; whether there was.
+pub(super) fn write_end(
+    canvas: &mut Canvas<'_>,
+    rest: Rect,
+    (note, keys): (Option<&(String, Color)>, &str),
+    theme: &ThemePalette,
+) -> bool {
+    let note = note.filter(|(text, _)| !text.is_empty());
+    let wide = note.map_or(0, |(text, _)| saturate_u16(display_width(text)));
+    let between = if wide == 0 { 0 } else { GAP };
+    if wide + between + keys_width(keys) + GAP > rest.width {
+        return false;
+    }
+    let x = rest.right() - keys_width(keys);
+    if let Some((text, color)) = note {
+        let place = Rect::new((x + 1).saturating_sub(GAP + wide), rest.y, wide, 1);
+        canvas.write(place, text, Style::new().fg(*color));
+    }
+    if !canvas.is_printed() {
+        draw_keys(canvas, (x, rest.y), keys, theme);
+    }
+    true
+}

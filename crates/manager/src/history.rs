@@ -1,6 +1,6 @@
-//! The recorded charts of the screen: on the history view bars of the size
-//! asked for, on the GPU view the days of power its power bars scale to, and
-//! those of the run that is opened.
+//! The recorded charts of the screen: on the history view and on the System
+//! view bars of the size asked for, on the GPU view the days of power its
+//! power bars scale to, and those of the run that is opened.
 //!
 //! The presentation picks the series ([`ChartSpec`]). Every chart of a page
 //! draws the same bars, aligned to the local clock: up to the one that holds
@@ -17,6 +17,7 @@ use dgxtop_core::identity::Series;
 use dgxtop_core::process_model::{RunDetail, RunRequest};
 use dgxtop_core::view::{
     HistoryChartKind, HistoryChartView, HistoryView, SessionState, TimeAxis, history_bars,
+    system_bars,
 };
 use dgxtop_history::{History, Pages};
 
@@ -282,6 +283,7 @@ fn refresh_ns(step_s: i64) -> u64 {
 const fn asked(session: &SessionState, columns: u16) -> Option<(Stretch, usize)> {
     match session.view {
         ViewKind::History => Some((session.charts, history_bars(columns))),
+        ViewKind::System => Some((session.charts, system_bars(columns))),
         ViewKind::GpuDetail => {
             let days = Stretch {
                 bar: BarSize::OneDay,
@@ -289,7 +291,7 @@ const fn asked(session: &SessionState, columns: u16) -> Option<(Stretch, usize)>
             };
             Some((days, POWER_DAYS))
         }
-        ViewKind::Overview | ViewKind::System | ViewKind::Settings => None,
+        ViewKind::Overview | ViewKind::Settings => None,
     }
 }
 
@@ -449,6 +451,11 @@ mod tests {
         assert_eq!((axis.end_s() + 20_700) % HOUR_S, 0, "a local hour");
         assert_eq!(axis.recorded, (latest_s, latest_s), "nothing yet");
         assert_eq!(view.disk, DiskHistory::Off);
+
+        let on_system = on(ViewKind::System, BarSize::OneHour);
+        let system = desk.view(&on_system, &[cpu()]).drawn.unwrap();
+        assert_eq!(system.axis.shown(), 88, "of a plot of 44 columns");
+        assert_eq!(system.axis.end_s(), axis.end_s());
 
         let on_gpu = on(ViewKind::GpuDetail, BarSize::OneHour);
         let days = desk.view(&on_gpu, &[]).drawn.unwrap();

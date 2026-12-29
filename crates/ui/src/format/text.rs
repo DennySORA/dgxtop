@@ -85,13 +85,13 @@ fn leading(characters: impl Iterator<Item = char>, budget: usize) -> Vec<char> {
 /// eight characters of a UUID that label a GPU without one.
 const MAX_GPU_NUMBER_DIGITS: usize = 3;
 
-/// `3` of `GPU 3` and of `GPU 3 · RTX 5080`: the number of the GPU a text
-/// names, which picks its color (D-123); `None` for a GPU labelled by its
-/// UUID (`GPU 1a2b3c4d`).
+/// `3` of `GPU 3`, of `GPU 3 · RTX 5080` and of `GPU 3 RTX 5080`: the number
+/// of the GPU a text names, which picks its color (D-123); `None` for a GPU
+/// labelled by its UUID (`GPU 1a2b3c4d`).
 #[must_use]
 pub fn gpu_number(name: &str) -> Option<u32> {
-    let label = name.split(" · ").next().unwrap_or(name);
-    let number = label.trim().strip_prefix("GPU ")?;
+    let number = name.trim().strip_prefix("GPU ")?;
+    let number = number.split(' ').next().unwrap_or(number);
     let digits = 1..=MAX_GPU_NUMBER_DIGITS;
     if !digits.contains(&number.len()) || !number.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -213,6 +213,7 @@ mod tests {
         assert_eq!(gpu_number("GPU 0"), Some(0));
         assert_eq!(gpu_number(" GPU 12 "), Some(12));
         assert_eq!(gpu_number("GPU 3 · NVIDIA GeForce RTX 5080"), Some(3));
+        assert_eq!(gpu_number("GPU 1 RTX 3060 · 0000:07:00.0"), Some(1));
         assert_eq!(gpu_number("GPU 1a2b3c4d · RTX 5080"), None);
         assert_eq!(gpu_number("GPU 1a2b3c4d"), None);
         assert_eq!(gpu_number("GPU 12345678"), None);

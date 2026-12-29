@@ -19,6 +19,8 @@ use crate::state::Message;
 use crate::test_fixtures::{self, finished_run, process_key, processes_view};
 use crate::viewer;
 
+mod system;
+
 /// A controller and the screen in front of it. A Manager that answers at
 /// once has the readings of the view asked for ready with the next key.
 struct Desk {
@@ -269,7 +271,7 @@ const NOTHING_SELECTED: &str = "no visible selected process: select one in the p
 #[test]
 fn every_key_a_screen_names_does_something() {
     type Prepare = fn(&mut Desk);
-    let screens: [(Tab, Prepare); 15] = [
+    let screens: [(Tab, Prepare); 21] = [
         (Tab::Overview, |desk| desk.keys("j")),
         (Tab::Overview, |desk| desk.keys("j z")),
         (Tab::Overview, |desk| desk.keys("i n")),
@@ -288,8 +290,14 @@ fn every_key_a_screen_names_does_something() {
             desk.keys("Enter");
         }),
         (Tab::ProcessHistory, |desk| desk.keys("Space d")),
-        (Tab::System, |desk| desk.keys("l")),
-        (Tab::System, |desk| desk.keys("l Enter")),
+        (Tab::System, |desk| system::prepare(desk, "Z [")),
+        (Tab::System, |desk| system::prepare(desk, "l [")),
+        (Tab::System, |desk| system::prepare(desk, "l [ Enter")),
+        (Tab::System, |desk| system::prepare(desk, "p")),
+        (Tab::System, |desk| system::prepare(desk, "p Z [")),
+        (Tab::System, |desk| system::prepare(desk, "p p ,")),
+        (Tab::System, |desk| system::prepare(desk, "t z z z ,")),
+        (Tab::System, |desk| system::prepare(desk, "t Enter")),
         // A setting with values on both sides of the one it has.
         (Tab::Settings, |desk| desk.keys("j j")),
     ];

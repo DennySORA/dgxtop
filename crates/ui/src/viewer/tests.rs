@@ -52,7 +52,7 @@ fn every_view_is_drawn_at_every_size() {
         WIDE,
         (300, 90),
     ];
-    let states: [(Tab, Change); 14] = [
+    let states: [(Tab, Change); 16] = [
         (Tab::Overview, |_| {}),
         (Tab::Overview, |ui| ui.zoomed = true),
         (Tab::Overview, |ui| ui.cpu_open = true),
@@ -71,6 +71,8 @@ fn every_view_is_drawn_at_every_size() {
             ui.system.page = SystemPage::Class(EventClass::Crashes);
             ui.system.is_open = true;
         }),
+        (Tab::System, |ui| ui.system.page = SystemPage::Power),
+        (Tab::System, |ui| ui.system.page = SystemPage::Timeline),
         (Tab::ProcessHistory, |_| {}),
         (Tab::ProcessHistory, |ui| {
             ui.history.opened_from = Some(ui.shown);

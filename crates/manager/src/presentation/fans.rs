@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 use dgxtop_core::entity::{Entity, EntityKind};
 use dgxtop_core::metric::{Metric, Unit};
+use dgxtop_core::snapshot::Entry;
 use dgxtop_core::view::FanView;
 
 use super::cells::{Cells, nothing};
@@ -12,13 +13,18 @@ use super::gpus::has_unified_memory;
 /// The machine's own: nobody tells what is asked of them, only how fast they
 /// turn.
 pub(super) fn machine_fans(cells: &Cells<'_>) -> Vec<FanView> {
-    let fans = cells.each(EntityKind::Fan, Metric::FanSpeed).into_iter();
+    let fans = turning(cells).into_iter();
     let view = |(label, entry)| FanView {
         label,
         speed: nothing(Unit::Percent),
         rpm: cells.cell_of(entry),
     };
     fans.map(view).collect()
+}
+
+/// How fast each of the machine's own turns.
+pub(super) fn turning<'a>(cells: &Cells<'a>) -> Vec<(String, &'a Entry)> {
+    cells.each(EntityKind::Fan, Metric::FanSpeed)
 }
 
 /// Those on the card of `gpu`: 2 before 10.

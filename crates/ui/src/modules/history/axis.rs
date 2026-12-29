@@ -31,21 +31,26 @@ const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
 /// A tick: the bars left of it, two a column, and its label.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Tick {
+pub(in crate::modules) struct Tick {
     bars: u16,
     label: String,
 }
 
 /// The ticks of `axis` under `width` columns of its bars at local times on
 /// round steps, the latest first.
-pub(super) fn clock_ticks(axis: &TimeAxis, width: u16) -> Vec<Tick> {
-    // Seconds on the local clock from here on.
+pub(in crate::modules) fn clock_ticks(axis: &TimeAxis, width: u16) -> Vec<Tick> {
     let end = axis.end_s() + i64::from(axis.utc_offset_s);
     let span = axis.window.step_s * 2 * i64::from(width);
-    if span <= 0 {
+    ticks_between((end - span, end), width)
+}
+
+/// The same under `width` columns from `start` to `end`, seconds on the
+/// local clock.
+pub(in crate::modules) fn ticks_between((start, end): (i64, i64), width: u16) -> Vec<Tick> {
+    let span = end.saturating_sub(start);
+    if span <= 0 || width == 0 {
         return Vec::new();
     }
-    let start = end - span;
     let mut steps = STEPS.into_iter();
     let step = steps.find(|step| span / step <= MAX_TICKS);
     let step = step.unwrap_or(LONGEST_STEP);
@@ -60,7 +65,7 @@ pub(super) fn clock_ticks(axis: &TimeAxis, width: u16) -> Vec<Tick> {
             } else {
                 format_local_clock
             };
-            let bars = (tick - start) / axis.window.step_s;
+            let bars = (tick - start) * 2 * i64::from(width) / span;
             Tick {
                 bars: u16::try_from(bars).unwrap_or(u16::MAX),
                 label: label(tick * NANOS_PER_SECOND, 0),
@@ -85,9 +90,31 @@ pub(super) fn draw_axis(canvas: &mut Canvas<'_>, plot: Rect, ticks: &[Tick], the
     }
 }
 
+/// Draws `ticks` into the lower border of the panel that `plot` is in, whose
+/// row it is given: `┴18:00──────┴19:00`. A panel full of charts has its
+/// clock without giving up a row for it.
+pub(in crate::modules) fn draw_border_axis(
+    canvas: &mut Canvas<'_>,
+    plot: Rect,
+    ticks: &[Tick],
+    theme: &ThemePalette,
+) {
+    let mut free_until = plot.right();
+    for tick in ticks {
+        let x = plot.x + (tick.bars / 2).min(plot.width.saturating_sub(1));
+        let width = saturate_u16(display_width(&tick.label));
+        if x + width < free_until {
+            let cells = canvas.buffer_mut();
+            cells.set_string(x, plot.y, "┴", theme.muted_style());
+            cells.set_string(x + 1, plot.y, &tick.label, theme.label_style());
+            free_until = x;
+        }
+    }
+}
+
 /// `keys`, the fullest first, each after those that move the time `axis`
 /// shows, then these alone.
-pub(super) fn with_time_keys(keys: &[&str], axis: Option<&TimeAxis>) -> Vec<String> {
+pub(in crate::modules) fn with_time_keys(keys: &[&str], axis: Option<&TimeAxis>) -> Vec<String> {
     let time = axis.map(|axis| match (axis.has_earlier(), axis.is_earlier()) {
         (true, true) => "[/] time · Esc now",
         (false, true) => "] later · Esc now",
@@ -102,7 +129,7 @@ pub(super) fn with_time_keys(keys: &[&str], axis: Option<&TimeAxis>) -> Vec<Stri
 }
 
 /// ` · 12-25 22:14 – 23:44` for a title while `axis` shows an earlier time.
-pub(super) fn earlier_time(axis: &TimeAxis) -> String {
+pub(in crate::modules) fn earlier_time(axis: &TimeAxis) -> String {
     if !axis.is_earlier() {
         return String::new();
     }

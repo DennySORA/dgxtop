@@ -13,6 +13,7 @@ mod choices;
 mod keys;
 mod meter;
 mod panel;
+mod parts;
 mod rows;
 mod rule;
 mod scroll;
@@ -25,12 +26,13 @@ pub(crate) use blocks::{
 };
 pub(crate) use chart::Chart;
 pub(crate) use choices::{Choice, choices_width, draw_choices, light_box, light_row};
-pub(crate) use keys::{Caps, caps_width};
+pub(crate) use keys::{Caps, caps_width, draw_keys, keys_width};
 pub(crate) use meter::Meter;
 pub(crate) use panel::{
     EMPTY_PANEL_ROWS, draw_empty_panel, draw_panel, draw_titled_panel, note_hidden_rows,
     note_on_border, paint_card, say,
 };
+pub(crate) use parts::{parts_width, write_at_end, write_between, write_cut};
 pub(crate) use rows::{RowCursor, split_columns};
 pub(crate) use rule::{
     ARROWS_TURN, PAGE_KEYS_TURN, Tail, draw_divider, draw_on_border, draw_rule, page_tails,

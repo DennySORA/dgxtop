@@ -294,9 +294,8 @@ impl<'a> Evidence<'a> {
             let distance = (then - *middle) / then.abs().max(f64::MIN_POSITIVE);
             if share <= RARE && distance >= FAR {
                 let words = format!(
-                    "{} {} was at {}, reached in {} of the {} before",
-                    column.part,
-                    column.metric.label(),
+                    "{} was at {}, reached in {} of the {} before",
+                    named(column),
                     level(column.metric, then),
                     percent(share),
                     self.span()
@@ -311,6 +310,19 @@ impl<'a> Evidence<'a> {
         let found = found.into_iter().take(MOST_UNUSUAL);
         found.map(|(.., words)| words).collect()
     }
+}
+
+/// `GPU 0 power peak`: what a value is of, then what it is, without the word
+/// for the kind of part that its name tells already.
+fn named(column: &Column) -> String {
+    let Column { part, metric, .. } = column;
+    let label = metric.label();
+    let what = match label.split_once(' ') {
+        Some((kind @ ("CPU" | "GPU"), what)) if part.starts_with(kind) => what,
+        Some(("Disk" | "Board", what)) => what,
+        _ => label,
+    };
+    format!("{part} {what}")
 }
 
 impl FullMemory {
@@ -446,9 +458,27 @@ mod tests {
         );
         assert_eq!(unusual.len(), 1);
         assert!(
-            unusual[0].contains("was at 450 W, reached in none"),
+            unusual[0].starts_with("GPU 0 power peak was at 450 W, reached in none"),
             "{unusual:?}"
         );
+    }
+
+    /// `GPU 0 GPU power peak` would say one word twice.
+    #[test]
+    fn a_part_is_named_once() {
+        let of = |part: &str, metric| {
+            named(&Column {
+                part: part.to_owned(),
+                metric,
+                kept: Kept::Highest,
+            })
+        };
+        let machine = of("machine", Metric::HostPowerTotal);
+        assert_eq!(machine, "machine CPU + GPU power");
+        assert_eq!(of("CPU", Metric::CpuUtilizationTotal), "CPU total");
+        assert_eq!(of("nvme0n1", Metric::DiskReadBps), "nvme0n1 read");
+        let chipset = of("chipset", Metric::BoardTemperature);
+        assert_eq!(chipset, "chipset temperature");
     }
 
     #[test]

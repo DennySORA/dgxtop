@@ -17,16 +17,16 @@ use std::sync::Arc;
 use dgxtop_core::action::Signal;
 use dgxtop_core::bars::{BarSize, Stretch};
 use dgxtop_core::commands::{Command, ViewKind};
-use dgxtop_core::event::EventClass;
+use dgxtop_core::event::folds::Fold;
 use dgxtop_core::event::power::Trace;
-use dgxtop_core::event::problems::Problem;
+use dgxtop_core::event::{EventClass, EventsView};
 use dgxtop_core::identity::{EntityId, ProcessKey};
 use dgxtop_core::view::{RunRowView, SessionState};
 
 pub(crate) use filter::FilterText;
 pub(crate) use messages::{Answer, Message, Messages};
 pub(crate) use processes::ProcessList;
-pub(crate) use replay::Replay;
+pub(crate) use replay::{Replay, SPANS};
 pub(crate) use settings::ShownSettings;
 
 use crate::num::beside;
@@ -240,11 +240,48 @@ pub(crate) struct PowerInspection {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SystemState {
     pub page: SystemPage,
-    /// The number of the trouble under the cursor; the first one listed
-    /// until another is picked.
+    /// The number of the row under the cursor; the first one listed until
+    /// another is picked.
     pub event: Option<i64>,
+    /// Which trouble of that row is told of, by its number; the latest until
+    /// another is picked.
+    pub occurrence: Option<i64>,
     /// It has the view to itself.
     pub is_open: bool,
+    /// The Power page shows what is recorded, not the last seconds.
+    pub recorded_power: bool,
+    /// How much room each day has in the chart under a list of troubles.
+    pub day_width: DayWidth,
+}
+
+/// The more room a day has the fewer of them show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DayWidth {
+    /// Two columns.
+    Wide,
+    #[default]
+    Column,
+    Half,
+}
+
+impl DayWidth {
+    /// The bars of a chart that it takes, two a column.
+    pub(crate) const fn bars(self) -> usize {
+        match self {
+            Self::Wide => 4,
+            Self::Column => 2,
+            Self::Half => 1,
+        }
+    }
+
+    /// The next one, closer or farther; the last one stays.
+    pub(crate) const fn step(self, closer: bool) -> Self {
+        match (self, closer) {
+            (Self::Half, true) | (Self::Wide, false) => Self::Column,
+            (_, true) => Self::Wide,
+            (_, false) => Self::Half,
+        }
+    }
 }
 
 impl SystemState {
@@ -252,10 +289,25 @@ impl SystemState {
         matches!(self.page, SystemPage::Timeline)
     }
 
-    /// The row of the trouble under the cursor; `None` when there are none.
-    pub(crate) fn row_in(&self, problems: &[&Problem]) -> Option<usize> {
-        let found = problems.iter().position(|it| Some(it.number) == self.event);
-        (!problems.is_empty()).then(|| found.unwrap_or(0))
+    /// The page has charts of recorded time, whose bars can be longer.
+    pub(crate) const fn shows_recorded(&self) -> bool {
+        match self.page {
+            SystemPage::Machine => true,
+            SystemPage::Power => self.recorded_power,
+            SystemPage::Class(_) | SystemPage::Timeline => false,
+        }
+    }
+
+    /// The place of the row under the cursor; `None` when there are none.
+    pub(crate) fn row_in(&self, rows: &[&Fold]) -> Option<usize> {
+        let found = rows.iter().position(|row| Some(row.number) == self.event);
+        (!rows.is_empty()).then(|| found.unwrap_or(0))
+    }
+
+    /// Which trouble of `row` is told of, 0 the latest.
+    pub(crate) fn occurrence_in(&self, row: &Fold, view: &EventsView) -> usize {
+        let picked = |number| view.members(row).position(|it| it.number == number);
+        self.occurrence.and_then(picked).unwrap_or(0)
     }
 }
 

@@ -28,7 +28,7 @@
 //!
 //! Its other pages are the Process History tab ([`runs`], D-75, D-76).
 
-mod axis;
+pub(super) mod axis;
 mod layout;
 mod panels;
 mod run_header;
@@ -74,7 +74,7 @@ const EVERY_GPU: &str = "GPU Overview";
 /// fullest that fits first: the letters stand in for the arrows on a
 /// keyboard without them (D-111). They are the same on every page with
 /// charts (D-183).
-pub(super) const ZOOM_KEYS: &str = "z/Z zoom";
+pub(in crate::modules) const ZOOM_KEYS: &str = "z/Z zoom";
 /// The GPU History's on a host of several GPUs (D-107). Each panel names
 /// its own fold key (D-114).
 const GPU_AND_ZOOM_KEYS: &[&str] = &[
@@ -265,8 +265,9 @@ fn scroll_tails(above: usize, below: usize, [full, short]: [&'static str; 2]) ->
 }
 
 /// The `sizes` a bar can have, which is `chosen`.
-fn size_choices(sizes: &[BarSize], chosen: BarSize) -> Vec<Choice> {
+pub(in crate::modules) fn size_choices(sizes: &[BarSize], chosen: BarSize) -> Vec<Choice> {
     let sizes = sizes.iter().map(|size| Choice {
+        badge: None,
         text: size.token().to_owned(),
         chosen: *size == chosen,
         color: None,
@@ -286,12 +287,14 @@ fn gpu_choices(
         return Vec::new();
     }
     let every = Choice {
+        badge: None,
         text: EVERY_GPU.to_owned(),
         chosen: picked.is_none(),
         color: None,
         hit: Hit::EveryGpu,
     };
     let each = gpus.iter().map(|gpu| Choice {
+        badge: None,
         text: gpu.name.clone(),
         chosen: Some(gpu) == picked,
         color: theme.gpu_label_color(&gpu.name),
@@ -330,7 +333,7 @@ fn draw_bar_row(
 /// why, while the time shown is only partly recorded (D-51): kept in memory
 /// only, the history starts with dgxtop; kept on disk, it lacks the times
 /// dgxtop did not run.
-fn recorded_notes(history: &HistoryView) -> Vec<String> {
+pub(in crate::modules) fn recorded_notes(history: &HistoryView) -> Vec<String> {
     let axis = &history.axis;
     let recorded = history.charts.iter().map(|chart| chart.held_s);
     let Some(recorded) = recorded.reduce(f64::max) else {
