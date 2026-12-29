@@ -1,5 +1,5 @@
-//! The energy counters of `/sys/class/powercap`: Intel's RAPL, which AMD's
-//! Zen has under the same name.
+//! The energy counters of `/sys/class/powercap` and what the packages may
+//! draw: Intel's RAPL, which AMD's Zen has under the same name.
 //!
 //! A counter holds microjoules since some moment and starts again past the
 //! range it declares. Only root may read it: anyone else is refused, which
@@ -29,25 +29,31 @@ pub struct Powercap {
     clock: Arc<dyn TimeProvider>,
     told: Option<Catalog>,
     /// By the places of their sources.
-    counters: Vec<Counter>,
+    files: Vec<Kept>,
     buffer: Vec<u8>,
 }
 
 #[derive(Debug)]
-struct Counter {
+struct Kept {
     file: KeptFile,
-    group: ReadGroup,
-    /// It counts from zero again past this; zero where the driver does not
-    /// say: nothing follows then from a count that went back.
-    modulus: u64,
+    holds: Holds,
+}
+
+/// What a file of a domain holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// The energy taken. It counts from zero again past `modulus`, which is
+    /// zero where the driver does not say: nothing follows then from a count
+    /// that went back.
+    Energy { modulus: u64 },
+    /// The microwatts it may draw.
+    Limit,
 }
 
 impl fmt::Debug for Powercap {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("Powercap");
-        debug
-            .field("counters", &self.counters)
-            .finish_non_exhaustive()
+        debug.field("files", &self.files).finish_non_exhaustive()
     }
 }
 
@@ -58,7 +64,7 @@ impl Powercap {
             root,
             clock,
             told: None,
-            counters: Vec::new(),
+            files: Vec::new(),
             buffer: Vec::new(),
         }
     }
@@ -100,19 +106,21 @@ fn source(zone: &str, name: &str) -> Option<Source> {
     (name == "psys").then(|| source(platform()).usable())
 }
 
-/// What the package that the domain `zone` is may draw.
+/// What the package that the domain `zone` is may draw. It is read with the
+/// energy: the group of the mainboard is `hwmon`'s, and no reader is asked
+/// for one that is not its own.
 fn limit_source(zone: &str, name: &str) -> Option<Source> {
     let package = package(name)?;
     let (entity, scope) = (entity::cpu_package(package), entity::scope_package(package));
     let series = Series::new(Metric::CpuPowerLimit, entity, scope);
     let id = format!("powercap:{zone}:{LIMIT}");
-    Some(Source::new(id, series, ReadGroup::Board))
+    Some(Source::new(id, series, ReadGroup::Energy))
 }
 
 impl Adapter for Powercap {
     fn discover(&mut self) -> Option<Catalog> {
         let mut found = Catalog::default();
-        let mut counters = Vec::new();
+        let mut files = Vec::new();
         let mut zones = self.root.names(CLASS).unwrap_or_default();
         zones.retain(|zone| is_whole(zone));
         for zone in zones {
@@ -143,50 +151,46 @@ impl Adapter for Powercap {
                 .extend(package(&name).map(Entity::cpu_package));
             found.entities.push(domain.clone().with("name", name));
             found.add(source);
-            counters.push(Counter {
+            files.push(Kept {
                 file: self.root.keep(&counter),
-                group: ReadGroup::Energy,
-                modulus,
+                holds: Holds::Energy { modulus },
             });
             let limit = format!("{folder}/{LIMIT}");
             if let Some(source) =
                 limit_source(&zone, &domain.name).filter(|_| self.root.exists(&limit))
             {
                 found.add(source);
-                counters.push(Counter {
+                files.push(Kept {
                     file: self.root.keep(&limit),
-                    group: ReadGroup::Board,
-                    modulus: 0,
+                    holds: Holds::Limit,
                 });
             }
         }
-        if counters.is_empty() {
+        if files.is_empty() {
             found = Catalog::nothing("powercap", "this machine has no energy counter");
         }
         if self.told.as_ref() == Some(&found) {
             return None;
         }
-        self.counters = counters;
+        self.files = files;
         self.told = Some(found.clone());
         Some(found)
     }
 
     fn read(&mut self, group: ReadGroup, _processes: &[Pid]) -> Readings {
         let mut readings = Readings::new(group, self.clock.now_boot_ns());
-        for (place, counter) in (0..).zip(&mut self.counters) {
-            if counter.group != group {
-                continue;
+        if group != ReadGroup::Energy {
+            return readings;
+        }
+        for (place, Kept { file, holds }) in (0..).zip(&mut self.files) {
+            match *holds {
+                Holds::Energy { modulus } => {
+                    let counted = file.number(&mut self.buffer);
+                    let counted = counted.map(|counted| Sample::Energy { counted, modulus });
+                    readings.tell(place, counted);
+                }
+                Holds::Limit => readings.level(place, file.level(&mut self.buffer, 1e6)),
             }
-            if group == ReadGroup::Board {
-                readings.level(place, counter.file.level(&mut self.buffer, 1e6));
-                continue;
-            }
-            let counted = counter.file.number(&mut self.buffer);
-            let modulus = counter.modulus;
-            readings.tell(
-                place,
-                counted.map(|counted| Sample::Energy { counted, modulus }),
-            );
         }
         readings
     }
@@ -195,7 +199,7 @@ impl Adapter for Powercap {
 #[cfg(test)]
 mod tests {
     use dgxtop_core::metric::Scalar;
-    use dgxtop_core::reading::{Missing, Quality, SampleKind};
+    use dgxtop_core::reading::{AdapterId, Missing, Quality, SampleKind};
     use dgxtop_core::testing::FakeClock;
 
     use super::*;
@@ -283,7 +287,7 @@ mod tests {
         tree.remove("/sys/devices/virtual/powercap/intel-rapl:0/max_energy_range_uj");
         let mut powercap = powercap(&tree);
         assert_eq!(powercap.discover().unwrap().sources.len(), 1);
-        assert_eq!(powercap.counters[0].modulus, 0);
+        assert_eq!(powercap.files[0].holds, Holds::Energy { modulus: 0 });
         assert_eq!(samples(&mut powercap), [Err(Missing::Invalid)]);
     }
 
@@ -297,12 +301,18 @@ mod tests {
         let catalog = powercap.discover().unwrap();
         let source = &catalog.sources[1];
         assert_eq!(source.series.metric, Metric::CpuPowerLimit);
-        let readings = powercap.read(ReadGroup::Board, &[]);
-        assert_eq!(readings.values.len(), 1);
-        assert_eq!(readings.values[0].source, 1);
+        // Nobody asks an adapter for a group that is not its own.
+        let groups = AdapterId::Powercap.groups();
+        for source in &catalog.sources {
+            assert!(groups.contains(&source.group), "{source:?}");
+        }
+        let modulus = RANGE;
+        let counted = Sample::Energy {
+            counted: 5,
+            modulus,
+        };
         let watts = Sample::Level(Scalar::Real(125.0));
-        assert_eq!(readings.values[0].sample, Ok(watts));
-        assert_eq!(samples(&mut powercap).len(), 1, "energy alone");
+        assert_eq!(samples(&mut powercap), [Ok(counted), Ok(watts)]);
     }
 
     #[test]

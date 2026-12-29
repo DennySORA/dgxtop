@@ -80,6 +80,12 @@ impl Rhythm {
             (is_list && !catalog.entities.is_empty())
                 || catalog.sources.iter().any(|source| source.group == group)
         };
+        let is_read = |group| self.adapter.groups().contains(&group);
+        debug_assert!(
+            catalog.sources.iter().all(|source| is_read(source.group)),
+            "{:?} offers what stands in the group of another and is never read",
+            self.adapter,
+        );
         let mut kinds = catalog.sources.iter().map(|source| source.kind);
         self.is_recorded = kinds.any(|kind| kind == SampleKind::Replay);
         let before = std::mem::take(&mut self.groups);
