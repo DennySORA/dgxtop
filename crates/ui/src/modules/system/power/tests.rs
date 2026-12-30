@@ -162,10 +162,12 @@ fn watts_stand_against_the_limit_of_their_part() {
 }
 
 /// A trace, a chart and a limit each have a name of their own for the only
-/// package. On the page it is the `CPU`, as on all the others.
+/// package. On the page it is the `CPU`, as on all the others, and what all
+/// parts draw together the `machine`'s.
 #[test]
 fn the_cpu_has_one_name() {
     for (name, expected) in [
+        ("", "machine"),
         ("CPU package 0", "CPU"),
         ("CPU 0", "CPU"),
         ("CPU 0 PL1", "CPU PL1"),

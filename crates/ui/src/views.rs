@@ -1,10 +1,10 @@
 //! The tabs of the interface, in the order of their digits (D-36, D-91),
 //! the live view over them, and the names of the Overview's panels.
 //!
-//! The history tabs are drawn from the same readings: the whole machine, one
-//! GPU (D-148), and the GPU processes with the run opened from their list
-//! (D-75). Work on a process (select, sort, filter, end) is on the
-//! Overview's table.
+//! The whole machine is on the System tab, now and over the time chosen
+//! (D-192). The history tabs are drawn from the same readings: one GPU
+//! (D-148), and the GPU processes with the run opened from their list (D-75).
+//! Work on a process (select, sort, filter, end) is on the Overview's table.
 
 use crossterm::event::KeyCode;
 use dgxtop_core::commands::ViewKind;
@@ -17,9 +17,8 @@ pub(crate) enum Tab {
     #[default]
     Overview,
     Gpu,
-    OverviewHistory,
-    GpuHistory,
     System,
+    GpuHistory,
     ProcessHistory,
     Settings,
 }
@@ -64,12 +63,11 @@ pub(crate) const fn panel_title(panel: OverviewPanel) -> &'static str {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Overview,
         Self::Gpu,
-        Self::OverviewHistory,
-        Self::GpuHistory,
         Self::System,
+        Self::GpuHistory,
         Self::ProcessHistory,
         Self::Settings,
     ];
@@ -78,8 +76,8 @@ impl Tab {
         match self {
             Self::Overview => ViewKind::Overview,
             Self::Gpu => ViewKind::GpuDetail,
-            Self::OverviewHistory | Self::GpuHistory | Self::ProcessHistory => ViewKind::History,
             Self::System => ViewKind::System,
+            Self::GpuHistory | Self::ProcessHistory => ViewKind::History,
             Self::Settings => ViewKind::Settings,
         }
     }
@@ -88,10 +86,9 @@ impl Tab {
         match self {
             Self::Overview => "Overview",
             Self::Gpu => "GPU",
-            Self::OverviewHistory => "Overview History",
+            Self::System => "System",
             Self::GpuHistory => "GPU History",
             Self::ProcessHistory => "Process History",
-            Self::System => "System",
             Self::Settings => "Settings",
         }
     }
@@ -99,7 +96,6 @@ impl Tab {
     /// Its name where the row has no room for every title.
     pub(crate) const fn short(self) -> &'static str {
         match self {
-            Self::OverviewHistory => "Over Hist",
             Self::GpuHistory => "GPU Hist",
             Self::ProcessHistory => "Proc Hist",
             Self::Overview | Self::Gpu | Self::System | Self::Settings => self.title(),
@@ -111,9 +107,8 @@ impl Tab {
         match self {
             Self::Overview => "Ovr",
             Self::Gpu => "GPU",
-            Self::OverviewHistory => "OvH",
-            Self::GpuHistory => "GpH",
             Self::System => "Sys",
+            Self::GpuHistory => "GpH",
             Self::ProcessHistory => "PrH",
             Self::Settings => "Set",
         }
@@ -152,7 +147,7 @@ mod tests {
             assert_eq!(Tab::of_key(tab.key()), Some(tab));
         }
         assert_eq!(Tab::Overview.beside(false), Tab::Settings);
-        assert_eq!(Tab::Settings.key(), KeyCode::Char('7'));
-        assert_eq!(Tab::of_key(KeyCode::Char('8')), None);
+        assert_eq!(Tab::Settings.key(), KeyCode::Char('6'));
+        assert_eq!(Tab::of_key(KeyCode::Char('7')), None);
     }
 }

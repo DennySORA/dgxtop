@@ -14,7 +14,7 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 
 use super::facts::{Fact, Facts};
-use super::strips::{Group, Scale, Strip, rail_chart, up_to, volts};
+use super::strips::{Group, Scale, Strip, rail_chart, told_of, up_to, volts};
 use crate::format::{clean, format_value};
 use crate::theme::{Subject, ThemePalette};
 use crate::widgets::Chart;
@@ -503,11 +503,7 @@ pub(super) fn names(metric: Metric, part: &str) -> (String, &'static str) {
 fn named(metric: Metric, part: &str, theme: &ThemePalette) -> Vec<Span<'static>> {
     let color = Style::new().fg(theme.part_color(part));
     let (part, words) = names(metric, part);
-    let mut name = vec![Span::styled(part, color)];
-    if !words.is_empty() {
-        name.push(Span::styled(format!(" {words}"), theme.label_style()));
-    }
-    name
+    told_of(Span::styled(part, color), (words, theme.label_style()))
 }
 
 pub(super) fn written(metric: Metric, value: f64) -> String {

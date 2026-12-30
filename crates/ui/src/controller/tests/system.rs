@@ -59,15 +59,15 @@ fn the_pages_stand_beside_each_other() {
         assert_eq!(desk.page(), page);
         desk.keys("l");
     }
-    assert_eq!(desk.page(), SystemPage::Machine);
+    assert_eq!(desk.page(), SystemPage::Load);
     desk.keys("Left");
     assert_eq!(desk.page(), SystemPage::Timeline);
     desk.click("Hardware & kernel");
     assert_eq!(desk.page(), SystemPage::Class(EventClass::Hardware));
 }
 
-/// The charts of the machine change their time with the keys of the history
-/// tabs, and share it with them.
+/// The charts of the machine change their time with the keys of the GPU
+/// History, and share it with that one and among their pages.
 #[test]
 fn the_machine_goes_through_the_time_as_the_history_does() {
     let mut desk = desk();
@@ -80,7 +80,11 @@ fn the_machine_goes_through_the_time_as_the_history_does() {
     desk.click_on(&Hit::Bar(BarSize::OneHour));
     assert_eq!(desk.bar(), BarSize::OneHour);
     desk.keys("[");
-    assert!(desk.ui().history.charts.until_s.is_some());
+    let earlier = desk.ui().history.charts;
+    assert!(earlier.until_s.is_some());
+    desk.keys("l");
+    assert_eq!(desk.page(), SystemPage::Machine);
+    assert_eq!(desk.ui().history.charts, earlier);
     desk.keys("Esc");
     assert_eq!(
         desk.ui().history.charts.until_s,
@@ -88,7 +92,7 @@ fn the_machine_goes_through_the_time_as_the_history_does() {
         "back at the present"
     );
     assert_eq!(desk.page(), SystemPage::Machine);
-    desk.keys("3");
+    desk.keys("4");
     assert_eq!(desk.bar(), BarSize::OneHour);
 }
 
@@ -104,7 +108,7 @@ fn shift_and_an_arrow_pick_the_time() {
     assert_eq!(desk.bar(), first.step_of_the_machine(false));
     desk.keys("L");
     assert_eq!(desk.bar(), first, "`L` stands in for the arrow");
-    assert_eq!(desk.page(), SystemPage::Machine);
+    assert_eq!(desk.page(), SystemPage::Load);
 }
 
 /// So it is on the pages whose shortest time is one of their own.
@@ -133,7 +137,7 @@ fn shift_and_an_arrow_pick_the_time_of_the_other_pages() {
     assert_eq!(desk.page(), SystemPage::Timeline);
 
     let mut desk = desk_with(equal_stops(3));
-    desk.keys("l S-Right");
+    desk.keys("l l S-Right");
     assert_eq!(desk.ui().system.day_width, DayWidth::Half);
     desk.keys("S-Left S-Left");
     assert_eq!(desk.ui().system.day_width, DayWidth::Wide);
@@ -152,8 +156,8 @@ fn record_only(desk: &mut Desk, minutes: usize, is_partial: bool) {
 }
 
 /// Bars of a minute would leave the charts blank for an hour after a start:
-/// they begin with those that what was recorded fills. The histories keep
-/// theirs, and a size that was picked stays.
+/// they begin with those that what was recorded fills. The GPU History keeps
+/// its own, and a size that was picked stays.
 #[test]
 fn the_charts_begin_with_bars_that_are_filled() {
     for (minutes, bar) in [
@@ -162,20 +166,20 @@ fn the_charts_begin_with_bars_that_are_filled() {
         (9, BarSize::FifteenSeconds),
         (40, BarSize::OneMinute),
     ] {
-        let mut desk = Desk::on(Tab::OverviewHistory);
+        let mut desk = Desk::on(Tab::GpuHistory);
         record_only(&mut desk, minutes, false);
-        desk.keys("5");
+        desk.keys("3");
         assert_eq!(desk.bar(), bar, "{minutes} min");
         desk.read();
         assert_eq!(desk.model.session.charts.bar, bar, "asked for");
-        desk.keys("3");
+        desk.keys("4");
         assert_eq!(desk.bar(), BarSize::OneMinute);
-        desk.keys("5");
+        desk.keys("3");
         assert_eq!(desk.bar(), bar);
         desk.keys("Z");
         let picked = desk.bar();
         assert!(picked > bar, "{picked:?}");
-        desk.keys("3 5");
+        desk.keys("4 3");
         assert_eq!(desk.bar(), picked);
     }
 }
@@ -183,9 +187,9 @@ fn the_charts_begin_with_bars_that_are_filled() {
 /// What is still being read from the file does not count as missing.
 #[test]
 fn the_first_bars_wait_for_all_that_is_recorded() {
-    let mut desk = Desk::on(Tab::OverviewHistory);
+    let mut desk = Desk::on(Tab::GpuHistory);
     record_only(&mut desk, 1, true);
-    desk.keys("5");
+    desk.keys("3");
     assert_eq!(desk.bar(), BarSize::OneMinute);
     record_only(&mut desk, 40, false);
     desk.read();
@@ -226,17 +230,17 @@ fn on_power(desk: &Desk) -> Option<Stretch> {
     ui.history.is_picked.then_some(ui.history.charts)
 }
 
-/// Where a history shows that something rose, the Power page tells which part
+/// Where a chart shows that something rose, the Power page tells which part
 /// it was: it opens on that time, however it was picked, and keeps it on the
 /// way there and back (D-191).
 #[test]
 fn the_power_page_opens_on_the_time_picked_elsewhere() {
-    for (tab, pick) in [("3", "S-Right"), ("3", "["), ("4", "Z"), ("5", "[")] {
+    for (tab, pick) in [("4", "S-Right"), ("4", "["), ("4", "Z"), ("3", "[")] {
         let mut desk = desk();
         desk.keys(tab);
         desk.keys(pick);
         let picked = desk.ui().history.charts;
-        desk.keys("5 p");
+        desk.keys("3 p");
         assert_eq!(on_power(&desk), Some(picked), "{pick} on {tab}");
         desk.keys("Left Right");
         assert_eq!(on_power(&desk), Some(picked), "from the page beside it");
@@ -244,12 +248,12 @@ fn the_power_page_opens_on_the_time_picked_elsewhere() {
         desk.wait(1);
         desk.keys("t");
         assert_eq!(on_power(&desk), Some(picked), "back from the timeline");
-        desk.keys("3 5");
+        desk.keys("4 3");
         assert_eq!(on_power(&desk), Some(picked), "from another tab");
     }
     // A click into a chart picks a time as the keys do.
     let mut desk = desk();
-    desk.keys("3");
+    desk.keys("4");
     let plot = desk.screen().scene.hits.iter().find_map(|(area, hit)| {
         let is_chart = matches!(hit, Hit::Chart(_));
         is_chart.then(|| (area.right() - 10, area.y))
@@ -257,7 +261,7 @@ fn the_power_page_opens_on_the_time_picked_elsewhere() {
     desk.mouse(MouseEventKind::Down(MouseButton::Left), plot.unwrap());
     let picked = desk.ui().history.charts;
     assert!(picked.until_s.is_some());
-    desk.keys("5 p");
+    desk.keys("3 p");
     assert_eq!(on_power(&desk), Some(picked));
 }
 
@@ -269,17 +273,17 @@ fn the_last_seconds_stay_until_another_time_is_picked() {
     let mut desk = desk();
     desk.keys("p");
     assert_eq!(on_power(&desk), None);
-    desk.keys("3 ] 5");
+    desk.keys("4 ] 3");
     assert_eq!(on_power(&desk), None, "nothing is later than the present");
-    desk.keys("3 Z [ 5");
+    desk.keys("4 Z [ 3");
     let picked = on_power(&desk).unwrap();
     desk.click("last 30s");
     assert_eq!(on_power(&desk), None);
     let charts = desk.ui().history.charts;
     assert_eq!((charts.bar, charts.until_s), (picked.bar, None));
-    desk.keys("Left Right 3 5");
+    desk.keys("Left Right 4 3");
     assert_eq!(on_power(&desk), None, "it was the last choice");
-    desk.keys("3 [ 5");
+    desk.keys("4 [ 3");
     assert!(on_power(&desk).unwrap().until_s.is_some());
 }
 
@@ -301,7 +305,7 @@ fn the_power_page_stays_with_the_recorded_time() {
     assert_eq!(on_power(&desk), now);
     desk.keys("Esc");
     assert_eq!(on_power(&desk), None);
-    desk.keys("Esc 3 Z Esc 5");
+    desk.keys("Esc 4 Z Esc 3");
     assert!(on_power(&desk).is_some());
 }
 
@@ -312,9 +316,9 @@ fn a_time_picked_elsewhere_leaves_a_poll_of_the_last_seconds() {
     let mut desk = desk();
     desk.keys("p p");
     assert!(desk.ui().power.is_some());
-    desk.keys("3 5");
+    desk.keys("4 3");
     assert!(desk.ui().power.is_some(), "nothing was picked");
-    desk.keys("3 Z 5");
+    desk.keys("4 Z 3");
     assert!(desk.ui().power.is_none());
     assert!(on_power(&desk).is_some());
 }
@@ -324,7 +328,7 @@ fn a_time_picked_elsewhere_leaves_a_poll_of_the_last_seconds() {
 #[test]
 fn equal_stops_are_gone_through_one_by_one() {
     let mut desk = desk_with(equal_stops(3));
-    desk.keys("l");
+    desk.keys("l l");
     assert!(desk.screen().contains("1 of 3"), "{}", desk.screen().text());
     desk.keys("[");
     assert!(desk.screen().contains("2 of 3"));
@@ -362,7 +366,7 @@ fn equal_stops_are_gone_through_one_by_one() {
 #[test]
 fn the_mouse_picks_opens_and_turns() {
     let mut desk = desk();
-    desk.keys("l");
+    desk.keys("l l");
     desk.click_on(&Hit::Event(98));
     assert_eq!(desk.ui().system.event, Some(98));
     assert!(!desk.ui().system.is_open);
@@ -377,7 +381,7 @@ fn the_mouse_picks_opens_and_turns() {
 #[test]
 fn the_days_get_wider_and_narrower() {
     let mut desk = desk();
-    desk.keys("l z");
+    desk.keys("l l z");
     assert_eq!(desk.ui().system.day_width, DayWidth::Wide);
     desk.keys("z Z Z Z");
     assert_eq!(desk.ui().system.day_width, DayWidth::Half);
@@ -388,7 +392,7 @@ fn the_days_get_wider_and_narrower() {
 #[test]
 fn the_timeline_opens_at_a_trouble_and_comes_back_to_it() {
     let mut desk = desk();
-    desk.keys("l j t");
+    desk.keys("l l j t");
     desk.wait(1);
     assert_eq!(desk.page(), SystemPage::Timeline);
     let shown = desk.screen();
@@ -471,7 +475,7 @@ fn a_poll_is_looked_into_and_left_again() {
     assert!(!desk.ui().history.is_picked);
     // A trouble without samples has none to look into.
     let mut desk = desk_with(equal_stops(1));
-    desk.keys("l p");
+    desk.keys("l l p");
     assert_eq!(index(&desk), None);
 }
 
@@ -484,5 +488,5 @@ fn the_timeline_without_a_recorder_can_be_left() {
     desk.wait(1);
     assert!(desk.screen().contains("needs an active recorder"));
     desk.keys("Enter z , Esc Esc");
-    assert_eq!(desk.page(), SystemPage::Machine);
+    assert_eq!(desk.page(), SystemPage::Load);
 }

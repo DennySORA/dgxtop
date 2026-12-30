@@ -61,9 +61,9 @@ fn every_view_is_drawn_at_every_size() {
         }),
         (Tab::Overview, |ui| ui.mode = Mode::Filter),
         (Tab::Gpu, |_| {}),
-        (Tab::OverviewHistory, |_| {}),
         (Tab::GpuHistory, |_| {}),
         (Tab::System, |_| {}),
+        (Tab::System, |ui| ui.system.page = SystemPage::Machine),
         (Tab::System, |ui| {
             ui.system.page = SystemPage::Class(EventClass::Crashes);
         }),
@@ -152,7 +152,7 @@ fn the_screen_before_the_first_readings_can_be_left() {
 fn the_overview_tells_the_whole_machine() {
     let screen = screen(&overview(), &UiState::default(), (160, 50));
     for text in [
-        "DGXTOP   1 Overview   2 GPU   3 Overview History   4 GPU History",
+        "DGXTOP   1 Overview   2 GPU   3 System   4 GPU History   5 Process History",
         "spark-01  2x GPU  ",
         "CPU ▸ Grace ARM Neoverse-V2",
         "45.3%",
@@ -205,38 +205,28 @@ fn panels_name_their_keys() {
     assert!(narrow.contains("z zoom ╮"), "{}", narrow.text());
 }
 
-/// The owner's terminals show every panel of the chart pages at once, each
-/// chart on the page it belongs to (D-107, D-148).
+/// The owner's terminals show every panel of the GPU History at once, and
+/// nothing of the rest of the machine (D-107, D-148).
 #[test]
-fn the_chart_pages_fit_the_owners_terminals() {
-    const MACHINE: [&str; 5] = [
-        "CPU utilization",
-        "Memory used · 64.0 GiB",
-        "Power · GPUs",
-        "Disk · nvme0n1",
-        "Network · enp1s0",
-    ];
-    const GPU: [&str; 4] = [
-        "GPU utilization",
-        "GPU memory",
-        "GPU temperature",
-        "GPU power",
-    ];
+fn the_gpu_history_fits_the_owners_terminals() {
+    let (model, ui) = on(Tab::GpuHistory);
     for size in [(136, 38), PANE, WIDE] {
-        for (tab, here, elsewhere, gpus) in [
-            (Tab::OverviewHistory, &MACHINE[..], &GPU[..], 0),
-            (Tab::GpuHistory, &GPU[..], &MACHINE[..], 2),
-        ] {
-            let (model, ui) = on(tab);
-            let screen = screen(&model, &ui, size);
-            let text = screen.text();
-            let shows = |title: &&str| text.contains(&format!("{title} ─"));
-            assert!(here.iter().all(shows), "{size:?}\n{text}");
-            assert!(!elsewhere.iter().any(shows), "{size:?}\n{text}");
-            assert!(!text.contains("below") && !text.contains("above"), "{text}");
-            let picks = |(_, hit): &&(Rect, Hit)| matches!(hit, Hit::Gpu(_));
-            assert_eq!(screen.scene.hits.iter().filter(picks).count(), gpus);
+        let screen = screen(&model, &ui, size);
+        let text = screen.text();
+        let titles = [
+            "GPU utilization",
+            "GPU memory",
+            "GPU temperature",
+            "GPU power",
+        ];
+        for title in titles {
+            assert!(text.contains(&format!("{title} ─")), "{size:?}\n{text}");
         }
+        for other in ["CPU", "Disk", "Network", "below", "above"] {
+            assert!(!text.contains(other), "{other} at {size:?}\n{text}");
+        }
+        let picks = |(_, hit): &&(Rect, Hit)| matches!(hit, Hit::Gpu(_));
+        assert_eq!(screen.scene.hits.iter().filter(picks).count(), 2);
     }
 }
 

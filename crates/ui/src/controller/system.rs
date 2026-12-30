@@ -56,7 +56,7 @@ impl Controller {
         match self.ui.system.page {
             SystemPage::Timeline => self.timeline_key(key, seen),
             _ if self.ui.power.is_some() => self.power_key(key, seen),
-            SystemPage::Machine => self.key_on_machine(key, seen),
+            SystemPage::Load | SystemPage::Machine => self.key_on_machine(key, seen),
             SystemPage::Power => self.key_on_power(key, seen),
             SystemPage::Class(_) => self.key_on_events(key, seen),
         }

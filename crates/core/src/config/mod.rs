@@ -14,16 +14,11 @@ pub use file::FileContents;
 
 /// The panels that can be folded away (D-114).
 ///
-/// The Overview's two that stand side by side, the Overview History's and
-/// the GPU History's (D-148).
-pub const FOLDABLE_PANELS: [&str; 11] = [
+/// The Overview's two that stand side by side and the GPU History's
+/// (D-148).
+pub const FOLDABLE_PANELS: [&str; 6] = [
     "disk",
     "network",
-    "history.cpu",
-    "history.memory",
-    "history.host_power",
-    "history.disk",
-    "history.network",
     "history.gpu_utilization",
     "history.gpu_memory",
     "history.gpu_thermal",

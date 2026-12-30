@@ -482,13 +482,13 @@ fn a_new_interval_keeps_the_live_charts() {
     assert!(told > 18 * 8, "eight steps a second now: {steps:?}");
 }
 
-/// The history view has its charts in the frame that answers the key.
+/// A view has its charts in the frame that answers the key.
 #[test]
 fn the_history_is_drawn_at_once() {
     let mut bench = Bench::at_work();
     bench.read(12.0, &[]);
     bench.turn();
-    let history = bench.show(ViewKind::History).modules.history.clone();
+    let history = bench.show(ViewKind::System).modules.history.clone();
     let charts = &history.unwrap().charts;
     assert_eq!(charts.len(), 1);
     assert_eq!(charts[0].series.metric, Metric::CpuUtilizationTotal);

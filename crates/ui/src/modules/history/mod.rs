@@ -1,28 +1,21 @@
-//! History module (D-46, D-48, D-50, D-148): the overview's resources over
-//! a longer span, laid out like a monitoring dashboard ([`layout`]), on
-//! two pages of charts, each its own tab: the Overview History, when the
-//! whole machine was busy, and the GPU History, one GPU or all of them
-//! compared. Whatever is the same whichever GPU is looked at is on the
-//! first, so switching the GPU changes every chart of the second. Which part
-//! of the machine it was, and why, the System view tells of the same time
-//! (D-191).
+//! History module (D-46, D-48, D-50, D-148): the GPUs over a longer span,
+//! laid out like a monitoring dashboard ([`layout`]). The GPU History has one
+//! of them or all compared; when the rest of the machine was busy, and with
+//! what, the System view tells of the same time (D-192).
 //!
 //! - the title, with the time shown while that is an earlier one: `[` and
 //!   `]` go half of it back and on, `Esc` goes to the present;
-//! - the bar row: the sizes of a bar `z`/`Z` step through (D-78), on the
-//!   GPU History of a host of several GPUs what its panels show, all GPUs
-//!   side by side (D-173) or one of them, `←`/`→` (D-107, D-183), and how
-//!   much of the charts' span is recorded (history starts with dgxtop);
+//! - the bar row: the sizes of a bar `z`/`Z` step through (D-78), on a host
+//!   of several GPUs what the panels show, all GPUs side by side (D-173) or
+//!   one of them, `←`/`→` (D-107, D-183), and how much of the charts' span is
+//!   recorded (history starts with dgxtop);
 //! - while the panels do not all fit, a divider joined to the panel's
 //!   borders (D-116) that says at its right the panels above and below the
 //!   ones shown and the keys scrolling to them;
 //! - the panels ([`panels`]) in bands, two side by side on a wide terminal:
-//!   on the Overview History the CPU and the memory, the machine's power,
-//!   the disk and the network; on the GPU History the GPU's utilization and
-//!   memory, its temperature and power.
-//!   Each panel is a title over its strips ([`strip`]): a gutter with the
-//!   scale, two bars in each column, a legend with the value now, the mean
-//!   and the peak;
+//!   the GPU's utilization and memory, its temperature and power. Each is a
+//!   title over its strips ([`strip`]): a gutter with the scale, two bars in
+//!   each column, a legend with the value now, the mean and the peak;
 //! - the time axis under each column of panels ([`axis`]).
 //!
 //! The GPUs' 1 h to 24 h table of D-48 is gone (D-107): the charts and
@@ -49,7 +42,7 @@ use ratatui::layout::Rect;
 
 use self::axis::{clock_ticks, draw_axis, earlier_time, with_time_keys};
 use self::layout::{AXIS_ROWS, HistoryLayout, PanelRows, plan};
-use self::panels::{HistoryGpu, Panel, cut_to_fit, gpu_panels, machine_panels};
+use self::panels::{HistoryGpu, Panel, cut_to_fit, gpu_panels};
 use self::runs::draw_runs;
 use self::strip::{draw_strips, plot_width};
 use super::Show;
@@ -77,8 +70,8 @@ const EVERY_GPU: &str = "GPU Overview";
 /// arrows on a keyboard without them (D-111). They are the same on every
 /// page with charts (D-190).
 pub(in crate::modules) const TIME_KEYS: [&str; 2] = ["Shift+←/→ time", "H/L time"];
-/// The GPU History's on a host of several GPUs (D-107). Each panel names
-/// its own fold key (D-114).
+/// Those of a host of several GPUs (D-107). Each panel names its own fold
+/// key (D-114).
 const GPU_AND_TIME_KEYS: [&str; 5] = [
     "h/l/←/→ GPU · Shift+←/→ time",
     "←/→ GPU · Shift+←/→ time",
@@ -86,24 +79,22 @@ const GPU_AND_TIME_KEYS: [&str; 5] = [
     TIME_KEYS[0],
     TIME_KEYS[1],
 ];
-/// The keys scrolling the panels of either page (D-107, D-148).
+/// The keys scrolling the panels (D-107, D-148).
 const SCROLL_KEYS: [&str; 2] = ["j/k/↑/↓ scroll", "j/k scroll"];
 
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     match show.ui.shown.tab {
         Tab::ProcessHistory => draw_runs(canvas, area, show),
-        tab => draw_charts(canvas, area, tab, show),
+        _ => draw_charts(canvas, area, show),
     }
 }
 
-/// A chart page: the bar row, a divider while the panels scroll, then the
+/// The GPU History: the bar row, a divider while the panels scroll, then the
 /// panels from the band scrolled to and the axis (module docs).
-fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
+fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let theme = show.theme;
-    let settings = &show.ui.settings;
-    let of_gpu = tab == Tab::GpuHistory;
     let history = show.model.modules.history.as_deref();
-    let gpus = history.filter(|_| of_gpu).map_or_default(history_gpus);
+    let gpus = history.map_or_default(history_gpus);
     let picked = gpus
         .iter()
         .find(|gpu| Some(&gpu.entity_id) == show.ui.gpu.as_ref())
@@ -119,7 +110,7 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
     let picks = gpu_choices(&gpus, picked, theme);
     let axis = history.map(|history| &history.axis);
     let earlier = axis.map_or_default(earlier_time);
-    let title = tab.title();
+    let title = Tab::GpuHistory.title();
     let taken = choices_width(&sizes) + CHOICES_GAP + 2;
     let title = match picks.iter().find(|choice| choice.chosen) {
         // Where its choice has no room, the title says what the page shows.
@@ -139,19 +130,11 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
     if let Some(row) = rows.next_row() {
         draw_bar_row(canvas, row, (sizes, picks), &recorded_notes(history), theme);
     }
-    let panels = if of_gpu {
-        let gpu = picked.map(|gpu| &gpu.entity_id);
-        gpu_panels(history, gpu, settings, theme)
-    } else {
-        machine_panels(history, settings, theme)
-    };
+    let gpu = picked.map(|gpu| &gpu.entity_id);
+    let panels = gpu_panels(history, gpu, &show.ui.settings, theme);
     if panels.is_empty() {
-        let nothing = if of_gpu {
-            "no GPU to chart"
-        } else {
-            "no series to chart yet"
-        };
-        say(canvas, rows.rest().unwrap_or_default(), nothing, theme);
+        let place = rows.rest().unwrap_or_default();
+        say(canvas, place, "no GPU to chart", theme);
         return;
     }
     let band_rows = rows.remaining().saturating_sub(AXIS_ROWS);
@@ -216,7 +199,7 @@ fn draw_bands(
     }
 }
 
-/// `Memory used ─────── m fold`: the title, each GPU it lists in its color
+/// `GPU memory ─────── v fold`: the title, each GPU it lists in its color
 /// (D-123), a rule to the panel's edge and the key that folds the panel
 /// (D-114); under it the strips.
 fn draw_history_panel(

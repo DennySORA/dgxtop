@@ -47,15 +47,15 @@ pub(super) struct Header<'a> {
 /// shortens the names, and the narrowest leaves out the digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Named {
-    /// ` 3 Overview History `
+    /// ` 4 GPU History `
     Titles,
-    /// ` 3 Over Hist `, the tab shown with its title.
+    /// ` 4 GPU Hist `, the tab shown with its title.
     ShortBesideTitle,
     Short,
-    /// ` 3 OvH `, the tab shown with its title.
+    /// ` 4 GpH `, the tab shown with its title.
     LettersBesideTitle,
     Letters,
-    /// `OvH`
+    /// `GpH`
     LettersAlone,
 }
 

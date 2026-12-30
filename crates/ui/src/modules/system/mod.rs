@@ -1,5 +1,6 @@
-//! The System view (D-167, D-177, D-187): the inside of the machine and what
-//! went wrong with it, on pages of their own. Every page has the same frame.
+//! The System view (D-167, D-177, D-187, D-192): how busy the machine was,
+//! what goes on inside it and what went wrong with it, on pages of their own.
+//! Every page has the same frame.
 //!
 //! - The row of pages, each with how many troubles wait on it in the color
 //!   of how much they matter, and at its right the keys leading on. What is
@@ -8,15 +9,18 @@
 //!   each in panels with a title in the color of its subject. Only a narrow
 //!   screen has them under each other.
 //!
-//! The pages: the [`machine`], the troubles of each class ([`events`]), its
-//! [`power`] and the [`timeline`] of the last day.
+//! The pages: the [`load`] of the machine, the [`machine`] itself, the
+//! troubles of each class ([`events`]), its [`power`] and the [`timeline`] of
+//! the last day.
 
 pub(crate) mod events;
 mod facts;
 mod flow;
+mod load;
 mod machine;
 mod power;
 mod programs;
+mod readings;
 mod recorded;
 mod sections;
 mod snapshot;
@@ -52,6 +56,7 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     let tails = match show.ui.system.page {
         // Looked into, a stop's power has the page it was opened on.
         _ if show.ui.power.is_some() => power::draw(canvas, body, show),
+        SystemPage::Load => load::draw(canvas, body, show),
         SystemPage::Machine => machine::draw(canvas, body, show),
         SystemPage::Class(class) => events::draw(canvas, body, class, show),
         SystemPage::Power => power::draw(canvas, body, show),
@@ -60,8 +65,8 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
     draw_pages(canvas, row, &tails, show);
 }
 
-/// ` Machine  Crashes & hangs 4  GPU & driver 9 …`, and at the right end
-/// which part of a page shows, and the keys.
+/// ` Load  Machine  Crashes & hangs 4 …`, and at the right end which part of
+/// a page shows, and the keys.
 fn draw_pages(canvas: &mut Canvas<'_>, row: Rect, tails: &[Tail], show: &Show<'_>) {
     let theme = show.theme;
     let pages = SystemPage::ALL.into_iter().map(|page| Choice {
@@ -107,6 +112,7 @@ fn joined(turn: &str, keys: &str) -> String {
 /// What a page of the System view is called in the row of them.
 pub(crate) const fn page_name(page: SystemPage) -> &'static str {
     match page {
+        SystemPage::Load => "Load",
         SystemPage::Machine => "Machine",
         SystemPage::Class(class) => class.title(),
         SystemPage::Power => "Power",

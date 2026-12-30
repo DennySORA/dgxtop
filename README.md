@@ -12,7 +12,7 @@ A terminal monitor for NVIDIA GPUs on Linux, made for DGX Spark and at home on a
 [![CI](https://github.com/DennySORA/dgxtop/actions/workflows/ci.yml/badge.svg)](https://github.com/DennySORA/dgxtop/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-<img src="docs/images/tour.gif" alt="A tour of dgxtop on a workstation with two GPUs: the live view in large digits, the Overview, the GPU view, both histories, the Process History with an opened render, and the System view" width="100%">
+<img src="docs/images/tour.gif" alt="A tour of dgxtop on a workstation with two GPUs: the live view in large digits, the Overview, the GPU view, the System view with its load, its temperatures and its errors, the GPU History, and the Process History with an opened render" width="100%">
 
 <sub>Half a minute with dgxtop on a workstation with two GPUs, at its everyday work.</sub>
 
@@ -107,7 +107,7 @@ Rust 1.100.0 is pinned by `rust-toolchain.toml`.
 
 | Press | You get |
 |---|---|
-| `1` … `7` | The seven views, from left to right |
+| `1` … `6` | The six views, from left to right |
 | `0` | The live view, to be read from across the room |
 | `Enter` | More about what is selected |
 | `Esc` | Back |
@@ -140,20 +140,21 @@ lights grow with the load.
 
 ### Go back in time · `3` and `4`
 
+<img src="docs/images/system-load.png" alt="The Load page of the System view: nearly two hours of charts for the CPU, who holds the memory and how long tasks waited for it, the power of the machine with its energy, how busy three drives are with what the busiest one reads and writes, and the network; beside them the memory in detail, each drive and each interface" width="100%">
+
+`3` tells when the machine was busy, and with what: the CPU, who held the memory, the power with its
+energy, the drives and the network. `→` leads to the next page, how warm each part was and how fast
+the fans turned. `4` is about the GPUs, side by side or one at a time (`←` / `→`).
+
 <img src="docs/images/gpu-history.png" alt="GPU History with GPU Overview: utilization, memory, temperature and power of two GPUs side by side" width="100%">
 
 One bar can be a second or a day. `Shift` with `←` / `→` changes that, `[` / `]` go earlier and later,
-a click on a chart looks closer, and `Esc` returns to now. `4` is about the GPUs, side by side or one at a time
-(`←` / `→`); `3` tells when the whole machine was busy: CPU, memory, power with its energy, disk and
-network. `5` shows the same time from the inside: who held the memory, how warm each part was and what
-drew the power.
-
-<img src="docs/images/overview-history.png" alt="Overview History of a workstation: CPU, memory, power of CPU and GPUs with its energy, disk and network over more than an hour and a half" width="100%">
+a click on a chart looks closer, and `Esc` returns to now. A time you pick holds on both.
 
 Seconds stay for about a week, minutes for months, quarters of an hour for years. These histories
 share a file of at most about 40 MB. The flight recorder has a separate file. dgxtop records while it runs.
 
-### Find out how a job ended · `6`
+### Find out how a job ended · `5`
 
 <img src="docs/images/run.png" alt="An opened run of a render job: when it started, its command, and charts of its CPU, memory, GPU, power, temperature, threads, files, disk and network" width="100%">
 
@@ -162,7 +163,7 @@ memory, and its end: a clean exit, an error code, a signal, out of memory, an er
 restart of the machine. `Enter` opens it with its command and charts. `e` shows the whole command and
 `y` copies it. `Space` marks runs and `d` deletes them.
 
-### Have every error collected · `5`
+### Have every error collected · `3`
 
 <img src="docs/images/errors.png" alt="The page GPU and driver of a workstation: nine troubles by day with how often each happened, those of NVIDIA's driver marked, and below them a chart of each day. Beside the list stands the selected one with the driver's own lines, the versions and the words to search for" width="100%">
 
@@ -206,9 +207,9 @@ machine, a person or an AI. `dgxtop --export-report` does the same from a script
 with `dgxtop --incident-json NUMBER` in the same state directory to stream the event, every recorded
 sample in its time range and a count of gaps.
 
-### Replay the hours around a problem · `5` then `t`
+### Replay the hours around a problem · `3` then `t`
 
-On **System → Machine**, press `t` for the last **24 hours**. Select a problem in an event list
+On **System → Load** or **Machine**, press `t` for the last **24 hours**. Select a problem in an event list
 and press `t` for **six hours before and six hours after**, or up to now. For repeated errors the range
 runs from six hours before the first to six hours after the last. For a sudden stop it extends six
 hours past the next boot. An orderly restart alone saves no extra readings.
@@ -229,7 +230,7 @@ These readings describe the machine as a whole.
 **events file** is the size of the database, followed by about how much a day of readings takes at the
 recent rate, without indexes and transaction logs. Actual disk writes can be higher.
 
-### Find out why the GPU hung or the machine died · `5`
+### Find out why the GPU hung or the machine died · `3`
 
 <img src="docs/images/standstill.png" alt="A standstill opened: blender is stuck in a function of NVIDIA's driver for ten minutes and six programs wait; who called it, the suspects software and drive with nine clues, and charts of the five minutes before: power, voltage, load, temperature, memory and the busiest programs" width="100%">
 
@@ -252,11 +253,11 @@ Press `t` for the full timeline. Open a sudden stop to see which programs and lo
 with earlier stops. Resets after a hang or a kernel crash are compared separately. Older events
 can lack readings. The comparison tells you how many stops had enough information.
 
-### Follow the power, now and over days · `5` then `p`
+### Follow the power, now and over days · `3` then `p`
 
 **Power** shows the last 30 seconds of every part and voltage. `Shift+→` goes on into the recorded
-hours and days with the bar sizes of the histories, and `Shift+←` comes back. A time you picked in a
-history is shown here at once. Beside the charts stand the energy each part used and how near its peak
+hours and days with the bar sizes of the other charts, and `Shift+←` comes back. A time you picked on
+another page is shown here at once. Beside the charts stand the energy each part used and how near its peak
 came to the power limit that held at that time.
 
 Open a stop with a saved trace and press `p` for its last seconds. Each device has its own scale.
@@ -281,21 +282,19 @@ unseen. These readings cannot establish the cause of an electrical failure by th
 `y` copies the trace as JSON. For terminals that reject large clipboard messages, the local
 report also includes `power.json` from this boot and the saved traces in `events.json`.
 
-### Know your hardware · `2` and `5`
+### Know your hardware · `2` and `3`
 
 <img src="docs/images/gpu.png" alt="GPU view of an RTX 5080: state, engines, activity of the shaders, clocks, memory, PCIe, thermal limits, power, CUDA, driver and firmware" width="100%">
 
 `2` shows all a GPU tells about itself: why its clocks are held back and for how long, what its
 shaders work on, PCIe, limits, fans, CUDA, driver and firmware.
 
-<img src="docs/images/system.png" alt="System view: charts of more than an hour and a half for who holds the RAM and how long tasks waited for it, seven temperatures, five fans and three drives, and beside them the memory in detail, the drives, the kernel and the machine" width="100%">
+<img src="docs/images/system-machine.png" alt="The Machine page of the System view: nearly two hours of seven temperatures and five fans, and beside them the counts of the kernel, the mainboard, the processor and the system" width="100%">
 
-`5` opens on the inside of the machine: who holds the RAM and how long programs waited for it, every
-temperature and fan it reports, how busy each drive is, the kernel and the connections. The charts
-go back in time together with the histories: `←` / `→` switch the page and with `Shift` the size of
-a bar, `[` / `]` go earlier and later, a click looks closer. Right after the first start they begin
-with bars of seconds, so there is something to see at once. What your hardware does not report gets
-no empty row.
+**Machine**, the second page of `3`, shows every temperature and fan your machine reports, what the
+kernel counts, and which board, processor and system it is. Right after the first start the charts
+begin with bars of seconds, so there is something to see at once. What your hardware does not report
+gets no empty row.
 
 ### Hear about it only when it matters
 
@@ -310,7 +309,7 @@ One quiet line at the foot of the screen, no pop-ups and no sound:
 
 ## Made for DGX Spark
 
-<img src="docs/images/dgx-spark.png" alt="Overview of a DGX Spark: the unified memory split into the system and three GPU jobs, and the GB10 at 96 %" width="100%">
+<img src="docs/images/dgx-spark.png" alt="Overview of a DGX Spark: the unified memory split into the system and three GPU jobs, and the GB10 at 94 %" width="100%">
 
 The CPU and the GPU of a DGX Spark share one memory, so a plain "VRAM" figure misleads. dgxtop splits
 that memory into the system and each GPU job, and shows what is left. It knows the GB10's core
@@ -324,7 +323,7 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | Key | What it does |
 |---|---|
 | **Everywhere** | |
-| `1`–`7`, `Tab`, `Shift-Tab` | Overview, GPU, Overview History, GPU History, System, Process History, Settings (also `F2`) |
+| `1`–`6`, `Tab`, `Shift-Tab` | Overview, GPU, System, GPU History, Process History, Settings (also `F2`) |
 | `0` | The live view |
 | `+` / `-` | Read more or less often, from ten times a second to once a minute |
 | `f`, `Esc` | Open what the message at the foot is about; hide it |
@@ -344,21 +343,16 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | `←` / `→` | The GPU processes in the memory panel, where they do not all fit |
 | **GPU** | |
 | `←` / `→`, `↑` / `↓` | Another GPU; another page |
-| **Overview History, GPU History** | |
-| `Shift+←` / `Shift+→` | Shorter or longer bars |
-| `[` / `]`, click, `Esc` | Earlier or later; look closer; back to now |
-| `←` / `→` | In GPU History: all GPUs side by side, or one after the other |
-| `c` `m` `p` `i` `n` / `u` `v` `t` `p`, `o` | Fold a panel; unfold all |
 | **System** | |
-| `←` / `→` | Machine, Crashes & hangs, GPU & driver, Hardware & kernel, Apps & services, Power, Timeline |
-| `Shift+←` / `Shift+→`, `[` / `]`, click, `Esc` | On Machine and Power: shorter or longer bars; earlier or later; look closer; back to now |
+| `←` / `→` | Load, Machine, Crashes & hangs, GPU & driver, Hardware & kernel, Apps & services, Power, Timeline |
+| `Shift+←` / `Shift+→`, `[` / `]`, click, `Esc` | On Load, Machine and Power: shorter or longer bars; earlier or later; look closer; back to now |
 | `↑` / `↓`, `Enter`, `y` | Select a trouble; open it; copy it for a person or an AI |
 | `[` / `]`, `Shift+←` / `Shift+→` | In a list of troubles: the one before or after in a row with `×N`; fewer or more days in the strip |
 | `PgUp` / `PgDn` | Turn the pages of the selected trouble |
 | `e` | Write everything about the errors into one package |
-| `t` | Replay the last 24 hours from Machine or the hours around the selected problem |
+| `t` | Replay the last 24 hours from Load or Machine, or the hours around the selected problem |
 | **Power** | |
-| `p` from Machine | The last 30 seconds, or the time picked in a history |
+| `p` from Load or Machine | The last 30 seconds, or the time picked on another page |
 | `p` from a recorded stop | Its saved power trace |
 | `Shift+→` / `Shift+←`, `Esc` | From the last 30 seconds into the recorded time, and back |
 | `Enter`, click a chart | Freeze at the latest reading or inspect the selected point |
@@ -369,6 +363,11 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | `Shift+←` / `Shift+→`, click a chart | A shorter or longer time, or a closer look where you click |
 | `[` / `]`, `,` / `.` | Pan earlier or later, move the cursor |
 | `Enter`, `r`, `Esc` | Everything known at the cursor, reset the range, go back |
+| **GPU History** | |
+| `←` / `→` | All GPUs side by side, or one after the other |
+| `Shift+←` / `Shift+→` | Shorter or longer bars |
+| `[` / `]`, click, `Esc` | Earlier or later; look closer; back to now |
+| `u` `v` `t` `p`, `o` | Fold a panel; unfold all |
 | **Process History** | |
 | `↑` / `↓`, `g` / `G`, `/` | Select; first or last; find |
 | `Enter`, `e`, `y` | Open the run; its whole command; copy that |

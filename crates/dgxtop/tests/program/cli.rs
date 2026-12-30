@@ -59,14 +59,14 @@ fn the_settings_are_told_with_what_does_not_fit() {
         r#"{"schema_version": 2, "revision": 41,
             "sampling": {"interval_ms": 5000, "stale_factor": 3},
             "actions": {"allow_force": false, "confirmation_ttl_ms": 10000},
-            "viewer": {"folded": ["history.host_power"], "fps": 4}}"#,
+            "viewer": {"folded": ["history.host_power", "history.gpu_power"], "fps": 4}}"#,
     );
     let told = home.answer(&["--check-config", "-i", "0.5", "--no-gpu"]);
     for (name, value) in [
         ("sampling.interval_ms", "500 (for this run; saved: 5000)"),
         ("sampling.gpu_enabled", "false (for this run; saved: true)"),
         ("actions.allow_force", "false"),
-        ("viewer.folded", "history.host_power"),
+        ("viewer.folded", "history.gpu_power"),
         ("viewer.theme", "dark"),
     ] {
         assert!(says(&told, name, value), "{name} is {value}: {told}");

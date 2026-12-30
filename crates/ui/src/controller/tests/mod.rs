@@ -284,7 +284,6 @@ fn every_key_a_screen_names_does_something() {
             desk.finish([7]);
         }),
         (Tab::Gpu, |desk| desk.size = (100, 30)),
-        (Tab::OverviewHistory, |desk| desk.size = (150, 24)),
         (Tab::GpuHistory, |desk| desk.size = (150, 24)),
         (Tab::ProcessHistory, |_| {}),
         (Tab::ProcessHistory, |desk| {
@@ -293,8 +292,9 @@ fn every_key_a_screen_names_does_something() {
         }),
         (Tab::ProcessHistory, |desk| desk.keys("Space d")),
         (Tab::System, |desk| system::prepare(desk, "Z [")),
-        (Tab::System, |desk| system::prepare(desk, "l [")),
-        (Tab::System, |desk| system::prepare(desk, "l [ Enter")),
+        (Tab::System, |desk| system::prepare(desk, "l Z [")),
+        (Tab::System, |desk| system::prepare(desk, "l l [")),
+        (Tab::System, |desk| system::prepare(desk, "l l [ Enter")),
         (Tab::System, |desk| system::prepare(desk, "p")),
         (Tab::System, |desk| system::prepare(desk, "p Z [")),
         (Tab::System, |desk| system::prepare(desk, "p p ,")),
@@ -355,11 +355,12 @@ fn digits_tab_and_clicks_switch_the_views() {
     let mut desk = Desk::new();
     for (key, tab) in [
         ("2", Tab::Gpu),
-        ("Tab", Tab::OverviewHistory),
+        ("Tab", Tab::System),
         ("BackTab", Tab::Gpu),
-        ("5", Tab::System),
-        ("6", Tab::ProcessHistory),
-        ("7", Tab::Settings),
+        ("3", Tab::System),
+        ("4", Tab::GpuHistory),
+        ("5", Tab::ProcessHistory),
+        ("6", Tab::Settings),
         ("Tab", Tab::Overview),
         ("BackTab", Tab::Settings),
         ("1", Tab::Overview),
@@ -427,7 +428,7 @@ fn a_selected_process_opens_its_whole_history() {
     let mut desk = Desk::new();
     let known = desk.runs().runs[1].key.clone();
     desk.processes().rows[0].key = known;
-    desk.keys("6 / x x Enter 1 Enter");
+    desk.keys("5 / x x Enter 1 Enter");
     assert_eq!(desk.tab(), Tab::Overview, "none is selected yet");
     assert_eq!(desk.selected(), Some(41));
     for back in ["Esc", "Enter"] {
@@ -442,7 +443,7 @@ fn a_selected_process_opens_its_whole_history() {
     desk.click("python3");
     assert_eq!(desk.tab(), Tab::ProcessHistory, "the second click");
     // From the list it leads back to the list.
-    desk.keys("6 Esc 6 Enter Enter");
+    desk.keys("5 Esc 5 Enter Enter");
     assert_eq!((desk.tab(), desk.opened()), (Tab::ProcessHistory, None));
 }
 
@@ -475,7 +476,7 @@ fn a_run_that_ends_well_is_told_for_a_while() {
 /// message is about, from any view, and leads back there.
 #[test]
 fn a_run_that_ended_opens_its_history() {
-    for prepare in ["1", "4", "5", "7", "0", "4 0"] {
+    for prepare in ["1", "3", "4", "6", "0", "4 0"] {
         for click in [false, true] {
             let mut desk = Desk::new();
             desk.keys(prepare);
@@ -577,7 +578,7 @@ fn a_filter_narrows_while_it_is_typed() {
     assert_eq!(desk.ui().mode, Mode::Normal);
     assert!(desk.screen().contains("filter \"worker\""));
     // The filter of the runs is another.
-    desk.keys("6");
+    desk.keys("5");
     assert!(desk.ui().filter().is_empty());
 }
 
@@ -876,13 +877,12 @@ fn the_gpu_view_switches_the_gpu_and_turns_its_pages() {
     assert!(desk.screen().contains("page 1 of"));
 }
 
-/// The chart pages share a bar size and scroll by bands; `←`/`→` pick the
-/// GPU, as on the GPU view, and where there is none to pick they say what
-/// goes through the time (D-183).
+/// The GPU History has its bars in every size and scrolls by bands;
+/// `←`/`→` pick the GPU, as on the GPU view (D-183).
 #[test]
-fn the_chart_pages_zoom_scroll_and_pick_the_gpu() {
-    let mut desk = Desk::on(Tab::OverviewHistory);
-    desk.size = (120, 16);
+fn the_gpu_history_zooms_scrolls_and_picks_the_gpu() {
+    let mut desk = Desk::on(Tab::GpuHistory);
+    desk.size = (120, 14);
     let first = desk.ui().history.charts.bar;
     desk.keys("Z");
     assert_eq!(
@@ -891,9 +891,6 @@ fn the_chart_pages_zoom_scroll_and_pick_the_gpu() {
     );
     desk.keys("z z Z");
     assert_eq!(desk.ui().history.charts.bar, first);
-    desk.keys("l Left");
-    assert_eq!(desk.ui().history.charts.bar, first);
-    assert_eq!(desk.answer(), Some(NOTHING_BESIDE));
     desk.click_on(&Hit::Bar(BarSize::OneHour));
     assert_eq!(desk.model.session.charts.bar.token(), "1h");
     desk.keys("Down Down Up");
@@ -901,9 +898,10 @@ fn the_chart_pages_zoom_scroll_and_pick_the_gpu() {
     desk.keys("PgDn PgDn PgDn PgDn PgDn PgDn PgDn PgDn ^U");
     let screen = desk.screen();
     assert_eq!(screen.scene.pages.below, 1, "{}", screen.text());
-    desk.keys("4");
+    desk.keys("3");
     assert_eq!(desk.ui().page(), 0, "every tab has a page of its own");
     assert_eq!(desk.ui().history.charts.bar.token(), "1h");
+    desk.keys("4 g");
     let picked = |desk: &Desk| (desk.ui().history.one_gpu, desk.ui().gpu.clone());
     let one = |gpu: &str| (true, Some(gpu.into()));
     assert_eq!(picked(&desk), (false, None), "all GPUs");
@@ -935,19 +933,17 @@ fn the_chart_pages_zoom_scroll_and_pick_the_gpu() {
 /// arrow alone what stands beside (D-190).
 #[test]
 fn shift_and_an_arrow_pick_the_time_of_a_history() {
-    for tab in [Tab::OverviewHistory, Tab::GpuHistory] {
-        let mut desk = Desk::on(tab);
-        let bar = |desk: &Desk| desk.ui().history.charts.bar;
-        let first = bar(&desk);
-        desk.keys("S-Right");
-        assert_eq!(bar(&desk), first.step_of_the_machine(true));
-        desk.keys("S-Left S-Left");
-        assert_eq!(bar(&desk), first.step_of_the_machine(false));
-        desk.keys("L");
-        assert_eq!(bar(&desk), first);
-        assert!(!desk.ui().history.one_gpu, "no GPU was picked");
-        assert_eq!(desk.answer(), None);
-    }
+    let mut desk = Desk::on(Tab::GpuHistory);
+    let bar = |desk: &Desk| desk.ui().history.charts.bar;
+    let first = bar(&desk);
+    desk.keys("S-Right");
+    assert_eq!(bar(&desk), first.step_of_the_machine(true));
+    desk.keys("S-Left S-Left");
+    assert_eq!(bar(&desk), first.step_of_the_machine(false));
+    desk.keys("L");
+    assert_eq!(bar(&desk), first);
+    assert!(!desk.ui().history.one_gpu, "no GPU was picked");
+    assert_eq!(desk.answer(), None);
     let mut desk = Desk::on(Tab::ProcessHistory);
     desk.keys("Enter");
     let first = desk.ui().history.run_charts.bar;
@@ -955,6 +951,11 @@ fn shift_and_an_arrow_pick_the_time_of_a_history() {
     assert_eq!(desk.ui().history.run_charts.bar, first.step(true));
     desk.keys("S-Left");
     assert_eq!(desk.ui().history.run_charts.bar, first);
+    // Nothing stands beside a run: the answer says what goes through its
+    // time (D-183).
+    desk.keys("l Left");
+    assert_eq!(desk.ui().history.run_charts.bar, first);
+    assert_eq!(desk.answer(), Some(NOTHING_BESIDE));
     // Where nothing has a time the keys of the time do nothing.
     let mut desk = Desk::on(Tab::Gpu);
     let before = desk.screen().text();
@@ -962,12 +963,12 @@ fn shift_and_an_arrow_pick_the_time_of_a_history() {
     assert_eq!(desk.screen().text(), before);
 }
 
-/// `[`/`]` go back and on by half of what the charts show, on both chart
-/// pages alike; other bars keep the time in the middle, a click looks closer
-/// where it is made, and `Esc` returns to the present.
+/// `[`/`]` go back and on by half of what the charts show; other bars keep
+/// the time in the middle, a click looks closer where it is made, and `Esc`
+/// returns to the present.
 #[test]
-fn the_chart_pages_look_back_in_time() {
-    let mut desk = Desk::on(Tab::OverviewHistory);
+fn the_gpu_history_looks_back_in_time() {
+    let mut desk = Desk::on(Tab::GpuHistory);
     let axis = desk.model.modules.history.as_ref().unwrap().axis;
     let half_s = axis.span_s() / 2;
     let until = |desk: &Desk| desk.model.session.charts.until_s;
@@ -975,7 +976,7 @@ fn the_chart_pages_look_back_in_time() {
     assert_eq!(until(&desk), None, "nothing is known of later");
     desk.keys("[ [ [ ]");
     assert_eq!(until(&desk), Some(axis.recorded.1 - 2 * half_s));
-    desk.keys("4 z Z");
+    desk.keys("z Z");
     assert_eq!(until(&desk), Some(axis.recorded.1 - 2 * half_s));
     desk.mouse(MouseEventKind::ScrollRight, (5, 5));
     desk.mouse(MouseEventKind::ScrollRight, (5, 5));
@@ -1063,7 +1064,7 @@ fn an_opened_run_has_keys_of_its_own() {
     assert!(copied.ends_with("--preview-method auto"), "{copied}");
     assert_eq!(desk.answer(), Some("command line copied to the clipboard"));
     assert_eq!(desk.controller.take_clipboard(), None);
-    desk.keys("1 3 6");
+    desk.keys("1 3 5");
     assert_eq!(desk.opened(), Some(42), "it stays open");
     desk.runs().opened = None;
     desk.keys("y");

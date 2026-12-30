@@ -24,9 +24,9 @@ use dgxtop_core::view::{
     DriveView, FanView, FilesystemView, FinishedRun, FrequencyGroup, GpuCard, GpuDetails, GpuView,
     HeaderView, HistoryChartKind, HistoryChartView, HistoryView, InterfaceView, KernelView,
     LabeledCell, LastGoodView, MemoryCounters, MemoryHolder, MemoryPart, MemoryView, MetricCell,
-    ModuleViews, NetworkView, PartTemperature, PressureView, ProcessGpuView, ProcessRowView,
-    ProcessesView, ReaderState, ReaderStatus, SessionState, SettingsView, SystemView, TimeAxis,
-    Trend, UnifiedMemoryView, ViewModel,
+    ModuleViews, NetworkView, PartTemperature, PowerPart, PressureView, ProcessGpuView,
+    ProcessRowView, ProcessesView, ReaderState, ReaderStatus, SessionState, SettingsView,
+    SystemView, TimeAxis, Trend, UnifiedMemoryView, ViewModel,
 };
 
 use ratatui::layout::Rect;
@@ -34,8 +34,8 @@ use ratatui::style::Color;
 use ratatui::text::Line;
 
 pub(crate) use self::system::{
-    LIMITED, NOTHING_YET, Recorder, equal_stops, every_page, lowered_limit, playback, samples,
-    system_history,
+    LIMITED, MIB, NOTHING_YET, Recorder, earlier_system_history, equal_stops, every_page,
+    lowered_limit, playback, samples, system_history, system_page,
 };
 use crate::color::Rgb;
 use crate::modules::Show;
@@ -494,7 +494,24 @@ pub(crate) fn system_view() -> SystemView {
         speed: unsupported(Unit::Percent),
         rpm: ok(rpm, Unit::Rpm),
     };
+    let draws = |kind, name: &str, watts| PowerPart {
+        kind,
+        name: name.into(),
+        cell: ok(watts, Unit::Watts),
+    };
+    let NetworkView {
+        mut interfaces,
+        connections,
+        ..
+    } = network_view();
+    interfaces[1].state = Some("down".into());
+    interfaces[1].link_speed = None;
     SystemView {
+        cpu: ok(12.5, Unit::Percent),
+        power: vec![
+            draws(HistoryChartKind::TotalPower, "", 190.0),
+            draws(HistoryChartKind::GpuPower, "GPU 0 · GB10", 125.0),
+        ],
         memory_total: ok(128.0 * GIB, Unit::Bytes),
         memory_used: ok(95.0 * GIB, Unit::Bytes),
         memory_pressure: Some(pressure_view([0.4, 0.2, 0.1], Some([0.1, 0.0, 0.0]))),
@@ -544,7 +561,8 @@ pub(crate) fn system_view() -> SystemView {
             await_ms: ok(0.4, Unit::Milliseconds),
             temperature: ok(39.85, Unit::DegC),
         }],
-        connections: network_view().connections,
+        interfaces,
+        connections,
         kernel: KernelView {
             context_switches: ok(4_350.0, Unit::CountPerSecond),
             interrupts: ok(3_810.0, Unit::CountPerSecond),
@@ -660,23 +678,6 @@ pub(crate) fn history_view() -> HistoryView {
             held_s: 3_600.0,
             parts: Vec::new(),
         };
-    let mut cpu = chart(
-        HistoryChartKind::CpuUtilization,
-        "",
-        Series::new(Metric::CpuUtilizationTotal, "cpu", "host"),
-        Unit::Percent,
-        Some(100.0),
-        minutes(&|minute| match minute {
-            40..45 => None,
-            30 => Some((20.0, 95.0)),
-            _ => Some((20.0, 25.0)),
-        }),
-        (20.0, 95.0),
-    );
-    cpu.held_s = 3_300.0;
-    let rate = |minute: u64| Some((f64::from(u32::try_from(minute).unwrap()) * 1024.0, 65_536.0));
-    let half_rate =
-        |minute: u64| Some((f64::from(u32::try_from(minute).unwrap()) * 512.0, 16_384.0));
     // GPU 0 runs a job from minute 50: busy, its memory, heat and power up.
     let job = |idle: f64, busy: f64, peak: f64| {
         move |minute: u64| {
@@ -704,16 +705,6 @@ pub(crate) fn history_view() -> HistoryView {
             ..minutes_until(HISTORY_END_S, 60, 0)
         },
         charts: vec![
-            cpu,
-            chart(
-                HistoryChartKind::MemoryUsed,
-                "",
-                Series::new(Metric::MemoryUsed, "memory", "system"),
-                Unit::Bytes,
-                Some(64.0 * GIB),
-                minutes(&|_| Some((12.0 * GIB, 12.5 * GIB))),
-                (12.0 * GIB, 12.5 * GIB),
-            ),
             gpu(
                 HistoryChartKind::GpuUtilization,
                 0,
@@ -785,42 +776,6 @@ pub(crate) fn history_view() -> HistoryView {
                 Some(250.0),
                 minutes(&|_| Some((80.0, 95.0))),
                 (80.0, 95.0),
-            ),
-            chart(
-                HistoryChartKind::DiskRead,
-                "nvme0n1",
-                Series::new(Metric::DiskReadBps, "blockdev:259:0", "device"),
-                Unit::BytesPerSecond,
-                None,
-                minutes(&rate),
-                (30_208.0, 65_536.0),
-            ),
-            chart(
-                HistoryChartKind::DiskWrite,
-                "nvme0n1",
-                Series::new(Metric::DiskWriteBps, "blockdev:259:0", "device"),
-                Unit::BytesPerSecond,
-                None,
-                minutes(&half_rate),
-                (15_104.0, 16_384.0),
-            ),
-            chart(
-                HistoryChartKind::NetworkReceive,
-                "enp1s0",
-                Series::new(Metric::NetRxBps, "netif:ns:2", "interface"),
-                Unit::BytesPerSecond,
-                None,
-                minutes(&rate),
-                (30_208.0, 65_536.0),
-            ),
-            chart(
-                HistoryChartKind::NetworkTransmit,
-                "enp1s0",
-                Series::new(Metric::NetTxBps, "netif:ns:2", "interface"),
-                Unit::BytesPerSecond,
-                None,
-                minutes(&half_rate),
-                (15_104.0, 16_384.0),
             ),
         ],
         disk: DiskHistory::On,

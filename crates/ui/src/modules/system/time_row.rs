@@ -141,7 +141,7 @@ mod tests {
     fn the_row_of_the_pages_keeps_the_keys_that_lead_to_them() {
         let (mut model, ui) = on(Tab::System);
         model.modules.history = Some(Arc::new(system_history()));
-        for (width, place) in [(136, "page 1 of "), (213, "page 1 of ")] {
+        for (width, place) in [(136, " 1/"), (213, "page 1 of ")] {
             let row = drawn(&model, &ui, (width, 16), draw_system).row(0);
             assert!(row.contains(place), "{row}");
             assert!(row.ends_with("←/→ tab "), "{row}");
@@ -160,7 +160,7 @@ mod tests {
         let row = |ui: &_| drawn(&model, ui, (136, 38), draw_system).row(1);
         let back = " [ earlier · Esc last 30s · Shift+←/→ time ";
         ui.history.is_picked = true;
-        assert!(!row(&ui).contains("Esc"), "the Machine page has none");
+        assert!(!row(&ui).contains("Esc"), "the Load page has none");
         ui.system.page = SystemPage::Power;
         assert!(row(&ui).ends_with(back), "{}", row(&ui));
         ui.history.is_picked = false;
@@ -181,6 +181,7 @@ mod tests {
         model.modules.history = Some(Arc::new(history));
         model.power = Some(Arc::new(samples(EVENTS_MS)));
         for (page, is_recorded, longer, has_note) in [
+            (SystemPage::Load, false, "Shift+←/→ time ", true),
             (SystemPage::Machine, false, "Shift+←/→ time ", true),
             // What leads back to the last seconds has its place.
             (SystemPage::Power, true, "Shift+←/→ time ", false),

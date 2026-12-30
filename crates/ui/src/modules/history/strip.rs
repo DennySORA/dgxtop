@@ -227,7 +227,7 @@ fn draw_legend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::history::panels::{Panel, gpu_panels, history_gpus, machine_panels};
+    use crate::modules::history::panels::{Panel, gpu_panels, history_gpus};
     use crate::stage::{Screen, at_rest};
     use crate::test_fixtures::{GIB, history_view, is_shade};
     use dgxtop_core::config::Settings;
@@ -258,16 +258,14 @@ mod tests {
             .collect()
     }
 
+    /// The panels of its first GPU.
     fn panels(history: &HistoryView) -> Vec<Panel<'_>> {
         let settings = Settings {
             folded: Vec::new(),
             ..Settings::default()
         };
-        let theme = ThemePalette::dark();
         let gpu = &history_gpus(history)[0].entity_id;
-        let of_gpu = gpu_panels(history, Some(gpu), &settings, theme);
-        let machine = machine_panels(history, &settings, theme).into_iter();
-        machine.chain(of_gpu).collect()
+        gpu_panels(history, Some(gpu), &settings, ThemePalette::dark())
     }
 
     fn strips_of<'a>(panels: &'a [Panel<'a>], fold: &str) -> &'a [Strip<'a>] {
@@ -284,10 +282,10 @@ mod tests {
     fn a_column_shows_two_bars() {
         let history = history_view();
         let panels = panels(&history);
-        let mut cpu = strips_of(&panels, "history.cpu")[0].clone();
+        let mut busy = strips_of(&panels, "history.gpu_utilization")[0].clone();
         let bars = [Some(100.0), Some(100.0), None, None, Some(0.0), Some(100.0)];
-        cpu.means = &bars;
-        let screen = shown(&[cpu], 1);
+        busy.means = &bars;
+        let screen = shown(&[busy], 1);
         let plot = Rect::new(HISTORY_GUTTER_COLUMNS, 0, plot_width(WIDTH), 1);
         let row: String = screen.row(0).chars().skip(plot.x.into()).collect();
         let row: String = row.chars().take(plot.width.into()).collect();
@@ -300,11 +298,11 @@ mod tests {
     fn a_series_that_ended_has_a_last_value() {
         let history = history_view();
         let panels = panels(&history);
-        let mut cpu = strips_of(&panels, "history.cpu")[0].clone();
+        let mut busy = strips_of(&panels, "history.gpu_utilization")[0].clone();
         let ended = [&[Some(40.0); 60][..], &[None; 2]].concat();
         for (unknown, says) in [(0, "now 40.0%"), (1, "now 40.0%"), (2, "last 40.0%")] {
-            cpu.means = &ended[..60 + unknown];
-            let text = shown(&[cpu.clone()], 3).text();
+            busy.means = &ended[..60 + unknown];
+            let text = shown(&[busy.clone()], 3).text();
             assert!(text.contains(says), "{unknown}: {text}");
         }
     }
@@ -316,7 +314,7 @@ mod tests {
     fn strips_share_the_rows_of_their_panel() {
         let history = history_view();
         let panels = panels(&history);
-        let cpu = &strips_of(&panels, "history.cpu")[0];
+        let busy = &strips_of(&panels, "history.gpu_utilization")[0];
         for (rows, strips, heights) in [
             (9, 3, vec![3, 3, 3]),
             (9, 1, vec![9]),
@@ -324,7 +322,7 @@ mod tests {
             (11, 3, vec![4, 4, 3]),
             (2, 3, vec![1, 1]),
         ] {
-            let screen = shown(&vec![cpu.clone(); strips], rows);
+            let screen = shown(&vec![busy.clone(); strips], rows);
             let plots = screen.scene.plots.iter().map(|plot| plot.area.height);
             assert_eq!(plots.collect::<Vec<_>>(), heights, "{rows} rows");
         }
@@ -368,13 +366,24 @@ mod tests {
     }
 
     /// A device's rates compare (D-57): both are drawn against the tallest
-    /// column of the two, one a minute here: the read's last averages
-    /// 59 KiB/s, below its 64 KiB/s peak within the minute.
+    /// column of the two, not against a peak within the time of one.
     #[test]
     fn a_rate_pair_scales_to_its_tallest_column() {
+        let theme = ThemePalette::dark();
         let history = history_view();
         let panels = panels(&history);
-        let screen = shown(strips_of(&panels, "history.disk"), 8);
+        let of = |kib: f64| hour_of(|_| kib * 1024.0);
+        let (read, write) = (of(59.0), of(12.0));
+        let rate = |label: &'static str, means| Strip {
+            label: Span::raw(label),
+            means,
+            unit: Unit::BytesPerSecond,
+            paint: Paint::One(theme.success),
+            scale: None,
+            peak: Some(64.0 * 1024.0),
+            ..strips_of(&panels, "history.gpu_utilization")[0].clone()
+        };
+        let screen = shown(&[rate("read", &read), rate("write", &write)], 8);
         for (y, start) in [
             (0, "  read┤"),
             (1, " 59K/s┤"),

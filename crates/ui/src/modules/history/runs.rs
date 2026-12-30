@@ -4,7 +4,7 @@
 //! ([`run_header`](super::run_header), D-116): what it ran and where, its
 //! parent, program and control group, when it started and ended and why,
 //! then the bar sizes `z`/`Z` step through. A divider joined to the panel's
-//! borders parts it from the charts, laid out like the Overview History's:
+//! borders parts it from the charts, laid out like the GPU History's:
 //! panels of strips with their scale and legend, each column a bar of the
 //! chosen size, on the local clock's axis. Charts that would squeeze their
 //! strips past their legends go on pages (D-112), which the divider names at
@@ -299,10 +299,10 @@ fn bar_notes(detail: &RunDetailView, chosen: BarSize, below: usize) -> Vec<Strin
 /// The panels of a run, in order: CPU, memory, its GPUs' utilization and
 /// memory, tasks, what these GPUs drew and how hot they got (D-175), disk
 /// and the host's network. Eight, so two a band they pair up to the last
-/// (D-117), the disk beside the network as in the Overview History. The open
-/// files stay a strip of the tasks: they are read of one's own processes
-/// only (D-77), and a panel of their own would stand empty for another
-/// user's run. No strip stands empty for a run without children or swap.
+/// (D-117), the disk beside the network. The open files stay a strip of the
+/// tasks: they are read of one's own processes only (D-77), and a panel of
+/// their own would stand empty for another user's run. No strip stands empty
+/// for a run without children or swap.
 fn run_panels<'a>(
     run: &'a RunRowView,
     detail: &'a RunDetailView,
@@ -457,7 +457,7 @@ impl<'a> RunCharts<'a> {
     fn whole_gpu_panel(&self, title: &str, chart: (Kind, &str)) -> Panel<'a> {
         let known = self.detail.gpu_charts.iter();
         let known: Vec<_> = known.filter(|chart| chart.held_s > 0.0).collect();
-        let strips = strips_of(&known, &[chart], self.theme);
+        let strips = strips_of(&known, chart, self.theme);
         Panel::new(title, strips).of(Some("whole GPU".to_owned()))
     }
 

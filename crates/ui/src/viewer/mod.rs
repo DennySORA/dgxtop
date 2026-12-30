@@ -102,8 +102,8 @@ fn draw_view(canvas: &mut Canvas<'_>, age_ms: u64, show: &Show<'_>) -> Place {
     let draw = match tab {
         Tab::Overview => overview::draw,
         Tab::Gpu => gpu::draw_view,
-        Tab::OverviewHistory | Tab::GpuHistory | Tab::ProcessHistory => history::draw,
         Tab::System => system::draw,
+        Tab::GpuHistory | Tab::ProcessHistory => history::draw,
         Tab::Settings => settings::draw,
     };
     isolation::draw(canvas, body, tab.title(), theme, |canvas| {

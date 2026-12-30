@@ -1,12 +1,5 @@
-//! What the history's chart pages draw (D-50, D-148): panels, each a title
-//! over one strip per series, all on the window's time axis.
-//!
-//! The Overview History tells when the whole machine was busy
-//! ([`machine_panels`]): the CPU and the memory (against 100 % and the RAM
-//! total), what all of it drew ([`machines_power`]), the disk's read and
-//! write and the interface's receive and transmit rates (two strips on one
-//! scale). Which part it was and why, its heat, its power and who waited for
-//! memory, the System view tells of the same time (D-191).
+//! What the GPU History and an opened run draw (D-50, D-148): panels, each a
+//! title over one strip per series, all on the window's time axis.
 //!
 //! The GPU History is one GPU ([`gpu_panels`]), the one picked on a host of
 //! several (D-107): its utilization, with the share of time its memory was
@@ -20,12 +13,11 @@
 use dgxtop_core::config::Settings;
 use dgxtop_core::entity::gpu_with_model;
 use dgxtop_core::identity::EntityId;
-use dgxtop_core::metric::Unit;
 use dgxtop_core::view::{HistoryChartKind as Kind, HistoryChartView, HistoryView};
 use ratatui::text::Span;
 
 use super::strip::{Paint, Strip};
-use crate::format::{clean, format_value};
+use crate::format::clean;
 use crate::theme::ThemePalette;
 
 /// A titled group of strips.
@@ -93,63 +85,6 @@ pub(super) fn cut_to_fit(panels: Vec<Panel<'_>>, rows: u16) -> Vec<Panel<'_>> {
     cut
 }
 
-/// The Overview History's panels: what is the same whichever GPU is looked
-/// at (D-148), of the whole machine.
-pub(super) fn machine_panels<'a>(
-    history: &'a HistoryView,
-    settings: &Settings,
-    theme: &ThemePalette,
-) -> Vec<Panel<'a>> {
-    let charts: Vec<&HistoryChartView> = history.charts.iter().collect();
-    let strips = |kinds: &[(Kind, &str)]| strips_of(&charts, kinds, theme);
-    let first = |kind| charts.iter().find(|chart| chart.kind == kind);
-    let device = |kind| first(kind).map(|chart| clean(&chart.subject));
-
-    let ram = first(Kind::MemoryUsed).and_then(|chart| chart.scale_max);
-    let memory = Panel::new("Memory used", strips(&[(Kind::MemoryUsed, "")]));
-    let disk = [(Kind::DiskRead, "read"), (Kind::DiskWrite, "write")];
-    let network = [(Kind::NetworkReceive, "rx"), (Kind::NetworkTransmit, "tx")];
-    let cpu = strips(&[(Kind::CpuUtilization, "")]);
-    shown(
-        [
-            ("history.cpu", Panel::new("CPU utilization", cpu)),
-            (
-                "history.memory",
-                memory.of(ram.map(|bytes| format_value(bytes, Unit::Bytes))),
-            ),
-            ("history.host_power", machines_power(&charts, theme)),
-            (
-                "history.disk",
-                Panel::new("Disk", strips(&disk)).of(device(Kind::DiskRead)),
-            ),
-            (
-                "history.network",
-                Panel::new("Network", strips(&network)).of(device(Kind::NetworkReceive)),
-            ),
-        ],
-        settings,
-    )
-}
-
-/// What the CPU and the GPUs draw together. Where nothing was told of that
-/// in the time shown the CPU's stands for it, else each GPU's: a part is not
-/// the whole, and the title says whose it is (D-106).
-fn machines_power<'a>(charts: &[&'a HistoryChartView], theme: &ThemePalette) -> Panel<'a> {
-    let of = |kind| strips_of(charts, &[(kind, "")], theme);
-    let each_gpu = of(Kind::GpuPower);
-    let gpus = if each_gpu.len() == 1 { "GPU" } else { "GPUs" };
-    let known = [
-        (format!("CPU + {gpus}"), of(Kind::TotalPower)),
-        ("CPU".to_owned(), of(Kind::CpuPower)),
-        (gpus.to_owned(), each_gpu),
-    ];
-    let known = known.into_iter().filter(|(_, strips)| !strips.is_empty());
-    let is_untold = |strips: &[Strip<'_>]| strips.iter().all(|strip| strip.peak.is_none());
-    let first = known.min_by_key(|(_, strips)| is_untold(strips));
-    let (whose, strips) = first.unwrap_or_default();
-    Panel::new("Power", strips).of(Some(whose))
-}
-
 /// The GPU History's panels: everything on the page is `gpu`'s (D-148), or
 /// of every GPU (D-173).
 pub(super) fn gpu_panels<'a>(
@@ -160,10 +95,10 @@ pub(super) fn gpu_panels<'a>(
 ) -> Vec<Panel<'a>> {
     let is_shown = |chart: &&HistoryChartView| gpu.is_none_or(|gpu| chart.series.entity == *gpu);
     let charts: Vec<_> = history.charts.iter().filter(is_shown).collect();
-    let panel = |title, kind, label| Panel::new(title, strips_of(&charts, &[(kind, label)], theme));
+    let panel = |title, kind, label| Panel::new(title, strips_of(&charts, (kind, label), theme));
     // What never left zero is left out (module docs).
     let companion = |kind, label| {
-        let mut strips = strips_of(&charts, &[(kind, label)], theme);
+        let mut strips = strips_of(&charts, (kind, label), theme);
         strips.retain(|strip| gpu.is_some() && strip.peak.is_some_and(|peak| peak > 0.0));
         strips
     };
@@ -213,42 +148,31 @@ fn shown<'a, const PANELS: usize>(
     shown
 }
 
-/// A strip for each of `charts` of the `kinds`, in their order: under the
-/// label given, or its device's (`GPU 0`, `CPU 1`) where that is empty or
-/// several are of the kind.
+/// A strip for each of `charts` of the `kind`: under the label given, or its
+/// GPU's where there are several.
 pub(super) fn strips_of<'a>(
     charts: &[&'a HistoryChartView],
-    kinds: &[(Kind, &str)],
+    (kind, label): (Kind, &str),
     theme: &ThemePalette,
 ) -> Vec<Strip<'a>> {
-    let mut strips = Vec::new();
-    for (kind, label) in kinds {
-        let of_kind = charts.iter().filter(|chart| chart.kind == *kind);
-        let several = of_kind.clone().count() > 1;
-        strips.extend(of_kind.map(|chart| {
-            let device = clean(&chart.subject);
-            let device = device.split(" · ").next().unwrap_or_default();
-            let of_device = several || label.is_empty();
-            strip_of(chart, if of_device { device } else { label }, theme)
-        }));
-    }
-    strips
+    let of_kind = charts.iter().filter(|chart| chart.kind == kind);
+    let several = of_kind.clone().count() > 1;
+    let strips = of_kind.map(|chart| {
+        let gpu = clean(&chart.subject);
+        let gpu = gpu.split(" · ").next().unwrap_or_default();
+        strip_of(chart, if several { gpu } else { label }, theme)
+    });
+    strips.collect()
 }
 
 fn strip_of<'a>(chart: &'a HistoryChartView, label: &str, theme: &ThemePalette) -> Strip<'a> {
     let color = theme.gpu_label_color(&chart.subject);
-    let (paint, scale) = match chart.kind {
-        Kind::DiskRead | Kind::NetworkReceive => (Paint::One(theme.success), None),
-        Kind::DiskWrite => (Paint::One(theme.warning), None),
-        Kind::NetworkTransmit => (Paint::One(theme.accent), None),
-        _ => Paint::up_to(
-            chart.scale_max,
-            chart.peak,
-            chart.unit,
-            color.unwrap_or(theme.primary),
-        ),
-    };
-    let joules = chart.mean.map(|watts| watts * chart.held_s);
+    let (paint, scale) = Paint::up_to(
+        chart.scale_max,
+        chart.peak,
+        chart.unit,
+        color.unwrap_or(theme.primary),
+    );
     Strip {
         label: Span::styled(
             label.to_owned(),
@@ -261,8 +185,7 @@ fn strip_of<'a>(chart: &'a HistoryChartView, label: &str, theme: &ThemePalette) 
         scale,
         mean: chart.mean,
         peak: chart.peak,
-        // The mean power times the time it holds (D-99).
-        energy: joules.filter(|_| chart.kind.is_power()),
+        energy: chart.energy(),
     }
 }
 
@@ -306,6 +229,8 @@ const fn is_gpu(kind: Kind) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use dgxtop_core::metric::Unit;
+
     use super::*;
     use crate::test_fixtures::{GIB, history_view};
 
@@ -316,12 +241,7 @@ mod tests {
         }
     }
 
-    /// The Overview History's panels, all open.
-    fn machine(history: &HistoryView) -> Vec<Panel<'_>> {
-        machine_panels(history, &folded(&[]), ThemePalette::dark())
-    }
-
-    /// The GPU History's of the GPU `index`, all open.
+    /// The panels of the GPU `index`, all open.
     fn of_gpu(history: &HistoryView, index: usize) -> Vec<Panel<'_>> {
         let gpu = &history_gpus(history)[index].entity_id;
         gpu_panels(history, Some(gpu), &folded(&[]), ThemePalette::dark())
@@ -338,12 +258,6 @@ mod tests {
 
     fn folds(panels: &[Panel<'_>]) -> Vec<&'static str> {
         panels.iter().filter_map(|panel| panel.fold).collect()
-    }
-
-    /// The panel `fold` folds.
-    fn panel_of<'a, 'b>(panels: &'a [Panel<'b>], fold: &str) -> &'a Panel<'b> {
-        let mut panels = panels.iter();
-        panels.find(|panel| panel.fold == Some(fold)).unwrap()
     }
 
     /// A chart like `template` of another series.
@@ -369,47 +283,6 @@ mod tests {
     fn charts_of(history: &mut HistoryView, kind: Kind) -> Vec<&mut HistoryChartView> {
         let charts = history.charts.iter_mut();
         charts.filter(|chart| chart.kind == kind).collect()
-    }
-
-    /// The Overview History tells when the whole machine was busy, with a
-    /// chart for each kind of work and no panel of one GPU (D-148, D-191).
-    #[test]
-    fn the_overview_history_is_the_whole_machine() {
-        let theme = ThemePalette::dark();
-        let history = history_view();
-        let panels = machine(&history);
-        assert_eq!(
-            titles(&panels),
-            [
-                "CPU utilization",
-                "Memory used · 64.0 GiB",
-                "Power · GPUs",
-                "Disk · nvme0n1",
-                "Network · enp1s0"
-            ]
-        );
-        assert_eq!(
-            folds(&panels),
-            [
-                "history.cpu",
-                "history.memory",
-                "history.host_power",
-                "history.disk",
-                "history.network"
-            ]
-        );
-        assert_eq!(labels(&panels[2]), ["GPU 0", "GPU 1"]);
-        // A device's two rates have the overview's colors and no scale of
-        // their own.
-        let rates = |panel: &Panel<'_>| -> Vec<_> {
-            let strips = panel.strips.iter();
-            strips.map(|strip| (strip.paint, strip.scale)).collect()
-        };
-        assert_eq!(labels(&panels[3]), ["read", "write"]);
-        let [read, write, sent] = [theme.success, theme.warning, theme.accent].map(Paint::One);
-        assert_eq!(rates(&panels[3]), [(read, None), (write, None)]);
-        assert_eq!(labels(&panels[4]), ["rx", "tx"]);
-        assert_eq!(rates(&panels[4]), [(read, None), (sent, None)]);
     }
 
     /// The GPU History is one GPU (D-107, D-148): every strip on the page is
@@ -528,59 +401,6 @@ mod tests {
         assert_eq!(history_gpus(&history).len(), 2);
     }
 
-    /// The machine's power is one strip of what the CPU and the GPUs draw
-    /// together, scaled to its peak and with its energy (D-106, D-191); its
-    /// parts are on the System view and the GPU History. Where nobody tells
-    /// that sum a part stands for it, and the title says which.
-    #[test]
-    fn the_machines_power_is_its_total_once_read() {
-        let theme = ThemePalette::dark();
-        let mut history = history_view();
-        let panels = machine(&history);
-        let gpus = panel_of(&panels, "history.host_power");
-        assert_eq!(gpus.title, "Power · GPUs");
-        // Only a GPU's strip takes a GPU's color (D-123).
-        let colors = gpus.strips.iter().map(|strip| strip.label.style.fg);
-        let colors: Vec<_> = colors.collect();
-        assert_eq!(colors, [0, 1].map(|gpu| Some(theme.gpu_color(gpu))));
-        // GB10: one GPU, whose draw is the only power read.
-        let mut one_gpu = history.clone();
-        let second = history_gpus(&history)[1].entity_id.clone();
-        one_gpu.charts.retain(|chart| chart.series.entity != second);
-        let panels = machine(&one_gpu);
-        assert_eq!(panel_of(&panels, "history.host_power").title, "Power · GPU");
-
-        let template = history.charts[0].clone();
-        let power = |kind, subject: &str, peak: f64| HistoryChartView {
-            mean: Some(peak / 2.0),
-            held_s: 3_600.0,
-            ..chart_of(&template, kind, subject, Unit::Watts, (None, peak))
-        };
-        history.charts.extend([
-            power(Kind::TotalPower, "", 180.0),
-            power(Kind::CpuPower, "CPU 0", 45.0),
-        ]);
-        let panels = machine(&history);
-        let host = panel_of(&panels, "history.host_power");
-        assert_eq!(host.title, "Power · CPU + GPUs");
-        assert_eq!(labels(host), [""], "it is alone");
-        assert_eq!(host.strips[0].scale, Some(180.0), "scaled to its peak");
-        // 90 W for an hour.
-        let energy = host.strips[0].energy.unwrap();
-        assert!((energy - 324_000.0).abs() < 1e-6, "{energy}");
-        // A GPU that never told its watts: there is no sum in all that time.
-        charts_of(&mut history, Kind::TotalPower)[0].peak = None;
-        history.charts.push(power(Kind::CpuPower, "CPU 1", 40.0));
-        let panels = machine(&history);
-        let host = panel_of(&panels, "history.host_power");
-        assert_eq!(host.title, "Power · CPU");
-        assert_eq!(labels(host), ["CPU 0", "CPU 1"]);
-        // Each GPU's own draw is on its page either way.
-        let page = of_gpu(&history, 0);
-        assert_eq!(page[3].title, "GPU power");
-        assert!(page[3].strips[0].energy.is_some());
-    }
-
     /// A power chart's energy is its mean over the time it holds (D-99):
     /// half an hour recorded at 200 W is 360 kJ whatever the window spans;
     /// nothing recorded, or another series, has none.
@@ -595,7 +415,7 @@ mod tests {
         assert!((held - 360_000.0).abs() < 1e-6, "{held}");
         charts_of(&mut history, Kind::GpuPower)[0].mean = None;
         assert_eq!(energy(&history), None);
-        assert_eq!(machine(&history)[0].strips[0].energy, None, "the CPU's");
+        assert_eq!(of_gpu(&history, 0)[0].strips[0].energy, None);
     }
 
     /// GB10 reports no power limit: its power strip is scaled to its peak,
@@ -607,42 +427,44 @@ mod tests {
         let mut history = history_view();
         let power = charts_of(&mut history, Kind::GpuPower).remove(0);
         (power.scale_max, power.peak) = (None, Some(68.2));
-        for (panels, fold) in [
-            (of_gpu(&history, 0), "history.gpu_power"),
-            (machine(&history), "history.host_power"),
-        ] {
-            let strip = &panel_of(&panels, fold).strips[0];
-            assert_eq!(strip.scale, Some(68.2), "{fold}");
-            let color = Paint::One(theme.gpu_color(0));
-            assert_eq!(strip.paint, color, "its peak is no limit");
-        }
+        let strip = &of_gpu(&history, 0)[3].strips[0];
+        assert_eq!(strip.scale, Some(68.2));
+        let color = Paint::One(theme.gpu_color(0));
+        assert_eq!(strip.paint, color, "its peak is no limit");
     }
 
     /// A folded panel comes first, without its strips and under the title
     /// it has open (D-114); one without a series is no panel at all.
     #[test]
     fn the_folded_panels_come_first() {
-        let history = history_view();
-        let settings = folded(&["history.disk", "history.host_power"]);
-        let panels = machine_panels(&history, &settings, ThemePalette::dark());
-        let shown = panels.iter();
-        let shown: Vec<_> = shown
-            .map(|panel| (panel.title.as_str(), panel.strips.len()))
-            .collect();
-        assert_eq!(
-            shown[..4],
-            [
-                ("Power · GPUs", 0),
-                ("Disk · nvme0n1", 0),
-                ("CPU utilization", 1),
-                ("Memory used · 64.0 GiB", 1)
-            ]
-        );
-        assert_eq!(panels.len(), 5);
-        let none = HistoryView {
-            charts: Vec::new(),
-            ..history
+        let theme = ThemePalette::dark();
+        let mut history = history_view();
+        let settings = folded(&["history.gpu_power", "history.gpu_memory"]);
+        let gpu = history_gpus(&history)[0].entity_id.clone();
+        let shown = |history: &HistoryView| -> Vec<(String, usize)> {
+            let panels = gpu_panels(history, Some(&gpu), &settings, theme).into_iter();
+            panels
+                .map(|panel| (panel.title, panel.strips.len()))
+                .collect()
         };
-        assert_eq!(machine(&none).len(), 0);
+        let told = |titles: &[(&str, usize)]| -> Vec<(String, usize)> {
+            let titles = titles.iter();
+            titles
+                .map(|(title, strips)| ((*title).to_owned(), *strips))
+                .collect()
+        };
+        assert_eq!(
+            shown(&history),
+            told(&[
+                ("GPU memory", 0),
+                ("GPU power", 0),
+                ("GPU utilization", 1),
+                ("GPU temperature", 1)
+            ])
+        );
+        history.charts.retain(|chart| chart.kind != Kind::GpuPower);
+        assert_eq!(shown(&history).len(), 3);
+        history.charts.clear();
+        assert_eq!(shown(&history), told(&[]));
     }
 }

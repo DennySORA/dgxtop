@@ -1,8 +1,6 @@
 //! The panels a key folds (D-114): the key each names on its title, and
 //! the one row a folded panel keeps, `▸ Disk I/O ───── i unfold`, which a
-//! click unfolds too. A key folds the panel of the place shown (D-148): `p`
-//! the whole machine's power on the Overview History and the GPU's on the
-//! GPU History.
+//! click unfolds too. A key folds a panel of the place shown (D-148).
 
 use ratatui::layout::Rect;
 use ratatui::text::Span;
@@ -30,14 +28,9 @@ const fn panel(panel: &'static str, key: char, place: Tab) -> Fold {
 }
 
 /// Every foldable panel, in the order of `config::FOLDABLE_PANELS`.
-pub(crate) const FOLDS: [Fold; 11] = [
+pub(crate) const FOLDS: [Fold; 6] = [
     panel("disk", 'i', Tab::Overview),
     panel("network", 'n', Tab::Overview),
-    panel("history.cpu", 'c', Tab::OverviewHistory),
-    panel("history.memory", 'm', Tab::OverviewHistory),
-    panel("history.host_power", 'p', Tab::OverviewHistory),
-    panel("history.disk", 'i', Tab::OverviewHistory),
-    panel("history.network", 'n', Tab::OverviewHistory),
     panel("history.gpu_utilization", 'u', Tab::GpuHistory),
     panel("history.gpu_memory", 'v', Tab::GpuHistory),
     panel("history.gpu_thermal", 't', Tab::GpuHistory),
@@ -95,14 +88,12 @@ mod tests {
     fn every_foldable_panel_has_its_key_and_name_in_order() {
         let panels: Vec<&str> = FOLDS.iter().map(|fold| fold.panel).collect();
         assert_eq!(panels, FOLDABLE_PANELS);
-        assert_eq!(fold_keys("history.host_power"), "p fold");
+        assert_eq!(fold_keys("history.gpu_power"), "p fold");
         // A key folds the panel of the place shown (D-148).
         let at = |place, key| fold_at(place, key).map(|fold| fold.panel);
-        assert_eq!(at(Tab::OverviewHistory, 'p'), Some("history.host_power"));
         assert_eq!(at(Tab::GpuHistory, 'p'), Some("history.gpu_power"));
         assert_eq!(at(Tab::Overview, 'i'), Some("disk"));
-        assert_eq!(at(Tab::OverviewHistory, 'i'), Some("history.disk"));
-        assert_eq!(at(Tab::GpuHistory, 'c'), None);
+        assert_eq!(at(Tab::GpuHistory, 'i'), None);
         for (index, fold) in FOLDS.iter().enumerate() {
             let twice = FOLDS[..index]
                 .iter()

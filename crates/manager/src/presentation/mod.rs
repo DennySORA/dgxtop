@@ -128,8 +128,8 @@ pub(crate) fn view_model(moment: &Moment<'_>) -> ViewModel {
 pub(crate) fn charts(cells: &Cells<'_>, view: ViewKind, shown: &[ChartSpec]) -> Vec<ChartSpec> {
     match view {
         ViewKind::GpuDetail => history_charts::unlimited_power(cells),
-        ViewKind::System => history_charts::system_charts(cells),
-        _ => history_charts::history_charts(cells, shown),
+        ViewKind::System => history_charts::system_charts(cells, shown),
+        _ => history_charts::history_charts(cells),
     }
 }
 

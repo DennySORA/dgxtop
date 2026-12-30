@@ -52,7 +52,9 @@ const LEAST_ABOVE_DAYS: u16 = 14;
 pub(crate) fn listed(model: &ViewModel, page: SystemPage) -> Vec<&Fold> {
     match page {
         SystemPage::Class(class) => model.events.rows(class).collect(),
-        SystemPage::Machine | SystemPage::Timeline | SystemPage::Power => Vec::new(),
+        SystemPage::Load | SystemPage::Machine | SystemPage::Power | SystemPage::Timeline => {
+            Vec::new()
+        }
     }
 }
 

@@ -1,12 +1,11 @@
 //! Which series the history is drawn of: on the history view what tells
-//! when the machine and its GPUs were busy (D-46, D-50), on the System view
-//! which part it was and why, which only a look inside the machine tells
-//! (D-187, D-191), on the GPU view the power of the GPUs whose bar needs the
-//! highest draw recorded (D-118).
+//! when each GPU was busy (D-46, D-50), on the System view when the machine
+//! was, which part of it that was and why (D-187, D-192), on the GPU view
+//! the power of the GPUs whose bar needs the highest draw recorded (D-118).
 
 use std::collections::BTreeSet;
 
-use dgxtop_core::entity::{CPU, Entity, HOST, MEMORY, PACKAGE_PREFIX};
+use dgxtop_core::entity::{CPU, Entity, MEMORY};
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::Metric;
 use dgxtop_core::snapshot::Entry;
@@ -18,48 +17,34 @@ use super::fans::turning;
 use super::gpus::{gpus, has_unified_memory, model_of};
 use super::labels::label_text;
 use super::network::ranked_interfaces;
-use super::system::{HOLDERS, name_of, named_rails, warm_parts, whole_drives};
+use super::system::{HOLDERS, named_rails, power_sources, warm_parts, whole_drives};
 use crate::history::ChartSpec;
 
 /// GPUs charted at most.
-const MAX_GPUS: usize = 8;
-/// CPU packages charted, the first by number: a host has one or two.
-const MAX_PACKAGES: usize = 2;
+pub(super) const MAX_GPUS: usize = 8;
 const PERCENT: Option<f64> = Some(100.0);
 const CELSIUS: Option<f64> = Some(TEMPERATURE_SCALE_C);
 
-/// The charts of the history view, each of a series that is told now. The
-/// disk and the interface are the busiest ones when the view opens and stay
-/// while they are told: `shown` are the charts it has.
-pub(crate) fn history_charts(cells: &Cells<'_>, shown: &[ChartSpec]) -> Vec<ChartSpec> {
+/// The charts of the history view, each of a series that is told now.
+pub(crate) fn history_charts(cells: &Cells<'_>) -> Vec<ChartSpec> {
     let mut charts = Charts::of(cells);
-    charts.add_host();
     for gpu in gpus(cells.snapshot).into_iter().take(MAX_GPUS) {
         charts.add_gpu(gpu);
-    }
-    let kept = |kind| {
-        let spec = shown.iter().find(|spec| spec.kind == kind)?;
-        let entity = &spec.series.entity;
-        cells.entry(spec.series.metric, entity.as_str())?;
-        cells.snapshot.entity(entity)
-    };
-    if let Some(disk) = kept(HistoryChartKind::DiskRead).or_else(|| charted_disk(cells)) {
-        charts.add_disk(disk);
-    }
-    let busiest = || ranked_interfaces(cells).into_iter().next();
-    if let Some(interface) = kept(HistoryChartKind::NetworkReceive).or_else(busiest) {
-        charts.add_interface(interface);
     }
     charts.specs
 }
 
 /// The charts of the System view (D-187), each with the name its row has
-/// there: who holds the RAM, how much of it is in use and how long tasks
-/// waited for it, then every temperature, fan and drive, and what the
-/// machine draws of which rail.
-pub(crate) fn system_charts(cells: &Cells<'_>) -> Vec<ChartSpec> {
+/// there: how busy the CPU is, who holds the RAM, how much of it is in use
+/// and how long tasks waited for it, what the machine draws and its parts,
+/// then every drive, temperature, fan and rail. The disk and the interface
+/// whose rates are drawn are the busiest ones when the view opens and stay
+/// while they are told: `shown` are the charts it has.
+pub(crate) fn system_charts(cells: &Cells<'_>, shown: &[ChartSpec]) -> Vec<ChartSpec> {
     use HistoryChartKind as Kind;
     let mut charts = Charts::of(cells);
+    let cpu = Metric::CpuUtilizationTotal;
+    charts.add(Kind::CpuUtilization, "", cpu, CPU, PERCENT);
     let ram = ram_total(cells);
     for (holder, metric) in HOLDERS {
         charts.add(Kind::MemoryHeld(holder), "", metric, MEMORY, ram);
@@ -71,29 +56,34 @@ pub(crate) fn system_charts(cells: &Cells<'_>) -> Vec<ChartSpec> {
     ] {
         charts.add(kind, "", metric, MEMORY, None);
     }
+    for source in power_sources(cells) {
+        charts.add_entry(source.kind, &source.name, source.entry, source.limit);
+    }
+    for drive in whole_drives(cells) {
+        let (id, name) = (drive.id.as_str(), label_text(&drive.name));
+        charts.add(Kind::DriveBusy, &name, Metric::DiskBusy, id, PERCENT);
+    }
+    let kept = |kind| {
+        let spec = shown.iter().find(|spec| spec.kind == kind)?;
+        let entity = &spec.series.entity;
+        cells.entry(spec.series.metric, entity.as_str())?;
+        cells.snapshot.entity(entity)
+    };
+    if let Some(disk) = kept(Kind::DiskRead).or_else(|| charted_disk(cells)) {
+        charts.add_disk(disk);
+    }
+    let busiest = || ranked_interfaces(cells).into_iter().next();
+    if let Some(interface) = kept(Kind::NetworkReceive).or_else(busiest) {
+        charts.add_interface(interface);
+    }
     for (label, entry) in warm_parts(cells) {
         charts.add_entry(Kind::PartTemperature, &label, entry, CELSIUS);
     }
     for (label, entry) in turning(cells) {
         charts.add_entry(Kind::FanSpeed, &label, entry, None);
     }
-    for drive in whole_drives(cells) {
-        let (id, name) = (drive.id.as_str(), label_text(&drive.name));
-        charts.add(Kind::DriveBusy, &name, Metric::DiskBusy, id, PERCENT);
-    }
     for (label, entry) in named_rails(cells) {
         charts.add_entry(Kind::BoardVoltage, &label, entry, None);
-    }
-    charts.add(Kind::TotalPower, "", Metric::HostPowerTotal, HOST, None);
-    charts.add_packages();
-    for gpu in gpus(cells.snapshot).into_iter().take(MAX_GPUS) {
-        let (id, name) = (gpu.id.as_str(), name_of(gpu));
-        let limit = cells.cell(Metric::GpuPowerLimit, id).value_f64();
-        charts.add(Kind::GpuPower, &name, Metric::GpuPowerDraw, id, limit);
-    }
-    // No chart there stacks what the processes of a GPU hold.
-    for spec in &mut charts.specs {
-        spec.parts_of.clear();
     }
     charts.specs
 }
@@ -188,54 +178,17 @@ impl<'c, 'a> Charts<'c, 'a> {
             kind,
             subject: subject.to_owned(),
             scale_max,
-            parts_of: self.gpus_under(kind, &series.entity),
+            parts_of: self.gpu_of(kind, &series.entity),
             series,
         });
     }
 
-    /// The labels of the GPUs whose processes a chart of `entity` stacks.
-    fn gpus_under(&self, kind: HistoryChartKind, entity: &EntityId) -> BTreeSet<String> {
-        let all = gpus(self.cells.snapshot).into_iter();
-        let under = all.filter(|gpu| match kind {
-            HistoryChartKind::GpuMemory => gpu.id == *entity,
-            HistoryChartKind::MemoryUsed => has_unified_memory(gpu),
-            _ => false,
-        });
-        under.map(Entity::gpu_label).collect()
-    }
-
-    /// The CPU, the RAM and the power of all parts together, with the CPU's,
-    /// which stands for it where no total is told (D-106).
-    fn add_host(&mut self) {
-        use HistoryChartKind as Kind;
-        let ram = ram_total(self.cells);
-        self.add(
-            Kind::CpuUtilization,
-            "",
-            Metric::CpuUtilizationTotal,
-            CPU,
-            PERCENT,
-        );
-        self.add(Kind::MemoryUsed, "", Metric::MemoryUsed, MEMORY, ram);
-        self.add(Kind::TotalPower, "", Metric::HostPowerTotal, HOST, None);
-        self.add_packages();
-    }
-
-    /// The power of each of the first CPU packages: `CPU 0`.
-    fn add_packages(&mut self) {
-        let metric = Metric::CpuPowerPackage;
-        let told = self.cells.snapshot.values.of(metric).iter();
-        let mut packages: Vec<(u32, &str)> = told
-            .filter_map(|entry| {
-                let id = entry.series.entity.as_str();
-                Some((id.strip_prefix(PACKAGE_PREFIX)?.parse().ok()?, id))
-            })
-            .collect();
-        packages.sort_unstable();
-        for (number, id) in packages.into_iter().take(MAX_PACKAGES) {
-            let name = format!("CPU {number}");
-            self.add(HistoryChartKind::CpuPower, &name, metric, id, None);
-        }
+    /// The label of the GPU whose processes a chart of its memory stacks
+    /// (D-64); no other chart has parts.
+    fn gpu_of(&self, kind: HistoryChartKind, entity: &EntityId) -> BTreeSet<String> {
+        let gpu = self.cells.snapshot.entity(entity);
+        let gpu = gpu.filter(|_| kind == HistoryChartKind::GpuMemory);
+        gpu.map(Entity::gpu_label).into_iter().collect()
     }
 
     /// A GPU's utilization, the time its memory was used, the memory it
@@ -286,12 +239,12 @@ impl<'c, 'a> Charts<'c, 'a> {
 #[cfg(test)]
 mod tests {
     use dgxtop_core::entity::{
-        EntityKind, SCOPE_DEVICE, SCOPE_GPU, SCOPE_HOST, SCOPE_INTERFACE, SCOPE_SOC, SCOPE_SYSTEM,
-        SOC, attributes, block_layer,
+        EntityKind, HOST, SCOPE_DEVICE, SCOPE_GPU, SCOPE_HOST, SCOPE_INTERFACE, SCOPE_SOC,
+        SCOPE_SYSTEM, SOC, attributes, block_layer,
     };
     use dgxtop_core::recorded::is_charted;
     use dgxtop_core::snapshot::Snapshot;
-    use dgxtop_core::testing::{self, add, measured, put, snapshot};
+    use dgxtop_core::testing::{add, measured, put, snapshot};
     use dgxtop_core::view::MemoryHolder;
     use dgxtop_state::Trends;
 
@@ -303,12 +256,19 @@ mod tests {
     const NVME: &str = "blockdev:259:0";
     const SATA: &str = "blockdev:8:0";
 
-    fn charts_beside(snapshot: &Snapshot, shown: &[ChartSpec]) -> Vec<ChartSpec> {
-        history_charts(&cells(snapshot, &Trends::default()), shown)
+    fn charts(snapshot: &Snapshot) -> Vec<ChartSpec> {
+        history_charts(&cells(snapshot, &Trends::default()))
     }
 
-    fn charts(snapshot: &Snapshot) -> Vec<ChartSpec> {
-        charts_beside(snapshot, &[])
+    /// Those of the System view where it has `shown` already.
+    fn of_the_system(snapshot: &Snapshot, shown: &[ChartSpec]) -> Vec<ChartSpec> {
+        system_charts(&cells(snapshot, &Trends::default()), shown)
+    }
+
+    fn told(charts: &[ChartSpec]) -> Vec<(Kind, &str, Option<f64>)> {
+        let charts = charts.iter();
+        let charts = charts.map(|chart| (chart.kind, chart.subject.as_str(), chart.scale_max));
+        charts.collect()
     }
 
     const fn cells<'a>(snapshot: &'a Snapshot, trends: &'a Trends) -> Cells<'a> {
@@ -408,25 +368,16 @@ mod tests {
         snapshot
     }
 
-    /// Every chart the owner can see, in its order, with what it is of and the
-    /// top of its scale; and each is of a series the history keeps in every
-    /// bar size (D-82).
+    /// Every chart of a GPU, in its order, with what it is of and the top of
+    /// its scale, and none of the rest of the machine (D-192); and each is
+    /// of a series the history keeps in every bar size (D-82).
     #[test]
-    fn the_history_view_charts_what_was_busy() {
+    fn the_history_view_charts_the_gpus() {
         let charts = charts(&everything());
-        let shown: Vec<(Kind, &str, Option<f64>)> = charts
-            .iter()
-            .map(|chart| (chart.kind, chart.subject.as_str(), chart.scale_max))
-            .collect();
         let (gb10, rtx) = ("GPU 0 · NVIDIA GB10", "GPU 1 · NVIDIA RTX");
         assert_eq!(
-            shown,
+            told(&charts),
             [
-                (Kind::CpuUtilization, "", PERCENT),
-                (Kind::MemoryUsed, "", Some(64e9)),
-                (Kind::TotalPower, "", None),
-                (Kind::CpuPower, "CPU 0", None),
-                (Kind::CpuPower, "CPU 1", None),
                 (Kind::GpuUtilization, gb10, PERCENT),
                 (Kind::GpuMemory, gb10, Some(64e9)),
                 (Kind::GpuPower, gb10, None),
@@ -436,10 +387,6 @@ mod tests {
                 (Kind::GpuTemperature, rtx, CELSIUS),
                 (Kind::GpuFanSpeed, rtx, PERCENT),
                 (Kind::GpuPower, rtx, Some(72.0)),
-                (Kind::DiskRead, "nvme0n1", None),
-                (Kind::DiskWrite, "nvme0n1", None),
-                (Kind::NetworkReceive, "eth0", None),
-                (Kind::NetworkTransmit, "eth0", None),
             ]
         );
         for chart in &charts {
@@ -452,17 +399,18 @@ mod tests {
     #[test]
     fn a_host_that_tells_nothing_has_no_charts() {
         assert_eq!(charts(&snapshot()), []);
+        assert_eq!(of_the_system(&snapshot(), &[]), []);
     }
 
-    /// The chart of a GPU's memory is parted by its processes, that of the
-    /// RAM by those of the GPUs that take from it (D-64, D-99).
+    /// The chart of a GPU's memory is parted by its processes (D-64), and no
+    /// other one is.
     #[test]
-    fn memory_charts_name_the_gpus_whose_processes_part_them() {
-        let charts = charts(&everything());
+    fn a_memory_chart_names_the_gpu_whose_processes_part_it() {
+        let mut charts = charts(&everything());
+        charts.extend(of_the_system(&everything(), &[]));
         for chart in &charts {
             let gpus: Vec<&str> = chart.parts_of.iter().map(String::as_str).collect();
             match chart.kind {
-                Kind::MemoryUsed => assert_eq!(gpus, ["GPU 0"]),
                 Kind::GpuMemory => assert!(chart.subject.starts_with(gpus[0])),
                 kind => assert_eq!(gpus, [""; 0], "{kind:?}"),
             }
@@ -474,25 +422,26 @@ mod tests {
     #[test]
     fn the_charts_keep_their_disk_while_it_is_told() {
         let mut snapshot = everything();
-        let shown = charts(&snapshot);
+        let shown = of_the_system(&snapshot, &[]);
         rates(&mut snapshot, SATA, EntityKind::BlockDevice, "sda", 9e9);
         let disk = |charts: &[ChartSpec]| {
             let read = charts.iter().find(|chart| chart.kind == Kind::DiskRead);
             read.unwrap().subject.clone()
         };
-        assert_eq!(disk(&charts_beside(&snapshot, &shown)), "nvme0n1");
-        assert_eq!(disk(&charts(&snapshot)), "sda");
+        assert_eq!(disk(&of_the_system(&snapshot, &shown)), "nvme0n1");
+        assert_eq!(disk(&of_the_system(&snapshot, &[])), "sda");
         snapshot.entities.remove(&NVME.into());
         snapshot
             .values
             .retain(|entry| entry.series.entity.as_str() != NVME);
-        assert_eq!(disk(&charts_beside(&snapshot, &shown)), "sda");
+        assert_eq!(disk(&of_the_system(&snapshot, &shown)), "sda");
     }
 
-    /// The System view names every part as its row does, and all it draws is
-    /// kept, so its charts go back in time as the history's do.
+    /// The System view has when the machine was busy and which part of it
+    /// that was (D-192). It names every part as its row does, and all it
+    /// draws is kept, so its charts go back in time as the history's do.
     #[test]
-    fn the_system_view_charts_the_inside_of_the_machine() {
+    fn the_system_view_charts_the_whole_machine() {
         let mut snapshot = everything();
         for (_, metric) in HOLDERS {
             tell(&mut snapshot, metric, MEMORY, SCOPE_SYSTEM, 8e9);
@@ -529,14 +478,12 @@ mod tests {
         add(&mut snapshot, whole);
         tell(&mut snapshot, Metric::DiskBusy, NVME, SCOPE_DEVICE, 3.0);
 
-        let charts = system_charts(&cells(&snapshot, &Trends::default()));
-        let shown = charts.iter();
-        let shown = shown.map(|chart| (chart.kind, chart.subject.as_str(), chart.scale_max));
-        let shown: Vec<(Kind, &str, Option<f64>)> = shown.collect();
+        let charts = of_the_system(&snapshot, &[]);
         let ram = Some(64e9);
         assert_eq!(
-            shown,
+            told(&charts),
             [
+                (Kind::CpuUtilization, "", PERCENT),
                 (Kind::MemoryHeld(MemoryHolder::Kernel), "", ram),
                 (Kind::MemoryHeld(MemoryHolder::Devices), "", ram),
                 (Kind::MemoryHeld(MemoryHolder::Programs), "", ram),
@@ -546,27 +493,28 @@ mod tests {
                 (Kind::MemoryUsed, "", ram),
                 (Kind::MemoryPressureSome, "", None),
                 (Kind::MemoryPressureFull, "", None),
+                (Kind::TotalPower, "", None),
+                (Kind::CpuPower, "CPU 0", None),
+                (Kind::CpuPower, "CPU 1", None),
+                (Kind::GpuPower, "GPU 0 · GB10", None),
+                (Kind::GpuPower, "GPU 1 · RTX", Some(72.0)),
+                (Kind::DriveBusy, "nvme0n1", PERCENT),
+                (Kind::DiskRead, "nvme0n1", None),
+                (Kind::DiskWrite, "nvme0n1", None),
+                (Kind::NetworkReceive, "eth0", None),
+                (Kind::NetworkTransmit, "eth0", None),
                 (Kind::PartTemperature, "CPU", CELSIUS),
                 (Kind::PartTemperature, "CPU 0p", CELSIUS),
                 (Kind::PartTemperature, "SoC", CELSIUS),
                 (Kind::PartTemperature, "nvme0n1", CELSIUS),
                 (Kind::PartTemperature, "chipset", CELSIUS),
                 (Kind::FanSpeed, "fan 1", None),
-                (Kind::DriveBusy, "nvme0n1", PERCENT),
                 (Kind::BoardVoltage, "+12 V", None),
-                (Kind::TotalPower, "", None),
-                (Kind::CpuPower, "CPU 0", None),
-                (Kind::CpuPower, "CPU 1", None),
-                (Kind::GpuPower, "GPU 0 · GB10", None),
-                (Kind::GpuPower, "GPU 1 · RTX", Some(72.0)),
             ]
         );
         for chart in &charts {
             assert!(is_charted(&chart.series), "{:?}", chart.series);
-            assert!(chart.parts_of.is_empty(), "{:?}", chart.kind);
         }
-        let nothing = system_charts(&cells(&testing::snapshot(), &Trends::default()));
-        assert_eq!(nothing, []);
     }
 
     #[test]

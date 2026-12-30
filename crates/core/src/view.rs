@@ -302,10 +302,9 @@ pub struct GpuCard {
     /// The power draw's last minutes on the GPU view, where they may hold a
     /// higher peak than the record.
     pub power_trend: Trend,
-    /// The highest power draw the Overview History recorded over the last
-    /// days, for a GPU without a power limit on the GPU view, whose power
-    /// bar it scales (D-118); `None` elsewhere and until the history
-    /// answers.
+    /// The highest power draw the history recorded over the last days, for a
+    /// GPU without a power limit on the GPU view, whose power bar it scales
+    /// (D-118); `None` elsewhere and until the history answers.
     pub recorded_power_peak: Option<f64>,
 }
 
@@ -477,11 +476,15 @@ pub struct MemoryPart {
     pub trend: Trend,
 }
 
-/// The machine itself (D-167): where its memory is, how warm its parts are,
-/// what its fans, its drives and its kernel do. What another view shows of it
-/// is not here (D-187).
+/// The machine itself (D-167): how busy it is (D-192), where its memory is,
+/// how warm its parts are, what its fans, its drives, its network and its
+/// kernel do. What a GPU does is not here (D-187).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemView {
+    /// How busy all of its CPUs are together.
+    pub cpu: MetricCell,
+    /// What draws power, under the names that the charts of it have.
+    pub power: Vec<PowerPart>,
     pub memory_total: MetricCell,
     /// What is in use of it by the kernel's own count, the figure of every
     /// other view (D-191). Its holders are counted apart, so theirs do not
@@ -501,11 +504,22 @@ pub struct SystemView {
     /// The rails of the power supply and what the board makes of them.
     pub voltages: Vec<(String, MetricCell)>,
     pub drives: Vec<DriveView>,
+    /// All of them but the loopback, the lately busier first.
+    pub interfaces: Vec<InterfaceView>,
     pub connections: ConnectionsView,
     pub kernel: KernelView,
     /// The machine and what it runs, by attribute key
     /// ([`crate::entity::attributes`]).
     pub attributes: Vec<(String, String)>,
+}
+
+/// The machine, a CPU package or a GPU, and what it draws now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PowerPart {
+    pub kind: HistoryChartKind,
+    /// `CPU 0`, `GPU 0 · RTX 5080`; empty for the whole machine.
+    pub name: String,
+    pub cell: MetricCell,
 }
 
 /// What the kernel counts of the memory beside who holds it.
@@ -909,15 +923,6 @@ pub enum HistoryChartKind {
     DriveBusy,
 }
 
-impl HistoryChartKind {
-    /// Whether the chart draws a power, whose mean over the time it holds
-    /// is an energy.
-    #[must_use]
-    pub const fn is_power(self) -> bool {
-        matches!(self, Self::GpuPower | Self::TotalPower | Self::CpuPower)
-    }
-}
-
 /// One chart of the history view: a series over the bars of its axis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryChartView {
@@ -946,6 +951,19 @@ pub struct HistoryChartView {
     /// The tracked processes' parts of a memory chart, in slot order
     /// (D-64); empty for other charts.
     pub parts: Vec<HistoryPart>,
+}
+
+impl HistoryChartView {
+    /// The joules that a power comes to: its mean over the time it holds
+    /// (D-99). Nothing else is an energy.
+    #[must_use]
+    pub fn energy(&self) -> Option<f64> {
+        use HistoryChartKind::{CpuPower, GpuPower, TotalPower};
+        let is_power = matches!(self.kind, TotalPower | CpuPower | GpuPower);
+        self.mean
+            .filter(|_| is_power)
+            .map(|watts| watts * self.held_s)
+    }
 }
 
 /// A tracked process's part of a history chart (D-64): its mean in each bar.

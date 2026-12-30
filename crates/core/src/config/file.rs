@@ -298,7 +298,7 @@ mod tests {
             "enabled_modules": ["cpu", "gpu", "memory", "processes", "history", "sources",
                 "settings", "actions"],
             "network_max_visible": 5,
-            "folded": ["history.memory_pressure", "history.host_temperature", "history.disk"]
+            "folded": ["history.memory_pressure", "history.disk", "history.gpu_power"]
         },
         "queues": {"commands": 128},
         "privacy": {"persist_full_command_line": false},
@@ -321,7 +321,7 @@ mod tests {
                     OverviewPanel::Memory,
                     OverviewPanel::Processes,
                 ],
-                folded: vec!["history.disk"],
+                folded: vec!["history.gpu_power"],
                 network_max_visible: 5,
                 ..Settings::default()
             }

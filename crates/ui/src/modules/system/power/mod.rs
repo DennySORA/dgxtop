@@ -19,7 +19,7 @@ use self::recorded::Recorded;
 use super::events::{kind_color, utc_ns};
 use super::facts::{Fact, Facts};
 use super::flow::{Part, draw_panes};
-use super::machine::Drawn;
+use super::readings::Drawn;
 use super::strips::Heads;
 use super::time_row;
 use crate::format::{clean, format_local_datetime, format_local_second, gpu_number};
@@ -176,10 +176,14 @@ fn is_of(limit: &Limit, name: &str) -> bool {
     is_same_gpu || package(name).is_some_and(|it| package(&limit.name) == Some(it))
 }
 
-/// What the part `name` is called on every page of the view: the first
-/// package is the `CPU`, which a trace knows as `CPU package 0`, a chart as
-/// `CPU 0` and its limits as `CPU 0 PL1`.
-fn called(name: &str) -> String {
+/// What the part `name` is called on every page of the view: all of them
+/// together, whose name is empty, are the `machine`, and the first package
+/// is the `CPU`, which a trace knows as `CPU package 0`, a chart as `CPU 0`
+/// and its limits as `CPU 0 PL1`.
+pub(super) fn called(name: &str) -> String {
+    if name.is_empty() {
+        return "machine".to_owned();
+    }
     let name = clean(name);
     let mut first = ["CPU package 0", "CPU 0"].into_iter();
     let after = first.find_map(|first| name.strip_prefix(first));

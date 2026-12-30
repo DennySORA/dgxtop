@@ -79,11 +79,22 @@ impl Columns {
         now: SYSTEM_NOW_COLUMNS,
         most: SYSTEM_MOST_COLUMNS,
     };
+    /// Of rows that tell rates: `99.9 MiB/s` is as wide as any gets.
+    pub(super) const RATES: Self = Self {
+        name: 18,
+        now: 11,
+        most: 11,
+    };
+
+    /// The columns of a row that are not its plot's.
+    const fn beside(self) -> u16 {
+        self.name + self.now + self.most
+    }
 
     /// The columns of the plots in a panel of so many `columns` with its
     /// borders.
     pub(super) const fn plot(self, columns: u16) -> u16 {
-        columns.saturating_sub(BORDERS + self.name + self.now + self.most)
+        columns.saturating_sub(BORDERS + self.beside())
     }
 
     pub(super) fn places(self, area: Rect) -> Places {
@@ -92,8 +103,7 @@ impl Columns {
             width: width.min(area.right().saturating_sub(x)),
             ..area
         };
-        let beside = self.name + self.now + self.most;
-        let plot = area.width.saturating_sub(beside);
+        let plot = area.width.saturating_sub(self.beside());
         let now = area.x + self.name;
         Places {
             name: at(area.x, self.name),
@@ -103,6 +113,10 @@ impl Columns {
         }
     }
 }
+
+/// Whatever a page's columns are, its plots have the bars that the Manager
+/// counted for them.
+const _: () = assert!(Columns::RATES.beside() == Columns::SYSTEM.beside());
 
 /// One row, or several where there is room, of a panel.
 #[derive(Debug, Clone, Default)]
@@ -624,6 +638,18 @@ pub(super) fn chart_of(
 pub(super) fn part_name(name: String, theme: &ThemePalette) -> Vec<Span<'static>> {
     let style = Style::new().fg(theme.part_color(&name));
     vec![Span::styled(name, style)]
+}
+
+/// `nvme0n1 busy`: a part, then what is told of it.
+pub(super) fn told_of(
+    part: Span<'static>,
+    (word, style): (&'static str, Style),
+) -> Vec<Span<'static>> {
+    let mut name = vec![part];
+    if !word.is_empty() {
+        name.push(Span::styled(format!(" {word}"), style));
+    }
+    name
 }
 
 #[cfg(test)]

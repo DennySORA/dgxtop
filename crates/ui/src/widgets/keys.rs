@@ -209,7 +209,7 @@ fn split(names: &str) -> Vec<(&str, Option<KeyCode>)> {
     names.collect()
 }
 
-/// The key a name on the screen stands for; none for `1–7`.
+/// The key a name on the screen stands for; none for `1–6`.
 fn key_named(name: &str) -> Option<KeyCode> {
     Some(match name {
         "Space" => KeyCode::Char(' '),

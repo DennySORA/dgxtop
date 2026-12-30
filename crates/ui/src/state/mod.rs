@@ -103,7 +103,8 @@ impl UiState {
     /// The page of the System view has charts of the time that the chart
     /// pages share.
     pub(crate) const fn shows_recorded(&self) -> bool {
-        matches!(self.system.page, SystemPage::Machine) || self.shows_recorded_power()
+        let page = self.system.page;
+        matches!(page, SystemPage::Load | SystemPage::Machine) || self.shows_recorded_power()
     }
 
     /// The Power page has them too, in place of the last seconds.
@@ -228,11 +229,13 @@ impl HistoryState {
     }
 }
 
-/// A page of the System view (D-177, D-182).
+/// A page of the System view (D-177, D-182, D-192).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum SystemPage {
-    /// The machine as it is, and what the last days brought.
+    /// When the machine was busy, and with what.
     #[default]
+    Load,
+    /// How warm that makes it, and what it is.
     Machine,
     Class(EventClass),
     Power,
@@ -240,7 +243,8 @@ pub(crate) enum SystemPage {
 }
 
 impl SystemPage {
-    pub(crate) const ALL: [Self; 3 + EventClass::ALL.len()] = [
+    pub(crate) const ALL: [Self; 4 + EventClass::ALL.len()] = [
+        Self::Load,
         Self::Machine,
         Self::Class(EventClass::Crashes),
         Self::Class(EventClass::Gpu),

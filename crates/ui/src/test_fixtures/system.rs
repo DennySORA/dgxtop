@@ -9,10 +9,13 @@ use dgxtop_core::event::timeline::{Playback, Timeline, Usage, Window};
 use dgxtop_core::event::{Event, EventKind, LimitChange, Logged};
 use dgxtop_core::identity::Series;
 use dgxtop_core::metric::Metric;
-use dgxtop_core::view::{HistoryChartKind, HistoryChartView, HistoryView, MemoryHolder, ViewModel};
+use dgxtop_core::view::{
+    HistoryChartKind, HistoryChartView, HistoryView, MemoryHolder, SystemView, ViewModel,
+};
 
-use super::{EVENTS_MS, GIB, drawn, events, history_view};
-use crate::state::UiState;
+use super::{EVENTS_MS, GIB, drawn, events, history_view, on};
+use crate::stage::Screen;
+use crate::state::{SystemPage, UiState};
 use crate::views::Tab;
 
 /// No page of the System view is as long as so many.
@@ -34,12 +37,27 @@ pub(crate) fn every_page(model: &ViewModel, ui: &UiState, size: (u16, u16)) -> S
     panic!("more than {MOST_PAGES} pages at {size:?}:\n{told}");
 }
 
+/// The `page` of the System view with these readings, its first part.
+pub(crate) fn system_page(
+    page: SystemPage,
+    (system, history): (SystemView, HistoryView),
+    size: (u16, u16),
+) -> Screen {
+    let (mut model, mut ui) = on(Tab::System);
+    ui.system.page = page;
+    model.modules.system = Some(Arc::new(system));
+    model.modules.history = Some(Arc::new(history));
+    drawn(&model, &ui, size, crate::modules::system::draw)
+}
+
+pub(crate) const MIB: f64 = 1024.0 * 1024.0;
+
 /// The bars at the beginning of [`system_history`] before anything was
 /// recorded.
 pub(crate) const NOTHING_YET: usize = 10;
 
-/// An hour in bars of a minute of what the Machine and the Power page draw,
-/// each part with one value all the time.
+/// An hour in bars of a minute of what the Load, the Machine and the Power
+/// page draw, each part with one value all the time.
 pub(crate) fn system_history() -> HistoryView {
     use HistoryChartKind as Kind;
     let history = history_view();
@@ -65,9 +83,12 @@ pub(crate) fn system_history() -> HistoryView {
     let turns = (Metric::FanSpeed, None);
     let volts = (Metric::BoardVoltage, None);
     let watts = |limit| (Metric::GpuPowerDraw, limit);
+    let share = (Metric::DiskBusy, Some(100.0));
+    let rate = (Metric::DiskReadBps, None);
     let held = |holder, gib: f64| chart(Kind::MemoryHeld(holder), "", ram, gib * GIB);
     HistoryView {
         charts: vec![
+            chart(Kind::CpuUtilization, "", share, 40.0),
             held(MemoryHolder::Kernel, 1.0),
             held(MemoryHolder::Devices, 90.0),
             held(MemoryHolder::Programs, 4.0),
@@ -81,18 +102,25 @@ pub(crate) fn system_history() -> HistoryView {
             chart(Kind::PartTemperature, "Wi-Fi", heat, 40.0),
             chart(Kind::PartTemperature, "nvme0n1", heat, 38.0),
             chart(Kind::FanSpeed, "fan 1", turns, 2_100.0),
-            chart(
-                Kind::DriveBusy,
-                "nvme0n1",
-                (Metric::DiskBusy, Some(100.0)),
-                3.0,
-            ),
+            chart(Kind::DriveBusy, "nvme0n1", share, 3.0),
+            chart(Kind::DiskRead, "nvme0n1", rate, 48.0 * MIB),
+            chart(Kind::DiskWrite, "nvme0n1", rate, 12.0 * MIB),
+            chart(Kind::NetworkReceive, "enp1s0", rate, 2.0 * MIB),
+            chart(Kind::NetworkTransmit, "enp1s0", rate, 0.5 * MIB),
             chart(Kind::BoardVoltage, "+12 V", volts, 12.1),
             chart(Kind::TotalPower, "", watts(None), 180.0),
             chart(Kind::GpuPower, "GPU 0 · GB10", watts(Some(140.0)), 120.0),
         ],
         ..history
     }
+}
+
+/// [`system_history`] of a time that is over.
+pub(crate) fn earlier_system_history() -> HistoryView {
+    let mut history = system_history();
+    history.axis.came_ns = None;
+    history.axis.recorded.1 += 7_200;
+    history
 }
 
 /// Thirty seconds of fast samples up to `end_ms`, a poll every 100 ms. GPU 0

@@ -90,12 +90,7 @@ impl Recorded<'_> {
     /// where it has one.
     fn of_watts(&self, chart: &HistoryChartView) -> Strip {
         let theme = self.theme;
-        let subject = called(&chart.subject);
-        let name = if subject.is_empty() {
-            "machine".to_owned()
-        } else {
-            subject
-        };
+        let name = called(&chart.subject);
         let peak = chart.peak.unwrap_or(0.0);
         let limit = self.limit_of(chart);
         let scale = limit.map_or_else(Scale::default, |limit| Scale::of_limit(limit, peak));
@@ -141,12 +136,11 @@ impl Recorded<'_> {
     /// energy in this time, and what none of them tells of.
     pub(super) fn energy(&self, columns: u16) -> Option<Section> {
         let theme = self.theme;
-        let joules = |chart: &HistoryChartView| Some(chart.mean? * chart.held_s);
         let parts = self.parts();
-        let parts = parts.filter_map(|chart| Some((called(&chart.subject), joules(chart)?)));
+        let parts = parts.filter_map(|chart| Some((called(&chart.subject), chart.energy()?)));
         let mut parts: Vec<(String, f64)> = parts.collect();
         let told: f64 = parts.iter().map(|(_, joules)| joules).sum();
-        let machine = self.machine().find_map(joules);
+        let machine = self.machine().find_map(HistoryChartView::energy);
         let whole = machine.unwrap_or(told).max(told);
         if whole <= 0.0 {
             return None;

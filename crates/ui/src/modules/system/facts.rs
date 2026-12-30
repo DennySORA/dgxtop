@@ -143,13 +143,14 @@ impl Facts {
         saturate_u16(self.told.len()) + BORDERS
     }
 
-    /// Those with a blank row between the facts too.
+    /// Those with a blank row above each new thing too.
     pub(super) fn airy(&self) -> u16 {
-        saturate_u16(self.told.len()).saturating_mul(2) - 1 + BORDERS
+        let things = self.told.iter().skip(1).filter(|fact| !fact.goes_on());
+        self.loose().saturating_add(saturate_u16(things.count()))
     }
 
     /// Draws it into `area`, a row for every fact where there are enough,
-    /// and one between them if it `is_airy`.
+    /// and one above each new thing if it `is_airy`.
     pub(super) fn draw(
         &self,
         canvas: &mut Canvas<'_>,
@@ -161,16 +162,18 @@ impl Facts {
         let key = self.told.iter().map(Fact::key_width).max().unwrap_or(0) + KEY_GAP;
         let half = inner.width.saturating_sub(BESIDE_GAP) / 2;
         let is_dense = self.loose() > area.height;
-        let step = if is_airy { 2 } else { 1 };
-        let mut facts = self.told.iter();
-        let places = (inner.y..inner.bottom()).step_by(step);
-        for (y, count) in places.zip(self.rows(inner.width, is_dense).0) {
+        let mut facts = self.told.iter().peekable();
+        let mut y = inner.y;
+        for count in self.rows(inner.width, is_dense).0 {
+            let is_new = facts.peek().is_some_and(|fact| !fact.goes_on());
+            y += u16::from(is_airy && is_new && y > inner.y);
             for (at, fact) in (0..).zip(facts.by_ref().take(count)) {
                 let x = inner.x + at * (half + BESIDE_GAP);
                 let width = if count > 1 { half } else { inner.width };
                 let row = Rect::new(x, y, width, 1).intersection(inner);
                 draw_fact(canvas, row, fact, key, theme);
             }
+            y += 1;
         }
     }
 }
@@ -276,6 +279,14 @@ mod tests {
         assert_eq!((start.loose(), rest.unwrap().loose()), (4, 6));
         let drives = panel(&[&[("sda", "ASM246X")], &drive("sdb")[..]].concat());
         assert_eq!(drives.least(50), 5, "whose it is stays clear");
+        // Nor is it where all things stand apart.
+        assert_eq!(drives.airy(), 6);
+        let airy = drawn(&drives, 6);
+        assert!(
+            airy[1].contains("sda") && airy[3].contains("sdb"),
+            "{airy:?}"
+        );
+        assert!(airy[4].contains("r 0 B/s"), "{airy:?}");
     }
 
     #[test]

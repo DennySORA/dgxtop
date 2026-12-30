@@ -95,11 +95,6 @@ fn the_history_names_each_gpu_in_its_color() {
     let gpu_page = draw(&on(Tab::GpuHistory));
     assert_eq!(colors_of(&gpu_page, " GPU 0 · GB10 "), vec![first]);
     assert_eq!(colors_of(&gpu_page, " GPU 1 · GB10 "), vec![second]);
-    // Nobody tells what all of the machine draws: the watts of each GPU.
-    let machine = draw(&on(Tab::OverviewHistory));
-    assert_eq!(colors_of(&machine, " GPU 0┤"), vec![first]);
-    assert_eq!(colors_of(&machine, " GPU 1┤"), vec![second]);
-    assert_eq!(colors_of(&machine, " GPU 0 · GB10 ").len(), 0);
     let mut listed = on(Tab::ProcessHistory);
     let list = draw(&listed);
     // The ended run on GPU 0, the training on GPU 0 and GPU 1.
@@ -127,8 +122,8 @@ fn the_history_names_each_gpu_in_its_color() {
 }
 
 /// On a tall terminal each strip's legend has its last value, mean and
-/// peak, and the bars take the Overview History's level colors (D-77): the
-/// run's busiest minutes red against their scale.
+/// peak, and the bars take the level colors of every chart (D-77): the run's
+/// busiest minutes red against their scale.
 #[test]
 fn a_tall_run_page_has_full_legends_and_level_colors() {
     let width = 213;
@@ -565,8 +560,8 @@ fn the_run_filter_shows_in_the_list() {
 }
 
 /// An opened run: identity, times, folder, program, parent, its command
-/// (one line, or all of it expanded) and its charts laid out like the
-/// Overview History's, as bars of the size chosen for it.
+/// (one line, or all of it expanded) and its charts laid out like the GPU
+/// History's, as bars of the size chosen for it.
 #[test]
 fn an_opened_run_shows_everything_known_of_it() {
     let view = process_history_view();
@@ -710,10 +705,9 @@ fn an_earlier_time_shows_in_the_title() {
     assert!(run.contains("run · 10-04 08:10 – 09:30"), "{run}");
 }
 
-/// While a chart page's panels scroll its divider says what is above and
-/// below the ones shown, both ways even in its short form, with the keys
-/// scrolling (D-107, D-116), the same on both pages (D-183); nothing while
-/// all show.
+/// While the panels scroll their divider says what is above and below the
+/// ones shown, both ways even in its short form, with the keys scrolling
+/// (D-107, D-116); nothing while all show.
 #[test]
 fn the_scroll_divider_tells_both_ways() {
     let tails = |above, below| scroll_tails(above, below, SCROLL_KEYS);
@@ -731,18 +725,16 @@ fn the_scroll_divider_tells_both_ways() {
     assert_eq!(tails(1, 2)[0].0, "1 panel above · 2 panels below");
     assert_eq!(tails(1, 2)[3].0, "1 above · 2 below");
     let view = process_history_view();
-    for tab in [Tab::OverviewHistory, Tab::GpuHistory] {
-        let divider = shown_runs(&view, &on(tab), (100, 10)).row(2);
-        assert!(divider.ends_with("  j/k/↑/↓ scroll ┤"), "{divider}");
-    }
+    let divider = shown_runs(&view, &on(Tab::GpuHistory), (100, 10)).row(2);
+    assert!(divider.ends_with("  j/k/↑/↓ scroll ┤"), "{divider}");
 }
 
-/// A click on a bar size picks that one, on the charts' pages and on a
-/// run's.
+/// A click on a bar size picks that one, on the GPU History and on a run's
+/// page.
 #[test]
 fn every_bar_size_is_a_button() {
     let view = process_history_view();
-    let charts = shown_runs(&view, &on(Tab::OverviewHistory), (213, 40));
+    let charts = shown_runs(&view, &on(Tab::GpuHistory), (213, 40));
     let run = run_page_of(&view, 0, (213, 40));
     for size in &BarSize::ALL[1..] {
         assert!(charts.area_of(&Hit::Bar(*size)).is_some(), "{size:?}");

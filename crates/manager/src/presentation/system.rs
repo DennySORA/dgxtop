@@ -1,35 +1,39 @@
-//! The System view (D-167): the machine itself. Who holds its RAM and who
-//! waits for it, how warm its parts are, what its fans, its drives, its
-//! connections and its kernel do, and what it is. How a GPU does stands in
-//! its own views (D-187).
+//! The System view (D-167): the machine itself. How busy it is and what it
+//! draws (D-192), who holds its RAM and who waits for it, how warm its parts
+//! are, what its fans, its drives, its network and its kernel do, and what
+//! it is. How a GPU does stands in its own views (D-187).
 //!
 //! A part the machine does not tell of is not in the view.
 
 use dgxtop_core::entity::{
-    CPU, Entity, EntityKind, HOST, MEMORY, attributes, block_layer, gpu_with_model,
+    CPU, Entity, EntityKind, HOST, MEMORY, PACKAGE_PREFIX, attributes, block_layer, gpu_with_model,
 };
 use dgxtop_core::metric::Metric;
 use dgxtop_core::pressure::PressureResource;
 use dgxtop_core::reading::SampleKind;
 use dgxtop_core::snapshot::Entry;
 use dgxtop_core::view::{
-    DriveView, FanView, KernelView, MemoryCounters, MemoryHolder, MemoryPart, MetricCell,
-    PartTemperature, SystemView,
+    DriveView, FanView, HistoryChartKind, InterfaceView, KernelView, MemoryCounters, MemoryHolder,
+    MemoryPart, MetricCell, PartTemperature, PowerPart, SystemView,
 };
 
 use super::cells::Cells;
 use super::cpu::rows_of;
 use super::disk::drive_temperature;
 use super::fans::machine_fans;
-use super::gpus::unified_gpus;
+use super::gpus::{gpus, unified_gpus};
+use super::history_charts::MAX_GPUS;
 use super::labels::label_text;
-use super::network::connections;
+use super::network::{connections, interface_view, ranked_interfaces};
 use super::pressure::pressure_view;
 
 /// What an adapter calls a pin of the board that nobody names.
 const UNNAMED_PIN: &str = "voltage pin";
 /// Rows kept of each list.
 const MAX_ROWS: usize = 32;
+/// CPU packages whose power is told, the first by number: a host has one or
+/// two.
+const MAX_PACKAGES: usize = 2;
 /// Who holds the RAM, in the order they are drawn in: together all of it.
 pub(super) const HOLDERS: [(MemoryHolder, Metric); 6] = [
     (MemoryHolder::Kernel, Metric::MemoryKernel),
@@ -56,6 +60,8 @@ pub(crate) fn system_view(cells: &Cells<'_>, points: usize) -> SystemView {
     let host = |metric| cells.cell(metric, HOST);
     let all = |metric| cells.cell(metric, CPU);
     SystemView {
+        cpu: all(Metric::CpuUtilizationTotal),
+        power: power(cells),
         memory_total: memory(Metric::MemoryTotal),
         memory_used: memory(Metric::MemoryUsed),
         memory_parts: memory_parts(cells, points),
@@ -73,6 +79,7 @@ pub(crate) fn system_view(cells: &Cells<'_>, points: usize) -> SystemView {
         fans: fans(cells),
         voltages: voltages(cells),
         drives: drives(cells),
+        interfaces: interfaces(cells),
         connections: connections(cells),
         kernel: KernelView {
             context_switches: all(Metric::CpuContextSwitches),
@@ -84,6 +91,63 @@ pub(crate) fn system_view(cells: &Cells<'_>, points: usize) -> SystemView {
         },
         attributes: attributes(cells),
     }
+}
+
+/// One thing that draws power and tells how much.
+pub(super) struct PowerSource<'a> {
+    pub kind: HistoryChartKind,
+    /// Of its chart and of its row alike.
+    pub name: String,
+    pub entry: &'a Entry,
+    /// The most it may draw, where it tells.
+    pub limit: Option<f64>,
+}
+
+/// The whole machine, its first CPU packages and its GPUs.
+pub(super) fn power_sources<'a>(cells: &Cells<'a>) -> Vec<PowerSource<'a>> {
+    let machine = cells.entry(Metric::HostPowerTotal, HOST);
+    let machine = machine.map(|entry| PowerSource {
+        kind: HistoryChartKind::TotalPower,
+        name: String::new(),
+        entry,
+        limit: None,
+    });
+    let packages = cells.snapshot.values.of(Metric::CpuPowerPackage).iter();
+    let mut packages: Vec<(u32, &Entry)> = packages
+        .filter_map(|entry| {
+            let number = entry.series.entity.as_str().strip_prefix(PACKAGE_PREFIX)?;
+            Some((number.parse().ok()?, entry))
+        })
+        .collect();
+    packages.sort_by_key(|(number, _)| *number);
+    let packages = packages.into_iter().take(MAX_PACKAGES);
+    let packages = packages.map(|(number, entry)| PowerSource {
+        kind: HistoryChartKind::CpuPower,
+        name: format!("CPU {number}"),
+        entry,
+        limit: None,
+    });
+    let gpus = gpus(cells.snapshot).into_iter().take(MAX_GPUS);
+    let gpus = gpus.filter_map(|gpu| {
+        let id = gpu.id.as_str();
+        Some(PowerSource {
+            kind: HistoryChartKind::GpuPower,
+            name: name_of(gpu),
+            entry: cells.entry(Metric::GpuPowerDraw, id)?,
+            limit: cells.cell(Metric::GpuPowerLimit, id).value_f64(),
+        })
+    });
+    machine.into_iter().chain(packages).chain(gpus).collect()
+}
+
+fn power(cells: &Cells<'_>) -> Vec<PowerPart> {
+    let sources = power_sources(cells).into_iter();
+    let parts = sources.map(|source| PowerPart {
+        kind: source.kind,
+        name: source.name,
+        cell: cells.cell_of(source.entry),
+    });
+    parts.collect()
 }
 
 fn voltages(cells: &Cells<'_>) -> Vec<(String, MetricCell)> {
@@ -209,6 +273,12 @@ fn drives(cells: &Cells<'_>) -> Vec<DriveView> {
     whole_drives(cells).into_iter().map(view).collect()
 }
 
+fn interfaces(cells: &Cells<'_>) -> Vec<InterfaceView> {
+    let ranked = ranked_interfaces(cells).into_iter().take(MAX_ROWS);
+    let views = ranked.map(|interface| interface_view(cells, interface));
+    views.collect()
+}
+
 fn attributes(cells: &Cells<'_>) -> Vec<(String, String)> {
     let host = cells.snapshot.entity(&HOST.into());
     let told = |key: &&str| Some(((*key).to_owned(), label_text(host?.attribute(key)?)));
@@ -219,7 +289,7 @@ fn attributes(cells: &Cells<'_>) -> Vec<(String, String)> {
 mod tests {
     use crate::presentation::testkit::a_second_of;
     use dgxtop_core::entity::{
-        CPU, SCOPE_DEVICE, SCOPE_GPU, SCOPE_SOC, SCOPE_SYSTEM, SOC, block_device,
+        CPU, SCOPE_DEVICE, SCOPE_GPU, SCOPE_HOST, SCOPE_SOC, SCOPE_SYSTEM, SOC, block_device,
     };
     use dgxtop_core::reading::Missing;
     use dgxtop_core::snapshot::{Snapshot, Value};
@@ -255,6 +325,36 @@ mod tests {
             let size = counted(size * GIB, 1);
             put(snapshot, metric, MEMORY, SCOPE_SYSTEM, size);
         }
+    }
+
+    /// The machine, its packages by number and its GPUs, each under the name
+    /// its chart has, so its row finds it (D-192).
+    #[test]
+    fn what_draws_power_is_told_in_its_order() {
+        let mut snapshot = snapshot();
+        assert_eq!(view(&snapshot).power, []);
+        let watts = |value| measured(value, 1);
+        for (package, value) in [("10", 9.0), ("2", 8.0), ("1", 7.0)] {
+            let id = format!("{PACKAGE_PREFIX}{package}");
+            let metric = Metric::CpuPowerPackage;
+            put(&mut snapshot, metric, &*id, "package", watts(value));
+        }
+        let (chip, draws) = (gpu("NVIDIA GB10"), watts(40.0));
+        part(&mut snapshot, chip, Metric::GpuPowerDraw, SCOPE_GPU, draws);
+        let total = Metric::HostPowerTotal;
+        put(&mut snapshot, total, HOST, SCOPE_HOST, watts(56.0));
+        let told = view(&snapshot).power;
+        let told = told.iter();
+        let told = told.map(|part| (part.kind, part.name.as_str(), part.cell.value_f64()));
+        assert_eq!(
+            told.collect::<Vec<_>>(),
+            [
+                (HistoryChartKind::TotalPower, "", Some(56.0)),
+                (HistoryChartKind::CpuPower, "CPU 1", Some(7.0)),
+                (HistoryChartKind::CpuPower, "CPU 2", Some(8.0)),
+                (HistoryChartKind::GpuPower, "GPU 0 · GB10", Some(40.0)),
+            ]
+        );
     }
 
     /// The bar and the chart add the parts up: with one unknown they would

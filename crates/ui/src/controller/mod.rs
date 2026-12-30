@@ -226,7 +226,7 @@ impl Controller {
             Tab::Gpu | Tab::GpuHistory if let Some(forward) = sideways(key) => {
                 self.pick_gpu(forward, seen);
             }
-            Tab::OverviewHistory | Tab::GpuHistory => self.key_on_charts(key, seen),
+            Tab::GpuHistory => self.key_on_charts(key, seen),
             Tab::Gpu => self.step_or_fold(key, seen),
         }
     }
@@ -578,7 +578,7 @@ impl Controller {
         let modules = &seen.model?.modules;
         let history = &self.ui.history;
         match self.ui.asked.tab {
-            Tab::OverviewHistory | Tab::GpuHistory => Some(&modules.history.as_deref()?.axis),
+            Tab::GpuHistory => Some(&modules.history.as_deref()?.axis),
             Tab::System if self.ui.shows_recorded() && self.ui.power.is_none() => {
                 Some(&modules.history.as_deref()?.axis)
             }
