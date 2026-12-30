@@ -21,6 +21,8 @@ use crate::widgets::{Choice, draw_choices, draw_keys, keys_width};
 /// What stands before the sizes is the closest look there is: only longer
 /// times are left to pick.
 const LONGER_KEYS: [&str; 2] = ["Shift+→ time", "L time"];
+/// How to come back to it from the present of what is recorded.
+const BACK_KEYS: [&str; 1] = ["Esc last 30s · Shift+←/→ time"];
 
 /// Blank columns between the choices and what stands at the right end.
 const GAP: u16 = 2;
@@ -30,6 +32,7 @@ const GAP: u16 = 2;
 pub(super) fn draw(canvas: &mut Canvas<'_>, row: Rect, lead: Option<Choice>, show: &Show<'_>) {
     let theme = show.theme;
     let is_led = lead.as_ref().is_some_and(|lead| lead.chosen);
+    let is_left = lead.is_some() && !is_led;
     let sizes = size_choices(&BarSize::ALL[1..], show.ui.history.charts.bar);
     let sizes = sizes.into_iter().map(|size| Choice {
         chosen: size.chosen && !is_led,
@@ -41,12 +44,16 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, row: Rect, lead: Option<Choice>, sho
     let keys = with_time_keys(if is_led { &LONGER_KEYS } else { &TIME_KEYS }, axis);
     let times = lead.into_iter().chain(sizes).collect();
     let rest = draw_times(canvas, row, (times, &keys), theme);
-    // The keys count more than why a part of the charts is blank.
+    let is_present = axis.is_some_and(|axis| !axis.is_earlier());
+    let back = (is_left && is_present).then(|| with_time_keys(&BACK_KEYS, axis));
+    // The keys count more than why a part of the charts is blank, and that
+    // more than their longer names.
     let notes = notes(history, theme);
-    let both = keys
-        .iter()
-        .flat_map(|keys| notes.iter().map(move |note| (Some(note), keys)));
-    let mut fitting = both.chain(keys.iter().map(|keys| (None, keys)));
+    let with_note = |keys| notes.iter().map(move |note| (Some(note), keys));
+    let back = back.iter().flatten();
+    let back = back.flat_map(|keys| with_note(keys).chain([(None, keys)]));
+    let alone = keys.iter().map(|keys| (None, keys));
+    let mut fitting = back.chain(keys.iter().flat_map(with_note)).chain(alone);
     fitting.find(|(note, keys)| write_end(canvas, rest, (*note, keys), theme));
 }
 
@@ -141,6 +148,25 @@ mod tests {
         }
     }
 
+    /// The Power page can open on a time that was picked elsewhere, so it says
+    /// how to come from there to the last seconds (D-191).
+    #[test]
+    fn the_row_says_how_to_come_back_to_the_last_seconds() {
+        let (mut model, mut ui) = on(Tab::System);
+        let mut history = system_history();
+        history.axis.recorded.0 -= 7_200;
+        model.modules.history = Some(Arc::new(history));
+        model.power = Some(Arc::new(samples(EVENTS_MS)));
+        let row = |ui: &_| drawn(&model, ui, (136, 38), draw_system).row(1);
+        let back = " [ earlier · Esc last 30s · Shift+←/→ time ";
+        ui.history.is_picked = true;
+        assert!(!row(&ui).contains("Esc"), "the Machine page has none");
+        ui.system.page = SystemPage::Power;
+        assert!(row(&ui).ends_with(back), "{}", row(&ui));
+        ui.history.is_picked = false;
+        assert!(!row(&ui).contains("Esc"), "there it is already");
+    }
+
     /// However narrow the window is and however much there is to say of the
     /// time, the row names the keys that pick it. After a start the words on
     /// how little was recorded had taken their place (D-190).
@@ -154,13 +180,14 @@ mod tests {
         history.axis.recorded.0 -= 7_200;
         model.modules.history = Some(Arc::new(history));
         model.power = Some(Arc::new(samples(EVENTS_MS)));
-        for (page, is_recorded, longer) in [
-            (SystemPage::Machine, false, "Shift+←/→ time "),
-            (SystemPage::Power, true, "Shift+←/→ time "),
-            (SystemPage::Power, false, "Shift+→ time "),
+        for (page, is_recorded, longer, has_note) in [
+            (SystemPage::Machine, false, "Shift+←/→ time ", true),
+            // What leads back to the last seconds has its place.
+            (SystemPage::Power, true, "Shift+←/→ time ", false),
+            (SystemPage::Power, false, "Shift+→ time ", false),
         ] {
             ui.system.page = page;
-            ui.system.recorded_power = is_recorded;
+            ui.history.is_picked = is_recorded;
             for width in 40..=220 {
                 let shown = drawn(&model, &ui, (width, 38), draw_system);
                 let row = shown.row(1);
@@ -174,11 +201,7 @@ mod tests {
             let shown = drawn(&model, &ui, (136, 38), draw_system);
             let row = shown.row(1);
             assert!(row.ends_with(longer), "{row}");
-            assert_eq!(
-                row.contains("recorded 8s of 1h"),
-                longer.contains('←'),
-                "{row}"
-            );
+            assert_eq!(row.contains("recorded 8s of 1h"), has_note, "{row}");
         }
     }
 }

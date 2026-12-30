@@ -95,10 +95,10 @@ fn the_history_names_each_gpu_in_its_color() {
     let gpu_page = draw(&on(Tab::GpuHistory));
     assert_eq!(colors_of(&gpu_page, " GPU 0 · GB10 "), vec![first]);
     assert_eq!(colors_of(&gpu_page, " GPU 1 · GB10 "), vec![second]);
-    // The whole machine's temperature and power strips of each GPU.
+    // Nobody tells what all of the machine draws: the watts of each GPU.
     let machine = draw(&on(Tab::OverviewHistory));
-    assert_eq!(colors_of(&machine, " GPU 0┤"), vec![first, first]);
-    assert_eq!(colors_of(&machine, " GPU 1┤"), vec![second, second]);
+    assert_eq!(colors_of(&machine, " GPU 0┤"), vec![first]);
+    assert_eq!(colors_of(&machine, " GPU 1┤"), vec![second]);
     assert_eq!(colors_of(&machine, " GPU 0 · GB10 ").len(), 0);
     let mut listed = on(Tab::ProcessHistory);
     let list = draw(&listed);

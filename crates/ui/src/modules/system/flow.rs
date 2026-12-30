@@ -333,20 +333,23 @@ mod tests {
     use ratatui::text::Span;
 
     use super::super::facts::Fact;
-    use super::super::strips::Strip;
+    use super::super::strips::{Stack, Strip};
     use super::*;
     use crate::color::Rgb;
     use crate::stage::at_rest;
     use crate::theme::Subject;
     use crate::widgets::Chart;
 
-    fn charts(strips: usize, is_stacked: bool) -> Part {
-        let group = Group::of(("charts", Subject::Board), vec![Strip::default(); strips]);
-        let stack = is_stacked.then(|| Chart::of_bars(&[Some(1.0)], None, Rgb::default()));
-        Part::Charts(Group {
-            stack,
-            ..group.unwrap()
-        })
+    /// A panel of so many rows, all of them strips or the legend of a stack.
+    fn charts(rows: usize, is_stacked: bool) -> Part {
+        let title = ("charts", Subject::Board);
+        let strips = vec![Strip::default(); rows];
+        if !is_stacked {
+            return Part::Charts(Group::of(title, strips).unwrap());
+        }
+        let chart = Chart::of_bars(&[Some(1.0)], None, Rgb::default());
+        let legend = strips;
+        Part::Charts(Group::stacked(title, Stack { chart, legend }, Vec::new()))
     }
 
     fn facts(count: usize) -> Part {

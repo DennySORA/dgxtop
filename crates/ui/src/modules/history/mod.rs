@@ -1,9 +1,11 @@
 //! History module (D-46, D-48, D-50, D-148): the overview's resources over
 //! a longer span, laid out like a monitoring dashboard ([`layout`]), on
-//! two pages of charts, each its own tab: the Overview History, the whole
-//! machine, and the GPU History, one GPU or all of them compared. Whatever
-//! is the same whichever GPU is looked at is on the first, so switching the
-//! GPU changes every chart of the second.
+//! two pages of charts, each its own tab: the Overview History, when the
+//! whole machine was busy, and the GPU History, one GPU or all of them
+//! compared. Whatever is the same whichever GPU is looked at is on the
+//! first, so switching the GPU changes every chart of the second. Which part
+//! of the machine it was, and why, the System view tells of the same time
+//! (D-191).
 //!
 //! - the title, with the time shown while that is an earlier one: `[` and
 //!   `]` go half of it back and on, `Esc` goes to the present;
@@ -15,9 +17,9 @@
 //!   borders (D-116) that says at its right the panels above and below the
 //!   ones shown and the keys scrolling to them;
 //! - the panels ([`panels`]) in bands, two side by side on a wide terminal:
-//!   on the Overview History the CPU and the memory, the machine's
-//!   temperatures and its power, the disk and the network; on the GPU
-//!   History the GPU's utilization and memory, its temperature and power.
+//!   on the Overview History the CPU and the memory, the machine's power,
+//!   the disk and the network; on the GPU History the GPU's utilization and
+//!   memory, its temperature and power.
 //!   Each panel is a title over its strips ([`strip`]): a gutter with the
 //!   scale, two bars in each column, a legend with the value now, the mean
 //!   and the peak;
@@ -46,7 +48,7 @@ use dgxtop_core::view::{DiskHistory, HISTORY_GUTTER_COLUMNS, HistoryView, TimeAx
 use ratatui::layout::Rect;
 
 use self::axis::{clock_ticks, draw_axis, earlier_time, with_time_keys};
-use self::layout::{AXIS_ROWS, HistoryLayout, plan};
+use self::layout::{AXIS_ROWS, HistoryLayout, PanelRows, plan};
 use self::panels::{HistoryGpu, Panel, cut_to_fit, gpu_panels, machine_panels};
 use self::runs::draw_runs;
 use self::strip::{draw_strips, plot_width};
@@ -176,8 +178,8 @@ fn strip_counts(panels: &[Panel<'_>]) -> Vec<u16> {
     counts.map(saturate_u16).collect()
 }
 
-/// The bands of `layout`, each its panels side by side, then the time axis
-/// under each column of them.
+/// The bands of `layout`, each its columns of panels side by side, then the
+/// time axis under each of them.
 fn draw_bands(
     canvas: &mut Canvas<'_>,
     rows: &mut RowCursor,
@@ -190,8 +192,13 @@ fn draw_bands(
         let Some(area) = rows.take(band.rows) else {
             break;
         };
-        for (column, panel) in (0..).zip(&panels[band.panels.clone()]) {
-            draw_history_panel(canvas, layout.column(area, column), panel, axis, theme);
+        for (column, stacked) in (0..).zip(&band.columns) {
+            let mut places = RowCursor::new(layout.column(area, column));
+            for PanelRows { panel, rows } in stacked {
+                if let Some(area) = places.take(*rows) {
+                    draw_history_panel(canvas, area, &panels[*panel], axis, theme);
+                }
+            }
             columns = columns.max(column + 1);
         }
     }
@@ -209,9 +216,9 @@ fn draw_bands(
     }
 }
 
-/// `Memory used ────── m fold · s pressure`: the title, each GPU it lists in
-/// its color (D-123), a rule to the panel's edge and the keys that fold the
-/// panel (D-114) or some of its strips away (D-144); under it the strips.
+/// `Memory used ─────── m fold`: the title, each GPU it lists in its color
+/// (D-123), a rule to the panel's edge and the key that folds the panel
+/// (D-114); under it the strips.
 fn draw_history_panel(
     canvas: &mut Canvas<'_>,
     area: Rect,
@@ -228,15 +235,8 @@ fn draw_history_panel(
         let style = theme.section_title_style(&panel.title);
         let title = theme.gpu_spans(&panel.title, style);
         let hue = style.fg.map_or_else(Rgb::default, Rgb::from);
-        let folds = [panel.fold, panel.strips_fold].into_iter().flatten();
-        let keys: Vec<String> = folds.map(fold_keys).collect();
-        draw_rule(
-            canvas,
-            row,
-            (&title, hue),
-            &[("", &keys.join(" · "))],
-            theme,
-        );
+        let keys = panel.fold.map_or_default(fold_keys);
+        draw_rule(canvas, row, (&title, hue), &[("", &keys)], theme);
     }
     if let Some(area) = rows.rest() {
         draw_strips(canvas, area, &panel.strips, axis, theme);

@@ -218,7 +218,7 @@ fn a_limit_tells_how_near_it_is_and_what_it_was() {
 #[test]
 fn the_recorded_power_goes_back_in_time() {
     let (mut model, mut ui) = page();
-    ui.system.recorded_power = true;
+    ui.history.is_picked = true;
     let mut history = system_history();
     let mut nothing = history.charts[0].clone();
     nothing.kind = HistoryChartKind::BoardVoltage;
@@ -367,7 +367,7 @@ fn what_a_stop_kept_says_whose_it_is() {
 fn the_recorded_power_stands_against_the_limit_of_its_time() {
     let theme = ThemePalette::dark();
     let (mut model, mut ui) = page();
-    ui.system.recorded_power = true;
+    ui.history.is_picked = true;
     let history = system_history();
     let end_ms = history.axis.end_s() * 1_000;
     model.modules.history = Some(Arc::new(history));

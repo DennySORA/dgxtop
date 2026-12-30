@@ -1,7 +1,8 @@
 //! The Machine page (D-187): what only a look inside the machine tells. At
-//! the left its charts over the time chosen: who holds the RAM, how warm
-//! each part is, how fast each fan turns, how busy each drive is; at the
-//! right in words what these parts are and what the kernel does with them.
+//! the left its charts over the time chosen: who holds the RAM and how long
+//! tasks waited for it, how warm each part is, how fast each fan turns, how
+//! busy each drive is; at the right in words what these parts are and what
+//! the kernel does with them.
 //! What another page shows is not here: neither what went wrong nor how a
 //! GPU does, nor the links and the load of the Overview.
 
@@ -18,7 +19,7 @@ use ratatui::text::Span;
 
 use super::facts::{Fact, Facts};
 use super::flow::{Part, draw_panes};
-use super::strips::{Group, Heads, Scale, Strip, chart_of, part_name};
+use super::strips::{Group, Heads, Scale, Stack, Strip, chart_of, part_name};
 use super::time_row;
 use crate::color::Rgb;
 use crate::format::{clean, display_width, format_duration_ms, format_value, value_text};
@@ -27,7 +28,7 @@ use crate::modules::entries::{dotted, part_of, reading, reading_in, words};
 use crate::modules::figures::{NOT_READ, swatch};
 use crate::modules::history::axis::{Tick, clock_ticks};
 use crate::scene::{Canvas, Curve};
-use crate::theme::{LevelScale, Subject, ThemePalette};
+use crate::theme::{Subject, ThemePalette};
 use crate::widgets::{BlockRow, Chart, RowCursor, Tail, draw_empty_panel};
 
 /// The machine's own fans are drawn against so many turns at least, so one
@@ -35,6 +36,9 @@ use crate::widgets::{BlockRow, Chart, RowCursor, Tail, draw_empty_panel};
 const FAN_SCALE_RPM: f64 = 2_000.0;
 /// Seldom more than this many tasks wait for a drive.
 const MANY_BLOCKED: f64 = 20.0;
+/// The top of a stall pressure's chart at least (D-135): its peak, but a
+/// stall of a hundredth of a percent must not fill its rows.
+const LEAST_PRESSURE_SCALE: f64 = 1.0;
 
 /// Draws the page into `area`; what there is to say of its other pages.
 pub(super) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) -> Vec<Tail> {
@@ -126,7 +130,7 @@ impl Machine<'_> {
 
     fn groups(&self) -> Vec<Group> {
         let groups = [
-            self.memory_held(),
+            self.memory_charts(),
             self.temperatures(),
             self.fans(),
             self.drives_busy(),
@@ -134,13 +138,77 @@ impl Machine<'_> {
         groups.into_iter().flatten().collect()
     }
 
-    /// Who holds the RAM: one chart of all of it, in the order of its
+    /// Who holds the RAM, and under that how long tasks waited for it
+    /// (D-191): full is not yet too full.
+    fn memory_charts(&self) -> Option<Group> {
+        let title = ("Memory", Subject::Memory);
+        let total = self.system.memory_total.value_f64();
+        let total = total.filter(|total| *total > 0.0);
+        let waits = self.waits_for_memory();
+        let group = match total.and_then(|total| self.memory_held(total)) {
+            Some(held) => Group::stacked(title, held, waits),
+            None => Group::of(title, waits)?,
+        };
+        Some(Group {
+            fact: total.map_or_default(|total| self.memory_in_use(total)),
+            ..group
+        })
+    }
+
+    /// `31.0 GiB of 62.6 GiB in use`: the figure that every other view has
+    /// (D-191). The holders are counted apart and do not add up to it.
+    fn memory_in_use(&self, total: f64) -> Vec<Span<'static>> {
+        let recorded = self.recorded(HistoryChartKind::MemoryUsed, "");
+        let (used, Some(bytes)) = self.told(&self.system.memory_used, recorded) else {
+            return Vec::new();
+        };
+        let style = Scale::of_limit(total, total).style(bytes, self.theme);
+        let whole = format!(" of {} in use", format_value(total, Unit::Bytes));
+        vec![Span::styled(used, style), self.theme.aside(whole)]
+    }
+
+    /// The share of the time that some tasks waited for memory, and that all
+    /// of them did at once (D-135).
+    fn waits_for_memory(&self) -> Vec<Strip> {
+        use HistoryChartKind as Kind;
+        let Some(pressure) = &self.system.memory_pressure else {
+            return Vec::new();
+        };
+        let waits = [
+            (
+                "some tasks wait",
+                Kind::MemoryPressureSome,
+                Some(&pressure.some),
+            ),
+            (
+                "all tasks wait",
+                Kind::MemoryPressureFull,
+                pressure.full.as_ref(),
+            ),
+        ];
+        let strips = waits.into_iter().filter_map(|(name, kind, averages)| {
+            let [now, ..] = averages?;
+            let recorded = self.recorded(kind, "");
+            let peak = recorded.and_then(|chart| chart.peak).unwrap_or(0.0);
+            let scale = Scale {
+                top: Some(peak.max(LEAST_PRESSURE_SCALE)),
+                ..Scale::PRESSURE
+            };
+            let style = self.theme.subject_style(Subject::Memory);
+            Some(Strip {
+                name: vec![Span::styled(name, style)],
+                ..self.strip(name.to_owned(), now, recorded, scale)
+            })
+        });
+        strips.collect()
+    }
+
+    /// One chart of all of the RAM, `total` bytes, in the order of its
     /// legend, what is free on top.
-    fn memory_held(&self) -> Option<Group> {
+    fn memory_held(&self, total: f64) -> Option<Stack> {
         let theme = self.theme;
         let parts = &self.system.memory_parts;
-        let total = self.system.memory_total.value_f64()?;
-        if parts.is_empty() || total <= 0.0 {
+        if parts.is_empty() {
             return None;
         }
         let recorded = |holder| self.recorded(HistoryChartKind::MemoryHeld(holder), "");
@@ -148,8 +216,7 @@ impl Machine<'_> {
             MemoryHolder::Free => theme.text_muted,
             holder => theme.memory_holder_color(holder),
         };
-        let mut in_use = 0.0;
-        let strips = parts.iter().rev().map(|part| {
+        let legend = parts.iter().rev().map(|part| {
             let color = color(part.holder);
             let recorded = recorded(part.holder);
             let bytes = if self.is_earlier() {
@@ -157,9 +224,6 @@ impl Machine<'_> {
             } else {
                 Some(part.bytes.to_f64_lossy())
             };
-            if !matches!(part.holder, MemoryHolder::Free | MemoryHolder::Cache) {
-                in_use += bytes.unwrap_or(0.0);
-            }
             let peak = recorded.and_then(|chart| chart.peak);
             let size = |bytes: Option<f64>| {
                 bytes.map_or_else(String::new, |bytes| format_value(bytes, Unit::Bytes))
@@ -181,14 +245,14 @@ impl Machine<'_> {
                 ..Strip::default()
             }
         });
-        let strips: Vec<Strip> = strips.collect();
+        let legend = legend.collect();
         let held = parts
             .iter()
             .filter(|part| part.holder != MemoryHolder::Free);
         let held: Vec<(&HistoryChartView, MemoryHolder)> = held
             .filter_map(|part| Some((recorded(part.holder)?, part.holder)))
             .collect();
-        let stack = held.last().and_then(|(top, holder)| {
+        let chart = held.last().and_then(|(top, holder)| {
             let axis = &self.history?.axis;
             let whole = (0..top.means.len()).map(|bar| {
                 let bars = held
@@ -212,15 +276,8 @@ impl Machine<'_> {
                 .mark_gaps("┈", theme.border);
             Some(chart)
         });
-        let level = theme.level_color(LevelScale::PERCENT.level(in_use / total * 100.0));
-        let used = Span::styled(format_value(in_use, Unit::Bytes), Style::new().fg(level));
-        let whole = format!(" of {} in use", format_value(total, Unit::Bytes));
-        let group = Group::of(("Memory", Subject::Memory), strips)?;
-        Some(Group {
-            fact: vec![used, theme.aside(whole)],
-            stack: Some(stack.unwrap_or_else(|| Chart::of_bars(&[], None, Rgb::default()))),
-            ..group
-        })
+        let chart = chart.unwrap_or_else(|| Chart::of_bars(&[], None, Rgb::default()));
+        Some(Stack { chart, legend })
     }
 
     const fn holder(&self, holder: MemoryHolder) -> &'static str {
@@ -533,6 +590,14 @@ mod tests {
         screen_of((system, system_history()), size)
     }
 
+    /// What is recorded, of a time that is over.
+    fn earlier() -> HistoryView {
+        let mut history = system_history();
+        history.axis.came_ns = None;
+        history.axis.recorded.1 += 7_200;
+        history
+    }
+
     /// The chart shows who holds the RAM in the colors of the names beside
     /// it. A GPU without a memory of its own is named as the holder it is.
     #[test]
@@ -573,6 +638,67 @@ mod tests {
             ..system_view()
         };
         assert!(screen(of_its_own, PANE).contains("■ drivers"));
+    }
+
+    /// The RAM in use is the figure of every other view (D-191), now and at
+    /// an earlier time. The holders are counted apart: theirs is another.
+    #[test]
+    fn the_ram_in_use_is_the_figure_of_the_other_views() {
+        let head = |shown: &Screen| shown.row(shown.row_of("Memory ").unwrap());
+        let now = head(&screen(system_view(), PANE));
+        assert!(now.contains(" 95.0 GiB of 128 GiB in use "), "{now}");
+        let earlier = head(&screen_of((system_view(), earlier()), PANE));
+        assert!(
+            earlier.contains(" 80.0 GiB of 128 GiB in use "),
+            "{earlier}"
+        );
+    }
+
+    /// Under who holds the RAM stands how long tasks waited for it (D-135,
+    /// D-191), now and at the most; a stall of a hundredth of a percent is
+    /// no full bar. A kernel that does not count it has no row for it.
+    #[test]
+    fn the_time_lost_waiting_for_memory_stands_under_its_holders() {
+        let shown = screen(system_view(), PANE);
+        let (some, all) = ("some tasks wait", "all tasks wait");
+        let kernel = shown.row_of("■ kernel").unwrap();
+        let [some_y, all_y] = [some, all].map(|name| shown.row_of(name).unwrap());
+        assert_eq!(
+            [some_y, all_y],
+            [kernel + 1, kernel + 2],
+            "{}",
+            shown.text()
+        );
+        let (some_row, all_row) = (shown.row(some_y), shown.row(all_y));
+        assert!(
+            some_row.contains("0.4%") && some_row.contains("3.0%"),
+            "{some_row}"
+        );
+        assert!(all_row.contains("0.1%"), "{all_row}");
+        let fullest = |y| {
+            let plot = 31..31 + system_plot_columns(PANE.0);
+            let cells = plot.map(|x| shown[(x, y)].symbol().to_owned());
+            cells.filter(|cell| cell != "┈").max().unwrap()
+        };
+        assert!(*fullest(some_y) > *"▄", "{some_row}");
+        assert_eq!(fullest(all_y), "▁", "{all_row}");
+
+        let mut system = system_view();
+        system.memory_pressure.as_mut().unwrap().full = None;
+        let shown = screen(system, PANE);
+        assert!(shown.contains(some) && !shown.contains(all));
+        let mut system = system_view();
+        system.memory_pressure = None;
+        assert!(!screen(system, PANE).contains("tasks wait"));
+        // It is told also where nobody tells who holds the RAM.
+        let mut system = system_view();
+        system.memory_parts.clear();
+        let shown = screen(system, PANE);
+        assert!(
+            shown.contains(some) && !shown.contains("■"),
+            "{}",
+            shown.text()
+        );
     }
 
     /// Each part has its name in the color it has everywhere, what it is
@@ -636,10 +762,7 @@ mod tests {
     /// An earlier time has its own last values, and says that it is one.
     #[test]
     fn the_charts_go_back_in_time() {
-        let mut history = system_history();
-        history.axis.came_ns = None;
-        history.axis.recorded.1 += 7_200;
-        let shown = screen_of((system_view(), history), PANE);
+        let shown = screen_of((system_view(), earlier()), PANE);
         let head = shown.row(shown.row_of("Temperature ").unwrap());
         assert!(
             head.contains(" last ") && !head.contains("hottest"),

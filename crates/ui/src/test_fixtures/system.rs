@@ -60,6 +60,7 @@ pub(crate) fn system_history() -> HistoryView {
         parts: Vec::new(),
     };
     let ram = (Metric::MemoryUsed, Some(128.0 * GIB));
+    let pressure = (Metric::MemoryPressureSomeAvg10, None);
     let heat = (Metric::BoardTemperature, Some(100.0));
     let turns = (Metric::FanSpeed, None);
     let volts = (Metric::BoardVoltage, None);
@@ -72,6 +73,9 @@ pub(crate) fn system_history() -> HistoryView {
             held(MemoryHolder::Programs, 4.0),
             held(MemoryHolder::Shared, 1.0),
             held(MemoryHolder::Cache, 28.0),
+            chart(Kind::MemoryUsed, "", ram, 80.0 * GIB),
+            chart(Kind::MemoryPressureSome, "", pressure, 2.4),
+            chart(Kind::MemoryPressureFull, "", pressure, 0.02),
             chart(Kind::PartTemperature, "CPU 0p", heat, 72.0),
             chart(Kind::PartTemperature, "SoC", heat, 44.0),
             chart(Kind::PartTemperature, "Wi-Fi", heat, 40.0),

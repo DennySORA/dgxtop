@@ -483,9 +483,16 @@ pub struct MemoryPart {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemView {
     pub memory_total: MetricCell,
+    /// What is in use of it by the kernel's own count, the figure of every
+    /// other view (D-191). Its holders are counted apart, so theirs do not
+    /// add up to it.
+    pub memory_used: MetricCell,
     /// The parts that make up the whole, in the order they are drawn in;
     /// empty while one is not known.
     pub memory_parts: Vec<MemoryPart>,
+    /// The time tasks lost waiting for memory (D-135); `None` where the
+    /// kernel does not tell.
+    pub memory_pressure: Option<PressureView>,
     /// Whether the GPU takes its memory from the RAM.
     pub unified_memory: bool,
     pub memory: MemoryCounters,
@@ -880,20 +887,13 @@ pub enum HistoryChartKind {
     GpuTemperature,
     GpuPower,
     /// What the CPU packages and the GPUs draw together, and each CPU
-    /// package's power, charted beside the GPUs' power (D-106).
+    /// package's power (D-106).
     TotalPower,
     CpuPower,
-    /// The memory's stall pressure over 10 s (D-135), charted beside the
-    /// RAM in use: while some tasks stalled, and while all did.
+    /// The memory's stall pressure over 10 s (D-135), charted under who
+    /// holds the RAM (D-191): while some tasks stalled, and while all did.
     MemoryPressureSome,
     MemoryPressureFull,
-    /// Each CPU package's and the `SoC`'s temperature, charted beside the
-    /// GPUs' (D-137).
-    CpuTemperature,
-    SocTemperature,
-    /// The temperature of the drive the disk charts are of, in the whole
-    /// machine's temperature panel (D-148).
-    DiskTemperature,
     /// The share of time a GPU's memory was read or written, charted under
     /// its utilization, and its first fan's speed, under its temperature
     /// (D-148).

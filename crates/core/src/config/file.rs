@@ -298,7 +298,7 @@ mod tests {
             "enabled_modules": ["cpu", "gpu", "memory", "processes", "history", "sources",
                 "settings", "actions"],
             "network_max_visible": 5,
-            "folded": ["history.memory_pressure", "history.host_temperature", "history.power"]
+            "folded": ["history.memory_pressure", "history.host_temperature", "history.disk"]
         },
         "queues": {"commands": 128},
         "privacy": {"persist_full_command_line": false},
@@ -321,7 +321,7 @@ mod tests {
                     OverviewPanel::Memory,
                     OverviewPanel::Processes,
                 ],
-                folded: vec!["history.memory_pressure", "history.host_temperature"],
+                folded: vec!["history.disk"],
                 network_max_visible: 5,
                 ..Settings::default()
             }
@@ -334,14 +334,13 @@ mod tests {
 
     #[test]
     fn what_a_file_does_not_name_has_its_default() {
-        let read = Settings::from_json(r#"{"viewer": {"folded": []}}"#).unwrap();
+        let read = Settings::from_json(r#"{"viewer": {"folded": ["disk"]}}"#).unwrap();
         assert_eq!(
             read.settings,
             Settings {
-                folded: Vec::new(),
+                folded: vec!["disk"],
                 ..Settings::default()
-            },
-            "an empty list folds nothing"
+            }
         );
         assert!(!read.older && read.ignored.is_empty());
         assert_eq!(
@@ -427,7 +426,7 @@ mod tests {
                 "viewer.theme = dark",
                 "viewer.motion = full",
                 "viewer.enabled_modules = cpu, gpu, memory, disk, network, processes",
-                "viewer.folded = history.memory_pressure",
+                "viewer.folded = none",
                 "viewer.network_max_visible = 3",
             ]
         );

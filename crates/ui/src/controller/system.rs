@@ -66,7 +66,7 @@ impl Controller {
     /// size the charts would stay blank for an hour. So the view begins with
     /// those that fill them, until a size is picked or it is left (D-187).
     pub(super) fn fit_the_bars(&mut self, model: &ViewModel) {
-        let is_shown = self.ui.asked.tab == Tab::System && self.ui.system.shows_recorded();
+        let is_shown = self.ui.asked.tab == Tab::System && self.ui.shows_recorded();
         let history = &mut self.ui.history;
         let usual = Stretch {
             bar: BarSize::OF_THE_MACHINE,
@@ -104,7 +104,7 @@ impl Controller {
     /// the keys for a shorter time lead to them, those for a longer one or
     /// `[` away from them.
     fn key_on_power(&mut self, key: KeyCode, seen: &Seen<'_>) {
-        let is_recorded = self.ui.system.recorded_power;
+        let is_recorded = self.ui.history.is_picked;
         let finest = BarSize::ALL[1];
         let is_finest = is_recorded && self.ui.history.charts.bar == finest;
         match (key, longer(key)) {
@@ -157,15 +157,17 @@ impl Controller {
                 self.open_timeline(found);
             }
             KeyCode::Char('e') => self.export(seen),
-            _ if self.ui.system.shows_recorded() => self.key_on_charts(key, seen),
+            _ if self.ui.shows_recorded() => self.key_on_charts(key, seen),
             _ => self.step_or_fold(key, seen),
         }
     }
 
-    /// The Power page without the recorded time, as the seconds come.
+    /// The Power page with the seconds as they come, until another time is
+    /// picked. They are of the present, and so all pages show it.
     pub(super) fn show_last_seconds(&mut self) {
         self.ui.power = None;
-        self.ui.system.recorded_power = false;
+        self.ui.history.is_picked = false;
+        self.ui.history.charts.until_s = None;
         self.ui.pages[Tab::System as usize] = 0;
     }
 

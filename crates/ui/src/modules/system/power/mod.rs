@@ -35,7 +35,7 @@ const INSPECT_KEYS: &[&str] = &["p inspect"];
 pub(super) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) -> Vec<Tail> {
     let mut rows = RowCursor::new(area);
     let inspected = show.ui.power.as_ref();
-    let is_recorded = show.ui.system.recorded_power && inspected.is_none();
+    let is_recorded = show.ui.history.is_picked && inspected.is_none();
     let kept = inspected.filter(|inspected| inspected.event.is_some());
     if let Some(row) = rows.next_row()
         && !kept.is_some_and(|kept| draw_kept(canvas, row, kept, show))

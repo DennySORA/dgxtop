@@ -1,11 +1,12 @@
-//! Which series the history is drawn of: on the history view what the
-//! Overview shows, over a longer time (D-46, D-50), on the System view what
-//! only a look inside the machine tells (D-187), on the GPU view the power of
-//! the GPUs whose bar needs the highest draw recorded (D-118).
+//! Which series the history is drawn of: on the history view what tells
+//! when the machine and its GPUs were busy (D-46, D-50), on the System view
+//! which part it was and why, which only a look inside the machine tells
+//! (D-187, D-191), on the GPU view the power of the GPUs whose bar needs the
+//! highest draw recorded (D-118).
 
 use std::collections::BTreeSet;
 
-use dgxtop_core::entity::{CPU, Entity, HOST, MEMORY, PACKAGE_PREFIX, SOC};
+use dgxtop_core::entity::{CPU, Entity, HOST, MEMORY, PACKAGE_PREFIX};
 use dgxtop_core::identity::EntityId;
 use dgxtop_core::metric::Metric;
 use dgxtop_core::snapshot::Entry;
@@ -53,14 +54,22 @@ pub(crate) fn history_charts(cells: &Cells<'_>, shown: &[ChartSpec]) -> Vec<Char
 }
 
 /// The charts of the System view (D-187), each with the name its row has
-/// there: who holds the RAM, then every temperature, fan and drive, and what
-/// the machine draws of which rail.
+/// there: who holds the RAM, how much of it is in use and how long tasks
+/// waited for it, then every temperature, fan and drive, and what the
+/// machine draws of which rail.
 pub(crate) fn system_charts(cells: &Cells<'_>) -> Vec<ChartSpec> {
     use HistoryChartKind as Kind;
     let mut charts = Charts::of(cells);
     let ram = ram_total(cells);
     for (holder, metric) in HOLDERS {
         charts.add(Kind::MemoryHeld(holder), "", metric, MEMORY, ram);
+    }
+    charts.add(Kind::MemoryUsed, "", Metric::MemoryUsed, MEMORY, ram);
+    for (kind, metric) in [
+        (Kind::MemoryPressureSome, Metric::MemoryPressureSomeAvg10),
+        (Kind::MemoryPressureFull, Metric::MemoryPressureFullAvg10),
+    ] {
+        charts.add(kind, "", metric, MEMORY, None);
     }
     for (label, entry) in warm_parts(cells) {
         charts.add_entry(Kind::PartTemperature, &label, entry, CELSIUS);
@@ -76,11 +85,15 @@ pub(crate) fn system_charts(cells: &Cells<'_>) -> Vec<ChartSpec> {
         charts.add_entry(Kind::BoardVoltage, &label, entry, None);
     }
     charts.add(Kind::TotalPower, "", Metric::HostPowerTotal, HOST, None);
-    charts.add_packages(Kind::CpuPower, Metric::CpuPowerPackage, None);
+    charts.add_packages();
     for gpu in gpus(cells.snapshot).into_iter().take(MAX_GPUS) {
         let (id, name) = (gpu.id.as_str(), name_of(gpu));
         let limit = cells.cell(Metric::GpuPowerLimit, id).value_f64();
         charts.add(Kind::GpuPower, &name, Metric::GpuPowerDraw, id, limit);
+    }
+    // No chart there stacks what the processes of a GPU hold.
+    for spec in &mut charts.specs {
+        spec.parts_of.clear();
     }
     charts.specs
 }
@@ -191,9 +204,8 @@ impl<'c, 'a> Charts<'c, 'a> {
         under.map(Entity::gpu_label).collect()
     }
 
-    /// The CPU, the RAM and its stall pressure (D-135), the power of all
-    /// parts together and of the CPU (D-106), and the temperatures of the
-    /// CPU and the `SoC` (D-137).
+    /// The CPU, the RAM and the power of all parts together, with the CPU's,
+    /// which stands for it where no total is told (D-106).
     fn add_host(&mut self) {
         use HistoryChartKind as Kind;
         let ram = ram_total(self.cells);
@@ -205,26 +217,13 @@ impl<'c, 'a> Charts<'c, 'a> {
             PERCENT,
         );
         self.add(Kind::MemoryUsed, "", Metric::MemoryUsed, MEMORY, ram);
-        for (kind, metric) in [
-            (Kind::MemoryPressureSome, Metric::MemoryPressureSomeAvg10),
-            (Kind::MemoryPressureFull, Metric::MemoryPressureFullAvg10),
-        ] {
-            self.add(kind, "", metric, MEMORY, None);
-        }
         self.add(Kind::TotalPower, "", Metric::HostPowerTotal, HOST, None);
-        self.add_packages(Kind::CpuPower, Metric::CpuPowerPackage, None);
-        self.add_packages(Kind::CpuTemperature, Metric::CpuTemperaturePackage, CELSIUS);
-        self.add(
-            Kind::SocTemperature,
-            "",
-            Metric::SocTemperature,
-            SOC,
-            CELSIUS,
-        );
+        self.add_packages();
     }
 
-    /// One chart for each of the first CPU packages: `CPU 0`.
-    fn add_packages(&mut self, kind: HistoryChartKind, metric: Metric, scale_max: Option<f64>) {
+    /// The power of each of the first CPU packages: `CPU 0`.
+    fn add_packages(&mut self) {
+        let metric = Metric::CpuPowerPackage;
         let told = self.cells.snapshot.values.of(metric).iter();
         let mut packages: Vec<(u32, &str)> = told
             .filter_map(|entry| {
@@ -234,7 +233,8 @@ impl<'c, 'a> Charts<'c, 'a> {
             .collect();
         packages.sort_unstable();
         for (number, id) in packages.into_iter().take(MAX_PACKAGES) {
-            self.add(kind, &format!("CPU {number}"), metric, id, scale_max);
+            let name = format!("CPU {number}");
+            self.add(HistoryChartKind::CpuPower, &name, metric, id, None);
         }
     }
 
@@ -268,19 +268,11 @@ impl<'c, 'a> Charts<'c, 'a> {
         }
     }
 
-    /// What a disk reads and writes, and its temperature (D-148).
     fn add_disk(&mut self, disk: &Entity) {
         use HistoryChartKind as Kind;
         let (id, name) = (disk.id.as_str(), label_text(&disk.name));
         self.add(Kind::DiskRead, &name, Metric::DiskReadBps, id, None);
         self.add(Kind::DiskWrite, &name, Metric::DiskWriteBps, id, None);
-        self.add(
-            Kind::DiskTemperature,
-            &name,
-            Metric::DiskTemperature,
-            id,
-            CELSIUS,
-        );
     }
 
     fn add_interface(&mut self, interface: &Entity) {
@@ -295,7 +287,7 @@ impl<'c, 'a> Charts<'c, 'a> {
 mod tests {
     use dgxtop_core::entity::{
         EntityKind, SCOPE_DEVICE, SCOPE_GPU, SCOPE_HOST, SCOPE_INTERFACE, SCOPE_SOC, SCOPE_SYSTEM,
-        attributes, block_layer,
+        SOC, attributes, block_layer,
     };
     use dgxtop_core::recorded::is_charted;
     use dgxtop_core::snapshot::Snapshot;
@@ -416,11 +408,11 @@ mod tests {
         snapshot
     }
 
-    /// Every chart the owner sees, in its order, with what it is of and the
+    /// Every chart the owner can see, in its order, with what it is of and the
     /// top of its scale; and each is of a series the history keeps in every
     /// bar size (D-82).
     #[test]
-    fn the_history_view_charts_what_the_overview_shows() {
+    fn the_history_view_charts_what_was_busy() {
         let charts = charts(&everything());
         let shown: Vec<(Kind, &str, Option<f64>)> = charts
             .iter()
@@ -432,13 +424,9 @@ mod tests {
             [
                 (Kind::CpuUtilization, "", PERCENT),
                 (Kind::MemoryUsed, "", Some(64e9)),
-                (Kind::MemoryPressureSome, "", None),
-                (Kind::MemoryPressureFull, "", None),
                 (Kind::TotalPower, "", None),
                 (Kind::CpuPower, "CPU 0", None),
                 (Kind::CpuPower, "CPU 1", None),
-                (Kind::CpuTemperature, "CPU 0", CELSIUS),
-                (Kind::SocTemperature, "", CELSIUS),
                 (Kind::GpuUtilization, gb10, PERCENT),
                 (Kind::GpuMemory, gb10, Some(64e9)),
                 (Kind::GpuPower, gb10, None),
@@ -450,7 +438,6 @@ mod tests {
                 (Kind::GpuPower, rtx, Some(72.0)),
                 (Kind::DiskRead, "nvme0n1", None),
                 (Kind::DiskWrite, "nvme0n1", None),
-                (Kind::DiskTemperature, "nvme0n1", CELSIUS),
                 (Kind::NetworkReceive, "eth0", None),
                 (Kind::NetworkTransmit, "eth0", None),
             ]
@@ -556,6 +543,9 @@ mod tests {
                 (Kind::MemoryHeld(MemoryHolder::Shared), "", ram),
                 (Kind::MemoryHeld(MemoryHolder::Cache), "", ram),
                 (Kind::MemoryHeld(MemoryHolder::Free), "", ram),
+                (Kind::MemoryUsed, "", ram),
+                (Kind::MemoryPressureSome, "", None),
+                (Kind::MemoryPressureFull, "", None),
                 (Kind::PartTemperature, "CPU", CELSIUS),
                 (Kind::PartTemperature, "CPU 0p", CELSIUS),
                 (Kind::PartTemperature, "SoC", CELSIUS),
@@ -573,6 +563,7 @@ mod tests {
         );
         for chart in &charts {
             assert!(is_charted(&chart.series), "{:?}", chart.series);
+            assert!(chart.parts_of.is_empty(), "{:?}", chart.kind);
         }
         let nothing = system_charts(&cells(&testing::snapshot(), &Trends::default()));
         assert_eq!(nothing, []);

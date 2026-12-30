@@ -1,6 +1,7 @@
-//! The System view (D-167): the machine itself. Who holds its RAM, how warm
-//! its parts are, what its fans, its drives, its connections and its kernel
-//! do, and what it is. How a GPU does stands in its own views (D-187).
+//! The System view (D-167): the machine itself. Who holds its RAM and who
+//! waits for it, how warm its parts are, what its fans, its drives, its
+//! connections and its kernel do, and what it is. How a GPU does stands in
+//! its own views (D-187).
 //!
 //! A part the machine does not tell of is not in the view.
 
@@ -8,6 +9,7 @@ use dgxtop_core::entity::{
     CPU, Entity, EntityKind, HOST, MEMORY, attributes, block_layer, gpu_with_model,
 };
 use dgxtop_core::metric::Metric;
+use dgxtop_core::pressure::PressureResource;
 use dgxtop_core::reading::SampleKind;
 use dgxtop_core::snapshot::Entry;
 use dgxtop_core::view::{
@@ -22,6 +24,7 @@ use super::fans::machine_fans;
 use super::gpus::unified_gpus;
 use super::labels::label_text;
 use super::network::connections;
+use super::pressure::pressure_view;
 
 /// What an adapter calls a pin of the board that nobody names.
 const UNNAMED_PIN: &str = "voltage pin";
@@ -54,7 +57,9 @@ pub(crate) fn system_view(cells: &Cells<'_>, points: usize) -> SystemView {
     let all = |metric| cells.cell(metric, CPU);
     SystemView {
         memory_total: memory(Metric::MemoryTotal),
+        memory_used: memory(Metric::MemoryUsed),
         memory_parts: memory_parts(cells, points),
+        memory_pressure: pressure_view(cells, PressureResource::Memory, MEMORY),
         unified_memory: !unified_gpus(cells.snapshot).is_empty(),
         memory: MemoryCounters {
             huge_pages: memory(Metric::MemoryHugePages),

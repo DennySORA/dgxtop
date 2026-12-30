@@ -144,10 +144,11 @@ lights grow with the load.
 
 One bar can be a second or a day. `Shift` with `←` / `→` changes that, `[` / `]` go earlier and later,
 a click on a chart looks closer, and `Esc` returns to now. `4` is about the GPUs, side by side or one at a time
-(`←` / `→`); `3` is about the whole machine: CPU, memory, every temperature, power with its energy,
-disk and network.
+(`←` / `→`); `3` tells when the whole machine was busy: CPU, memory, power with its energy, disk and
+network. `5` shows the same time from the inside: who held the memory, how warm each part was and what
+drew the power.
 
-<img src="docs/images/overview-history.png" alt="Overview History of a workstation: CPU, memory, four temperatures, total and CPU power with energy, disk and network over more than an hour" width="100%">
+<img src="docs/images/overview-history.png" alt="Overview History of a workstation: CPU, memory, power of CPU and GPUs with its energy, disk and network over more than an hour and a half" width="100%">
 
 Seconds stay for about a week, minutes for months, quarters of an hour for years. These histories
 share a file of at most about 40 MB. The flight recorder has a separate file. dgxtop records while it runs.
@@ -254,8 +255,9 @@ can lack readings. The comparison tells you how many stops had enough informatio
 ### Follow the power, now and over days · `5` then `p`
 
 **Power** shows the last 30 seconds of every part and voltage. `Shift+→` goes on into the recorded
-hours and days with the bar sizes of the histories, and `Shift+←` comes back. Beside the charts stand
-the energy each part used and how near its peak came to the power limit that held at that time.
+hours and days with the bar sizes of the histories, and `Shift+←` comes back. A time you picked in a
+history is shown here at once. Beside the charts stand the energy each part used and how near its peak
+came to the power limit that held at that time.
 
 Open a stop with a saved trace and press `p` for its last seconds. Each device has its own scale.
 Click a peak or a voltage change to see the readings there and what every other part read last before
@@ -286,13 +288,14 @@ report also includes `power.json` from this boot and the saved traces in `events
 `2` shows all a GPU tells about itself: why its clocks are held back and for how long, what its
 shaders work on, PCIe, limits, fans, CUDA, driver and firmware.
 
-<img src="docs/images/system.png" alt="System view: charts of the last half hour for who holds the RAM, seven temperatures, five fans and three drives, and beside them the memory in detail, the drives, the kernel and the machine" width="100%">
+<img src="docs/images/system.png" alt="System view: charts of more than an hour and a half for who holds the RAM and how long tasks waited for it, seven temperatures, five fans and three drives, and beside them the memory in detail, the drives, the kernel and the machine" width="100%">
 
-`5` opens on the inside of the machine: who holds the RAM, every temperature and fan it reports, how
-busy each drive is, the kernel and the connections. The charts go back in time as the histories do:
-`←` / `→` switch the page and with `Shift` the size of a bar, `[` / `]` go earlier and later, a click
-looks closer. Right after the first start they begin with bars of seconds, so there is something to
-see at once. What your hardware does not report gets no empty row.
+`5` opens on the inside of the machine: who holds the RAM and how long programs waited for it, every
+temperature and fan it reports, how busy each drive is, the kernel and the connections. The charts
+go back in time together with the histories: `←` / `→` switch the page and with `Shift` the size of
+a bar, `[` / `]` go earlier and later, a click looks closer. Right after the first start they begin
+with bars of seconds, so there is something to see at once. What your hardware does not report gets
+no empty row.
 
 ### Hear about it only when it matters
 
@@ -345,8 +348,7 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | `Shift+←` / `Shift+→` | Shorter or longer bars |
 | `[` / `]`, click, `Esc` | Earlier or later; look closer; back to now |
 | `←` / `→` | In GPU History: all GPUs side by side, or one after the other |
-| `c` `m` `t` `p` `i` `n` / `u` `v` `t` `p`, `o` | Fold a panel; unfold all |
-| `s` | In Overview History: memory pressure |
+| `c` `m` `p` `i` `n` / `u` `v` `t` `p`, `o` | Fold a panel; unfold all |
 | **System** | |
 | `←` / `→` | Machine, Crashes & hangs, GPU & driver, Hardware & kernel, Apps & services, Power, Timeline |
 | `Shift+←` / `Shift+→`, `[` / `]`, click, `Esc` | On Machine and Power: shorter or longer bars; earlier or later; look closer; back to now |
@@ -356,8 +358,9 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | `e` | Write everything about the errors into one package |
 | `t` | Replay the last 24 hours from Machine or the hours around the selected problem |
 | **Power** | |
-| `p` from Machine or a recorded stop | Open the live or saved power trace |
-| `Shift+→` / `Shift+←` | From the last 30 seconds into the recorded time, and back |
+| `p` from Machine | The last 30 seconds, or the time picked in a history |
+| `p` from a recorded stop | Its saved power trace |
+| `Shift+→` / `Shift+←`, `Esc` | From the last 30 seconds into the recorded time, and back |
 | `Enter`, click a chart | Freeze at the latest reading or inspect the selected point |
 | `,` / `.`, `[` / `]`, `Home` / `End` | Move by one poll, one second, or to the first or last poll |
 | `Enter` / `Esc`, `c`, `y` | Return, find the latest limit change, or copy the full trace |

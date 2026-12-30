@@ -31,7 +31,7 @@ use crate::modules::history::history_gpus;
 use crate::modules::settings::{Entry, Field};
 use crate::num::beside;
 use crate::scene::{Hit, Scene};
-use crate::state::{BarsBy, FilterText, Mode, Question, RunSet, SystemPage, UiState};
+use crate::state::{BarsBy, FilterText, Mode, Question, RunSet, UiState};
 use crate::views::{Look, Tab};
 use crate::widgets::with_shift;
 use steps::Step;
@@ -476,6 +476,7 @@ impl Controller {
             Tab::System if self.ui.power.is_some() => self.leave_power(),
             Tab::System if self.ui.system.is_timeline() => self.leave_timeline(),
             Tab::System if self.ui.system.is_open => self.close_event(),
+            Tab::System if self.ui.shows_recorded_power() => self.show_last_seconds(),
             Tab::Overview if self.ui.zoomed => self.ui.zoomed = false,
             Tab::Overview | Tab::ProcessHistory => self.clear_filter(),
             _ => {}
@@ -544,7 +545,8 @@ impl Controller {
     }
 
     /// The time that the recorded charts of the tab show: the chart pages
-    /// share one, the runs have their own (D-80).
+    /// share one, those of the System view too, the runs have their own
+    /// (D-80, D-191).
     const fn stretch_mut(&mut self) -> &mut Stretch {
         match self.ui.asked.tab {
             Tab::ProcessHistory => &mut self.ui.history.run_charts,
@@ -552,12 +554,23 @@ impl Controller {
         }
     }
 
-    /// The same, whose bars the owner now picks.
+    /// The same, which the owner now picks. On the chart pages it holds on the
+    /// Power page too, and leads away from a poll of its last seconds; those
+    /// that a stop kept are of another time.
     fn picked_mut(&mut self) -> &mut Stretch {
+        if self.ui.asked.tab != Tab::ProcessHistory {
+            self.ui.history.is_picked = true;
+            self.ui.power.take_if(|power| power.event.is_none());
+        }
+        self.stretch_mut()
+    }
+
+    /// The same with the bars that the owner picks.
+    fn bars_mut(&mut self) -> &mut Stretch {
         if self.ui.asked.tab != Tab::ProcessHistory {
             self.ui.history.bars_by = BarsBy::Owner;
         }
-        self.stretch_mut()
+        self.picked_mut()
     }
 
     /// The axis of those charts; `None` on a tab without any.
@@ -566,7 +579,7 @@ impl Controller {
         let history = &self.ui.history;
         match self.ui.asked.tab {
             Tab::OverviewHistory | Tab::GpuHistory => Some(&modules.history.as_deref()?.axis),
-            Tab::System if self.ui.system.shows_recorded() && self.ui.power.is_none() => {
+            Tab::System if self.ui.shows_recorded() && self.ui.power.is_none() => {
                 Some(&modules.history.as_deref()?.axis)
             }
             Tab::ProcessHistory if history.opened_from.is_some() => {
@@ -579,15 +592,10 @@ impl Controller {
     }
 
     /// How much one bar covers (D-77, D-78); the time in the middle stays.
+    /// From the last seconds it leads to what was recorded until now.
     fn take_bar(&mut self, bar: BarSize, seen: &Seen<'_>) {
-        if self.ui.asked.tab == Tab::System && self.ui.system.page == SystemPage::Power {
-            // There a bar is of the recorded time, not of the last seconds
-            // or those looked into.
-            self.ui.system.recorded_power = true;
-            self.ui.power = None;
-        }
         let axis = self.axis(seen);
-        let shown = self.picked_mut();
+        let shown = self.bars_mut();
         *shown = axis.map_or(Stretch { bar, until_s: None }, |axis| {
             axis.in_bars_of(*shown, bar)
         });
@@ -600,10 +608,12 @@ impl Controller {
             self.ui.replay.pan(later);
             return;
         }
+        let shown = *self.stretch_mut();
         let axis = self.axis(seen);
-        if let Some(axis) = axis.filter(|axis| later || axis.has_earlier()) {
-            let shown = self.stretch_mut();
-            *shown = axis.beside(*shown, later);
+        let axis = axis.filter(|axis| later || axis.has_earlier());
+        let beside = axis.map(|axis| axis.beside(shown, later));
+        if let Some(beside) = beside.filter(|beside| *beside != shown) {
+            *self.picked_mut() = beside;
         }
     }
 
@@ -613,7 +623,7 @@ impl Controller {
             // From the middle of the column, which holds two bars.
             let bars = i64::from(plot.right().saturating_sub(column)) * 2 - 1;
             let time_s = axis.end_s() - bars * axis.window.step_s;
-            *self.picked_mut() = axis.around(axis.bar.finer(), time_s);
+            *self.bars_mut() = axis.around(axis.bar.finer(), time_s);
         }
     }
 

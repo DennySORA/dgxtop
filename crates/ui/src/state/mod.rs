@@ -100,6 +100,17 @@ impl UiState {
         self.gpu = gpu.or_else(|| self.gpu.take());
     }
 
+    /// The page of the System view has charts of the time that the chart
+    /// pages share.
+    pub(crate) const fn shows_recorded(&self) -> bool {
+        matches!(self.system.page, SystemPage::Machine) || self.shows_recorded_power()
+    }
+
+    /// The Power page has them too, in place of the last seconds.
+    pub(crate) const fn shows_recorded_power(&self) -> bool {
+        matches!(self.system.page, SystemPage::Power) && self.history.is_picked
+    }
+
     /// The page of the tab shown.
     pub(crate) const fn page(&self) -> usize {
         self.pages[self.shown.tab as usize]
@@ -158,6 +169,9 @@ pub(crate) struct HistoryState {
     pub run_charts: Stretch,
     /// Who made the bars of the chart pages as long as they are.
     pub bars_by: BarsBy,
+    /// The owner picked the time of `charts`, so the Power page shows it as
+    /// well; else that has the last seconds, which are a choice too (D-191).
+    pub is_picked: bool,
     /// The GPU History shows one GPU, the picked one; else all of them side
     /// by side (D-173).
     pub one_gpu: bool,
@@ -185,6 +199,7 @@ impl Default for HistoryState {
             },
             run_charts: Stretch::default(),
             bars_by: BarsBy::default(),
+            is_picked: false,
             one_gpu: false,
             run: None,
             row: 0,
@@ -262,8 +277,6 @@ pub(crate) struct SystemState {
     pub occurrence: Option<i64>,
     /// It has the view to itself.
     pub is_open: bool,
-    /// The Power page shows what is recorded, not the last seconds.
-    pub recorded_power: bool,
     /// How much room each day has in the chart under a list of troubles.
     pub day_width: DayWidth,
 }
@@ -301,15 +314,6 @@ impl DayWidth {
 impl SystemState {
     pub(crate) const fn is_timeline(&self) -> bool {
         matches!(self.page, SystemPage::Timeline)
-    }
-
-    /// The page has charts of recorded time, whose bars can be longer.
-    pub(crate) const fn shows_recorded(&self) -> bool {
-        match self.page {
-            SystemPage::Machine => true,
-            SystemPage::Power => self.recorded_power,
-            SystemPage::Class(_) | SystemPage::Timeline => false,
-        }
     }
 
     /// The place of the row under the cursor; `None` when there are none.

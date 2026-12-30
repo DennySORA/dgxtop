@@ -481,7 +481,8 @@ fn unsupported(unit: Unit) -> MetricCell {
     missing(unit, CellState::Unsupported)
 }
 
-/// A DGX Spark: its GPU holds most of the RAM.
+/// A DGX Spark: its GPU holds most of the RAM. What the parts hold that are
+/// in use adds up to 1 GiB more than the kernel counts as used.
 pub(crate) fn system_view() -> SystemView {
     let part = |label: &str, celsius| PartTemperature {
         label: label.into(),
@@ -495,6 +496,8 @@ pub(crate) fn system_view() -> SystemView {
     };
     SystemView {
         memory_total: ok(128.0 * GIB, Unit::Bytes),
+        memory_used: ok(95.0 * GIB, Unit::Bytes),
+        memory_pressure: Some(pressure_view([0.4, 0.2, 0.1], Some([0.1, 0.0, 0.0]))),
         memory_parts: [
             (MemoryHolder::Kernel, 1 << 30),
             (MemoryHolder::Devices, 90 << 30),

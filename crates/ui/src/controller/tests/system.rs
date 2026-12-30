@@ -1,6 +1,6 @@
 //! The keys and clicks of the System view.
 
-use dgxtop_core::bars::BarSize;
+use dgxtop_core::bars::{BarSize, Stretch};
 use dgxtop_core::event::timeline::DAY_MS;
 use dgxtop_core::event::{EventClass, EventsView};
 
@@ -105,14 +105,19 @@ fn shift_and_an_arrow_pick_the_time() {
     desk.keys("L");
     assert_eq!(desk.bar(), first, "`L` stands in for the arrow");
     assert_eq!(desk.page(), SystemPage::Machine);
+}
 
+/// So it is on the pages whose shortest time is one of their own.
+#[test]
+fn shift_and_an_arrow_pick_the_time_of_the_other_pages() {
+    let mut desk = desk();
     desk.keys("p S-Left");
-    assert!(!desk.ui().system.recorded_power, "nothing is closer");
+    assert!(!desk.ui().history.is_picked, "nothing is closer");
     desk.keys("S-Right");
-    assert!(desk.ui().system.recorded_power);
+    assert!(desk.ui().history.is_picked);
     assert_eq!(desk.bar(), BarSize::OneSecond);
     desk.keys("S-Right S-Left S-Left");
-    assert!(!desk.ui().system.recorded_power, "the last seconds again");
+    assert!(!desk.ui().history.is_picked, "the last seconds again");
     assert_eq!(desk.page(), SystemPage::Power);
 
     desk.keys("t");
@@ -196,7 +201,7 @@ fn the_last_seconds_are_the_closest_look_at_the_power() {
     let mut desk = desk();
     desk.keys("p");
     assert_eq!(desk.page(), SystemPage::Power);
-    let is_recorded = |desk: &Desk| desk.ui().system.recorded_power;
+    let is_recorded = |desk: &Desk| desk.ui().history.is_picked;
     assert!(!is_recorded(&desk));
     desk.keys("z ]");
     assert!(!is_recorded(&desk), "nothing is finer or later");
@@ -213,13 +218,105 @@ fn the_last_seconds_are_the_closest_look_at_the_power() {
     assert!(!is_recorded(&desk));
 }
 
-/// What is chosen on a history tab is no choice of the Power page.
-#[test]
-fn a_bar_picked_on_another_tab_leaves_the_last_seconds() {
-    let mut desk = desk();
-    desk.keys("p 3 Z 5");
+/// What the Power page shows of the recorded time; `None` while it has the
+/// last seconds.
+fn on_power(desk: &Desk) -> Option<Stretch> {
     assert_eq!(desk.page(), SystemPage::Power);
-    assert!(!desk.ui().system.recorded_power);
+    let ui = desk.ui();
+    ui.history.is_picked.then_some(ui.history.charts)
+}
+
+/// Where a history shows that something rose, the Power page tells which part
+/// it was: it opens on that time, however it was picked, and keeps it on the
+/// way there and back (D-191).
+#[test]
+fn the_power_page_opens_on_the_time_picked_elsewhere() {
+    for (tab, pick) in [("3", "S-Right"), ("3", "["), ("4", "Z"), ("5", "[")] {
+        let mut desk = desk();
+        desk.keys(tab);
+        desk.keys(pick);
+        let picked = desk.ui().history.charts;
+        desk.keys("5 p");
+        assert_eq!(on_power(&desk), Some(picked), "{pick} on {tab}");
+        desk.keys("Left Right");
+        assert_eq!(on_power(&desk), Some(picked), "from the page beside it");
+        desk.keys("t");
+        desk.wait(1);
+        desk.keys("t");
+        assert_eq!(on_power(&desk), Some(picked), "back from the timeline");
+        desk.keys("3 5");
+        assert_eq!(on_power(&desk), Some(picked), "from another tab");
+    }
+    // A click into a chart picks a time as the keys do.
+    let mut desk = desk();
+    desk.keys("3");
+    let plot = desk.screen().scene.hits.iter().find_map(|(area, hit)| {
+        let is_chart = matches!(hit, Hit::Chart(_));
+        is_chart.then(|| (area.right() - 10, area.y))
+    });
+    desk.mouse(MouseEventKind::Down(MouseButton::Left), plot.unwrap());
+    let picked = desk.ui().history.charts;
+    assert!(picked.until_s.is_some());
+    desk.keys("5 p");
+    assert_eq!(on_power(&desk), Some(picked));
+}
+
+/// Until a time is picked the page has the last seconds; and these are a
+/// choice too, which holds until the next one and leads all pages to the
+/// present.
+#[test]
+fn the_last_seconds_stay_until_another_time_is_picked() {
+    let mut desk = desk();
+    desk.keys("p");
+    assert_eq!(on_power(&desk), None);
+    desk.keys("3 ] 5");
+    assert_eq!(on_power(&desk), None, "nothing is later than the present");
+    desk.keys("3 Z [ 5");
+    let picked = on_power(&desk).unwrap();
+    desk.click("last 30s");
+    assert_eq!(on_power(&desk), None);
+    let charts = desk.ui().history.charts;
+    assert_eq!((charts.bar, charts.until_s), (picked.bar, None));
+    desk.keys("Left Right 3 5");
+    assert_eq!(on_power(&desk), None, "it was the last choice");
+    desk.keys("3 [ 5");
+    assert!(on_power(&desk).unwrap().until_s.is_some());
+}
+
+/// Going back and on again leads to the same charts. `Esc` leads from a time
+/// of the past to the present, and from there to the last seconds, but not
+/// from another page.
+#[test]
+fn the_power_page_stays_with_the_recorded_time() {
+    let mut from_machine = desk();
+    from_machine.keys("[ Esc Esc p");
+    assert!(on_power(&from_machine).is_some());
+    let mut desk = desk();
+    desk.keys("[ p");
+    let bar = on_power(&desk).unwrap().bar;
+    let now = Some(Stretch { bar, until_s: None });
+    desk.keys("[ ] ]");
+    assert_eq!(on_power(&desk), now);
+    desk.keys("[ Esc");
+    assert_eq!(on_power(&desk), now);
+    desk.keys("Esc");
+    assert_eq!(on_power(&desk), None);
+    desk.keys("Esc 3 Z Esc 5");
+    assert!(on_power(&desk).is_some());
+}
+
+/// A time picked while a poll of the last seconds is looked into leads away
+/// from it, as one picked on the page itself does.
+#[test]
+fn a_time_picked_elsewhere_leaves_a_poll_of_the_last_seconds() {
+    let mut desk = desk();
+    desk.keys("p p");
+    assert!(desk.ui().power.is_some());
+    desk.keys("3 5");
+    assert!(desk.ui().power.is_some(), "nothing was picked");
+    desk.keys("3 Z 5");
+    assert!(desk.ui().power.is_none());
+    assert!(on_power(&desk).is_some());
 }
 
 /// Several stops in one row: `[` goes to the one before, `]` to the one
@@ -365,13 +462,13 @@ fn a_poll_is_looked_into_and_left_again() {
     // Another time than that of the polls leads away from them.
     desk.keys("p Z");
     assert_eq!(index(&desk), None);
-    assert!(desk.ui().system.recorded_power);
+    assert!(desk.ui().history.is_picked);
     desk.click("last 30s");
     desk.keys("p");
     assert!(index(&desk).is_some());
     desk.click("last 30s");
     assert_eq!(index(&desk), None);
-    assert!(!desk.ui().system.recorded_power);
+    assert!(!desk.ui().history.is_picked);
     // A trouble without samples has none to look into.
     let mut desk = desk_with(equal_stops(1));
     desk.keys("l p");

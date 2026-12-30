@@ -209,10 +209,9 @@ fn panels_name_their_keys() {
 /// chart on the page it belongs to (D-107, D-148).
 #[test]
 fn the_chart_pages_fit_the_owners_terminals() {
-    const MACHINE: [&str; 6] = [
+    const MACHINE: [&str; 5] = [
         "CPU utilization",
         "Memory used · 64.0 GiB",
-        "Temperature",
         "Power · GPUs",
         "Disk · nvme0n1",
         "Network · enp1s0",
@@ -414,43 +413,6 @@ fn the_gpu_view_names_the_kernel() {
     assert!(kernel(&model, (80, 80)).unwrap().contains("6.12"));
     model.header.kernel = None;
     assert_eq!(kernel(&model, (200, 60)), None);
-}
-
-/// The key that folds the pressure strips of the memory is named beside the
-/// panel's own, folded or not (D-144).
-#[test]
-fn the_pressure_strips_fold_apart_from_their_panel() {
-    use dgxtop_core::view::HistoryChartKind;
-    let (mut model, mut ui) = on(Tab::OverviewHistory);
-    let view = Arc::make_mut(model.modules.history.as_mut().unwrap());
-    let of = |kind| move |chart: &&dgxtop_core::view::HistoryChartView| chart.kind == kind;
-    let used = view.charts.iter().find(of(HistoryChartKind::MemoryUsed));
-    let mut pressure = used.unwrap().clone();
-    pressure.unit = Unit::Percent;
-    pressure.scale_max = None;
-    for kind in [
-        HistoryChartKind::MemoryPressureSome,
-        HistoryChartKind::MemoryPressureFull,
-    ] {
-        pressure.kind = kind;
-        view.charts.push(pressure.clone());
-    }
-    let title = |ui: &UiState, words: &str| {
-        let screen = screen(&model, ui, WIDE);
-        let y = screen.row_of(words);
-        y.map_or_else(|| panic!("{}", screen.text()), |y| screen.row(y))
-    };
-    let fold = |ui: &mut UiState, panels: &[&'static str]| {
-        let folded = Setting::Folded(panels.to_vec());
-        ui.settings.change(&folded, Duration::ZERO);
-    };
-    fold(&mut ui, &[]);
-    let shown = title(&ui, "Memory used and pressure");
-    assert!(shown.contains(" m fold · s pressure "), "{shown}");
-    fold(&mut ui, &["history.memory_pressure"]);
-    let folded = title(&ui, "Memory used ·");
-    assert!(folded.contains(" m fold · s pressure "), "{folded}");
-    assert!(!folded.contains('▸'), "the panel stays open: {folded}");
 }
 
 /// The first view opens once the shares are read; a value the machine does

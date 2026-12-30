@@ -367,33 +367,6 @@ mod tests {
         assert!(is(feet.last().unwrap(), theme.warning));
     }
 
-    /// A stall pressure's strip (D-135) is as high as its own peak, which
-    /// the gutter prints with its tenth, yet colored by the time lost:
-    /// 2.4 % fills the strip in a color short of the red a full bounded
-    /// strip would take, and 0.4 % stays green.
-    #[test]
-    fn a_pressure_strip_is_scaled_to_its_peak_and_colored_by_the_time_lost() {
-        let theme = ThemePalette::dark();
-        let mut history = history_view();
-        let mut chart = history.charts[0].clone();
-        chart.kind = HistoryChartKind::MemoryPressureSome;
-        (chart.scale_max, chart.peak, chart.mean) = (None, Some(2.4), Some(0.4));
-        chart.means = hour_of(|minute| if minute >= 50 { 2.4 } else { 0.4 });
-        history.charts.push(chart);
-        let panels = panels(&history);
-        // The RAM in use above it, three rows each.
-        let screen = shown(strips_of(&panels, "history.memory"), 6);
-        assert!(screen.row(3).starts_with("  some┤"), "{}", screen.text());
-        assert!(screen.row(4).starts_with("  2.4%┤"), "{}", screen.text());
-        let now = screen[screen.place_of("2.4% ").unwrap()].fg;
-        assert_ne!(now, theme.success);
-        assert_ne!(now, theme.danger, "full height, far from red");
-        let feet = feet(&screen, 5);
-        let is = |color: &Color, of| is_shade(*color, of, theme.surface);
-        assert!(is(feet.first().unwrap(), theme.success));
-        assert!(is(feet.last().unwrap(), now));
-    }
-
     /// A device's rates compare (D-57): both are drawn against the tallest
     /// column of the two, one a minute here: the read's last averages
     /// 59 KiB/s, below its 64 KiB/s peak within the minute.

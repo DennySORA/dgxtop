@@ -2,6 +2,10 @@
 //! by side from [`HISTORY_TWO_COLUMN_WIDTH`], over the time axis. The
 //! callers keep the rows of everything else out of the plans here.
 //!
+//! The last panel of an odd number would stand beside nothing. So the last
+//! three share a band, two of them under each other in one of its columns,
+//! and no place stays empty (D-191).
+//!
 //! Every strip has the same height, so the bands read alike: a row at
 //! least, then as many as fit. The rows left over go to the bands in order,
 //! the CPU and the memory first, each strip up to twice the others' height,
@@ -15,6 +19,8 @@ use std::ops::Range;
 
 use dgxtop_core::view::{HISTORY_PANEL_GAP, HISTORY_TWO_COLUMN_WIDTH};
 use ratatui::layout::Rect;
+
+use crate::num::saturate_u16;
 
 /// Rows of the time axis under the bands.
 pub(super) const AXIS_ROWS: u16 = 1;
@@ -34,12 +40,19 @@ pub(super) struct HistoryLayout {
     pub(super) below: Unseen,
 }
 
-/// Panels side by side.
+/// Columns of panels side by side, all of them as high as the band.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Band {
-    /// Their places among the panels of the page.
-    pub(super) panels: Range<usize>,
-    /// The row of their titles and those of their strips.
+    pub(super) columns: Vec<Vec<PanelRows>>,
+    pub(super) rows: u16,
+}
+
+/// One panel of a column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PanelRows {
+    /// Its place among the panels of the page.
+    pub(super) panel: usize,
+    /// The row of its title and those of its strips.
     pub(super) rows: u16,
 }
 
@@ -70,13 +83,71 @@ const fn columns_of(width: u16) -> u16 {
     }
 }
 
-/// The panels of each band, and the strips of the one with the most.
-type BandStrips = (Range<usize>, u16);
+/// The panels of a band by its columns, before it has any rows.
+#[derive(Debug, Clone)]
+struct Columns {
+    panels: Vec<Range<usize>>,
+    /// The titles and the strips of the column that needs the most rows.
+    titles: u16,
+    strips: u16,
+}
 
-/// Panels of `strips` strips each, in bands `width` wide. The ones without
-/// strips are folded (D-114): they come first and sit in bands of their
-/// own, so the others pair up as if they were not there.
-fn bands_of(width: u16, strips: &[u16]) -> Vec<BandStrips> {
+impl Columns {
+    /// `panels` of a page whose panels have so many `strips` each.
+    fn of(panels: Vec<Range<usize>>, strips: &[u16]) -> Self {
+        let needs = panels.iter().map(|panels| {
+            let strips: u16 = strips[panels.clone()].iter().sum();
+            (strips, saturate_u16(panels.len()))
+        });
+        let (strips, titles) = needs.max().unwrap_or_default();
+        Self {
+            panels,
+            titles,
+            strips,
+        }
+    }
+
+    /// All of its panels.
+    fn all(&self) -> Range<usize> {
+        let first = self.panels.first().map_or(0, |panels| panels.start);
+        first..self.panels.last().map_or(first, |panels| panels.end)
+    }
+
+    /// The rows it takes with strips of `strip_rows` rows.
+    const fn rows(&self, strip_rows: u16) -> u16 {
+        let strips = self.strips.saturating_mul(strip_rows);
+        self.titles.saturating_add(strips)
+    }
+
+    /// The band in `rows` rows, which each column shares out evenly among
+    /// its strips, the first ones a row more while some are left over.
+    fn in_rows(&self, rows: u16, strips: &[u16]) -> Band {
+        let share = |panels: &Range<usize>| {
+            let all = strips[panels.clone()].iter().sum();
+            let left = rows.saturating_sub(saturate_u16(panels.len()));
+            let each = left.checked_div(all).unwrap_or(0);
+            let mut over = left.checked_rem(all).unwrap_or(0);
+            let panels = panels.clone().map(|panel| {
+                let strips = strips[panel];
+                let more = over.min(strips);
+                over -= more;
+                let rows = 1 + strips * each + more;
+                PanelRows { panel, rows }
+            });
+            panels.collect()
+        };
+        Band {
+            columns: self.panels.iter().map(share).collect(),
+            rows,
+        }
+    }
+}
+
+/// Panels of `strips` strips each, in bands `width` wide, each in a column
+/// of its own. The ones without strips are folded (D-114): they come first
+/// and sit in bands of their own, so the others pair up as if they were not
+/// there.
+fn bands_of(width: u16, strips: &[u16]) -> Vec<Columns> {
     let columns = usize::from(columns_of(width));
     let folded = strips.iter().take_while(|strips| **strips == 0).count();
     [0..folded, folded..strips.len()]
@@ -85,18 +156,36 @@ fn bands_of(width: u16, strips: &[u16]) -> Vec<BandStrips> {
             let bands = (start..end).step_by(columns);
             bands.map(move |first| first..(first + columns).min(end))
         })
-        .map(|panels| {
-            let most = strips[panels.clone()].iter().copied().max();
-            (panels, most.unwrap_or(0))
-        })
+        .map(|panels| Columns::of(panels.map(|panel| panel..panel + 1).collect(), strips))
         .collect()
 }
 
-/// Rows `bands` take, each its titles and strips of `strip_rows` rows.
-fn rows_of(bands: &[BandStrips], strip_rows: u16) -> u16 {
-    bands.iter().fold(0, |rows: u16, (_, strips)| {
-        rows.saturating_add(1 + strips.saturating_mul(strip_rows))
-    })
+/// `bands` without the empty place beside a last panel that is alone: it
+/// shares the band of the two before it, in the columns that need the fewest
+/// rows. That is never more than the two bands need, but as one it has to
+/// fit in `rows`.
+fn filled(mut bands: Vec<Columns>, rows: u16, strips: &[u16]) -> Vec<Columns> {
+    let [.., pair, alone] = bands.as_slice() else {
+        return bands;
+    };
+    if pair.panels.len() < 2 || pair.strips == 0 || alone.panels.len() > 1 {
+        return bands;
+    }
+    let Range { start, end } = pair.all().start..alone.all().end;
+    let cuts = [end - 1, start + 1];
+    let ways = cuts.map(|cut| Columns::of(vec![start..cut, cut..end], strips));
+    let least = ways.into_iter().min_by_key(|way| way.rows(1));
+    if let Some(shared) = least.filter(|shared| shared.rows(1) <= rows) {
+        bands.truncate(bands.len() - 2);
+        bands.push(shared);
+    }
+    bands
+}
+
+/// Rows `bands` take with strips of `strip_rows` rows.
+fn rows_of(bands: &[Columns], strip_rows: u16) -> u16 {
+    let rows = bands.iter().map(|band| band.rows(strip_rows));
+    rows.fold(0, u16::saturating_add)
 }
 
 /// The panels of `strips` strips each in as few pages of `rows` rows as
@@ -109,14 +198,14 @@ pub(super) fn paginate(width: u16, rows: u16, strips: &[u16]) -> Vec<Range<usize
         let mut pages: Vec<Range<usize>> = Vec::new();
         let mut left = 0;
         for band in &bands {
-            let height = rows_of(std::slice::from_ref(band), LEGIBLE_STRIP_ROWS);
+            let height = band.rows(LEGIBLE_STRIP_ROWS);
             match pages.last_mut() {
                 Some(page) if height <= left => {
-                    page.end = band.0.end;
+                    page.end = band.all().end;
                     left -= height;
                 }
                 _ => {
-                    pages.push(band.0.clone());
+                    pages.push(band.all());
                     left = rows.saturating_sub(height);
                 }
             }
@@ -134,7 +223,7 @@ pub(super) fn paginate(width: u16, rows: u16, strips: &[u16]) -> Vec<Range<usize
 /// rows of bands, from the band `first` on, but at most from the one after
 /// which all the others show.
 pub(super) fn plan(width: u16, rows: u16, strips: &[u16], first: usize) -> HistoryLayout {
-    let bands = bands_of(width, strips);
+    let bands = filled(bands_of(width, strips), rows, strips);
     let count = bands.len();
     let fits = |shown: Range<usize>, strip_rows| rows_of(&bands[shown], strip_rows) <= rows;
     let last = (0..count).find(|first| fits(*first..count, 1));
@@ -144,33 +233,34 @@ pub(super) fn plan(width: u16, rows: u16, strips: &[u16], first: usize) -> Histo
     let strip_rows = (1..=MAX_STRIP_ROWS).rfind(|rows| fits(first..end, *rows));
     let strip_rows = strip_rows.unwrap_or(1);
 
-    let mut left = rows - rows_of(&bands[first..end], strip_rows);
+    let shown = &bands[first..end];
+    let mut left = rows - rows_of(shown, strip_rows);
     let mut short = None;
-    let mut shown = Vec::with_capacity(end - first);
-    for (panels, strips) in &bands[first..end] {
-        let strips = *strips;
-        let higher = left.checked_div(strips).unwrap_or(0).min(strip_rows);
-        left -= higher * strips;
-        if strips > 0 && higher < strip_rows {
-            short.get_or_insert(shown.len());
+    let mut heights = Vec::with_capacity(shown.len());
+    for band in shown {
+        let higher = left.checked_div(band.strips).unwrap_or(0).min(strip_rows);
+        left -= higher * band.strips;
+        if band.strips > 0 && higher < strip_rows {
+            short.get_or_insert(heights.len());
         }
-        shown.push(Band {
-            panels: panels.clone(),
-            rows: 1 + strips * (strip_rows + higher),
-        });
+        heights.push(band.rows(strip_rows + higher));
     }
-    if let Some(band) = short.and_then(|short| shown.get_mut(short)) {
-        band.rows += left;
+    if let Some(height) = short.and_then(|short| heights.get_mut(short)) {
+        *height += left;
     }
 
     let unseen = |range: Range<usize>| Unseen {
         bands: range.len(),
-        panels: bands[range].iter().map(|(panels, _)| panels.len()).sum(),
+        panels: bands[range].iter().map(|band| band.all().len()).sum(),
     };
     let columns = columns_of(width);
     HistoryLayout {
         panel_width: (width - (columns - 1) * HISTORY_PANEL_GAP) / columns,
-        bands: shown,
+        bands: shown
+            .iter()
+            .zip(heights)
+            .map(|(band, rows)| band.in_rows(rows, strips))
+            .collect(),
         above: unseen(0..first),
         below: unseen(end..count),
     }
@@ -190,6 +280,15 @@ mod tests {
 
     fn rows(layout: &HistoryLayout) -> Vec<u16> {
         layout.bands.iter().map(|band| band.rows).collect()
+    }
+
+    /// The panels in each column of each band.
+    fn panels(layout: &HistoryLayout) -> Vec<Vec<Vec<usize>>> {
+        let of = |column: &Vec<PanelRows>| column.iter().map(|it| it.panel).collect();
+        let bands = layout.bands.iter();
+        bands
+            .map(|band| band.columns.iter().map(of).collect())
+            .collect()
     }
 
     /// A run's panels go on pages giving every strip its legend's three
@@ -226,7 +325,7 @@ mod tests {
         assert_eq!(rows(&layout), [3; 6], "every row is used");
         // A band down: the CPU scrolls out, the disk in.
         let layout = plan(78, 18, &PANELS, 1);
-        assert_eq!(layout.bands[0].panels, 1..2);
+        assert_eq!(panels(&layout)[0], [[1]]);
         assert_eq!((layout.above, layout.below), (unseen(1, 1), unseen(1, 1)));
         // Scrolling stops once the network shows.
         let last = plan(78, 18, &PANELS, 2);
@@ -234,7 +333,7 @@ mod tests {
         assert_eq!(plan(78, 18, &PANELS, 9), last);
         // Two panels a band: bands and panels count apart.
         let wide = plan(200, 7, &PANELS, 1);
-        assert_eq!(wide.bands[0].panels, 2..4);
+        assert_eq!(panels(&wide)[0], [[2], [3]]);
         assert_eq!((wide.above, wide.below), (unseen(1, 2), unseen(1, 2)));
         // Too short for any band; no panels at all.
         let layout = plan(78, 1, &PANELS, 0);
@@ -257,14 +356,49 @@ mod tests {
     /// (D-114), and the others pair up without them.
     #[test]
     fn folded_panels_stand_in_bands_of_their_own() {
-        let layout = plan(200, 30, &[0, 0, 0, 1, 2, 2], 0);
-        let bands: Vec<Range<usize>> = layout
-            .bands
-            .iter()
-            .map(|band| band.panels.clone())
-            .collect();
-        assert_eq!(bands, [0..2, 2..3, 3..5, 5..6]);
+        let layout = plan(200, 30, &[0, 0, 0, 1, 2], 0);
+        let bands = panels(&layout);
+        assert_eq!(bands[..2], [vec![vec![0], vec![1]], vec![vec![2]]]);
+        assert_eq!(bands[2..], [[[3], [4]]]);
         assert_eq!(rows(&layout)[..2], [1, 1]);
         assert_eq!(rows(&layout).iter().sum::<u16>(), 30);
+        // One that is open alone has no pair to stand with.
+        assert_eq!(panels(&plan(200, 30, &[0, 0, 1], 0)).len(), 2);
+    }
+
+    /// Where a panel would stand beside nothing the last three share a band:
+    /// two of them under each other, as they need the fewest rows, and both
+    /// columns down to the axis (D-191).
+    #[test]
+    fn an_odd_panel_leaves_no_place_empty() {
+        let shown = |strips: &[u16], rows| {
+            let layout = plan(211, rows, strips, 0);
+            for band in &layout.bands {
+                for column in &band.columns {
+                    let filled: u16 = column.iter().map(|it| it.rows).sum();
+                    assert_eq!(filled, band.rows, "{strips:?} in {rows}: {band:?}");
+                }
+            }
+            layout
+        };
+        // CPU, memory, power, disk and network of the whole machine.
+        let layout = shown(&[1, 1, 1, 2, 2], 35);
+        let last: &[&[usize]] = &[&[2, 3], &[4]];
+        assert_eq!(panels(&layout)[1], last);
+        assert_eq!(rows(&layout), [9, 26]);
+        let heights = layout.bands[1].columns[0].iter().map(|it| it.rows);
+        assert_eq!(heights.collect::<Vec<_>>(), [9, 17], "all strips alike");
+        // The two with the fewest strips, whichever they are.
+        let last: &[&[usize]] = &[&[0], &[1, 2]];
+        assert_eq!(panels(&shown(&[3, 1, 1], 30))[0], last);
+        for rows in 12..60 {
+            shown(&[1, 1, 1, 2, 2], rows);
+            shown(&[2, 3, 2], rows);
+        }
+        // A narrow page has one column, and a short one scrolls as before.
+        assert_eq!(plan(100, 30, &[1, 1, 1], 0).bands.len(), 3);
+        let short = plan(211, 4, &[1, 1, 1, 2, 2], 9);
+        assert_eq!(panels(&short), [[[4]]]);
+        assert_eq!((short.above, short.below), (unseen(2, 4), unseen(0, 0)));
     }
 }

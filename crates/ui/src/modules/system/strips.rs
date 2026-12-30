@@ -135,17 +135,39 @@ pub(super) struct Group {
     pub tallest: u16,
     /// What the last column of this one is called, if not as the others'.
     pub most: Option<&'static str>,
-    /// One chart beside all of the rows, which are its legend.
-    pub stack: Option<Chart>,
+    /// Stands over the strips.
+    pub stack: Option<Stack>,
+}
+
+/// One chart of a whole and its parts.
+#[derive(Debug, Clone)]
+pub(super) struct Stack {
+    pub chart: Chart,
+    /// A row for each part, beside the chart and without one of its own.
+    pub legend: Vec<Strip>,
 }
 
 impl Group {
     /// The panel of `strips`, unless there are none.
-    pub(super) fn of(
-        (title, subject): (&'static str, Subject),
+    pub(super) fn of(titled: (&'static str, Subject), strips: Vec<Strip>) -> Option<Self> {
+        (!strips.is_empty()).then(|| Self::new(titled, None, strips))
+    }
+
+    /// The panel of `stack` with `strips` under it.
+    pub(super) const fn stacked(
+        titled: (&'static str, Subject),
+        stack: Stack,
         strips: Vec<Strip>,
-    ) -> Option<Self> {
-        (!strips.is_empty()).then(|| Self {
+    ) -> Self {
+        Self::new(titled, Some(stack), strips)
+    }
+
+    const fn new(
+        (title, subject): (&'static str, Subject),
+        stack: Option<Stack>,
+        strips: Vec<Strip>,
+    ) -> Self {
+        Self {
             title,
             subject,
             fact: Vec::new(),
@@ -153,17 +175,18 @@ impl Group {
             strips,
             tallest: MOST_ROWS,
             most: None,
-            stack: None,
-        })
+            stack,
+        }
     }
 
     /// The rows it needs with its borders.
     pub(super) fn least(&self) -> u16 {
-        saturate_u16(self.strips.len()) + BORDERS
+        let legend = self.stack.as_ref().map_or(0, |stack| stack.legend.len());
+        saturate_u16(legend + self.strips.len()) + BORDERS
     }
 
-    /// What of it fills `rows` rows, and the rest of it. One chart beside
-    /// all of its rows stays whole.
+    /// What of it fills `rows` rows, and the rest of it. One with a stack
+    /// stays whole.
     pub(super) fn split(mut self, rows: u16) -> (Self, Option<Self>) {
         if self.stack.is_some() {
             return (self, None);
@@ -389,19 +412,63 @@ pub(super) fn draw_group(
     }
     let places = heads.columns.places(inner);
     draw_heads(canvas, area, &places, &group, heads, theme);
-    let count = saturate_u16(group.strips.len()).max(1);
-    let (each, mut over) = (inner.height / count, inner.height % count);
-    if let Some(stack) = group.stack {
-        stack.draw(canvas, places.plot);
-        canvas.hit(places.plot, (heads.hit)(places.plot));
-        // The rows of a legend stand evenly: what is left over is under them.
-        over = 0;
+    let foot = match group.stack {
+        Some(stack) => stack.draw(canvas, inner, group.strips.len(), heads, theme),
+        None => inner,
+    };
+    draw_strips(canvas, foot, group.strips, heads, theme);
+}
+
+impl Stack {
+    /// Draws it into `area` over as many rows as `strips` of the height of
+    /// its own need, which it gives back.
+    fn draw(
+        self,
+        canvas: &mut Canvas<'_>,
+        area: Rect,
+        strips: usize,
+        heads: &Heads<'_>,
+        theme: &ThemePalette,
+    ) -> Rect {
+        let (legend, strips) = (saturate_u16(self.legend.len()), saturate_u16(strips));
+        let each = area.height / (legend + strips).max(1);
+        // What is left over is the chart's, under the rows of its legend.
+        let above = Rect {
+            height: area.height - strips * each,
+            ..area
+        };
+        let plot = heads.columns.places(above).plot;
+        self.chart.draw(canvas, plot);
+        canvas.hit(plot, (heads.hit)(plot));
+        let beside = Rect {
+            height: legend * each,
+            ..above
+        };
+        draw_strips(canvas, beside, self.legend, heads, theme);
+        Rect {
+            y: above.bottom(),
+            height: strips * each,
+            ..area
+        }
     }
-    let mut y = inner.y;
-    for (index, strip) in (0..).zip(group.strips) {
-        let height = (each + u16::from(index < over)).min(inner.bottom().saturating_sub(y));
+}
+
+/// Shares the rows of `area` among `strips`, the first ones a row more while
+/// some are left over.
+fn draw_strips(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    strips: Vec<Strip>,
+    heads: &Heads<'_>,
+    theme: &ThemePalette,
+) {
+    let count = saturate_u16(strips.len()).max(1);
+    let (each, over) = (area.height / count, area.height % count);
+    let mut y = area.y;
+    for (index, strip) in (0..).zip(strips) {
+        let height = (each + u16::from(index < over)).min(area.bottom().saturating_sub(y));
         if height > 0 {
-            strip.draw(canvas, Rect { y, height, ..inner }, heads, theme);
+            strip.draw(canvas, Rect { y, height, ..area }, heads, theme);
         }
         y += height;
     }
@@ -564,7 +631,7 @@ mod tests {
     use super::*;
     use crate::stage::at_rest;
 
-    fn group(title: &'static str, strips: usize) -> Group {
+    fn strips(count: usize) -> Vec<Strip> {
         let strip = |at: usize| Strip {
             name: vec![Span::raw(format!("part {at}"))],
             now: Span::raw("48°C"),
@@ -573,15 +640,14 @@ mod tests {
             chart: Some(Chart::of_bars(&[Some(48.0); 40], None, Rgb::default())),
             ..Strip::default()
         };
+        (1..=count).map(strip).collect()
+    }
+
+    fn group(title: &'static str, count: usize) -> Group {
+        let group = Group::of((title, Subject::Cooling), strips(count)).unwrap();
         Group {
-            title,
-            subject: Subject::Cooling,
             fact: vec![Span::raw("hottest part 1")],
-            keys: "",
-            strips: (1..=strips).map(strip).collect(),
-            tallest: MOST_ROWS,
-            most: None,
-            stack: None,
+            ..group
         }
     }
 
@@ -613,6 +679,46 @@ mod tests {
         });
         assert!(screen.row(1).contains("part 1"), "{}", screen.row(1));
         assert!(screen.row(1).contains("48°C"), "{}", screen.row(1));
+    }
+
+    /// The chart of a whole has all rows over the strips of its panel, whose
+    /// rows are as high as those of its legend; none is left over.
+    #[test]
+    fn a_stack_stands_over_the_strips_of_its_panel() {
+        let theme = ThemePalette::dark();
+        let held = |holder: &str| Strip {
+            name: vec![Span::raw(holder.to_owned())],
+            ..Strip::default()
+        };
+        let stacked = || {
+            let chart = Chart::of_bars(&[Some(1.0); 60], None, Rgb::default());
+            let legend = ["free", "cache", "kernel"].map(held).into();
+            Group::stacked(
+                ("Memory", Subject::Memory),
+                Stack { chart, legend },
+                strips(2),
+            )
+        };
+        assert_eq!(stacked().least(), 5 + BORDERS);
+        assert!(stacked().split(4).1.is_none(), "it is never cut");
+        let area = Rect::new(0, 0, 70, 11 + BORDERS);
+        let heads = Heads::of_the_system();
+        let screen = at_rest(area, |canvas| {
+            draw_group(canvas, area, stacked(), &heads, theme);
+        });
+        let rows = ["free", "cache", "kernel", "part 1", "part 2"];
+        let rows = rows.map(|name| screen.row_of(name).unwrap());
+        assert_eq!(rows, [1, 3, 5, 8, 10], "{}", screen.text());
+        let plot = Columns::SYSTEM.places(Rect::new(1, 1, 68, 11)).plot;
+        for y in plot.top()..rows[3] {
+            assert!(!screen[(plot.x, y)].symbol().trim().is_empty(), "{y}");
+        }
+        let hits = screen
+            .scene
+            .hits
+            .iter()
+            .map(|(place, _)| (place.y, place.height));
+        assert_eq!(hits.collect::<Vec<_>>(), [(1, 7), (8, 2), (10, 2)]);
     }
 
     /// Where nothing new was read the reading before stands, a little paler:

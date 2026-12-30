@@ -14,16 +14,13 @@ pub use file::FileContents;
 
 /// The panels that can be folded away (D-114).
 ///
-/// The Overview's two that stand side by side, the Overview History's, the
-/// memory panel's stall pressure strips among them (D-144), and the GPU
-/// History's (D-148).
-pub const FOLDABLE_PANELS: [&str; 13] = [
+/// The Overview's two that stand side by side, the Overview History's and
+/// the GPU History's (D-148).
+pub const FOLDABLE_PANELS: [&str; 11] = [
     "disk",
     "network",
     "history.cpu",
     "history.memory",
-    "history.memory_pressure",
-    "history.host_temperature",
     "history.host_power",
     "history.disk",
     "history.network",
@@ -160,8 +157,7 @@ impl Default for Settings {
             theme: Theme::Dark,
             motion: Motion::Full,
             panels: OverviewPanel::ALL.to_vec(),
-            // Flat lines on a host with memory to spare, a key away.
-            folded: vec!["history.memory_pressure"],
+            folded: Vec::new(),
             network_max_visible: 3,
         }
     }

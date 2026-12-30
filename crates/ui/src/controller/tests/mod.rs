@@ -882,7 +882,7 @@ fn the_gpu_view_switches_the_gpu_and_turns_its_pages() {
 #[test]
 fn the_chart_pages_zoom_scroll_and_pick_the_gpu() {
     let mut desk = Desk::on(Tab::OverviewHistory);
-    desk.size = (120, 20);
+    desk.size = (120, 16);
     let first = desk.ui().history.charts.bar;
     desk.keys("Z");
     assert_eq!(
