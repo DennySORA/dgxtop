@@ -73,8 +73,9 @@ const LIST_KEYS: &[&str] = &[
 ];
 /// An opened run's: the keys turning its pages are on its divider (D-116).
 const RUN_KEYS: &[&str] = &[
-    "z/Z zoom · Enter back · e command · y copy · d delete",
-    "z/Z zoom · Enter back · y copy · d delete",
+    "Shift+←/→ time · Enter back · e command · y copy · d delete",
+    "H/L time · Enter back · e command · y copy · d delete",
+    "H/L time · Enter back · y copy · d delete",
     "Enter back · d delete",
 ];
 

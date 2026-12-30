@@ -33,10 +33,12 @@ use crate::num::beside;
 use crate::scene::{Hit, Scene};
 use crate::state::{BarsBy, FilterText, Mode, Question, RunSet, SystemPage, UiState};
 use crate::views::{Look, Tab};
+use crate::widgets::with_shift;
 use steps::Step;
 
 /// Said where `←`/`→` have nothing to switch.
-const NOTHING_BESIDE: &str = "nothing beside this one: [ and ] go through time, z and Z zoom it";
+const NOTHING_BESIDE: &str =
+    "nothing beside this one: Shift+←/→ picks the time, [ and ] go earlier and later";
 
 /// What was on the screen when an event came, and where commands go.
 #[derive(Clone, Copy)]
@@ -211,9 +213,10 @@ impl Controller {
         }
     }
 
-    /// What a key does is the same on every tab (D-183): `←`/`→` lead to the
-    /// one beside what is shown, a GPU, a page or a value; `↑`/`↓` go along
-    /// it; `[`/`]` go through the time and `z`/`Z` zoom it.
+    /// What a key does is the same on every tab (D-183, D-190): `←`/`→` lead
+    /// to the one beside what is shown, a GPU, a page or a value; `↑`/`↓` go
+    /// along it; `Shift` with `←`/`→`, or `z`/`Z`, picks how long a time is
+    /// shown, and `[`/`]` go through it.
     fn key_on_tab(&mut self, key: KeyCode, seen: &Seen<'_>) {
         match self.ui.asked.tab {
             Tab::Overview => self.key_on_overview(key, seen),
@@ -232,8 +235,7 @@ impl Controller {
     fn key_on_charts(&mut self, key: KeyCode, seen: &Seen<'_>) {
         match key {
             KeyCode::Char('[' | ']') => self.look_beside(key == KeyCode::Char(']'), seen),
-            KeyCode::Char('z' | 'Z') => {
-                let is_longer = key == KeyCode::Char('Z');
+            _ if let Some(is_longer) = longer(key) => {
                 let bar = self.stretch_mut().bar;
                 let bar = if self.ui.asked.tab == Tab::ProcessHistory {
                     bar.step(is_longer)
@@ -755,7 +757,8 @@ fn is_interrupt(event: &KeyEvent) -> bool {
 }
 
 /// The key an event stands for: `Ctrl-U` and `Ctrl-D` turn pages, a letter
-/// with another modifier is none.
+/// with another modifier is none, and an arrow with `Shift` is a key of its
+/// own.
 fn meaning(event: &KeyEvent) -> Option<KeyCode> {
     let modified = KeyModifiers::CONTROL | KeyModifiers::ALT;
     match event.code {
@@ -763,6 +766,7 @@ fn meaning(event: &KeyEvent) -> Option<KeyCode> {
         KeyCode::Char('u') if event.modifiers == KeyModifiers::CONTROL => Some(KeyCode::PageUp),
         KeyCode::Char('d') if event.modifiers == KeyModifiers::CONTROL => Some(KeyCode::PageDown),
         KeyCode::Char(_) => None,
+        key if event.modifiers.contains(KeyModifiers::SHIFT) => Some(with_shift(key)),
         key => Some(key),
     }
 }
@@ -772,6 +776,16 @@ const fn sideways(key: KeyCode) -> Option<bool> {
     match key {
         KeyCode::Right | KeyCode::Char('l') => Some(true),
         KeyCode::Left | KeyCode::Char('h') => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `key` picks a longer time to show, or a shorter one: in the row
+/// of them the one at the right, or at the left (D-190).
+const fn longer(key: KeyCode) -> Option<bool> {
+    match key {
+        KeyCode::Char('L' | 'Z') => Some(true),
+        KeyCode::Char('H' | 'z') => Some(false),
         _ => None,
     }
 }

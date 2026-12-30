@@ -37,10 +37,10 @@ use crate::theme::ThemePalette;
 use crate::widgets::{Choice, RowCursor, Tail, draw_choices};
 
 /// The keys that lead to another page or act on all of them, the fullest
-/// first.
+/// first. Those of the arrows stand last, over those of the row of times.
 const PAGE_KEYS: [&str; 5] = [
-    "h/l/←/→ tab · e export",
-    "←/→ tab · e export",
+    "e export · h/l/←/→ tab",
+    "e export · ←/→ tab",
     "h/l/←/→ tab",
     "←/→ tab",
     "",

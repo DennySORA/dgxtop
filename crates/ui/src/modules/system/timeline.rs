@@ -25,21 +25,19 @@ use super::recorded::{Recorded, Shown, combine};
 use super::sections::Section;
 use super::snapshot;
 use super::strips::Heads;
-use super::time_row::write_end;
+use super::time_row::{draw_times, write_end};
 use crate::format::{
     clean, counted, format_bytes, format_local_clock, format_local_date, format_local_datetime,
     format_local_second, format_local_short, format_span,
 };
 use crate::modules::Show;
-use crate::modules::history::ZOOM_KEYS;
+use crate::modules::history::TIME_KEYS;
 use crate::modules::history::axis::ticks_between;
 use crate::num::saturate_u16;
 use crate::scene::{Canvas, Hit};
 use crate::state::{Replay, SPANS};
 use crate::theme::Subject;
-use crate::widgets::{
-    ARROWS_TURN, Choice, RowCursor, Tail, draw_choices, draw_empty_panel, page_tails,
-};
+use crate::widgets::{ARROWS_TURN, Choice, RowCursor, Tail, draw_empty_panel, page_tails};
 
 /// The key that shows all there is, and those of the cursor, the fullest
 /// first.
@@ -277,17 +275,18 @@ fn draw_spans(canvas: &mut Canvas<'_>, row: Rect, show: &Show<'_>) {
         badge: None,
         hit: Hit::Span(choice),
     });
-    let rest = draw_choices(canvas, row, "bar", spans, theme);
+    let keys = time_keys(replay);
+    let rest = draw_times(canvas, row, (spans.to_vec(), &keys), theme);
     let notes = if replay.inspecting() {
         snapshot_notes(replay, show)
     } else {
         notes(replay, window, show)
     };
-    let keys = time_keys(replay);
-    let mut fitting = notes
+    let both = notes
         .iter()
-        .flat_map(|note| keys.iter().map(move |keys| (note, keys)));
-    fitting.find(|(note, keys)| write_end(canvas, rest, (Some(note), keys), theme));
+        .flat_map(|note| keys.iter().map(move |keys| (Some(note), keys)));
+    let mut fitting = both.chain(keys.iter().map(|keys| (None, keys)));
+    fitting.find(|(note, keys)| write_end(canvas, rest, (*note, keys), theme));
 }
 
 /// The keys that move the time shown, to where there is more of it, the
@@ -297,13 +296,18 @@ fn time_keys(replay: &Replay) -> Vec<String> {
         return vec![SNAPSHOT_KEY.to_owned()];
     }
     let along = match replay.has_beside() {
-        (true, true) => "[/] time · ",
+        (true, true) => "[/] earlier/later · ",
         (true, false) => "[ earlier · ",
         (false, true) => "] later · ",
         (false, false) => "",
     };
-    let zoom = format!("{along}{ZOOM_KEYS}");
-    vec![format!("{zoom} · {FIT_KEY}"), zoom, String::new()]
+    let [fullest, shortest] = TIME_KEYS;
+    vec![
+        format!("{along}{FIT_KEY} · {fullest}"),
+        format!("{along}{fullest}"),
+        fullest.to_owned(),
+        shortest.to_owned(),
+    ]
 }
 
 /// `full snapshot · 2026-12-29 20:37:31`, the fullest first.
@@ -318,7 +322,7 @@ fn snapshot_notes(replay: &Replay, show: &Show<'_>) -> Vec<(String, Color)> {
             second,
         ]
     });
-    let notes = notes.into_iter().chain([String::new()]);
+    let notes = notes.into_iter();
     notes.map(|note| (note, show.theme.accent)).collect()
 }
 

@@ -92,6 +92,49 @@ fn the_machine_goes_through_the_time_as_the_history_does() {
     assert_eq!(desk.bar(), BarSize::OneHour);
 }
 
+/// `Shift` with an arrow picks the time on every page that has one, and the
+/// page stays; the arrow alone leads to the page beside it (D-190).
+#[test]
+fn shift_and_an_arrow_pick_the_time() {
+    let mut desk = desk();
+    let first = desk.bar();
+    desk.keys("S-Right");
+    assert_eq!(desk.bar(), first.step_of_the_machine(true));
+    desk.keys("S-Left S-Left");
+    assert_eq!(desk.bar(), first.step_of_the_machine(false));
+    desk.keys("L");
+    assert_eq!(desk.bar(), first, "`L` stands in for the arrow");
+    assert_eq!(desk.page(), SystemPage::Machine);
+
+    desk.keys("p S-Left");
+    assert!(!desk.ui().system.recorded_power, "nothing is closer");
+    desk.keys("S-Right");
+    assert!(desk.ui().system.recorded_power);
+    assert_eq!(desk.bar(), BarSize::OneSecond);
+    desk.keys("S-Right S-Left S-Left");
+    assert!(!desk.ui().system.recorded_power, "the last seconds again");
+    assert_eq!(desk.page(), SystemPage::Power);
+
+    desk.keys("t");
+    let span = |desk: &Desk| {
+        let window = desk.ui().replay.window();
+        window.to_ms - window.from_ms
+    };
+    let day = span(&desk);
+    desk.keys("S-Left");
+    assert!(span(&desk) < day);
+    desk.keys("S-Right");
+    assert_eq!(span(&desk), day);
+    assert_eq!(desk.page(), SystemPage::Timeline);
+
+    let mut desk = desk_with(equal_stops(3));
+    desk.keys("l S-Right");
+    assert_eq!(desk.ui().system.day_width, DayWidth::Half);
+    desk.keys("S-Left S-Left");
+    assert_eq!(desk.ui().system.day_width, DayWidth::Wide);
+    assert_eq!(desk.page(), SystemPage::Class(EventClass::Crashes));
+}
+
 /// The charts now have `minutes` of the hour that they show.
 fn record_only(desk: &mut Desk, minutes: usize, is_partial: bool) {
     let mut history = system_history();

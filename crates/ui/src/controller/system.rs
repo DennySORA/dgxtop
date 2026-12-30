@@ -15,7 +15,7 @@ use dgxtop_core::view::{HistoryView, ViewModel};
 use ratatui::layout::Rect;
 
 use super::steps::Step;
-use super::{Controller, Seen, sideways};
+use super::{Controller, Seen, longer, sideways};
 use crate::modules::system::events::listed;
 use crate::state::{BarsBy, PowerInspection, Replay, SystemPage, SystemState};
 use crate::views::Tab;
@@ -100,17 +100,25 @@ impl Controller {
         }
     }
 
-    /// The last seconds are what is finer than the finest recorded bar:
-    /// `z` leads to them and `Z` or `[` away from them.
+    /// The last seconds are what is shorter than the finest recorded bar:
+    /// the keys for a shorter time lead to them, those for a longer one or
+    /// `[` away from them.
     fn key_on_power(&mut self, key: KeyCode, seen: &Seen<'_>) {
         let is_recorded = self.ui.system.recorded_power;
         let finest = BarSize::ALL[1];
-        match key {
-            KeyCode::Char('z') if is_recorded && self.ui.history.charts.bar == finest => {
-                self.show_last_seconds();
+        let is_finest = is_recorded && self.ui.history.charts.bar == finest;
+        match (key, longer(key)) {
+            (_, Some(false)) if is_finest => self.show_last_seconds(),
+            (KeyCode::Char('['), _) | (_, Some(true)) if !is_recorded => {
+                self.take_bar(finest, seen);
             }
-            KeyCode::Char('Z' | '[') if !is_recorded => self.take_bar(finest, seen),
-            KeyCode::Char('z' | ']') if !is_recorded => {}
+            (KeyCode::Char(']'), _) | (_, Some(false)) if !is_recorded => {}
+            _ => self.key_on_shown_power(key, seen),
+        }
+    }
+
+    fn key_on_shown_power(&mut self, key: KeyCode, seen: &Seen<'_>) {
+        match key {
             KeyCode::Char('p') | KeyCode::Enter => self.inspect_power(seen),
             KeyCode::Char('c') => {
                 self.show_system(SystemPage::Class(EventClass::Hardware));
@@ -130,9 +138,9 @@ impl Controller {
         match key {
             KeyCode::Char('p') => self.inspect_power(seen),
             KeyCode::Char('[' | ']') => self.step_occurrence(key == KeyCode::Char(']'), seen),
-            KeyCode::Char('z' | 'Z') => {
+            _ if let Some(is_longer) = longer(key) => {
                 let state = &mut self.ui.system;
-                state.day_width = state.day_width.step(key == KeyCode::Char('z'));
+                state.day_width = state.day_width.step(!is_longer);
             }
             KeyCode::Enter if self.ui.system.is_open => self.close_event(),
             KeyCode::Enter => self.open_event(seen),
@@ -243,7 +251,7 @@ impl Controller {
             KeyCode::Home => 0,
             KeyCode::End => last,
             KeyCode::Enter | KeyCode::Char('p') => return self.leave_power(),
-            KeyCode::Char('Z') if power.event.is_none() => {
+            _ if longer(key) == Some(true) && power.event.is_none() => {
                 return self.take_bar(BarSize::ALL[1], seen);
             }
             KeyCode::Char('y') => {
@@ -303,8 +311,10 @@ impl Controller {
             KeyCode::Char('[' | ']') if !replay.inspecting() => {
                 replay.pan(key == KeyCode::Char(']'));
             }
-            KeyCode::Char('z' | 'Z') if !replay.inspecting() => {
-                replay.zoom(key == KeyCode::Char('z'), replay.cursor());
+            _ if let Some(is_longer) = longer(key)
+                && !replay.inspecting() =>
+            {
+                replay.zoom(!is_longer, replay.cursor());
             }
             KeyCode::Char(',' | '.') if !replay.inspecting() => {
                 replay.step(key == KeyCode::Char('.'));

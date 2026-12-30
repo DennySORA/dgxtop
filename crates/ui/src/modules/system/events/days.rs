@@ -15,6 +15,7 @@ use super::{day_of, kind_color};
 use crate::color::Rgb;
 use crate::format::display_width;
 use crate::modules::Show;
+use crate::modules::history::TIME_KEYS;
 use crate::modules::history::axis::{Tick, ticks_between};
 use crate::modules::system::flow::{Flow, Part};
 use crate::modules::system::strips::{BORDERS, Columns, Group, Heads, Strip};
@@ -136,7 +137,7 @@ impl Days {
         let group = Group::of(("Each day", Subject::Cpu), strips.collect());
         let group = group.map(|group| Group {
             tallest: TALLEST,
-            keys: "z/Z zoom",
+            keys: TIME_KEYS[0],
             ..group
         });
         let parts = group.map(Part::Charts).into_iter().collect();

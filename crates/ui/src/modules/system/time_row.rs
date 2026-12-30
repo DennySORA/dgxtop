@@ -1,6 +1,8 @@
 //! The row over the charts of the System page that says what time they show
 //! (D-187): the sizes of a bar as on the history tabs, with the same keys,
 //! then the time itself while it is over, or how much of it was recorded.
+//! How to pick another time always stands at its right end, under the keys
+//! of the pages (D-190).
 
 use dgxtop_core::bars::BarSize;
 use dgxtop_core::view::HistoryView;
@@ -10,14 +12,15 @@ use ratatui::style::{Color, Style};
 use crate::format::display_width;
 use crate::modules::Show;
 use crate::modules::history::axis::{earlier_time, with_time_keys};
-use crate::modules::history::{ZOOM_KEYS, recorded_notes, size_choices};
+use crate::modules::history::{TIME_KEYS, recorded_notes, size_choices};
 use crate::num::saturate_u16;
 use crate::scene::Canvas;
 use crate::theme::ThemePalette;
 use crate::widgets::{Choice, draw_choices, draw_keys, keys_width};
 
-/// What stands before the sizes is the closest look there is: it only opens.
-const ZOOM_OUT_KEY: &str = "Z zoom out";
+/// What stands before the sizes is the closest look there is: only longer
+/// times are left to pick.
+const LONGER_KEYS: [&str; 2] = ["Shift+→ time", "L time"];
 
 /// Blank columns between the choices and what stands at the right end.
 const GAP: u16 = 2;
@@ -32,14 +35,40 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, row: Rect, lead: Option<Choice>, sho
         chosen: size.chosen && !is_led,
         ..size
     });
-    let rest = draw_choices(canvas, row, "bar", lead.into_iter().chain(sizes), theme);
     let history = show.model.modules.history.as_deref();
     let history = history.filter(|_| !is_led);
     let axis = history.map(|history| &history.axis);
-    let zoom = if is_led { ZOOM_OUT_KEY } else { ZOOM_KEYS };
-    let keys = with_time_keys(&[zoom], axis);
-    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-    write_tail(canvas, rest, (&notes(history, theme), &keys), theme);
+    let keys = with_time_keys(if is_led { &LONGER_KEYS } else { &TIME_KEYS }, axis);
+    let times = lead.into_iter().chain(sizes).collect();
+    let rest = draw_times(canvas, row, (times, &keys), theme);
+    // The keys count more than why a part of the charts is blank.
+    let notes = notes(history, theme);
+    let both = keys
+        .iter()
+        .flat_map(|keys| notes.iter().map(move |note| (Some(note), keys)));
+    let mut fitting = both.chain(keys.iter().map(|keys| (None, keys)));
+    fitting.find(|(note, keys)| write_end(canvas, rest, (*note, keys), theme));
+}
+
+/// Draws the `times` to pick from at the left end of `row`, with room left
+/// for the shortest of the `keys` that do it, which stand last; what is left
+/// of the row.
+pub(super) fn draw_times(
+    canvas: &mut Canvas<'_>,
+    row: Rect,
+    (times, keys): (Vec<Choice>, &[String]),
+    theme: &ThemePalette,
+) -> Rect {
+    let least = keys.last().map_or(0, |keys| keys_width(keys) + GAP);
+    let places = Rect {
+        width: row.width.saturating_sub(least),
+        ..row
+    };
+    let rest = draw_choices(canvas, places, "bar", times, theme);
+    Rect {
+        width: row.right().saturating_sub(rest.x),
+        ..rest
+    }
 }
 
 /// `12-25 22:14 – 23:44` while that is not the present, else how much of the
@@ -55,22 +84,6 @@ fn notes(history: Option<&HistoryView>, theme: &ThemePalette) -> Vec<(String, Co
     }
     let notes = recorded_notes(history).into_iter();
     notes.map(|note| (note, theme.text_muted)).collect()
-}
-
-/// Writes at the right end of `rest` the first of `notes` that fits before
-/// the first of `keys`, else the first of these alone.
-fn write_tail(
-    canvas: &mut Canvas<'_>,
-    rest: Rect,
-    (notes, keys): (&[(String, Color)], &[&str]),
-    theme: &ThemePalette,
-) {
-    let both = notes
-        .iter()
-        .flat_map(|note| keys.iter().map(move |keys| (Some(note), *keys)));
-    let alone = keys.iter().map(|keys| (None, *keys));
-    let mut fitting = both.chain(alone);
-    fitting.find(|(note, keys)| write_end(canvas, rest, (*note, keys), theme));
 }
 
 /// The columns that [`write_end`] needs for `note` without any keys.
@@ -101,4 +114,58 @@ pub(super) fn write_end(
         draw_keys(canvas, (x, rest.y), keys, theme);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crossterm::event::KeyCode;
+
+    use super::super::draw as draw_system;
+    use crate::scene::Hit;
+    use crate::state::SystemPage;
+    use crate::test_fixtures::{EVENTS_MS, drawn, on, samples, system_history};
+    use crate::views::Tab;
+
+    /// However narrow the window is and however much there is to say of the
+    /// time, the row names the keys that pick it. After a start the words on
+    /// how little was recorded had taken their place (D-190).
+    #[test]
+    fn the_row_always_says_how_to_pick_the_time() {
+        let (mut model, mut ui) = on(Tab::System);
+        let mut history = system_history();
+        for chart in &mut history.charts {
+            chart.held_s = 8.0;
+        }
+        history.axis.recorded.0 -= 7_200;
+        model.modules.history = Some(Arc::new(history));
+        model.power = Some(Arc::new(samples(EVENTS_MS)));
+        for (page, is_recorded, longer) in [
+            (SystemPage::Machine, false, "Shift+←/→ time "),
+            (SystemPage::Power, true, "Shift+←/→ time "),
+            (SystemPage::Power, false, "Shift+→ time "),
+        ] {
+            ui.system.page = page;
+            ui.system.recorded_power = is_recorded;
+            for width in 40..=220 {
+                let shown = drawn(&model, &ui, (width, 38), draw_system);
+                let row = shown.row(1);
+                assert!(row.contains(" time "), "{page:?} at {width}: {row}");
+                let hits = shown.scene.hits.iter();
+                let picks = hits.filter(|(area, hit)| {
+                    area.y == 1 && matches!(hit, Hit::Key(KeyCode::Char('H' | 'L')))
+                });
+                assert!(picks.count() > 0, "{page:?} at {width}: {row}");
+            }
+            let shown = drawn(&model, &ui, (136, 38), draw_system);
+            let row = shown.row(1);
+            assert!(row.ends_with(longer), "{row}");
+            assert_eq!(
+                row.contains("recorded 8s of 1h"),
+                longer.contains('←'),
+                "{row}"
+            );
+        }
+    }
 }

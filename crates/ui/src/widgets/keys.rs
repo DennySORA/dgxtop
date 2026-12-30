@@ -16,6 +16,18 @@ use crate::theme::ThemePalette;
 const BETWEEN: &str = " · ";
 /// Blanks between two caps.
 const GAP: u16 = 3;
+/// Held with every key named after it: `Shift+←/→`.
+const SHIFT: &str = "Shift+";
+
+/// The key that `arrow` is with `Shift` held: `h` and `l` stand in for the
+/// arrows on a keyboard without them, so `H` and `L` do for these (D-190).
+pub(crate) const fn with_shift(arrow: KeyCode) -> KeyCode {
+    match arrow {
+        KeyCode::Left => KeyCode::Char('H'),
+        KeyCode::Right => KeyCode::Char('L'),
+        other => other,
+    }
+}
 
 /// The columns [`draw_keys`] takes for `keys`, a blank on each side.
 pub(crate) fn keys_width(keys: &str) -> u16 {
@@ -77,12 +89,15 @@ impl Pen<'_, '_> {
     fn names(&mut self, names: &str, style: Style, cap: Option<Rect>) {
         let light = Rgb::from(self.theme.accent);
         let between = style.patch(self.theme.muted_style());
-        for (index, name) in split(names).into_iter().enumerate() {
+        if names.starts_with(SHIFT) {
+            self.write(SHIFT, style);
+        }
+        for (index, (name, key)) in split(names).into_iter().enumerate() {
             if index > 0 {
                 self.write("/", between);
             }
             let area = self.write(name, style);
-            if let Some(key) = key_named(name) {
+            if let Some(key) = key {
                 self.canvas.key(cap.unwrap_or(area), key, light);
                 self.canvas.hit(area, Hit::Key(key));
             }
@@ -92,9 +107,7 @@ impl Pen<'_, '_> {
     /// What the keys do; where one key does it, this is its button too.
     fn action(&mut self, names: &str, action: &str) {
         let area = self.write(action, self.theme.label_style());
-        if let [name] = split(names)[..]
-            && let Some(key) = key_named(name)
-        {
+        if let [(_, Some(key))] = split(names)[..] {
             self.canvas.hit(area, Hit::Key(key));
         }
     }
@@ -180,13 +193,20 @@ impl<'a, 'b> Caps<'a, 'b> {
     }
 }
 
-/// The names in `h/l/←/→`, or a slash that is the key itself.
-fn split(names: &str) -> Vec<&str> {
+/// The names in `h/l/←/→`, or a slash that is the key itself, each with the
+/// key it stands for.
+fn split(names: &str) -> Vec<(&str, Option<KeyCode>)> {
     if names == "/" {
-        vec![names]
-    } else {
-        names.split('/').collect()
+        return vec![(names, key_named(names))];
     }
+    let shifted = names.strip_prefix(SHIFT);
+    let names = shifted.unwrap_or(names).split('/');
+    let names = names.map(|name| (name, key_named(name)));
+    if shifted.is_some() {
+        let names = names.map(|(name, key)| (name, key.map(with_shift)));
+        return names.collect();
+    }
+    names.collect()
 }
 
 /// The key a name on the screen stands for; none for `1–7`.

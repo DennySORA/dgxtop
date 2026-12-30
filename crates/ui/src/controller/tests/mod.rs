@@ -249,6 +249,8 @@ fn key(name: &str) -> KeyEvent {
         "Down" => KeyCode::Down.into(),
         "Left" => KeyCode::Left.into(),
         "Right" => KeyCode::Right.into(),
+        "S-Left" => KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+        "S-Right" => KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
         "PgUp" => KeyCode::PageUp.into(),
         "PgDn" => KeyCode::PageDown.into(),
         "Home" => KeyCode::Home.into(),
@@ -927,6 +929,37 @@ fn the_chart_pages_zoom_scroll_and_pick_the_gpu() {
         desk.screen().contains(" GPU 1 · NVIDIA GB10 ─"),
         "the same GPU"
     );
+}
+
+/// `Shift` with an arrow picks the time wherever there is one to pick, the
+/// arrow alone what stands beside (D-190).
+#[test]
+fn shift_and_an_arrow_pick_the_time_of_a_history() {
+    for tab in [Tab::OverviewHistory, Tab::GpuHistory] {
+        let mut desk = Desk::on(tab);
+        let bar = |desk: &Desk| desk.ui().history.charts.bar;
+        let first = bar(&desk);
+        desk.keys("S-Right");
+        assert_eq!(bar(&desk), first.step_of_the_machine(true));
+        desk.keys("S-Left S-Left");
+        assert_eq!(bar(&desk), first.step_of_the_machine(false));
+        desk.keys("L");
+        assert_eq!(bar(&desk), first);
+        assert!(!desk.ui().history.one_gpu, "no GPU was picked");
+        assert_eq!(desk.answer(), None);
+    }
+    let mut desk = Desk::on(Tab::ProcessHistory);
+    desk.keys("Enter");
+    let first = desk.ui().history.run_charts.bar;
+    desk.keys("S-Right");
+    assert_eq!(desk.ui().history.run_charts.bar, first.step(true));
+    desk.keys("S-Left");
+    assert_eq!(desk.ui().history.run_charts.bar, first);
+    // Where nothing has a time the keys of the time do nothing.
+    let mut desk = Desk::on(Tab::Gpu);
+    let before = desk.screen().text();
+    desk.keys("S-Right");
+    assert_eq!(desk.screen().text(), before);
 }
 
 /// `[`/`]` go back and on by half of what the charts show, on both chart

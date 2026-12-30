@@ -70,18 +70,19 @@ const CHOICES_GAP: u16 = 4;
 /// Stands before the GPUs to pick from, for all of them.
 const EVERY_GPU: &str = "GPU Overview";
 
-/// The keys acting on a chart page, at the right of its title (D-70), the
-/// fullest that fits first: the letters stand in for the arrows on a
-/// keyboard without them (D-111). They are the same on every page with
-/// charts (D-183).
-pub(in crate::modules) const ZOOM_KEYS: &str = "z/Z zoom";
+/// The keys that pick how long a time the charts show, at the right of a
+/// title (D-70), the fullest that fits first: the letters stand in for the
+/// arrows on a keyboard without them (D-111). They are the same on every
+/// page with charts (D-190).
+pub(in crate::modules) const TIME_KEYS: [&str; 2] = ["Shift+←/→ time", "H/L time"];
 /// The GPU History's on a host of several GPUs (D-107). Each panel names
 /// its own fold key (D-114).
-const GPU_AND_ZOOM_KEYS: &[&str] = &[
-    "h/l/←/→ GPU · z/Z zoom",
-    "←/→ GPU · z/Z zoom",
-    "h/l GPU · z/Z zoom",
-    ZOOM_KEYS,
+const GPU_AND_TIME_KEYS: [&str; 5] = [
+    "h/l/←/→ GPU · Shift+←/→ time",
+    "←/→ GPU · Shift+←/→ time",
+    "h/l GPU · H/L time",
+    TIME_KEYS[0],
+    TIME_KEYS[1],
 ];
 /// The keys scrolling the panels of either page (D-107, D-148).
 const SCROLL_KEYS: [&str; 2] = ["j/k/↑/↓ scroll", "j/k scroll"];
@@ -106,10 +107,10 @@ fn draw_charts(canvas: &mut Canvas<'_>, area: Rect, tab: Tab, show: &Show<'_>) {
         .find(|gpu| Some(&gpu.entity_id) == show.ui.gpu.as_ref())
         .or_else(|| gpus.first())
         .filter(|_| gpus.len() == 1 || show.ui.history.one_gpu);
-    let keys = if gpus.len() > 1 {
-        GPU_AND_ZOOM_KEYS
+    let keys: &[&str] = if gpus.len() > 1 {
+        &GPU_AND_TIME_KEYS
     } else {
-        &[ZOOM_KEYS]
+        &TIME_KEYS
     };
     // Every size but `auto` (D-78).
     let sizes = size_choices(&BarSize::ALL[1..], show.ui.history.charts.bar);

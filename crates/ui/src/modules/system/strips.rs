@@ -449,7 +449,14 @@ fn draw_heads(
     }
     let keys = keys_width(group.keys);
     if group.fact.is_empty() && keys > 0 && keys + 2 <= places.plot.width {
-        let place = Rect::new(places.plot.x, area.y, keys + 2, 1);
+        // What is pointed at stands free of them.
+        let is_pointed_at = heads.pointer.is_some_and(|column| column < keys + 2);
+        let x = if is_pointed_at {
+            places.plot.right() - keys - 2
+        } else {
+            places.plot.x
+        };
+        let place = Rect::new(x, area.y, keys + 2, 1);
         canvas.write(place, &" ".repeat(usize::from(keys + 2)), Style::new());
         draw_keys(canvas, (place.x + 1, area.y), group.keys, theme);
     }

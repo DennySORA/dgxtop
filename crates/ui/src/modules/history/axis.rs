@@ -112,20 +112,24 @@ pub(in crate::modules) fn draw_border_axis(
     }
 }
 
-/// `keys`, the fullest first, each after those that move the time `axis`
-/// shows, then these alone.
+/// `keys`, the fullest first, each after those that go through the time as
+/// far as `axis` knows of more, then alone.
 pub(in crate::modules) fn with_time_keys(keys: &[&str], axis: Option<&TimeAxis>) -> Vec<String> {
-    let time = axis.map(|axis| match (axis.has_earlier(), axis.is_earlier()) {
-        (true, true) => "[/] time · Esc now",
-        (false, true) => "] later · Esc now",
-        (true, false) => "[ earlier",
-        (false, false) => "",
-    });
-    let Some(time) = time.filter(|time| !time.is_empty()) else {
-        return keys.iter().map(|keys| (*keys).to_owned()).collect();
+    let along: &[&str] = match axis.map(|axis| (axis.has_earlier(), axis.is_earlier())) {
+        Some((true, true)) => &[
+            "[/] earlier/later · Esc now",
+            "[/] move · Esc now",
+            "[/] move",
+        ],
+        Some((false, true)) => &["] later · Esc now", "] later"],
+        Some((true, false)) => &["[ earlier"],
+        Some((false, false)) | None => &[],
     };
-    let keys = keys.iter().map(|keys| format!("{time} · {keys}"));
-    keys.chain([time.to_owned()]).collect()
+    let both = keys
+        .iter()
+        .flat_map(|keys| along.iter().map(move |along| format!("{along} · {keys}")));
+    both.chain(keys.iter().map(|keys| (*keys).to_owned()))
+        .collect()
 }
 
 /// ` · 12-25 22:14 – 23:44` for a title while `axis` shows an earlier time.
@@ -218,14 +222,14 @@ mod tests {
     #[test]
     fn the_keys_of_the_time_lead_somewhere() {
         let mut shown = axis(60, MIDNIGHT, 0);
-        let named = |axis: &TimeAxis| with_time_keys(&["z/Z zoom"], Some(axis));
-        assert_eq!(named(&shown), ["[ earlier · z/Z zoom", "[ earlier"]);
+        let named = |axis: &TimeAxis| with_time_keys(&["L time"], Some(axis));
+        assert_eq!(named(&shown), ["[ earlier · L time", "L time"]);
         shown.recorded.1 = MIDNIGHT;
-        assert_eq!(named(&shown)[0], "[/] time · Esc now · z/Z zoom");
+        assert_eq!(named(&shown)[0], "[/] earlier/later · Esc now · L time");
         shown.recorded.0 = shown.start_s();
-        assert_eq!(named(&shown)[0], "] later · Esc now · z/Z zoom");
+        assert_eq!(named(&shown)[0], "] later · Esc now · L time");
         shown.recorded.1 -= 1;
-        assert_eq!(named(&shown), ["z/Z zoom"], "all of it shows");
-        assert_eq!(with_time_keys(&["z/Z zoom"], None), ["z/Z zoom"]);
+        assert_eq!(named(&shown), ["L time"], "all of it shows");
+        assert_eq!(with_time_keys(&["L time"], None), ["L time"]);
     }
 }

@@ -431,9 +431,12 @@ fn the_title_keys_fit_the_width() {
     assert!(!title_row(&list, 50).contains("delete"), "no room for any");
     let run = on_the_run();
     for (width, keys) in [
-        (120, "z/Z zoom · Enter back · e command · y copy · d delete"),
-        (82, "z/Z zoom · Enter back · e command · y copy · d delete"),
-        (75, "z/Z zoom · Enter back · y copy · d delete"),
+        (
+            120,
+            "Shift+←/→ time · Enter back · e command · y copy · d delete",
+        ),
+        (82, "H/L time · Enter back · e command · y copy · d delete"),
+        (75, "H/L time · Enter back · y copy · d delete"),
         (60, "Enter back · d delete"),
     ] {
         let row = title_row(&run, width);
@@ -444,7 +447,7 @@ fn the_title_keys_fit_the_width() {
     // title the same keys as on one page; no key switches the run (D-116).
     let paged = run_page_of(&view, 0, (213, 37)).row(0);
     assert!(
-        paged.ends_with(" z/Z zoom · Enter back · e command · y copy · d delete ╮"),
+        paged.ends_with(" Shift+←/→ time · Enter back · e command · y copy · d delete ╮"),
         "{paged}"
     );
     assert!(!paged.contains("next") && !paged.contains("page"));
@@ -463,7 +466,7 @@ fn the_gpu_history_shows_the_gpu_picked_from_the_band_scrolled_to() {
     // Rows for two of the GPU's four panels.
     let screen = drawn(&model_of(Some(history), None), &ui, (116, 10), draw);
     let (rows, text) = (screen.rows(), screen.text());
-    assert!(rows[0].contains("h/l/←/→ GPU · z/Z zoom"), "{text}");
+    assert!(rows[0].contains("h/l/←/→ GPU · Shift+←/→ time"), "{text}");
     let choices = " GPU Overview  GPU 0 · GB10  GPU 1 · GB10 ";
     assert!(rows[1].contains(choices), "{text}");
     assert!(!rows[1].contains("panel"), "{text}");
@@ -570,7 +573,7 @@ fn an_opened_run_shows_everything_known_of_it() {
     let size = (120, 30);
     let screen = run_page_of(&view, 0, size);
     let text = screen.text();
-    for part in ["Process History · run", "y copy", "z/Z zoom"] {
+    for part in ["Process History · run", "y copy", "Shift+←/→ time"] {
         assert!(screen.row(0).contains(part), "{part}: {text}");
     }
     for entry in [

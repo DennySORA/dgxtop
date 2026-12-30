@@ -142,8 +142,8 @@ lights grow with the load.
 
 <img src="docs/images/gpu-history.png" alt="GPU History with GPU Overview: utilization, memory, temperature and power of two GPUs side by side" width="100%">
 
-One bar can be a second or a day. `z` / `Z` change that, `[` / `]` go earlier and later, a click on a
-chart looks closer, and `Esc` returns to now. `4` is about the GPUs, side by side or one at a time
+One bar can be a second or a day. `Shift` with `←` / `→` changes that, `[` / `]` go earlier and later,
+a click on a chart looks closer, and `Esc` returns to now. `4` is about the GPUs, side by side or one at a time
 (`←` / `→`); `3` is about the whole machine: CPU, memory, every temperature, power with its energy,
 disk and network.
 
@@ -253,9 +253,9 @@ can lack readings. The comparison tells you how many stops had enough informatio
 
 ### Follow the power, now and over days · `5` then `p`
 
-**Power** shows the last 30 seconds of every part and voltage. `Z` goes on into the recorded hours and
-days with the bar sizes of the histories, and `z` comes back. Beside the charts stand the energy each
-part used and how near its peak came to the power limit that held at that time.
+**Power** shows the last 30 seconds of every part and voltage. `Shift+→` goes on into the recorded
+hours and days with the bar sizes of the histories, and `Shift+←` comes back. Beside the charts stand
+the energy each part used and how near its peak came to the power limit that held at that time.
 
 Open a stop with a saved trace and press `p` for its last seconds. Each device has its own scale.
 Click a peak or a voltage change to see the readings there and what every other part read last before
@@ -290,9 +290,9 @@ shaders work on, PCIe, limits, fans, CUDA, driver and firmware.
 
 `5` opens on the inside of the machine: who holds the RAM, every temperature and fan it reports, how
 busy each drive is, the kernel and the connections. The charts go back in time as the histories do:
-`z` / `Z` for the size of a bar, `[` / `]` for earlier and later, a click to look closer. Right after
-the first start they begin with bars of seconds, so there is something to see at once. What your
-hardware does not report gets no empty row.
+`←` / `→` switch the page and with `Shift` the size of a bar, `[` / `]` go earlier and later, a click
+looks closer. Right after the first start they begin with bars of seconds, so there is something to
+see at once. What your hardware does not report gets no empty row.
 
 ### Hear about it only when it matters
 
@@ -328,8 +328,9 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | `q`, `Ctrl-C` | Quit |
 | `←` / `→` | The one beside: another GPU, page or value |
 | `↑` / `↓` | Along the list, or down the page |
-| `[` / `]`, `z` / `Z` | In charts: earlier or later, zoom in or out |
-| `h` `j` `k` `l` | The arrow keys, for keyboards without them |
+| `Shift+←` / `Shift+→` | In charts: a shorter or longer time (also `z` / `Z`) |
+| `[` / `]` | In charts: earlier or later |
+| `h` `j` `k` `l`, `H` `L` | The arrow keys, for keyboards without them; with `Shift` |
 | **Overview** | |
 | `↑` / `↓`, `Enter` | Select a process; open its run |
 | `s` / `r` | Sort by the next column; the other way round |
@@ -341,28 +342,28 @@ clusters, both fans, NVLink-C2C and the DGX release, and comes as a native aarch
 | **GPU** | |
 | `←` / `→`, `↑` / `↓` | Another GPU; another page |
 | **Overview History, GPU History** | |
-| `z` / `Z` | Shorter or longer bars |
+| `Shift+←` / `Shift+→` | Shorter or longer bars |
 | `[` / `]`, click, `Esc` | Earlier or later; look closer; back to now |
 | `←` / `→` | In GPU History: all GPUs side by side, or one after the other |
 | `c` `m` `t` `p` `i` `n` / `u` `v` `t` `p`, `o` | Fold a panel; unfold all |
 | `s` | In Overview History: memory pressure |
 | **System** | |
 | `←` / `→` | Machine, Crashes & hangs, GPU & driver, Hardware & kernel, Apps & services, Power, Timeline |
-| `z` / `Z`, `[` / `]`, click, `Esc` | On Machine and Power: shorter or longer bars; earlier or later; look closer; back to now |
+| `Shift+←` / `Shift+→`, `[` / `]`, click, `Esc` | On Machine and Power: shorter or longer bars; earlier or later; look closer; back to now |
 | `↑` / `↓`, `Enter`, `y` | Select a trouble; open it; copy it for a person or an AI |
-| `[` / `]`, `z` / `Z` | In a list of troubles: the one before or after in a row with `×N`; fewer or more days in the strip |
+| `[` / `]`, `Shift+←` / `Shift+→` | In a list of troubles: the one before or after in a row with `×N`; fewer or more days in the strip |
 | `PgUp` / `PgDn` | Turn the pages of the selected trouble |
 | `e` | Write everything about the errors into one package |
 | `t` | Replay the last 24 hours from Machine or the hours around the selected problem |
 | **Power** | |
 | `p` from Machine or a recorded stop | Open the live or saved power trace |
-| `Z` / `z` | From the last 30 seconds into the recorded time, and back |
+| `Shift+→` / `Shift+←` | From the last 30 seconds into the recorded time, and back |
 | `Enter`, click a chart | Freeze at the latest reading or inspect the selected point |
 | `,` / `.`, `[` / `]`, `Home` / `End` | Move by one poll, one second, or to the first or last poll |
 | `Enter` / `Esc`, `c`, `y` | Return, find the latest limit change, or copy the full trace |
 | **Timeline** | |
 | `a` | Fit the available readings to the chart |
-| `z` / `Z`, click a chart | Zoom in or out, or zoom in where you click |
+| `Shift+←` / `Shift+→`, click a chart | A shorter or longer time, or a closer look where you click |
 | `[` / `]`, `,` / `.` | Pan earlier or later, move the cursor |
 | `Enter`, `r`, `Esc` | Everything known at the cursor, reset the range, go back |
 | **Process History** | |

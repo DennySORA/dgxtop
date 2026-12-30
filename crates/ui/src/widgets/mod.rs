@@ -26,7 +26,7 @@ pub(crate) use blocks::{
 };
 pub(crate) use chart::Chart;
 pub(crate) use choices::{Choice, choices_width, draw_choices, light_box, light_row};
-pub(crate) use keys::{Caps, caps_width, draw_keys, keys_width};
+pub(crate) use keys::{Caps, caps_width, draw_keys, keys_width, with_shift};
 pub(crate) use meter::Meter;
 pub(crate) use panel::{
     EMPTY_PANEL_ROWS, draw_empty_panel, draw_panel, draw_titled_panel, note_hidden_rows,
