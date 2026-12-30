@@ -266,7 +266,7 @@ fn happened(
 /// what time that is.
 fn draw_spans(canvas: &mut Canvas<'_>, row: Rect, show: &Show<'_>) {
     let (theme, replay) = (show.theme, &show.ui.replay);
-    let window = replay.window();
+    let window = replay.charted();
     let span = window.to_ms.saturating_sub(window.from_ms);
     let spans = SPANS.map(|choice| Choice {
         text: format_span(choice.unsigned_abs() / 1_000),

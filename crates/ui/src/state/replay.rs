@@ -94,9 +94,12 @@ impl Replay {
     }
 
     pub(crate) fn window(&self) -> Window {
-        self.inspection
-            .or(self.fixed)
-            .unwrap_or_else(|| self.bounds())
+        self.inspection.unwrap_or_else(|| self.charted())
+    }
+
+    /// The time of the charts, which a snapshot leads back to.
+    pub(crate) fn charted(&self) -> Window {
+        self.fixed.unwrap_or_else(|| self.bounds())
     }
 
     /// Whether there is time to go to before the one shown, and after it.
