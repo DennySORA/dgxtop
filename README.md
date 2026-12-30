@@ -14,7 +14,7 @@ A terminal monitor for NVIDIA GPUs on Linux, made for DGX Spark and at home on a
 
 <img src="docs/images/tour.gif" alt="A tour of dgxtop on a workstation with two GPUs: the live view in large digits, the Overview, the GPU view, the System view with its load, its temperatures and its errors, the GPU History, and the Process History with an opened render" width="100%">
 
-<sub>Half a minute with dgxtop on a workstation with two GPUs, at its everyday work.</sub>
+<sub>Half a minute with dgxtop on a workstation with two GPUs, at its everyday work. The bar at the foot shows each key as it is pressed.</sub>
 
 </div>
 
@@ -30,6 +30,9 @@ every GPU job from start to end, and the hours around each problem.
   program and the driver function that stood still, what was different just before, and the parts to
   suspect.
 - **Does it cost much?** About 3 % of one CPU core and 75 MB of RAM, with two busy GPUs.
+
+**New in 3.4:** **System** tells when the machine was busy and why, on one view instead of two, and a time
+you pick holds on every page with charts. The number keys moved. [All that changed](docs/releases/v3.4.0.md)
 
 **New in 3.0:** a new interface that glides instead of jumping, the live view, a history of every
 second, an error log that collects itself, the flight recorder for crashes, GPUs side by side, voltages, RAM modules and fans, quiet
@@ -131,9 +134,13 @@ and every process on a GPU. The processes have the names people know them by:
 - `K` asks a process to end and `F9` kills it, always after a question. `--read-only` turns both off.
 - `c` opens every CPU core.
 
+<img src="docs/images/processes.gif" alt="The list of GPU programs at work: it takes the whole screen, is sorted by GPU and by CPU use, kept to one GPU and searched by name; then a program is chosen, and dgxtop asks before it ends it" width="100%">
+
+<sub>`z` the whole screen · `s` sort · `g` one GPU · `/` find by name · `K` end a program, after a question</sub>
+
 ### Read it from across the room · `0`
 
-<img src="docs/images/live.gif" alt="The live view with two GPUs: 99 % and 0 % in large glowing digits, and the last minutes as a skyline before northern lights" width="100%">
+<img src="docs/images/live.gif" alt="The live view with two GPUs: 99 % and a few percent in large glowing digits, and the last minutes as a skyline before northern lights" width="100%">
 
 Large digits, the job that holds the most memory, and the last minutes as a skyline. The northern
 lights grow with the load.
@@ -151,6 +158,10 @@ the fans turned. `4` is about the GPUs, side by side or one at a time (`←` / `
 One bar can be a second or a day. `Shift` with `←` / `→` changes that, `[` / `]` go earlier and later,
 a click on a chart looks closer, and `Esc` returns to now. A time you pick holds on both.
 
+<img src="docs/images/history.gif" alt="Going back in time: longer bars, a click on a peak of the CPU, an earlier time, then the temperatures and the GPUs of that same time, and back to now" width="100%">
+
+<sub>`3` System · `Shift`+`→` longer bars · click a peak · `[` earlier · `→` and `4` the same time on other pages · `Esc` back to now</sub>
+
 Seconds stay for about a week, minutes for months, quarters of an hour for years. These histories
 share a file of at most about 40 MB. The flight recorder has a separate file. dgxtop records while it runs.
 
@@ -162,6 +173,10 @@ Every process that touched a GPU is a run in this list: when it started, how lon
 memory, and its end: a clean exit, an error code, a signal, out of memory, an error of the GPU, or a
 restart of the machine. `Enter` opens it with its command and charts. `e` shows the whole command and
 `y` copies it. `Space` marks runs and `d` deletes them.
+
+<img src="docs/images/run.gif" alt="Finding a run: the list of every program that used a GPU is searched for blender, a run is opened, its bars become seconds, and the next page shows more of its charts" width="100%">
+
+<sub>`5` Process History · `/` find by name · `Enter` open a run · `Shift`+`→` other bars · `↓` more charts · `Esc` back</sub>
 
 ### Have every error collected · `3`
 
@@ -209,6 +224,10 @@ sample in its time range and a count of gaps.
 
 ### Replay the hours around a problem · `3` then `t`
 
+<img src="docs/images/replay.gif" alt="Replaying a standstill: from the list of troubles to the hours around it, closer and closer until the readings of both GPUs stop while the CPU goes on, and then everything that was read at one moment as tables" width="100%">
+
+<sub>`↓` choose a problem · `t` the timeline · `a` fit · `Shift`+`←` look closer · click a moment · `Enter` everything read then</sub>
+
 On **System → Load** or **Machine**, press `t` for the last **24 hours**. Select a problem in an event list
 and press `t` for **six hours before and six hours after**, or up to now. For repeated errors the range
 runs from six hours before the first to six hours after the last. For a sudden stop it extends six
@@ -254,6 +273,10 @@ with earlier stops. Resets after a hang or a kernel crash are compared separatel
 can lack readings. The comparison tells you how many stops had enough information.
 
 ### Follow the power, now and over days · `3` then `p`
+
+<img src="docs/images/power.gif" alt="Following the power: the last 30 seconds of the CPU and two GPUs, held still and gone through reading by reading, then minutes with the energy they took, a click that looks closer, and back" width="100%">
+
+<sub>`p` power · `Enter` hold still · `,` one reading back · `Shift`+`→` longer · click a chart to look closer · `Esc` back</sub>
 
 **Power** shows the last 30 seconds of every part and voltage. `Shift+→` goes on into the recorded
 hours and days with the bar sizes of the other charts, and `Shift+←` comes back. A time you picked on
@@ -309,7 +332,7 @@ One quiet line at the foot of the screen, no pop-ups and no sound:
 
 ## Made for DGX Spark
 
-<img src="docs/images/dgx-spark.png" alt="Overview of a DGX Spark: the unified memory split into the system and three GPU jobs, and the GB10 at 94 %" width="100%">
+<img src="docs/images/dgx-spark.png" alt="Overview of a DGX Spark: the unified memory split into the system and two GPU jobs, and the GB10 at 96 %" width="100%">
 
 The CPU and the GPU of a DGX Spark share one memory, so a plain "VRAM" figure misleads. dgxtop splits
 that memory into the system and each GPU job, and shows what is left. It knows the GB10's core
