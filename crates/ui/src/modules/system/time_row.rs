@@ -128,6 +128,19 @@ mod tests {
     use crate::test_fixtures::{EVENTS_MS, drawn, on, samples, system_history};
     use crate::views::Tab;
 
+    /// Which part of a page shows is told beside the keys that lead to the
+    /// other pages, not in their place (D-190).
+    #[test]
+    fn the_row_of_the_pages_keeps_the_keys_that_lead_to_them() {
+        let (mut model, ui) = on(Tab::System);
+        model.modules.history = Some(Arc::new(system_history()));
+        for (width, place) in [(136, "page 1 of "), (213, "page 1 of ")] {
+            let row = drawn(&model, &ui, (width, 16), draw_system).row(0);
+            assert!(row.contains(place), "{row}");
+            assert!(row.ends_with("←/→ tab "), "{row}");
+        }
+    }
+
     /// However narrow the window is and however much there is to say of the
     /// time, the row names the keys that pick it. After a start the words on
     /// how little was recorded had taken their place (D-190).

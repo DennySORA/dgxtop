@@ -38,12 +38,11 @@ use crate::widgets::{Choice, RowCursor, Tail, draw_choices};
 
 /// The keys that lead to another page or act on all of them, the fullest
 /// first. Those of the arrows stand last, over those of the row of times.
-const PAGE_KEYS: [&str; 5] = [
+const PAGE_KEYS: [&str; 4] = [
     "e export · h/l/←/→ tab",
     "e export · ←/→ tab",
     "h/l/←/→ tab",
     "←/→ tab",
-    "",
 ];
 
 pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
@@ -58,12 +57,12 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, area: Rect, show: &Show<'_>) {
         SystemPage::Power => power::draw(canvas, body, show),
         SystemPage::Timeline => timeline::draw(canvas, body, show),
     };
-    draw_pages(canvas, row, tails, show);
+    draw_pages(canvas, row, &tails, show);
 }
 
 /// ` Machine  Crashes & hangs 4  GPU & driver 9 …`, and at the right end
 /// which part of a page shows, and the keys.
-fn draw_pages(canvas: &mut Canvas<'_>, row: Rect, tails: Vec<Tail>, show: &Show<'_>) {
+fn draw_pages(canvas: &mut Canvas<'_>, row: Rect, tails: &[Tail], show: &Show<'_>) {
     let theme = show.theme;
     let pages = SystemPage::ALL.into_iter().map(|page| Choice {
         text: page_name(page).to_owned(),
@@ -82,15 +81,21 @@ fn draw_pages(canvas: &mut Canvas<'_>, row: Rect, tails: Vec<Tail>, show: &Show<
     };
     let mut rest = draw_choices(canvas, places, "system", pages, theme);
     rest.width = row.right().saturating_sub(rest.x);
-    let tails = tails
-        .into_iter()
-        .map(|(note, turn)| ((note, theme.text_dim), turn));
-    let without = ((String::new(), theme.text_dim), "");
-    // Which part of the page shows matters more than every key's name.
+    // Which part of the page shows is told in fewer words before the keys
+    // that lead to the other pages go, but it matters more than they do.
+    let named = |(note, turn): &Tail| PAGE_KEYS.map(|keys| (note.clone(), joined(turn, keys)));
+    let alone = tails
+        .iter()
+        .map(|(note, turn)| (note.clone(), (*turn).to_owned()));
     let mut fitting = tails
-        .chain([without])
-        .flat_map(|(note, turn)| PAGE_KEYS.map(|keys| (note.clone(), joined(turn, keys))));
-    fitting.find(|(note, keys)| time_row::write_end(canvas, rest, (Some(note), keys), theme));
+        .iter()
+        .flat_map(named)
+        .chain(alone)
+        .chain(PAGE_KEYS.map(|keys| (String::new(), keys.to_owned())));
+    fitting.find(|(note, keys)| {
+        let note = (note.clone(), theme.text_dim);
+        time_row::write_end(canvas, rest, (Some(&note), keys), theme)
+    });
 }
 
 /// The keys of `turn`, then `keys`.
